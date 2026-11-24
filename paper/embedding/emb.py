@@ -192,7 +192,7 @@ def _log_mgf_rate(s, theta):
 
 
 def far_max_threshold(theta: float, N: int, r: float, L: int = L,
-                      gaussian: bool = False) -> dict:
+                      gaussian: bool = False, eta: float = 0.0) -> dict:
     """Expected largest far similarity ``A`` of the thresholded code, mean
     rate removed, for ``N`` units on the whole torus.
 
@@ -209,26 +209,35 @@ def far_max_threshold(theta: float, N: int, r: float, L: int = L,
     the sum over units, with the goal's inputs at the ``N`` quantiles of a
     normal (a typical goal). The two agree when ``f^2 N`` is large; for sparse
     codes few units are active at both places and the true tail is heavier.
+
+    ``eta`` is unit noise on the stored pattern, in units where the
+    mean-removed code has unit length (the same convention as the
+    unthresholded code). It adds a Gaussian term of variance ``eta^2`` with
+    the kernel's correlation function to the far similarity, which is a
+    quadratic term in the cumulant generating function.
     """
     tm = ThresholdMap(theta, n=8001)
     m, V = float(np.sqrt(tm.m2)), tm.G1 - tm.m2
     lam2, area = tm.curvature(), L * L / r ** 2
     if gaussian:
         u = excursion_level(area, lam2)
-        return dict(A=float(u / np.sqrt(N)), u=u)
+        return dict(A=float(u * np.sqrt(1.0 / N + eta ** 2)), u=u)
     n_q = min(int(N), 20000)
     c = np.maximum(stats.norm.ppf((np.arange(n_q) + 0.5) / n_q) - theta, 0) - m
     scale = N / n_q
 
+    noise_var = (eta * N * V) ** 2           # of the unnormalised sum
+
     def K(t):
-        return scale * np.sum(_log_mgf_rate(t * c, theta) - t * c * m)
+        return (scale * np.sum(_log_mgf_rate(t * c, theta) - t * c * m)
+                + 0.5 * noise_var * t * t)
 
     def derivs(t):
         h = 1e-4 * max(1.0, abs(t))
         k0, kp, km = K(t), K(t + h), K(t - h)
         return k0, (kp - km) / (2 * h), (kp - 2 * k0 + km) / h ** 2
 
-    sd = V * np.sqrt(N)                      # s.d. of the unnormalised sum
+    sd = V * np.sqrt(N) * np.sqrt(1.0 + N * eta ** 2)   # of the unnormalised sum
 
     def log_count(y):
         hi = 1.0
@@ -244,12 +253,12 @@ def far_max_threshold(theta: float, N: int, r: float, L: int = L,
 
 
 def radius_threshold(theta: float, N: int, r: float, L: int = L,
-                     gaussian: bool = False) -> dict:
+                     gaussian: bool = False, eta: float = 0.0) -> dict:
     """Far-field maximum and radius of the thresholded code, similarity with
     the mean rate removed: the distance at which the mean similarity
     ``kappa(k(R))`` equals the far maximum ``A``."""
     tm = ThresholdMap(theta, n=20001)
-    fm = far_max_threshold(theta, N, r, L=L, gaussian=gaussian)
+    fm = far_max_threshold(theta, N, r, L=L, gaussian=gaussian, eta=eta)
     A = fm["A"]
     if A >= 1:
         R = 0.0
