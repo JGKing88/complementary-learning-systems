@@ -1,4 +1,4 @@
-"""Figure 1: the ideal code, its kernel, and how accurate it is.
+"""Figure 1: the ideal code, its kernel, its radius and its accuracy.
 
 Run from the repo root:
     python paper/embedding/fig1_ideal_code.py
@@ -6,12 +6,17 @@ Run from the repo root:
 Panels
   a  similarity against distance for the grid code, the scaffold's
      hippocampal layer and the ideal code
-  b  the ideal code at three r
+  b  the ideal code at three r, with the half-height distance w and the
+     radius R marked
   c  frozen kernel error against distance, three M, with (1 - k^2)/sqrt(2M)
-  d  largest far similarity against M, with the excursion estimate and the
+  d  largest far similarity A against M, with the excursion estimate and the
      Hoeffding bound
-  e  position error of the maximum-similarity decoder against unit noise
-  f  error of the direction to a goal against distance, four noise levels
+  e  radius R over r against M
+  f  share of places at each distance that are more similar to the origin
+     than every far place, with R marked
+  g  position error of the maximum-similarity decoder against unit noise
+  h  radius R over r against unit noise
+  i  error of the direction to a goal against distance, four noise levels
 The numbers quoted in the text are written to figures/fig1_numbers.json.
 """
 import json
@@ -20,7 +25,6 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy import optimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -31,6 +35,20 @@ from analysis.hopfield_probe.encode import grid_codes
 L, LAM = emb.L, emb.LAM
 rng = np.random.default_rng(0)
 out = {}
+
+ax_d = np.minimum(np.arange(L), L - np.arange(L))
+dist = np.hypot(ax_d[:, None], ax_d[None, :])
+rad = np.rint(dist).astype(np.int64).ravel()
+DMAX = 100
+ring_n = np.bincount(rad, minlength=DMAX + 1)[:DMAX + 1]
+
+
+def ring_mean(Z):
+    return np.bincount(rad, weights=Z.ravel(), minlength=DMAX + 1)[:DMAX + 1] / ring_n
+
+
+def gauss(r):
+    return np.exp(-dist ** 2 / (2 * r * r))
 
 
 # -- a: populations ----------------------------------------------------------
@@ -72,31 +90,20 @@ pops = {
     "hpc": population_kernel(enc_hpc, dists),
     "ideal": population_kernel(enc_ideal, dists),
 }
-out["a_half_width_cells"] = {
+out["a_half_height_cells"] = {
     k: float(dists[np.argmax(v < 0.5 * (1 + v[40:].mean()))]) for k, v in pops.items()}
 
-
-# -- b: three r --------------------------------------------------------------
-def radial_profile(K, dmax):
-    """Mean, min and max of K over rings of integer radius."""
-    ax = np.minimum(np.arange(L), L - np.arange(L))
-    half = int(dmax) + 2
-    idx = np.r_[0:half, L - half:L]
-    sub = K[np.ix_(idx, idx)]
-    dd = np.hypot(ax[idx][:, None], ax[idx][None, :])
-    rad = np.arange(0, int(dmax) + 1)
-    mean = np.array([sub[np.abs(dd - q) < 0.5].mean() for q in rad])
-    lo = np.array([sub[np.abs(dd - q) < 0.5].min() for q in rad])
-    hi = np.array([sub[np.abs(dd - q) < 0.5].max() for q in rad])
-    return rad, mean, lo, hi
-
-
+# -- b: three r, with w and R --------------------------------------------------
 R_SET = [8.0, 16.0, 32.0]
-prof = {}
+prof, marks = {}, {}
 for r in R_SET:
     K = emb.kernel_map(emb.draw_frequencies(512, r, seed=0))
-    prof[r] = radial_profile(K, 96)
-
+    A_draw = float((K - gauss(r)).max())
+    pred = emb.radius_linear(1024, r)
+    prof[r] = ring_mean(K)
+    marks[r] = dict(w=emb.w_over_r_linear() * r, R=pred["R_over_r"] * r,
+                    A=pred["A"], A_draw=A_draw)
+out["b_marks"] = {str(r): v for r, v in marks.items()}
 
 # -- c: frozen error against distance ---------------------------------------
 M_SET = [32, 128, 512]
@@ -110,44 +117,60 @@ for M in M_SET:
         vals.append(np.cos(2 * np.pi * (D @ n.T) / L).mean(1))
     err_sd[M] = np.std(np.array(vals), axis=0)
 
-
-# -- d: largest far similarity ----------------------------------------------
-def u_star(L, r):
-    """Level with one expected excursion of the far error on half the torus."""
-    c = (L * L / 2) / (r * r * (2 * np.pi) ** 1.5)
-    return optimize.brentq(lambda u: c * u * np.exp(-u * u / 2) - 1, 1.0, 10.0)
-
-
+# -- d, e, f: far maximum, radius, and what the radius means -----------------
 M_FAR = [32, 64, 128, 256, 512, 1024, 2048, 4096]
+M_SHARE = [32, 512, 4096]
 far = {r: [] for r in R_SET}
-ax_d = np.minimum(np.arange(L), L - np.arange(L))
-dist2 = ax_d[:, None] ** 2 + ax_d[None, :] ** 2
+share = {M: np.zeros(DMAX + 1) for M in M_SHARE}
+N_DRAW = 6
 for r in R_SET:
-    mask = dist2 > (3 * r) ** 2
+    k_r = gauss(r)
     for M in M_FAR:
-        v = [emb.kernel_map(emb.draw_frequencies(M, r, seed=50 + s))[mask].max()
-             for s in range(6)]
+        v = []
+        for s in range(N_DRAW):
+            K = emb.kernel_map(emb.draw_frequencies(M, r, seed=50 + s))
+            a = float((K - k_r).max())
+            v.append(a)
+            if r == 16.0 and M in share:
+                share[M] += np.bincount(
+                    rad, weights=(K > a).ravel().astype(float),
+                    minlength=DMAX + 1)[:DMAX + 1] / ring_n / N_DRAW
         far[r].append((np.mean(v), np.std(v)))
     far[r] = np.array(far[r])
-out["d_ustar"] = {str(r): u_star(L, r) for r in R_SET}
+out["d_ustar"] = {str(r): emb.radius_linear(1024, r)["u"] for r in R_SET}
 out["d_far_M512"] = {str(r): float(far[r][M_FAR.index(512), 0]) for r in R_SET}
-out["d_far_M512_pred"] = {str(r): u_star(L, r) / np.sqrt(1024) for r in R_SET}
+out["d_far_M512_pred"] = {str(r): emb.radius_linear(1024, r)["A"] for r in R_SET}
+out["e_R_over_r_measured"] = {
+    str(r): [float(np.sqrt(2 * np.log(1 / a))) for a in far[r][:, 0]] for r in R_SET}
+out["e_R_over_r_pred"] = {
+    str(r): [emb.radius_linear(2 * M, r)["R_over_r"] for M in M_FAR] for r in R_SET}
+out["e_M"] = M_FAR
+# distance at which half of the places beat every far place
+out["f_half_share_distance_over_r"] = {
+    str(M): float((np.argmax(share[M] < 0.5) - 1
+                   + (share[M][np.argmax(share[M] < 0.5) - 1] - 0.5)
+                   / (share[M][np.argmax(share[M] < 0.5) - 1]
+                      - share[M][np.argmax(share[M] < 0.5)])) / 16.0)
+    for M in M_SHARE}
 
-
-# -- e: decoder under unit noise --------------------------------------------
+# -- g, h: decoder and radius under unit noise --------------------------------
 ETAS = np.array([0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4])
 dec = {}
 for r in (8.0, 16.0):
     n = emb.draw_frequencies(512, r, seed=0)
     M = n.shape[0]
     K = emb.kernel_map(n)
+    k_r = gauss(r)
     loc, glob = [[] for _ in ETAS], np.zeros(len(ETAS))
+    amax = np.zeros(len(ETAS))
     T = 150
     for t in range(T):
         g = rng.standard_normal((2, M)) / np.sqrt(M)
         F = emb.wave_sum_map(n, g[0], g[1])
+        E0 = K - k_r
         for i, eta in enumerate(ETAS):
             S = K + eta * F
+            amax[i] += (E0 + eta * F).max() / T
             ix, iy = np.unravel_index(np.argmax(S), S.shape)
             ex = (ix + L // 2) % L - L // 2
             ey = (iy + L // 2) % L - L // 2
@@ -156,7 +179,7 @@ for r in (8.0, 16.0):
                 continue
             # sub-cell refinement: a parabola through three points per axis
             sub = []
-            for axis, i0 in ((0, ix), (1, iy)):
+            for axis in (0, 1):
                 a = S[(ix - 1) % L, iy] if axis == 0 else S[ix, (iy - 1) % L]
                 c = S[(ix + 1) % L, iy] if axis == 0 else S[ix, (iy + 1) % L]
                 b = S[ix, iy]
@@ -164,10 +187,16 @@ for r in (8.0, 16.0):
             loc[i].append((ex + sub[0], ey + sub[1]))
     rms = np.array([np.sqrt(np.mean(np.square(v))) if len(v) else np.nan
                     for v in loc])
-    dec[r] = dict(rms=rms, glob=glob / T)
-out["e_rms_over_eta_r"] = {str(r): (dec[r]["rms"] / (ETAS * r)).tolist()
+    R_eta = np.where(amax < 1, np.sqrt(2 * np.log(1 / np.minimum(amax, 1))), 0.0)
+    dec[r] = dict(rms=rms, glob=glob / T, amax=amax, R=R_eta)
+out["g_rms_over_eta_r"] = {str(r): (dec[r]["rms"] / (ETAS * r)).tolist()
                            for r in dec}
-out["e_global"] = {str(r): dec[r]["glob"].tolist() for r in dec}
+out["g_global"] = {str(r): dec[r]["glob"].tolist() for r in dec}
+out["h_etas"] = ETAS.tolist()
+out["h_far_max_measured"] = {str(r): dec[r]["amax"].tolist() for r in dec}
+out["h_R_over_r_measured"] = {str(r): dec[r]["R"].tolist() for r in dec}
+out["h_R_over_r_pred"] = {
+    str(r): [emb.radius_linear(1024, r, eta)["R_over_r"] for eta in ETAS] for r in dec}
 
 
 def p_global(eta, r):
@@ -180,7 +209,7 @@ def p_global(eta, r):
     return float(np.trapezoid((1 - np.exp(-nexc)) * w, g))
 
 
-# -- f: direction to a goal --------------------------------------------------
+# -- i: direction to a goal --------------------------------------------------
 ETA_DIR = [0.0, 0.05, 0.1, 0.2]
 rho_dir = np.array([0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 3.5, 4])
 r = 16.0
@@ -218,14 +247,14 @@ def dir_theory(q, eta, M=512, n_mc=200000):
                                                 s + noise * g[:, 0]))))
 
 
-out["f_dir_err_deg"] = {str(e): [float(x) for x in v] for e, v in dir_err.items()}
-out["f_rho"] = rho_dir.tolist()
-
+out["i_dir_err_deg"] = {str(e): [float(x) for x in v] for e, v in dir_err.items()}
+out["i_rho"] = rho_dir.tolist()
 
 # -- draw --------------------------------------------------------------------
 fs.apply()
-fig, axs = plt.subplots(2, 3, figsize=(7.0, 4.3))
+fig, axs = plt.subplots(3, 3, figsize=(7.0, 6.45))
 plt.subplots_adjust(wspace=0.42, hspace=0.55)
+ramp3 = fs.ramp(fs.ORANGE, 3)
 
 ax = axs[0, 0]
 names = {"grid": "grid code", "hpc": "hippocampal layer", "ideal": "ideal code"}
@@ -240,28 +269,31 @@ ax.legend(loc="upper right", borderaxespad=0.1)
 fs.panel_label(ax, "a")
 
 ax = axs[0, 1]
-cols = fs.ramp(fs.ORANGE, 3)
-for r_, c in zip(R_SET, cols):
-    rad, mean, lo, hi = prof[r_]
-    ax.fill_between(rad / LAM, lo, hi, color=c, alpha=0.25, lw=0)
-    ax.plot(rad / LAM, mean, color=c, label=f"r = {r_:g}")
-    ax.plot(rad / LAM, np.exp(-rad ** 2 / (2 * r_ ** 2)), color=fs.INK,
+dd = np.arange(DMAX + 1)
+for r_, c in zip(R_SET, ramp3):
+    ax.plot(dd / LAM, prof[r_], color=c, label=f"r = {r_:g}")
+    ax.plot(dd / LAM, np.exp(-dd ** 2 / (2 * r_ ** 2)), color=fs.INK,
             lw=0.6, ls=(0, (3, 2)))
-    R = emb.R_over_r_linear() * r_
-    ax.plot([R / LAM], [0.5], marker="o", ms=3.5, color=c, mec="white",
+    m = marks[r_]
+    ax.plot([m["w"] / LAM], [0.5], marker="o", ms=4, color=c, mec="white",
             mew=0.6, zorder=5)
+    ax.plot([m["R"] / LAM], [m["A"]], marker="D", ms=3.6, color=c, mec=fs.INK,
+            mew=0.6, zorder=6)
 ax.axhline(0.5, color=fs.RULE, lw=0.6, zorder=0)
+ax.axhline(marks[16.0]["A"], color=fs.RULE, lw=0.6, zorder=0)
+ax.text(marks[32.0]["w"] / LAM + 0.2, 0.53, "w", fontsize=7.5, style="italic")
+ax.text(marks[32.0]["R"] / LAM + 0.15, marks[32.0]["A"] + 0.045, "R",
+        fontsize=7.5, style="italic")
 ax.set_xlabel("distance (grid periods)")
 ax.set_ylabel(r"dot product $K_M$")
 ax.set_xlim(0, 8)
-ax.set_ylim(-0.15, 1.02)
+ax.set_ylim(-0.05, 1.02)
 ax.legend(loc="upper right", borderaxespad=0.1, title="cells")
 fs.panel_label(ax, "b")
 
 ax = axs[0, 2]
-cols = fs.ramp(fs.ORANGE, 3)
 kk = np.exp(-rho ** 2 / 2)
-for M, c in zip(M_SET, cols):
+for M, c in zip(M_SET, ramp3):
     ax.plot(rho, err_sd[M], "o", ms=2.2, color=c, label=f"M = {M}")
     ax.plot(rho, (1 - kk ** 2) / np.sqrt(2 * M), color=c, lw=0.9)
     ax.text(3.9, 1 / np.sqrt(2 * M) + 0.004, f"M = {M}", color=fs.INK,
@@ -274,11 +306,10 @@ fs.panel_label(ax, "c")
 
 ax = axs[1, 0]
 Ms = np.array(M_FAR)
-cols = fs.ramp(fs.ORANGE, 3)
-for r_, c in zip(R_SET, cols):
+for r_, c in zip(R_SET, ramp3):
     ax.errorbar(Ms, far[r_][:, 0], yerr=far[r_][:, 1], fmt="o", ms=2.5,
                 color=c, lw=0.6, label=f"r = {r_:g}")
-    ax.plot(Ms, u_star(L, r_) / np.sqrt(2 * Ms), color=c, lw=0.9)
+    ax.plot(Ms, [emb.radius_linear(2 * M, r_)["A"] for M in Ms], color=c, lw=0.9)
 ax.plot(Ms, np.sqrt(2 / Ms * np.log(L * L / (2 * 0.5))), color=fs.INK_MUTED,
         lw=0.9, ls=(0, (3, 2)))
 ax.text(0.97, 0.93, "Hoeffding bound", color=fs.INK_2, fontsize=7,
@@ -286,12 +317,43 @@ ax.text(0.97, 0.93, "Hoeffding bound", color=fs.INK_2, fontsize=7,
 ax.set_xscale("log", base=2)
 ax.set_yscale("log")
 ax.set_xlabel(r"waves $M$")
-ax.set_ylabel("largest far similarity")
+ax.set_ylabel(r"far maximum $A$")
 ax.legend(loc="lower left", borderaxespad=0.1)
 fs.panel_label(ax, "d")
 
 ax = axs[1, 1]
-cols = {8.0: fs.ramp(fs.ORANGE, 3)[0], 16.0: fs.ramp(fs.ORANGE, 3)[1]}
+Mfine = np.geomspace(24, 6000, 60)
+for r_, c in zip(R_SET, ramp3):
+    ax.plot(Ms, np.sqrt(2 * np.log(1 / far[r_][:, 0])), "o", ms=2.5, color=c,
+            label=f"r = {r_:g}")
+    ax.plot(Mfine, [emb.radius_linear(2 * M, r_)["R_over_r"] for M in Mfine],
+            color=c, lw=0.9)
+ax.axhline(emb.w_over_r_linear(), color=fs.INK, lw=0.8)
+ax.text(5200, emb.w_over_r_linear() - 0.05, r"$w\ /\ r$", fontsize=6.5,
+        va="top", ha="right")
+ax.set_xscale("log", base=2)
+ax.set_xlabel(r"waves $M$")
+ax.set_ylabel(r"radius $R\ /\ r$")
+ax.set_ylim(0.8, 2.8)
+ax.legend(loc="upper left", borderaxespad=0.1)
+fs.panel_label(ax, "e")
+
+ax = axs[1, 2]
+for M, c in zip(M_SHARE, ramp3):
+    ax.plot(dd / 16.0, share[M], color=c, lw=1.1, label=f"M = {M}")
+    ax.axvline(emb.radius_linear(2 * M, 16.0)["R_over_r"], color=c, lw=0.7,
+               ls=(0, (3, 2)))
+ax.axhline(0.5, color=fs.RULE, lw=0.6, zorder=0)
+ax.set_xlabel(r"distance $/\ r$")
+ax.set_ylabel("share above every far place")
+ax.set_xlim(0, 4)
+ax.set_ylim(-0.03, 1.03)
+ax.legend(loc="upper right", borderaxespad=0.2, handlelength=0.9,
+          handletextpad=0.4)
+fs.panel_label(ax, "f")
+
+ax = axs[2, 0]
+cols = {8.0: ramp3[0], 16.0: ramp3[1]}
 for r_ in dec:
     ok = dec[r_]["glob"] < 0.5
     ax.plot(ETAS[ok], dec[r_]["rms"][ok], "o", ms=3, color=cols[r_],
@@ -312,12 +374,25 @@ ins.set_title("far errors", fontsize=6.5, pad=2)
 ins.tick_params(labelsize=6, length=2)
 ins.set_xlim(0, 0.42)
 ins.set_ylim(-0.03, 1.03)
-fs.panel_label(ax, "e")
+fs.panel_label(ax, "g")
 
-ax = axs[1, 2]
-cols = fs.ramp(fs.ORANGE, 4, lo=0.75)
+ax = axs[2, 1]
+ee = np.linspace(0.0, 0.3, 80)
+for r_ in dec:
+    ax.plot(ETAS, dec[r_]["R"], "o", ms=3, color=cols[r_], label=f"r = {r_:g}")
+    ax.plot(ee, [emb.radius_linear(1024, r_, e)["R_over_r"] for e in ee],
+            color=cols[r_], lw=0.9)
+ax.set_xlabel(r"unit noise $\eta$")
+ax.set_ylabel(r"radius $R\ /\ r$")
+ax.set_xlim(0, 0.3)
+ax.set_ylim(0, 2.3)
+ax.legend(loc="upper right", borderaxespad=0.1)
+fs.panel_label(ax, "h")
+
+ax = axs[2, 2]
+cols4 = fs.ramp(fs.ORANGE, 4, lo=0.75)
 qq = np.linspace(0.15, 4, 60)
-for eta, c in zip(ETA_DIR, cols):
+for eta, c in zip(ETA_DIR, cols4):
     ax.plot(rho_dir, dir_err[eta], "o", ms=2.5, color=c,
             label=fr"$\eta$ = {eta:g}")
     ax.plot(qq, [dir_theory(q, eta) for q in qq], color=c, lw=0.9)
@@ -329,8 +404,8 @@ ax.set_ylim(0, 128)
 ax.set_yticks([0, 30, 60, 90])
 ax.legend(loc="upper left", borderaxespad=0.1, ncol=2, columnspacing=0.8,
           handletextpad=0.3)
-fs.panel_label(ax, "f")
+fs.panel_label(ax, "i")
 
 fs.save(fig, "fig1_ideal_code")
 (fs.FIGDIR / "fig1_numbers.json").write_text(json.dumps(out, indent=1))
-print(json.dumps(out, indent=1))
+print(json.dumps({k: v for k, v in out.items() if not k.startswith("i_")}, indent=1))

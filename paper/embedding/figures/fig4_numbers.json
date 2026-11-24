@@ -3,7 +3,7 @@
  "max_abs_network_minus_closed_form": 1.8598908038680584e-09,
  "max_abs_network_onehot_minus_closed_form": 1.8598908038680584e-09,
  "b_longest_wavelength_grid_readout": 13.0,
- "b_power_at_or_below_13": 0.9999997359923388,
+ "b_power_at_or_below_13": 0.9999997359923387,
  "b_ideal_wavelength_quartiles": [
   122.57142857142857,
   190.66666666666666,

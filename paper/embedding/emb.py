@@ -11,7 +11,10 @@ Notation follows ``embedding.tex``:
     r        standard deviation of the Gaussian kernel, in cells
     theta    threshold in units of a unit's standard deviation
     f        active share, f = Q(theta), Q the standard normal upper tail
-    R        distance at which the similarity falls to one half
+    w        half-height distance: similarity falls to one half at w
+    A        expected largest similarity among far positions on the torus
+    R        radius: the distance at which the expected similarity equals A,
+             so nearer places are more similar to a place than any far one
 """
 from __future__ import annotations
 
@@ -138,14 +141,134 @@ class ThresholdMap:
         f = self.pearson if kind == "pearson" else self.cosine
         return float(optimize.brentq(lambda x: f(x) - 0.5, 1e-9, 1 - 1e-9))
 
-    def R_over_r(self, kind: str = "pearson") -> float:
+    def w_over_r(self, kind: str = "pearson") -> float:
         """Half-height distance of the rectified kernel in units of r."""
         return float(np.sqrt(-2.0 * np.log(self.rho_half(kind))))
 
+    def curvature(self) -> float:
+        """``f / V``: the mean-removed kernel is ``1 - curvature d^2 / 2 r^2``
+        near zero, so this is its second spectral moment in units of 1/r^2."""
+        return float(Q(self.theta) / (self.G1 - self.m2))
 
-def R_over_r_linear() -> float:
+
+def w_over_r_linear() -> float:
     """Half-height distance of the unthresholded Gaussian kernel, over r."""
     return float(np.sqrt(2.0 * np.log(2.0)))
+
+
+# ----------------------------------------------------------------------------
+# The radius R: where the expected similarity meets the far-field maximum
+# ----------------------------------------------------------------------------
+
+def excursion_level(area_over_r2: float, lam2: float = 1.0) -> float:
+    """Level ``u`` at which a unit-variance Gaussian field with second
+    spectral moment ``lam2 / r^2`` has one expected excursion on the given
+    area: ``area lam2 (2 pi)^-3/2 u exp(-u^2 / 2) = 1``, upper root. The
+    expected maximum of the field is close to ``u`` standard deviations."""
+    c = area_over_r2 * lam2 / (2.0 * np.pi) ** 1.5
+    if c * np.exp(-0.5) <= 1.0:
+        return 1.0
+    return float(optimize.brentq(lambda u: c * u * np.exp(-u * u / 2) - 1,
+                                 1.0, 15.0))
+
+
+def radius_linear(N: int, r: float, eta: float = 0.0, L: int = L) -> dict:
+    """Far-field maximum ``A`` and radius of the unthresholded code with
+    ``N = 2 M`` units and unit noise ``eta``. The frozen error is even in the
+    displacement, so it has half the torus of independent values; the noise
+    is not, so with noise the whole torus counts."""
+    area = (L * L / 2.0 if eta == 0 else float(L * L)) / r ** 2
+    u = excursion_level(area)
+    A = u * np.sqrt(1.0 / N + eta ** 2)
+    R = float(np.sqrt(2.0 * np.log(1.0 / A))) if A < 1 else 0.0
+    return dict(u=u, A=float(A), R_over_r=R)
+
+
+def _log_mgf_rate(s, theta):
+    """``log E exp(s (u - theta)_+)`` for a standard normal ``u``:
+    ``log[Phi(theta) + exp(s^2 / 2 - s theta) Q(theta - s)]``."""
+    return np.logaddexp(stats.norm.logcdf(theta),
+                        s * s / 2.0 - s * theta + stats.norm.logsf(theta - s))
+
+
+def far_max_threshold(theta: float, N: int, r: float, L: int = L,
+                      gaussian: bool = False) -> dict:
+    """Expected largest far similarity ``A`` of the thresholded code, mean
+    rate removed, for ``N`` units on the whole torus.
+
+    The similarity of a far place ``x`` to a goal is
+    ``S = sum_i (a_i(x) - m)(b_i - m) / (N V)`` with ``b_i`` the goal's rates.
+    It has standard deviation ``1 / sqrt(N)`` and the kernel's own correlation
+    function, so the number of far places above a level ``s`` is the number of
+    independent patches, ``L^2 (f / V r^2) u^2 / 2 pi`` with ``u = s sqrt(N)``,
+    times the tail probability ``P(S > s)``. ``A`` is the level with one
+    expected place.
+
+    ``gaussian=True`` uses the normal tail, which is the limit of many units
+    active at both places. Otherwise the tail comes from a saddle point of
+    the sum over units, with the goal's inputs at the ``N`` quantiles of a
+    normal (a typical goal). The two agree when ``f^2 N`` is large; for sparse
+    codes few units are active at both places and the true tail is heavier.
+    """
+    tm = ThresholdMap(theta, n=8001)
+    m, V = float(np.sqrt(tm.m2)), tm.G1 - tm.m2
+    lam2, area = tm.curvature(), L * L / r ** 2
+    if gaussian:
+        u = excursion_level(area, lam2)
+        return dict(A=float(u / np.sqrt(N)), u=u)
+    n_q = min(int(N), 20000)
+    c = np.maximum(stats.norm.ppf((np.arange(n_q) + 0.5) / n_q) - theta, 0) - m
+    scale = N / n_q
+
+    def K(t):
+        return scale * np.sum(_log_mgf_rate(t * c, theta) - t * c * m)
+
+    def derivs(t):
+        h = 1e-4 * max(1.0, abs(t))
+        k0, kp, km = K(t), K(t + h), K(t - h)
+        return k0, (kp - km) / (2 * h), (kp - 2 * k0 + km) / h ** 2
+
+    sd = V * np.sqrt(N)                      # s.d. of the unnormalised sum
+
+    def log_count(y):
+        hi = 1.0
+        while derivs(hi)[1] < y:
+            hi *= 2.0
+        t = optimize.brentq(lambda tt: derivs(tt)[1] - y, 1e-9, hi)
+        k0, _, k2 = derivs(t)
+        log_tail = k0 - t * y - np.log(t * np.sqrt(2 * np.pi * k2))
+        return np.log(area * lam2 * (y / sd) ** 2 / (2 * np.pi)) + log_tail
+
+    y = optimize.brentq(log_count, 1.5 * sd, 0.999 * N * V + 60 * sd)
+    return dict(A=float(y / (N * V)), u=float(y / sd))
+
+
+def radius_threshold(theta: float, N: int, r: float, L: int = L,
+                     gaussian: bool = False) -> dict:
+    """Far-field maximum and radius of the thresholded code, similarity with
+    the mean rate removed: the distance at which the mean similarity
+    ``kappa(k(R))`` equals the far maximum ``A``."""
+    tm = ThresholdMap(theta, n=20001)
+    fm = far_max_threshold(theta, N, r, L=L, gaussian=gaussian)
+    A = fm["A"]
+    if A >= 1:
+        R = 0.0
+    else:
+        rho = optimize.brentq(lambda x: tm.pearson(x) - A, 1e-12, 1 - 1e-9)
+        R = float(np.sqrt(-2.0 * np.log(rho)))
+    return dict(u=fm["u"], A=float(A), R_over_r=R, w_over_r=tm.w_over_r())
+
+
+def r_for_radius(R: float, N: int, theta: float | None = None,
+                 L: int = L) -> float:
+    """The ``r`` (cells) that gives radius ``R`` (cells). ``theta = None`` is
+    the unthresholded code. The ratio R / r depends on r through the number
+    of far positions, so this is solved, not divided."""
+    def gap(r):
+        d = radius_linear(N, r, L=L) if theta is None else \
+            radius_threshold(theta, N, r, L=L)
+        return r * d["R_over_r"] - R
+    return float(optimize.brentq(gap, R / 6.0, R * 2.0))
 
 
 def field_density(theta):

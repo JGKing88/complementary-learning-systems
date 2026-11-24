@@ -4,11 +4,14 @@ Run from the repo root:
     python paper/embedding/fig3_recordings.py
 
 Panels
-  a  field size against the full width of the population-vector kernel, for
-     every study that reports both on a track, with the model's band and the
-     widest kernel a readout of grid cells can have
-  b  kernel width and field size as a share of the environment size E, against
-     the model with the range set to R = E / 2 (kernel width = E)
+  a  field size against the full width at half height of the
+     population-vector kernel (2w), for every study that reports both on a
+     track, with the model's band and the widest kernel a readout of grid
+     cells can have
+  b  for each recording, as shares of the environment size E: field size,
+     kernel width 2w, and the distance at which the correlation reaches zero
+     (the nearest reported quantity to the radius R). The model row has
+     R = E / 2
   c  field length the model predicts on a track once the kernel width is
      fixed to the measured one, against the active share, for the three CA3
      levels of Kjelstrup et al. (2008)
@@ -33,25 +36,31 @@ import emb
 import figstyle as fs
 
 # name: environment size E, kernel full width at 0.5 (lo, hi), field size
-# (lo, hi), all in metres, and the region.
+# (lo, hi), distance at which the correlation reaches zero (lo, hi), all in
+# metres, and the region.
 PAIRS = {
     # Kjelstrup et al. 2008, 18 m track, 16.5 m analysed. Kernel: dorsal 0.5
-    # at about 0.4 m; intermediate and ventral full widths 3.71 and 6.66 m.
-    # Fields: mean +- s.e.m. of 0.98 +- 0.03, 3.73 +- 0.43, 5.52 +- 0.54 m.
-    "CA3 ventral": dict(E=16.5, fw=(6.66, 6.66), size=(4.98, 6.06), region="CA3"),
-    "CA3 intermediate": dict(E=16.5, fw=(3.71, 3.71), size=(3.30, 4.16), region="CA3"),
-    "CA3 dorsal": dict(E=16.5, fw=(0.8, 0.8), size=(0.95, 1.01), region="CA3"),
-    # Blair et al. 2023, rat, 2.5 m path: 0.5 at 15-17 cm; fields about 45 cm
-    # at half of the peak.
-    "CA1 dorsal, 2.5 m": dict(E=2.5, fw=(0.30, 0.34), size=(0.45, 0.45), region="CA1"),
-    # Resnik et al. 2012, mouse, 1.4 m track: 0.5 at 9.0 cm, median field 19 cm.
-    "CA1 dorsal, 1.4 m": dict(E=1.4, fw=(0.18, 0.18), size=(0.19, 0.19), region="CA1"),
-    # Mao et al. 2017, mouse, closed 1.5 m belt: 0.5 at 13.4 cm; fields
-    # 37.0 +- 0.8 cm.
-    "CA1 dorsal, 0.75 m": dict(E=0.75, fw=(0.268, 0.268), size=(0.362, 0.378), region="CA1"),
-    # Mao et al. 2017, retrosplenial cortex, same belt: 0.5 at 13.2 cm; fields
-    # 39.6 +- 1.2 cm.
-    "retrosplenial, 0.75 m": dict(E=0.75, fw=(0.264, 0.264), size=(0.384, 0.408), region="RSC"),
+    # at about 0.4 m and below 0.1 by about 1 m; intermediate and ventral full
+    # widths 3.71 and 6.66 m, zero at about 7 and 10.5 m. Fields: mean +- s.e.m.
+    # of 0.98 +- 0.03, 3.73 +- 0.43, 5.52 +- 0.54 m.
+    "CA3 ventral": dict(E=16.5, fw=(6.66, 6.66), size=(4.98, 6.06),
+                        zero=(10.5, 10.5), region="CA3"),
+    "CA3 intermediate": dict(E=16.5, fw=(3.71, 3.71), size=(3.30, 4.16),
+                             zero=(7.0, 7.0), region="CA3"),
+    "CA3 dorsal": dict(E=16.5, fw=(0.8, 0.8), size=(0.95, 1.01),
+                       zero=(1.0, 1.0), region="CA3"),
+    # Resnik et al. 2012, mouse, 1.4 m track: 0.5 at 9.0 cm, zero at 26-29 cm,
+    # median field 19 cm.
+    "CA1 dorsal, 1.4 m": dict(E=1.4, fw=(0.18, 0.18), size=(0.19, 0.19),
+                              zero=(0.26, 0.29), region="CA1"),
+    # Mao et al. 2017, mouse, closed 1.5 m belt: 0.5 at 13.4 cm, zero at 33 cm;
+    # fields 37.0 +- 0.8 cm.
+    "CA1 dorsal, 0.75 m": dict(E=0.75, fw=(0.268, 0.268), size=(0.362, 0.378),
+                               zero=(0.33, 0.33), region="CA1"),
+    # Mao et al. 2017, retrosplenial cortex, same belt: 0.5 at 13.2 cm, zero at
+    # 37.8 cm; fields 39.6 +- 1.2 cm.
+    "retrosplenial, 0.75 m": dict(E=0.75, fw=(0.264, 0.264), size=(0.384, 0.408),
+                                  zero=(0.378, 0.378), region="RSC"),
 }
 REGION_COL = {"CA3": fs.INK, "CA1": fs.BLUE, "RSC": fs.AQUA}
 REGION_NAME = {"CA3": "CA3, three levels", "CA1": "dorsal CA1",
@@ -64,10 +73,10 @@ out = {}
 ratio = {}
 for f in (0.01, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50):
     th = emb.QINV(f)
-    two_R = 2 * emb.ThresholdMap(th).R_over_r()
-    ratio[f] = dict(track=emb.field_length_1d(th) / two_R,
-                    diam=(emb.field_diameter(th) / two_R if f < 0.5 else None),
-                    spacing=(emb.field_spacing(th) / two_R if f < 0.5 else None))
+    two_w = 2 * emb.ThresholdMap(th).w_over_r()
+    ratio[f] = dict(track=emb.field_length_1d(th) / two_w,
+                    diam=(emb.field_diameter(th) / two_w if f < 0.5 else None),
+                    spacing=(emb.field_spacing(th) / two_w if f < 0.5 else None))
 out["ratio_size_over_kernel_width"] = {str(k): v for k, v in ratio.items()}
 out["observed_field_over_kernel"] = {
     k: [v["size"][0] / v["fw"][1], v["size"][1] / v["fw"][0]] for k, v in PAIRS.items()}
@@ -75,6 +84,24 @@ out["observed_kernel_over_E"] = {
     k: [v["fw"][0] / v["E"], v["fw"][1] / v["E"]] for k, v in PAIRS.items()}
 out["observed_field_over_E"] = {
     k: [v["size"][0] / v["E"], v["size"][1] / v["E"]] for k, v in PAIRS.items()}
+out["observed_zero_over_E"] = {
+    k: [v["zero"][0] / v["E"], v["zero"][1] / v["E"]] for k, v in PAIRS.items()}
+out["observed_zero_over_w"] = {
+    k: [2 * v["zero"][0] / v["fw"][1], 2 * v["zero"][1] / v["fw"][0]]
+    for k, v in PAIRS.items()}
+
+# The model with R = E / 2 at 10% active, for populations of 10^3 to 10^5
+# units. The ratio R / w grows with the number of units, so a larger
+# population reaches the same radius with a narrower kernel.
+TH10 = emb.QINV(0.10)
+model = {}
+for n_units in (1024, 10 ** 4, 10 ** 5):
+    d = emb.radius_threshold(TH10, n_units, 16.0)
+    model[n_units] = dict(
+        R_over_w=d["R_over_r"] / d["w_over_r"],
+        kernel_over_E=d["w_over_r"] / d["R_over_r"],           # 2w / E, R = E/2
+        field_over_E=emb.field_length_1d(TH10) / (2 * d["R_over_r"]))
+out["model_R_is_half_E"] = {str(k): v for k, v in model.items()}
 
 fs.apply()
 fig, axs = plt.subplots(1, 3, figsize=(7.0, 2.55),
@@ -120,7 +147,7 @@ ax.set_xticks([0.1, 1, 10])
 ax.set_xticklabels(["0.1", "1", "10"])
 ax.set_yticks([0.1, 1, 10])
 ax.set_yticklabels(["0.1", "1", "10"])
-ax.set_xlabel("kernel full width at half height (m)")
+ax.set_xlabel(r"kernel full width at half height, $2w$ (m)")
 ax.set_ylabel("field size (m)")
 ax.set_aspect("equal")
 fs.panel_label(ax, "a", dx=-0.2)
@@ -129,32 +156,42 @@ fs.panel_label(ax, "a", dx=-0.2)
 ax = axs[1]
 names = list(PAIRS) + ["model, R = E / 2"]
 y = np.arange(len(names))[::-1]
+
+
+def mark(vals, yy, col, marker="|", **kw):
+    if vals[1] / vals[0] > 1.08:
+        ax.plot(vals, [yy] * 2, color=col, lw=3, solid_capstyle="butt")
+    else:
+        ax.plot([np.sqrt(vals[0] * vals[1])], [yy], marker, color=col, **kw)
+
+
 for yi, (name, v) in zip(y, PAIRS.items()):
-    fo = (v["size"][0] / v["E"], v["size"][1] / v["E"])
-    ko = (v["fw"][0] / v["E"], v["fw"][1] / v["E"])
-    for vals, dy, col in ((fo, 0.15, fs.ORANGE), (ko, -0.15, fs.INK)):
-        if vals[1] / vals[0] > 1.08:
-            ax.plot(vals, [yi + dy] * 2, color=col, lw=3, solid_capstyle="butt")
-        else:
-            ax.plot([np.sqrt(vals[0] * vals[1])], [yi + dy], "|", color=col,
-                    ms=6.5, mew=2.2)
-# model: kernel width E; field length on a track for 1 to 20% active
-ax.plot([ratio[0.01]["track"], ratio[0.2]["track"]], [y[-1] + 0.15] * 2,
-        color=fs.ORANGE, lw=3, solid_capstyle="butt")
-ax.plot([1.0], [y[-1] - 0.15], "|", color=fs.INK, ms=6.5, mew=2.2)
-ax.axvline(1.0, color=fs.RULE, lw=0.6, zorder=0)
+    E = v["E"]
+    mark((v["size"][0] / E, v["size"][1] / E), yi + 0.22, fs.ORANGE, ms=6.5, mew=2.2)
+    mark((v["fw"][0] / E, v["fw"][1] / E), yi, fs.INK, ms=6.5, mew=2.2)
+    z = np.sqrt(v["zero"][0] * v["zero"][1]) / E
+    ax.plot([z], [yi - 0.22], "D", ms=3.6, color="white", mec=fs.INK, mew=0.8)
+# model at 10% active: bands over 10^3 to 10^5 units, radius at E / 2
+ks = [m["kernel_over_E"] for m in model.values()]
+fl = [m["field_over_E"] for m in model.values()]
+ax.plot([min(fl), max(fl)], [y[-1] + 0.22] * 2, color=fs.ORANGE, lw=3,
+        solid_capstyle="butt")
+ax.plot([min(ks), max(ks)], [y[-1]] * 2, color=fs.INK, lw=3, solid_capstyle="butt")
+ax.plot([0.5], [y[-1] - 0.22], "D", ms=3.6, color=fs.INK, mec=fs.INK, mew=0.8)
+ax.axvline(0.5, color=fs.RULE, lw=0.6, zorder=0)
 ax.axhline(0.5, color=fs.RULE, lw=0.6)
 ax.set_yticks(y)
 ax.set_yticklabels(names, fontsize=6.5)
 ax.set_xscale("log")
-ax.set_xlim(0.035, 1.6)
+ax.set_xlim(0.035, 1.3)
 ax.set_xticks([0.05, 0.1, 0.2, 0.5, 1])
 ax.set_xticklabels(["0.05", "0.1", "0.2", "0.5", "1"])
 ax.set_xlabel("size / environment size E")
 ax.plot([], [], color=fs.ORANGE, lw=3, label="field")
-ax.plot([], [], color=fs.INK, lw=3, label="kernel width")
-ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.0), ncol=2,
-          borderaxespad=0.0, fontsize=6.5, columnspacing=1.0)
+ax.plot([], [], color=fs.INK, lw=3, label=r"$2w$")
+ax.plot([], [], "D", ms=3.6, color="white", mec=fs.INK, mew=0.8, label="reaches zero")
+ax.legend(loc="lower left", bbox_to_anchor=(-0.55, 1.0), ncol=3,
+          borderaxespad=0.0, fontsize=6.5, columnspacing=0.9, handletextpad=0.4)
 ax.tick_params(axis="y", length=0)
 ax.spines["left"].set_visible(False)
 fs.panel_label(ax, "b", dx=-0.62)
@@ -163,7 +200,7 @@ fs.panel_label(ax, "b", dx=-0.62)
 ax = axs[2]
 ff = np.geomspace(0.01, 0.5, 60)
 rat = np.array([emb.field_length_1d(emb.QINV(f))
-                / (2 * emb.ThresholdMap(emb.QINV(f), n=1501).R_over_r())
+                / (2 * emb.ThresholdMap(emb.QINV(f), n=1501).w_over_r())
                 for f in ff])
 levels = [("CA3 ventral", "ventral", 2), ("CA3 intermediate", "intermediate", 1),
           ("CA3 dorsal", "dorsal", 0)]
@@ -199,4 +236,6 @@ fs.panel_label(ax, "c", dx=-0.2)
 
 fs.save(fig, "fig3_recordings")
 (fs.FIGDIR / "fig3_numbers.json").write_text(json.dumps(out, indent=1))
-print(json.dumps(out, indent=1))
+print(json.dumps({k: out[k] for k in ("model_R_is_half_E", "observed_zero_over_E",
+                                      "observed_zero_over_w", "observed_kernel_over_E",
+                                      "observed_field_over_E")}, indent=1))
