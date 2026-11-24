@@ -166,21 +166,170 @@
    2.8636363636363633
   ]
  },
- "model_R_is_half_E": {
-  "1024": {
-   "R_over_w": 1.524506955462651,
-   "kernel_over_E": 0.6559497786591103,
-   "field_over_E": 0.5722771045212891
+ "family_R_is_half_E": {
+  "1024": [
+   {
+    "f": 0.5,
+    "kernel_over_E": 0.5649574340094946,
+    "field_over_E": 0.8418375321808133
+   },
+   {
+    "f": 0.35,
+    "kernel_over_E": 0.5674305864104237,
+    "field_over_E": 0.6763410174354194
+   },
+   {
+    "f": 0.2,
+    "kernel_over_E": 0.5878485070941456,
+    "field_over_E": 0.5796864523575084
+   },
+   {
+    "f": 0.1,
+    "kernel_over_E": 0.6559497786591103,
+    "field_over_E": 0.5722771045212891
+   },
+   {
+    "f": 0.05,
+    "kernel_over_E": 0.8138098740047354,
+    "field_over_E": 0.6630397287911125
+   }
+  ],
+  "10000": [
+   {
+    "f": 0.5,
+    "kernel_over_E": 0.43896715835062994,
+    "field_over_E": 0.6541006579410868
+   },
+   {
+    "f": 0.35,
+    "kernel_over_E": 0.42956151435488277,
+    "field_over_E": 0.5120098891879967
+   },
+   {
+    "f": 0.2,
+    "kernel_over_E": 0.4211229123485027,
+    "field_over_E": 0.4152757795924267
+   },
+   {
+    "f": 0.1,
+    "kernel_over_E": 0.42393287007964764,
+    "field_over_E": 0.36985617389263686
+   },
+   {
+    "f": 0.05,
+    "kernel_over_E": 0.4463217864416806,
+    "field_over_E": 0.3636341677443628
+   },
+   {
+    "f": 0.02,
+    "kernel_over_E": 0.5204166040345419,
+    "field_over_E": 0.40219903838287097
+   }
+  ],
+  "100000": [
+   {
+    "f": 0.5,
+    "kernel_over_E": 0.3710328344187487,
+    "field_over_E": 0.5528723880459326
+   },
+   {
+    "f": 0.35,
+    "kernel_over_E": 0.3591154234048936,
+    "field_over_E": 0.42804264813941206
+   },
+   {
+    "f": 0.2,
+    "kernel_over_E": 0.34443676281447805,
+    "field_over_E": 0.3396543883124167
+   },
+   {
+    "f": 0.1,
+    "kernel_over_E": 0.33390287623467974,
+    "field_over_E": 0.291310367683221
+   },
+   {
+    "f": 0.05,
+    "kernel_over_E": 0.332728012770133,
+    "field_over_E": 0.27108529694127437
+   },
+   {
+    "f": 0.02,
+    "kernel_over_E": 0.3482947692733768,
+    "field_over_E": 0.2691763102666843
+   }
+  ],
+  "1000000": [
+   {
+    "f": 0.5,
+    "kernel_over_E": 0.3272667961236815,
+    "field_over_E": 0.4876570435726867
+   },
+   {
+    "f": 0.35,
+    "kernel_over_E": 0.31485904262190795,
+    "field_over_E": 0.3752918688835266
+   },
+   {
+    "f": 0.2,
+    "kernel_over_E": 0.29852902805601467,
+    "field_over_E": 0.2943840651309357
+   },
+   {
+    "f": 0.1,
+    "kernel_over_E": 0.2840436424523153,
+    "field_over_E": 0.24781115650740626
+   },
+   {
+    "f": 0.05,
+    "kernel_over_E": 0.2759711995059969,
+    "field_over_E": 0.22484351089791454
+   },
+   {
+    "f": 0.02,
+    "kernel_over_E": 0.2752518393300295,
+    "field_over_E": 0.2127257743765347
+   }
+  ]
+ },
+ "narrowest_kernel_over_E": {
+  "1024": 0.5649574340094946,
+  "10000": 0.4211229123485027,
+  "100000": 0.332728012770133,
+  "1000000": 0.2752518393300295
+ },
+ "setting_that_reproduces": {
+  "CA3 ventral": {
+   "active_share": 0.058331881600167605,
+   "units": 17808.708942202356,
+   "active_units": 1038.815501468394
   },
-  "10000": {
-   "R_over_w": 2.3588640338554594,
-   "kernel_over_E": 0.42393287007964764,
-   "field_over_E": 0.36985617389263686
+  "CA3 intermediate": {
+   "active_share": 0.21044773255564972,
+   "units": null,
+   "note": "kernel narrower than any N up to 3e6 gives",
+   "narrowest": 0.28359498866274185
   },
-  "100000": {
-   "R_over_w": 2.994882857184979,
-   "kernel_over_E": 0.33390287623467974,
-   "field_over_E": 0.291310367683221
+  "CA3 dorsal": {
+   "active_share": 0.36975681758817763,
+   "units": null,
+   "note": "kernel narrower than any N up to 3e6 gives",
+   "narrowest": 0.30062701595685
+  },
+  "CA1 dorsal, 1.4 m": {
+   "active_share": 0.25563126219270754,
+   "units": null,
+   "note": "kernel narrower than any N up to 3e6 gives",
+   "narrowest": 0.28904940132007945
+  },
+  "CA1 dorsal, 0.75 m": {
+   "active_share": 0.4521934554946792,
+   "units": 158333.1287619402,
+   "active_units": 71597.20461414572
+  },
+  "retrosplenial, 0.75 m": {
+   "active_share": 0.5,
+   "units": null,
+   "note": "field over kernel width above the model maximum"
   }
  },
  "c_predictions": {

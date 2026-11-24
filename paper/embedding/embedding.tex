@@ -852,19 +852,6 @@ at both places grows. At 10\% active $R/w$ is $1.5$ for $N = 10^3$, $2.4$ for
 $10^4$ and $3.0$ for $10^5$, and for $N = 10^5$ it is between $2.7$ and $3.0$
 at every active share from 1 to 50\% (Table~\ref{tab:family}).
 
-\subsection{At a fixed radius the threshold sets the gaps, and field size is nearly pinned}\label{sec:lock}
-
-Sections~\ref{sec:threshold} to \ref{sec:thrradius} give every quantity as a
-function of $r$ and $\theta$. The memory, however, constrains the radius $R$.
-We first express the fields in units of the kernel's full width at half
-height, $2w$, by substituting $r = w/c(\theta)$:
-\begin{equation}
-  \frac{D}{2w} = \frac{D(\theta)/r}{2c(\theta)}, \qquad
-  \frac{\bar\ell}{2w} = \frac{\pi\,\Qt(\theta)\,e^{\theta^2/2}}{c(\theta)}, \qquad
-  \frac{\ell_s}{2w} = \frac{\ell_s(\theta)/r}{2c(\theta)} .
-  \label{eq:family}
-\end{equation}
-
 \begin{table}[tbp]
 \centering\small
 \setlength{\tabcolsep}{4.5pt}
@@ -896,38 +883,78 @@ the estimate does not apply, and at 1\% the code has no radius.}
 \label{tab:family}
 \end{table}
 
-Table~\ref{tab:family} gives the result in two steps. First, fields are about
-as wide as the kernel whatever the threshold. As the active share falls from
-20\% to 1\%, the spacing between fields rises from $2.8$ to $8.1$ kernel
-widths, while field diameter moves only from $1.44$ to $0.91$ kernel widths
-and field length on a track from $0.99$ to $0.75$. A higher threshold makes
-fields smaller relative to $r$, but it narrows the kernel almost as much.
+\subsection{For a given radius, a range of field sizes and gaps}\label{sec:lock}
+
+Sections~\ref{sec:threshold} to \ref{sec:thrradius} give every quantity as a
+function of $r$ and $\theta$. The memory, however, fixes the radius $R$. With
+$R$ fixed, two settings remain, the number of units $N$ and the active share
+$f$, and equation~\eqref{eq:Rthr} turns each pair into an $r$. The result is a
+family of codes with the same radius and different place tuning
+(Table~\ref{tab:fixedR}, Fig.~\ref{fig:fields}a,d).
+
+\begin{table}[tbp]
+\centering\small
+\begin{tabular}{rccccccccc}
+\toprule
+ & \multicolumn{3}{c}{field diameter $/\,R$} & \multicolumn{3}{c}{track length $/\,R$} & \multicolumn{3}{c}{field spacing $/\,R$}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+active $f$ & $10^3$ & $10^4$ & $10^5$ & $10^3$ & $10^4$ & $10^5$ & $10^3$ & $10^4$ & $10^5$\\
+\midrule
+20\% & 1.69 & 1.21 & 0.99 & 1.16 & 0.83 & 0.68 & 3.3 & 2.4 & 2.0\\
+10\% & 1.51 & 0.98 & 0.77 & 1.14 & 0.74 & 0.58 & 4.2 & 2.7 & 2.2\\
+5\%  & 1.68 & 0.92 & 0.69 & 1.33 & 0.73 & 0.54 & 6.6 & 3.6 & 2.7\\
+2\%  & 2.0$^*$ & 0.99 & 0.66 & 1.6$^*$ & 0.80 & 0.54 & 12$^*$ & 6.2 & 4.1\\
+1\%  &      & 1.14 & 0.68 &      & 0.95 & 0.57 &     & 10.1 & 6.1\\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Place tuning at a fixed radius.} Field diameter, field length
+on a track and field spacing, each over the radius $R$, for $N = 1024$, $10^4$
+and $10^5$ units and five active shares, from
+equations~\eqref{eq:fieldstats}, \eqref{eq:track} and \eqref{eq:Rthr} on the
+torus of side 1716. $^*$From the measured radius; at 1\% and 1024 units the
+code has no radius.}
+\label{tab:fixedR}
+\end{table}
+
+Across the family the field diameter runs from $0.66$ to $2.0$ times $R$ and
+the spacing from $2.0$ to $12$ times $R$. The two settings act on different
+things. The number of units sets the field size. More units give a longer
+radius for the same kernel, so a larger population reaches a given radius with
+a smaller $r$ and smaller fields. At 10\% active the field diameter falls from
+$1.5\,R$ at $10^3$ units to $0.98\,R$ at $10^4$ and $0.77\,R$ at $10^5$. The
+active share sets the gaps and leaves the field size nearly alone. At $10^5$
+units, as the active share falls from 20\% to 1\%, the spacing rises from
+$2.0$ to $6.1$ times $R$ while the diameter stays between $0.66$ and $0.99$ of
+$R$. With the measured radii at $N = 1024$ the diameters are $1.6$, $1.5$ and
+$1.5$ times $R$ at 20, 10 and 5\% active.
+
+The threshold leaves field size alone because fields are about as wide as the
+kernel whatever the threshold. In units of the kernel's full width at half
+height, $2w$, with $r = w/c(\theta)$,
+\begin{equation}
+  \frac{D}{2w} = \frac{D(\theta)/r}{2c(\theta)}, \qquad
+  \frac{\bar\ell}{2w} = \frac{\pi\,\Qt(\theta)\,e^{\theta^2/2}}{c(\theta)}, \qquad
+  \frac{\ell_s}{2w} = \frac{\ell_s(\theta)/r}{2c(\theta)} ,
+  \label{eq:family}
+\end{equation}
+and as the active share falls from 20\% to 1\% the spacing rises from $2.8$ to
+$8.1$ kernel widths, while field diameter moves only from $1.44$ to $0.91$
+kernel widths and field length on a track from $0.99$ to $0.75$
+(Table~\ref{tab:family}). A higher threshold makes fields smaller relative to
+$r$, but it narrows the kernel almost as much.
 
 The reason is clearest in the sparse limit. There each unit's fields are
 isolated discs of radius about $r/\theta$, and the similarity of two places is
 the overlap of the same discs seen from two positions, which falls to one half
 at a displacement that is a fixed fraction of the disc. Both lengths scale as
 $r/\theta$, so their ratio does not depend on the threshold. The argument
-needs only that a unit's tuning has one spatial scale. A code of this kind
-therefore cannot have a wide similarity kernel and small fields. A frequency
-density with a second, shorter scale would add small fields under the same
-long-range similarity. We keep to one scale here.
+needs only that a unit's tuning has one spatial scale. A frequency density
+with a second, shorter scale would add small fields under the same long-range
+similarity. We keep to one scale here.
 
-Second, the radius is a multiple of the kernel's width that depends on the
-number of units and only weakly on the threshold, once enough units are
-active. So at a fixed radius the same holds in units of $R$
-(Fig.~\ref{fig:fields}a,d). For $N = 1024$, field diameter is $1.7$, $1.5$ and
-$1.7$ times $R$ at 20, 10 and 5\% active, while the spacing is $3.3$, $4.2$
-and $6.6$ times $R$. With the measured radii the diameters are $1.6$, $1.5$
-and $1.5$ times $R$. For $N = 10^5$ field diameter is between $0.66$ and
-$0.99$ of $R$ at every active share from 1 to 20\%, and the spacing runs from
-$2.0$ to $6.1$ times $R$. More units give a longer radius for the same kernel,
-so a larger population reaches a given radius with smaller fields.
-
-So for a radius $R$ fixed by what the animal needs to navigate, and a given
-number of units, the model has one free parameter left. It sets how many
-fields a unit has and how far apart they are, and it barely moves their size.
-For $R = 2$ grid periods at 10\% active and $N = 1024$, $r = 19$ cells, the
+So for a radius $R$ fixed by what the animal needs to navigate, the code
+offers a range of field sizes and gaps, and the two are set separately. For
+$R = 2$ grid periods at 10\% active and $N = 1024$, $r = 19$ cells, the
 half-height distance is $1.3$ periods, fields are $3.0$ periods across and
 $8.4$ periods apart, and a unit has $1.4$ fields per 100 square periods.
 
@@ -952,13 +979,13 @@ statistics of \citet{mainali2025} and a spacing set by the active share.
   50\% active and the line is 10\%. The grey band is half the largest grid
   spacing on the 18 m track \citep{brun2008}, the widest kernel a readout of
   grid cells can give.
-  \textbf{b}, The same recordings as shares of the environment size $E$, which
-  is 16.5 m for CA3 and is given in the label for the other rows. Orange,
-  field size. Black, kernel width $2w$. Diamonds, the distance at which the
-  correlation reaches zero, the nearest reported quantity to the radius. The
-  model has its radius set by equation~\eqref{eq:rule} (filled diamond), and
-  its kernel width and field length are shown at 10\% active for $10^3$ to
-  $10^5$ units.
+  \textbf{b}, The family of codes with radius $R = E/2$,
+  equation~\eqref{eq:rule}. Kernel width $2w$ and field length on a track, as
+  shares of the environment size $E$, for $10^3$ to $10^6$ units (orange
+  lines) and 5 to 50\% active (grey lines, 2\% included from $10^4$ units).
+  Dots are the recordings of panel a, with $E = 16.5$ m for CA3. A recording
+  inside the shaded region is reproduced by one number of units and one
+  active share.
   \textbf{c}, Field length the model predicts once the kernel width is set to
   the measured one (lines), against the active share, with the measured mean
   $\pm$ s.e.m.\ (bands).}
@@ -989,7 +1016,7 @@ CA3 kernels are $3.7$ and $6.7$ m wide, which is $1.2$ to $1.8$ and $1.8$ to
 $2.5$ grid spacings at the matching level. Both are past the limit. Every
 dorsal kernel is inside it.
 
-\subsection{Setting the radius from the environment}\label{sec:rule}
+\subsection{A setting that reproduces the recordings}\label{sec:rule}
 
 The theory leaves $R$ free. To compare with recordings we set it from the
 environment. Let $E$ be the longest distance between two places in the
@@ -1005,38 +1032,51 @@ says when grid cells suffice. A readout of the grid code can meet
 \eqref{eq:rule} only in a space smaller than its largest period, and the
 cross-module code of Section~\ref{sec:grid} is needed beyond that.
 
-With the radius fixed, the model gives the kernel's width and the field size
-as shares of $E$. Both depend on the number of units, through the ratio $R/w$
-of Section~\ref{sec:thrradius}. At 10\% active the kernel's full width $2w$ is
-$0.66$ of $E$ for $10^3$ units, $0.42$ for $10^4$ and $0.33$ for $10^5$, and
-field length on a track is $0.57$, $0.37$ and $0.29$ of $E$. Active shares
-from 5 to 20\% change these by less than a quarter.
+With the radius fixed, the family of Section~\ref{sec:lock} gives the kernel's
+width and the field length as shares of $E$ for every number of units and
+active share (Fig.~\ref{fig:data}b). For $10^3$ to $10^6$ units and 2 to 50\%
+active, the kernel's full width $2w$ is between $0.28$ and $0.81$ of $E$, and
+field length on a track is between $0.21$ and $0.84$ of $E$. A recording that
+reports both is a point in that plane, and a point inside the family fixes
+both settings.
 
-Recordings give $w$ directly. They do not give $R$, because the far maximum of
-a recorded population is not reported. The nearest reported quantity is the
-distance at which the correlation reaches zero. It is at or beyond $R$, since
-the kernel comes down to the far maximum before it comes down to zero, and it
-depends on how each study normalised rates. With that caution, two recordings
-meet the rule (Table~\ref{tab:pops}, Fig.~\ref{fig:data}b). In ventral CA3 on
-the 18 m track the correlation reaches zero at $0.64$ of $E$, the kernel is
-$0.40$ of $E$ wide and fields are $0.33$ of $E$ long. The model with $10^4$
-units has $0.5$, $0.42$ and $0.37$. In mouse dorsal CA1 and retrosplenial
-cortex on a closed belt with $E = 0.75$ m the correlation reaches zero at
-$0.44$ and $0.50$ of $E$, the kernels are $0.36$ and $0.35$ of $E$ wide, and
-fields are $0.49$ and $0.53$ of $E$.
+Two of the six recordings are inside, and a third is on the edge
+(Table~\ref{tab:pops}). Ventral CA3 on the 18 m track has a kernel $0.40$ of
+$E$ wide and fields $0.33$ of $E$ long. The code reproduces both at 6\% active
+with $1.8\times10^4$ units, which is about 1000 units active at a place. Mouse
+dorsal CA1 on a closed belt with $E = 0.75$ m ($0.36$ and $0.49$ of $E$) is
+reproduced at 45\% active with $1.6\times10^5$ units. Retrosplenial cortex on
+the same belt has a field length $1.50$ times its kernel width, at the
+family's limit of $1.49$ for 50\% active.
 
-The other recordings fall short. Intermediate CA3 reaches zero at $0.42$ of
-$E$ with a kernel $0.22$ of $E$ wide. Mouse dorsal CA1 on a 1.4 m track
-reaches zero at $0.20$ of $E$, and dorsal CA3 on the 18 m track at about
-$0.06$. Two trends are visible. For dorsal populations the share of the
-environment falls as the environment grows, from $0.44$ at $0.75$ m to $0.20$
-at $1.4$ m and $0.06$ at $16.5$ m. And it rises along the dorsoventral axis,
-from $0.06$ to $0.42$ and $0.64$ on the same track. So the rule describes the
-ventral end of the hippocampus in a large space, and dorsal populations only
-in a space under a metre. Ventral cells in small enclosures point the same
-way. At about 65\% of the long axis, CA1 fields were twice as wide as dorsal
-ones in a 68 cm box and some covered 80\% of it \citep{jung1994}, although no
-kernel was measured.
+The other three are outside. Intermediate CA3 and dorsal CA3 on the 18 m track,
+and mouse dorsal CA1 on a 1.4 m track, have kernels $0.22$, $0.05$ and $0.13$
+of $E$ wide. No number of units up to $3\times10^6$ gives a kernel narrower
+than a quarter of $E$ at this radius, because the ratio $R/w$ grows only as the
+square root of a logarithm of $N$. Under the rule \eqref{eq:rule} these
+populations do not carry this code. Either their radius is shorter than half
+the environment or their similarity has another origin. Two trends organise
+the six. For dorsal populations the kernel's share of the environment falls as
+the environment grows, from $0.36$ at $0.75$ m to $0.13$ at $1.4$ m and $0.05$
+at $16.5$ m. And it rises along the dorsoventral axis, from $0.05$ to $0.22$
+and $0.40$ on the same track. So the rule is met at the ventral end of the
+hippocampus in a large space, and by dorsal populations only in a space under
+a metre.
+
+Two settings can always fit two numbers, so the evidence is in what the
+settings imply. For ventral CA3 they are plausible and a third quantity
+agrees. A unit active over 6\% of space with fields of 5.5 m has a field on
+the 16.5 m track with probability about one in six, which fits the report
+that most ventral cells do not meet place-cell criteria \citep{royer2010}. The
+distance at which the correlation reaches zero is the nearest reported
+quantity to the radius itself. It is at or beyond $R$, since the kernel comes
+down to the far maximum before it comes down to zero. It is $0.64$ of $E$ in
+ventral CA3 and $0.44$ and $0.50$ of $E$ on the belt, against $R = 0.5\,E$,
+and $0.06$ to $0.42$ of $E$ in the three recordings outside the family.
+Ventral cells in small enclosures point the same way as the track. At about
+65\% of the long axis, CA1 fields were twice as wide as dorsal ones in a 68 cm
+box and some covered 80\% of it \citep{jung1994}, although no kernel was
+measured.
 
 \begin{table}[tbp]
 \centering\small
@@ -1057,7 +1097,7 @@ CA3, dorsal, track (rat) & 16.5 & 0.98 & 0.4 & about 1 & 0.06 & \citealt{kjelstr
 CA3, intermediate & 16.5 & 3.73 & 1.9 & 7.0 & 0.42 & as above\\
 CA3, ventral & 16.5 & 5.52 & 3.3 & 10.5 & 0.64 & as above\\
 \midrule
-model, $R = E/2$, 10\% active & any & 0.29 to 0.57 of $E$ on a track & 0.17 to 0.33 of $E$ & $R = E/2$ & 0.5 & equation~\eqref{eq:rule}\\
+family with $R = E/2$ & any & 0.21 to 0.84 of $E$ on a track & 0.14 to 0.41 of $E$ & $R = E/2$ & 0.5 & equation~\eqref{eq:rule}\\
 \bottomrule
 \end{tabular}
 \caption{\textbf{Field size, kernel width and reach by population.} $E$ is the
@@ -1067,18 +1107,18 @@ population-vector correlation falls to one half and the next column the
 distance at which it reaches zero, both read from the published correlation
 matrices. For dorsal CA3 the correlation is below 0.1 by about 1 m. An empty
 entry means the study does not report the quantity. For the CA3 rows $E$ is
-the 16.5 m of the 18 m track that was analysed. The model's ranges are for
-$10^5$ to $10^3$ units.}
+the 16.5 m of the 18 m track that was analysed. The family's ranges are for
+$10^3$ to $10^6$ units and 2 to 50\% active.}
 \label{tab:pops}
 \end{table}
 
-These comparisons are approximate in three ways. The distance at which a
-correlation reaches zero is a rough stand-in for the radius. The number of
-units behind the population's similarity is not known, so the model's kernel
-width is a band. And the CA3 values come from one study that pooled cells
-across rats and has not been repeated. Its ventral sites were at 71 to 87\% of
-the long axis and not at the pole, and the track ends cut the longest fields,
-which both bias the ventral values down.
+These comparisons are approximate in three ways. The number of units behind a
+population's similarity is bounded by the cells of the region and is otherwise
+unknown. The distance at which a correlation reaches zero depends on how each
+study normalised rates. And the CA3 values come from one study that pooled
+cells across rats and has not been repeated. Its ventral sites were at 71 to
+87\% of the long axis and not at the pole, and the track ends cut the longest
+fields, which both bias the ventral values down.
 
 \subsection{From a measured kernel to field length}
 
@@ -1090,10 +1130,7 @@ against $5.52\pm0.54$ m measured. For the intermediate kernel of $3.71$ m it is
 $2.9$ to $3.7$ m against $3.73\pm0.43$ m. For the dorsal kernel of $0.8$ m it
 is $0.62$ to $0.79$ m against $0.98\pm0.03$ m, which the model reaches at 36\%
 active. The active shares that match the three means are about 36\%, 21\% and
-6\% from dorsal to ventral. A ventral unit active over 6\% of space with fields
-of 5.5 m has a field on a 16.5 m track with probability about one in six,
-which fits the report that most ventral cells do not meet place-cell criteria
-\citep{royer2010}. The field statistic of \citet{kjelstrup2008} may be each
+6\% from dorsal to ventral. The field statistic of \citet{kjelstrup2008} may be each
 cell's largest field, and their fields were cut at 20\% of the peak rate where
 the model's are cut at zero.
 
@@ -1328,12 +1365,15 @@ cannot come from a readout of the grid code. Intermediate and ventral CA3 have
 such a kernel in the one study that measured both the fields and the kernel,
 and we predict that the finding will hold when repeated, with a
 population-vector correlation of the shape $\kappa_\theta$ and a field size
-between $0.75$ and $1.5$ kernel widths on a track. Setting the radius to half
-the size of the environment, equation~\eqref{eq:rule}, makes fields grow in
-proportion to it. Ventral CA3 on an 18 m track, and dorsal CA1 on a belt under
-a metre, are consistent with that rule. Dorsal populations in larger spaces
-have radii several times shorter, and dorsal CA1 fields grow with the
-environment more slowly than in proportion \citep{mainali2025}.
+between $0.75$ and $1.5$ kernel widths on a track. For a radius set by
+function, the code offers a range of field sizes and gaps, set by the number
+of units and the active share. With the radius at half the size of the
+environment, equation~\eqref{eq:rule}, one such setting reproduces ventral
+CA3 on an 18 m track, at 6\% active and about $2\times10^4$ units, and
+another reproduces dorsal CA1 on a belt under a metre. No setting gives a
+kernel narrower than a quarter of the environment, so dorsal populations in
+larger spaces, whose kernels are $0.05$ to $0.13$ of it, have shorter radii
+or another origin.
 
 \bibliographystyle{abbrvnat}
 \bibliography{refs}

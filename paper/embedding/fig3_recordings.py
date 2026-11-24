@@ -8,10 +8,9 @@ Panels
      population-vector kernel (2w), for every study that reports both on a
      track, with the model's band and the widest kernel a readout of grid
      cells can have
-  b  for each recording, as shares of the environment size E: field size,
-     kernel width 2w, and the distance at which the correlation reaches zero
-     (the nearest reported quantity to the radius R). The model row has
-     R = E / 2
+  b  the family of codes with radius R = E / 2: kernel width 2w and field
+     length on a track, as shares of the environment size E, for every
+     number of units N and active share f, with the recordings placed on it
   c  field length the model predicts on a track once the kernel width is
      fixed to the measured one, against the active share, for the three CA3
      levels of Kjelstrup et al. (2008)
@@ -90,23 +89,58 @@ out["observed_zero_over_w"] = {
     k: [2 * v["zero"][0] / v["fw"][1], 2 * v["zero"][1] / v["fw"][0]]
     for k, v in PAIRS.items()}
 
-# The model with R = E / 2 at 10% active, for populations of 10^3 to 10^5
-# units. The ratio R / w grows with the number of units, so a larger
-# population reaches the same radius with a narrower kernel.
-TH10 = emb.QINV(0.10)
-model = {}
-for n_units in (1024, 10 ** 4, 10 ** 5):
-    d = emb.radius_threshold(TH10, n_units, 16.0)
-    model[n_units] = dict(
-        R_over_w=d["R_over_r"] / d["w_over_r"],
-        kernel_over_E=d["w_over_r"] / d["R_over_r"],           # 2w / E, R = E/2
-        field_over_E=emb.field_length_1d(TH10) / (2 * d["R_over_r"]))
-out["model_R_is_half_E"] = {str(k): v for k, v in model.items()}
+# The family with R = E / 2. For N units and active share f, the kernel width
+# is 2w = E / (R / w) and the field length on a track is E l / (2 R), with R
+# from equation (Rthr). At N = 1024 the estimate of R needs about 50 units
+# active at a place, so that curve stops at 5%.
+N_SET = [1024, 10 ** 4, 10 ** 5, 10 ** 6]
+F_FAM = {1024: [0.5, 0.35, 0.2, 0.1, 0.05]}
+F_DEFAULT = [0.5, 0.35, 0.2, 0.1, 0.05, 0.02]
+family = {}
+for n_units in N_SET:
+    pts = []
+    for f in F_FAM.get(n_units, F_DEFAULT):
+        th = emb.QINV(f)
+        d = emb.radius_threshold(th, n_units, 16.0)
+        pts.append((f, d["w_over_r"] / d["R_over_r"],
+                    emb.field_length_1d(th) / (2 * d["R_over_r"])))
+    family[n_units] = pts
+out["family_R_is_half_E"] = {
+    str(n): [dict(f=f, kernel_over_E=k, field_over_E=fl) for f, k, fl in pts]
+    for n, pts in family.items()}
+out["narrowest_kernel_over_E"] = {str(n): min(k for _, k, _ in pts)
+                                  for n, pts in family.items()}
+
+
+def setting_for(kernel_over_E, field_over_E):
+    """Active share and number of units that reproduce a recording with
+    R = E / 2, or the reason there is none."""
+    from scipy import optimize
+    ratio_obs = field_over_E / kernel_over_E
+    track = lambda f: emb.field_length_1d(emb.QINV(f)) / (
+        2 * emb.ThresholdMap(emb.QINV(f)).w_over_r())
+    if ratio_obs > track(0.5):
+        return dict(active_share=0.5, units=None, note="field over kernel width above the model maximum")
+    f = optimize.brentq(lambda x: track(x) - ratio_obs, 0.005, 0.5)
+    k_of = lambda n: (lambda d: d["w_over_r"] / d["R_over_r"])(
+        emb.radius_threshold(emb.QINV(f), int(n), 16.0))
+    if k_of(3e6) > kernel_over_E:
+        return dict(active_share=f, units=None, note="kernel narrower than any N up to 3e6 gives",
+                    narrowest=k_of(3e6))
+    logn = optimize.brentq(lambda x: k_of(10 ** x) - kernel_over_E, 2.5, 6.47, xtol=0.02)
+    return dict(active_share=f, units=10 ** logn, active_units=f * 10 ** logn)
+
+
+out["setting_that_reproduces"] = {}
+for name, v in PAIRS.items():
+    k = np.sqrt(v["fw"][0] * v["fw"][1]) / v["E"]
+    fl = np.sqrt(v["size"][0] * v["size"][1]) / v["E"]
+    out["setting_that_reproduces"][name] = setting_for(k, fl)
 
 fs.apply()
 fig, axs = plt.subplots(1, 3, figsize=(7.0, 2.55),
-                        gridspec_kw=dict(width_ratios=[1.05, 1.0, 1.0]))
-plt.subplots_adjust(left=0.07, right=0.995, bottom=0.17, top=0.9, wspace=0.62)
+                        gridspec_kw=dict(width_ratios=[1.0, 1.0, 1.0]))
+plt.subplots_adjust(left=0.07, right=0.995, bottom=0.17, top=0.9, wspace=0.5)
 
 # -- a ------------------------------------------------------------------------
 ax = axs[0]
@@ -154,47 +188,51 @@ fs.panel_label(ax, "a", dx=-0.2)
 
 # -- b ------------------------------------------------------------------------
 ax = axs[1]
-names = list(PAIRS) + ["model, R = E / 2"]
-y = np.arange(len(names))[::-1]
-
-
-def mark(vals, yy, col, marker="|", **kw):
-    if vals[1] / vals[0] > 1.08:
-        ax.plot(vals, [yy] * 2, color=col, lw=3, solid_capstyle="butt")
-    else:
-        ax.plot([np.sqrt(vals[0] * vals[1])], [yy], marker, color=col, **kw)
-
-
-for yi, (name, v) in zip(y, PAIRS.items()):
+ncols = fs.ramp(fs.ORANGE, len(N_SET), lo=0.7)
+# the region the family covers, between the smallest and largest N
+lo_pts, hi_pts = family[N_SET[0]], family[N_SET[-1]]
+poly_x = [q[1] for q in lo_pts] + [q[1] for q in hi_pts][::-1]
+poly_y = [q[2] for q in lo_pts] + [q[2] for q in hi_pts][::-1]
+ax.fill(poly_x, poly_y, color=fs.ORANGE, alpha=0.10, lw=0, zorder=1)
+n_names = {1024: r"$10^3$", 10 ** 4: r"$10^4$", 10 ** 5: r"$10^5$", 10 ** 6: r"$10^6$"}
+for (n_units, pts), c in zip(family.items(), ncols):
+    ax.plot([q[1] for q in pts], [q[2] for q in pts], color=c, lw=1.4, zorder=3,
+            label=n_names[n_units])
+# lines of constant active share across N
+for f in (0.5, 0.2, 0.1, 0.05):
+    xs = [q[1] for pts in family.values() for q in pts if q[0] == f]
+    ys = [q[2] for pts in family.values() for q in pts if q[0] == f]
+    ax.plot(xs, ys, color=fs.INK_MUTED, lw=0.5, zorder=2)
+top, end = family[1024][0], family[1024][-1]
+ax.text(top[1] + 0.02, top[2] + 0.02, "50% active", fontsize=6.5, va="bottom",
+        ha="left", color=fs.INK_2)
+ax.text(end[1] + 0.015, end[2] + 0.02, "5%", fontsize=6.5, va="bottom", ha="left",
+        color=fs.INK_2)
+for name, v in PAIRS.items():
     E = v["E"]
-    mark((v["size"][0] / E, v["size"][1] / E), yi + 0.22, fs.ORANGE, ms=6.5, mew=2.2)
-    mark((v["fw"][0] / E, v["fw"][1] / E), yi, fs.INK, ms=6.5, mew=2.2)
-    z = np.sqrt(v["zero"][0] * v["zero"][1]) / E
-    ax.plot([z], [yi - 0.22], "D", ms=3.6, color="white", mec=fs.INK, mew=0.8)
-# model at 10% active: bands over 10^3 to 10^5 units, radius at E / 2
-ks = [m["kernel_over_E"] for m in model.values()]
-fl = [m["field_over_E"] for m in model.values()]
-ax.plot([min(fl), max(fl)], [y[-1] + 0.22] * 2, color=fs.ORANGE, lw=3,
-        solid_capstyle="butt")
-ax.plot([min(ks), max(ks)], [y[-1]] * 2, color=fs.INK, lw=3, solid_capstyle="butt")
-ax.plot([0.5], [y[-1] - 0.22], "D", ms=3.6, color=fs.INK, mec=fs.INK, mew=0.8)
-ax.axvline(0.5, color=fs.RULE, lw=0.6, zorder=0)
-ax.axhline(0.5, color=fs.RULE, lw=0.6)
-ax.set_yticks(y)
-ax.set_yticklabels(names, fontsize=6.5)
-ax.set_xscale("log")
-ax.set_xlim(0.035, 1.3)
-ax.set_xticks([0.05, 0.1, 0.2, 0.5, 1])
-ax.set_xticklabels(["0.05", "0.1", "0.2", "0.5", "1"])
-ax.set_xlabel("size / environment size E")
-ax.plot([], [], color=fs.ORANGE, lw=3, label="field")
-ax.plot([], [], color=fs.INK, lw=3, label=r"$2w$")
-ax.plot([], [], "D", ms=3.6, color="white", mec=fs.INK, mew=0.8, label="reaches zero")
-ax.legend(loc="lower left", bbox_to_anchor=(-0.55, 1.0), ncol=3,
-          borderaxespad=0.0, fontsize=6.5, columnspacing=0.9, handletextpad=0.4)
-ax.tick_params(axis="y", length=0)
-ax.spines["left"].set_visible(False)
-fs.panel_label(ax, "b", dx=-0.62)
+    k = np.sqrt(v["fw"][0] * v["fw"][1]) / E
+    fl = np.sqrt(v["size"][0] * v["size"][1]) / E
+    ax.plot([k], [fl], "o", ms=4.2, color=REGION_COL[v["region"]], mec="white",
+            mew=0.6, zorder=5)
+for lx, ly, s_, ha in ((0.075, 0.045, "CA3 dorsal", "left"),
+                       (0.205, 0.235, "interm.", "right"),
+                       (0.43, 0.295, "ventral", "left"),
+                       (0.155, 0.12, "CA1, 1.4 m", "left")):
+    ax.text(lx, ly, s_, fontsize=6.5, ha=ha, va="center")
+ax.annotate("0.75 m belt", xy=(0.345, 0.515), xytext=(0.03, 0.70), fontsize=6.5,
+            ha="left", va="center",
+            arrowprops=dict(arrowstyle="-", lw=0.4, color=fs.INK_MUTED,
+                            shrinkA=1, shrinkB=3))
+ax.legend(loc="lower right", borderaxespad=0.2, fontsize=6.5, title="units N",
+          title_fontsize=6.5, handlelength=1.2, labelspacing=0.25)
+ax.set_xlim(0, 0.95)
+ax.set_ylim(0, 0.95)
+ax.set_xticks([0, 0.2, 0.4, 0.6, 0.8])
+ax.set_yticks([0, 0.2, 0.4, 0.6, 0.8])
+ax.set_xlabel(r"kernel width $2w\ /\ E$")
+ax.set_ylabel(r"field length $/\ E$")
+ax.set_aspect("equal")
+fs.panel_label(ax, "b", dx=-0.2)
 
 # -- c ------------------------------------------------------------------------
 ax = axs[2]
@@ -236,6 +274,6 @@ fs.panel_label(ax, "c", dx=-0.2)
 
 fs.save(fig, "fig3_recordings")
 (fs.FIGDIR / "fig3_numbers.json").write_text(json.dumps(out, indent=1))
-print(json.dumps({k: out[k] for k in ("model_R_is_half_E", "observed_zero_over_E",
-                                      "observed_zero_over_w", "observed_kernel_over_E",
-                                      "observed_field_over_E")}, indent=1))
+print(json.dumps({k: out[k] for k in ("setting_that_reproduces",
+                                      "narrowest_kernel_over_E",
+                                      "family_R_is_half_E")}, indent=1))
