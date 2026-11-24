@@ -14,9 +14,12 @@ Panels
   e  radius R over r against M
   f  share of places at each distance that are more similar to the origin
      than every far place, with R marked
-  g  position error of the maximum-similarity decoder against unit noise
-  h  radius R over r against unit noise
-  i  error of the direction to a goal against distance, four noise levels
+  g  radius R over r against unit noise
+  h  radius against the number of units at four noise levels: with many
+     units the noise alone sets it
+  i  radius of the thresholded code against unit noise (whole-torus
+     simulation from sim_threshold_radius.py, and the estimate)
+Position and direction accuracy are in figS1_supplement.py.
 The numbers quoted in the text are written to figures/fig1_numbers.json.
 """
 import json
@@ -153,102 +156,54 @@ out["f_half_share_distance_over_r"] = {
                       - share[M][np.argmax(share[M] < 0.5)])) / 16.0)
     for M in M_SHARE}
 
-# -- g, h: decoder and radius under unit noise --------------------------------
-ETAS = np.array([0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4])
-dec = {}
+# -- g: radius under unit noise -------------------------------------------------
+# A noisy read of a far place is the frozen error plus eta F, with F a
+# unit-variance field with the kernel's correlation function.
+ETAS = np.array([0.025, 0.05, 0.1, 0.15, 0.2, 0.25])
+noisy = {}
 for r in (8.0, 16.0):
     n = emb.draw_frequencies(512, r, seed=0)
     M = n.shape[0]
-    K = emb.kernel_map(n)
-    k_r = gauss(r)
-    loc, glob = [[] for _ in ETAS], np.zeros(len(ETAS))
+    E0 = emb.kernel_map(n) - gauss(r)
     amax = np.zeros(len(ETAS))
     T = 150
     for t in range(T):
         g = rng.standard_normal((2, M)) / np.sqrt(M)
         F = emb.wave_sum_map(n, g[0], g[1])
-        E0 = K - k_r
         for i, eta in enumerate(ETAS):
-            S = K + eta * F
             amax[i] += (E0 + eta * F).max() / T
-            ix, iy = np.unravel_index(np.argmax(S), S.shape)
-            ex = (ix + L // 2) % L - L // 2
-            ey = (iy + L // 2) % L - L // 2
-            if np.hypot(ex, ey) > 3 * r:
-                glob[i] += 1
-                continue
-            # sub-cell refinement: a parabola through three points per axis
-            sub = []
-            for axis in (0, 1):
-                a = S[(ix - 1) % L, iy] if axis == 0 else S[ix, (iy - 1) % L]
-                c = S[(ix + 1) % L, iy] if axis == 0 else S[ix, (iy + 1) % L]
-                b = S[ix, iy]
-                sub.append(0.5 * (a - c) / (a - 2 * b + c))
-            loc[i].append((ex + sub[0], ey + sub[1]))
-    rms = np.array([np.sqrt(np.mean(np.square(v))) if len(v) else np.nan
-                    for v in loc])
     R_eta = np.where(amax < 1, np.sqrt(2 * np.log(1 / np.minimum(amax, 1))), 0.0)
-    dec[r] = dict(rms=rms, glob=glob / T, amax=amax, R=R_eta)
-out["g_rms_over_eta_r"] = {str(r): (dec[r]["rms"] / (ETAS * r)).tolist()
-                           for r in dec}
-out["g_global"] = {str(r): dec[r]["glob"].tolist() for r in dec}
-out["h_etas"] = ETAS.tolist()
-out["h_far_max_measured"] = {str(r): dec[r]["amax"].tolist() for r in dec}
-out["h_R_over_r_measured"] = {str(r): dec[r]["R"].tolist() for r in dec}
-out["h_R_over_r_pred"] = {
-    str(r): [emb.radius_linear(1024, r, eta)["R_over_r"] for eta in ETAS] for r in dec}
+    noisy[r] = dict(amax=amax, R=R_eta)
+out["g_etas"] = ETAS.tolist()
+out["g_far_max_measured"] = {str(r): noisy[r]["amax"].tolist() for r in noisy}
+out["g_R_over_r_measured"] = {str(r): noisy[r]["R"].tolist() for r in noisy}
+out["g_R_over_r_pred"] = {
+    str(r): [emb.radius_linear(1024, r, eta)["R_over_r"] for eta in ETAS] for r in noisy}
 
+# -- h: the ceiling that noise sets ----------------------------------------------
+ETA_CEIL = [0.0, 0.02, 0.05, 0.1]
+N_CEIL = np.geomspace(64, 1e6, 60)
+ceil = {eta: [emb.radius_linear(int(nn), 16.0, eta)["R_over_r"] for nn in N_CEIL]
+        for eta in ETA_CEIL}
+out["h_ceiling_R_over_r"] = {
+    str(eta): emb.radius_linear(10 ** 12, 16.0, eta)["R_over_r"] for eta in ETA_CEIL[1:]}
+out["h_R_over_r_at_1024"] = {str(eta): emb.radius_linear(1024, 16.0, eta)["R_over_r"]
+                             for eta in ETA_CEIL}
 
-def p_global(eta, r):
-    """Chance that some far position beats the true one (excursion count of
-    the noise field above 1/eta + F(0), averaged over F(0))."""
-    g = np.linspace(-6, 6, 2001)
-    w = emb.PHI(g)
-    u = np.maximum(1.0 / eta + g, 0.0)
-    nexc = (L * L) / (r * r * (2 * np.pi) ** 1.5) * u * np.exp(-u * u / 2)
-    return float(np.trapezoid((1 - np.exp(-nexc)) * w, g))
-
-
-# -- i: direction to a goal --------------------------------------------------
-ETA_DIR = [0.0, 0.05, 0.1, 0.2]
-rho_dir = np.array([0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 3.5, 4])
-r = 16.0
-# The frozen error is correlated over a distance r, so one ring around the
-# goal holds few independent samples of it. Average over several draws of
-# the frequencies.
-N_DRAWS, N_POS = 8, 200
-acc = {eta: np.zeros(len(rho_dir)) for eta in ETA_DIR}
-for seed in range(N_DRAWS):
-    n = emb.draw_frequencies(512, r, seed=seed)
-    z0 = emb.ideal_code(n, np.zeros((1, 2), dtype=np.int64))[0].astype(np.float64)
-    for j, q in enumerate(rho_dir):
-        X = emb.ring_offsets(q * r, N_POS, rng)
-        bx = (emb.ideal_code(n, X + [1, 0]).astype(np.float64)
-              - emb.ideal_code(n, X - [1, 0])) / 2
-        by = (emb.ideal_code(n, X + [0, 1]).astype(np.float64)
-              - emb.ideal_code(n, X - [0, 1])) / 2
-        true = np.arctan2(-X[:, 1], -X[:, 0])
-        for eta in ETA_DIR:
-            goal = z0[None, :] + eta * rng.standard_normal(bx.shape)
-            gx, gy = (goal * bx).sum(1), (goal * by).sum(1)
-            d = np.angle(np.exp(1j * (np.arctan2(gy, gx) - true)))
-            acc[eta][j] += np.degrees(np.mean(np.abs(d))) / N_DRAWS
-dir_err = {eta: list(acc[eta]) for eta in ETA_DIR}
-
-
-def dir_theory(q, eta, M=512, n_mc=200000):
-    s = q * np.exp(-q * q / 2)
-    k = np.exp(-q * q / 2)
-    # the frozen error's gradient across the line to the goal has variance
-    # (1 - k^4) / (2 M r^2); unit noise adds eta^2 / r^2
-    noise = np.sqrt(eta ** 2 + (1 - k ** 4) / (2 * M))
-    g = np.random.default_rng(5).standard_normal((n_mc, 2))
-    return np.degrees(np.mean(np.abs(np.arctan2(noise * g[:, 1],
-                                                s + noise * g[:, 0]))))
-
-
-out["i_dir_err_deg"] = {str(e): [float(x) for x in v] for e, v in dir_err.items()}
-out["i_rho"] = rho_dir.tolist()
+# -- i: noise after a threshold, from the whole-torus simulation -----------------
+thr_path = fs.FIGDIR / "threshold_radius_N1024.json"
+thr = json.loads(thr_path.read_text())["codes"] if thr_path.exists() else None
+F_THR = [0.5, 0.2, 0.1, 0.05]
+eta_line = np.linspace(0.0, 0.13, 14)
+thr_line = {f: [emb.radius_threshold(emb.QINV(f), 1024, 16.0, eta=e)["R_over_r"]
+                for e in eta_line] for f in F_THR}
+if thr is not None:
+    out["i_R_over_r"] = {
+        str(f): dict(measured=[thr[str(f)]["R_over_r"]]
+                     + [thr[str(f)]["noise"][e]["R_over_r"] for e in ("0.05", "0.1")],
+                     estimate=[thr[str(f)]["R_over_r_pred"]]
+                     + [thr[str(f)]["noise"][e]["R_over_r_pred"] for e in ("0.05", "0.1")])
+        for f in F_THR}
 
 # -- draw --------------------------------------------------------------------
 fs.apply()
@@ -354,32 +309,9 @@ fs.panel_label(ax, "f")
 
 ax = axs[2, 0]
 cols = {8.0: ramp3[0], 16.0: ramp3[1]}
-for r_ in dec:
-    ok = dec[r_]["glob"] < 0.5
-    ax.plot(ETAS[ok], dec[r_]["rms"][ok], "o", ms=3, color=cols[r_],
-            label=f"r = {r_:g}")
-    ee = np.linspace(0, 0.42, 50)
-    ax.plot(ee, ee * r_, color=cols[r_], lw=0.9)
-ax.set_xlabel(r"unit noise $\eta$")
-ax.set_ylabel("position error (cells)")
-ax.set_xlim(0, 0.42)
-ax.set_ylim(0, None)
-ax.legend(loc="upper left", borderaxespad=0.1)
-ins = ax.inset_axes([0.62, 0.12, 0.36, 0.34])
-for r_ in dec:
-    ins.plot(ETAS, dec[r_]["glob"], "o", ms=2, color=cols[r_])
-    ee = np.linspace(0.05, 0.42, 60)
-    ins.plot(ee, [p_global(e, r_) for e in ee], color=cols[r_], lw=0.8)
-ins.set_title("far errors", fontsize=6.5, pad=2)
-ins.tick_params(labelsize=6, length=2)
-ins.set_xlim(0, 0.42)
-ins.set_ylim(-0.03, 1.03)
-fs.panel_label(ax, "g")
-
-ax = axs[2, 1]
 ee = np.linspace(0.0, 0.3, 80)
-for r_ in dec:
-    ax.plot(ETAS, dec[r_]["R"], "o", ms=3, color=cols[r_], label=f"r = {r_:g}")
+for r_ in noisy:
+    ax.plot(ETAS, noisy[r_]["R"], "o", ms=3, color=cols[r_], label=f"r = {r_:g}")
     ax.plot(ee, [emb.radius_linear(1024, r_, e)["R_over_r"] for e in ee],
             color=cols[r_], lw=0.9)
 ax.set_xlabel(r"unit noise $\eta$")
@@ -387,25 +319,38 @@ ax.set_ylabel(r"radius $R\ /\ r$")
 ax.set_xlim(0, 0.3)
 ax.set_ylim(0, 2.3)
 ax.legend(loc="upper right", borderaxespad=0.1)
+fs.panel_label(ax, "g")
+
+ax = axs[2, 1]
+cols4 = fs.ramp(fs.ORANGE, 4, lo=0.75)[::-1]
+for eta, c in zip(ETA_CEIL, cols4):
+    ax.plot(N_CEIL, ceil[eta], color=c, lw=1.1,
+            label=("no noise" if eta == 0 else fr"$\eta$ = {eta:g}"))
+ax.plot(2 * Ms, np.sqrt(2 * np.log(1 / far[16.0][:, 0])), "o", ms=2.5, color=cols4[0])
+ax.set_xscale("log")
+ax.set_xlabel(r"units $N$")
+ax.set_ylabel(r"radius $R\ /\ r$")
+ax.set_ylim(0.6, 4.4)
+ax.legend(loc="upper left", borderaxespad=0.1, ncol=2, columnspacing=0.8,
+          handlelength=1.2)
 fs.panel_label(ax, "h")
 
 ax = axs[2, 2]
-cols4 = fs.ramp(fs.ORANGE, 4, lo=0.75)
-qq = np.linspace(0.15, 4, 60)
-for eta, c in zip(ETA_DIR, cols4):
-    ax.plot(rho_dir, dir_err[eta], "o", ms=2.5, color=c,
-            label=fr"$\eta$ = {eta:g}")
-    ax.plot(qq, [dir_theory(q, eta) for q in qq], color=c, lw=0.9)
-ax.axhline(90, color=fs.RULE, lw=0.6, zorder=0)
-ax.set_xlabel(r"distance to goal $/\ r$")
-ax.set_ylabel("direction error (deg)")
-ax.set_xlim(0, 4)
-ax.set_ylim(0, 128)
-ax.set_yticks([0, 30, 60, 90])
-ax.legend(loc="upper left", borderaxespad=0.1, ncol=2, columnspacing=0.8,
-          handletextpad=0.3)
+cols4b = fs.ramp(fs.ORANGE, 4, lo=0.75)[::-1]
+for f, c in zip(F_THR, cols4b):
+    ax.plot(eta_line, thr_line[f], color=c, lw=1.0, label=f"{100 * f:g}% active")
+    if thr is not None:
+        ax.plot([0, 0.05, 0.1], out["i_R_over_r"][str(f)]["measured"], "o", ms=3,
+                color=c)
+ax.set_xlabel(r"unit noise $\eta$")
+ax.set_ylabel(r"radius $R\ /\ r$, thresholded")
+ax.set_xlim(-0.005, 0.135)
+ax.set_ylim(0, 3.1)
+ax.legend(loc="upper right", borderaxespad=0.1, ncol=2, columnspacing=0.8,
+          handlelength=1.2)
 fs.panel_label(ax, "i")
 
 fs.save(fig, "fig1_ideal_code")
 (fs.FIGDIR / "fig1_numbers.json").write_text(json.dumps(out, indent=1))
-print(json.dumps({k: v for k, v in out.items() if not k.startswith("i_")}, indent=1))
+print(json.dumps({k: out[k] for k in ("g_R_over_r_measured", "g_R_over_r_pred",
+                                      "h_ceiling_R_over_r", "h_R_over_r_at_1024")}, indent=1))
