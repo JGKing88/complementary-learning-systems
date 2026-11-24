@@ -20,11 +20,20 @@ recording without reference to the radius:
     per metre per cell
   - Kjelstrup et al. (2008), 18 m track (16.5 m analysed): mean field length,
     and the mean number of fields per running direction among cells with
-    fields (1.5, 1.7, 1.6 from dorsal to ventral), converted to a rate per
-    cell with a zero-truncated Poisson. The authors call the counts
+    fields (1.5, 1.7, 1.6 from dorsal to ventral), converted to a number of
+    fields per cell with a zero-truncated Poisson. The authors call the counts
     overestimates, and their field length may be each cell's largest field.
 E is the longest distance in the environment: track length, or the diagonal
 of a square arena of the stated area.
+
+Counting fields in a finite environment. A track of length E shows the fields
+that start inside it, E * rate, plus a field already under way at its start,
+which is there with probability f. So a cell has E * rate + f fields on the
+track. A square arena of side s shows density * s^2 fields that lie inside,
+plus those cut by its edges, 2 (s / r) exp(-theta^2 / 2) / (2 pi), plus f
+(the expected Euler characteristic of the excursion set in a square; Mainali
+et al. 2025, equation 9). The same counts are used for the family and for the
+recordings.
 """
 import json
 import sys
@@ -59,9 +68,21 @@ def from_track(length, rate):
     return length / emb.field_length_1d(theta), theta
 
 
-def rate_from_count_among_active(count, track):
+def rate_from_count_among_active(count, track, length):
+    """Fields per metre per cell from the mean count among cells with fields.
+    The mean over all cells, mu, follows from a zero-truncated Poisson, and a
+    track shows track * rate + f = (track + length) * rate fields per cell."""
     mu = optimize.brentq(lambda m: m / (1 - np.exp(-m)) - count, 1e-6, 50)
-    return mu / track
+    return mu / (track + length)
+
+
+def count_track(theta, E_over_r):
+    return E_over_r * np.exp(-theta ** 2 / 2) / (2 * np.pi) + Q(theta)
+
+
+def count_arena(theta, side_over_r):
+    return (emb.field_density(theta) * side_over_r ** 2
+            + 2 * side_over_r * np.exp(-theta ** 2 / 2) / (2 * np.pi) + Q(theta))
 
 
 # name: (r in m, theta, E in m, region)
@@ -70,9 +91,9 @@ TRACKS = {
     "bat CA1, 130 m": (2.2, 1.2, 130.0, "CA1"),
     "bat CA1, 200 m": (2.4, 1.1, 200.0, "CA1"),
     "rat CA1, 48 m": (*from_track(0.65, 0.074), 48.0, "CA1"),
-    "rat CA3 dorsal, 18 m": (*from_track(0.98, rate_from_count_among_active(1.5, 16.5)), 16.5, "CA3"),
-    "rat CA3 intermediate": (*from_track(3.73, rate_from_count_among_active(1.7, 16.5)), 16.5, "CA3"),
-    "rat CA3 ventral": (*from_track(5.52, rate_from_count_among_active(1.6, 16.5)), 16.5, "CA3"),
+    "rat CA3 dorsal, 18 m": (*from_track(0.98, rate_from_count_among_active(1.5, 16.5, 0.98)), 16.5, "CA3"),
+    "rat CA3 intermediate": (*from_track(3.73, rate_from_count_among_active(1.7, 16.5, 3.73)), 16.5, "CA3"),
+    "rat CA3 ventral": (*from_track(5.52, rate_from_count_among_active(1.6, 16.5, 5.52)), 16.5, "CA3"),
 }
 # rat CA1 in square arenas (Harland et al. 2021), Mainali et al. fits:
 # area in m^2: (r, theta)
@@ -84,35 +105,46 @@ for name, (r, th, E, _) in TRACKS.items():
     out["tracks"][name] = dict(
         r_m=float(r), theta=float(th), active_share=float(Q(th)), E_m=E,
         field_over_E=float(emb.field_length_1d(th) * r / E),
-        fields_per_cell=float(E * np.exp(-th * th / 2) / (2 * np.pi * r)),
+        fields_per_cell=float(count_track(th, E / r)),
         radius_over_E={str(n): float(rho(th, n) * r / E) for n in N_SET})
 for area, (r, th) in ARENAS.items():
     E = float(np.sqrt(2 * area))
     out["arenas"][str(area)] = dict(
         r_m=r, theta=th, active_share=float(Q(th)), E_m=E,
         diameter_over_E=float(emb.field_diameter(th) * r / E),
-        fields_per_cell=float(emb.field_density(th) / r ** 2 * area),
+        fields_per_cell=float(count_arena(th, np.sqrt(area) / r)),
         radius_over_E={str(n): float(rho(th, n) * r / E) for n in N_SET})
 
-# The family with R = E / 2: r = E / (2 rho). On a track a cell has
-# E * exp(-theta^2 / 2) / (2 pi r) = rho exp(-theta^2 / 2) / pi fields. In a
-# square arena of diagonal E it has (E^2 / 2) * density = 2 rho^2 theta
-# exp(-theta^2 / 2) / (2 pi)^1.5 fields.
+# The family with R = E / 2: r = E / (2 rho), so a track is 2 rho long in units
+# of r and a square arena of diagonal E has side sqrt(2) rho.
 F_TRACK = [0.5, 0.35, 0.2, 0.1, 0.05, 0.02]
 F_ARENA = [0.2, 0.1, 0.05, 0.02]
 fam_t, fam_a = {}, {}
 for n in N_SET:
     fam_t[n] = [(f, emb.field_length_1d(QINV(f)) / (2 * rho(QINV(f), n)),
-                 rho(QINV(f), n) * np.exp(-QINV(f) ** 2 / 2) / np.pi)
+                 count_track(QINV(f), 2 * rho(QINV(f), n)))
                 for f in F_TRACK if not (n < 2000 and f < 0.05)]
     fam_a[n] = [(f, emb.field_diameter(QINV(f)) / (2 * rho(QINV(f), n)),
-                 2 * rho(QINV(f), n) ** 2 * QINV(f) * np.exp(-QINV(f) ** 2 / 2)
-                 / (2 * np.pi) ** 1.5)
+                 count_arena(QINV(f), np.sqrt(2) * rho(QINV(f), n)))
                 for f in F_ARENA if not (n < 2000 and f < 0.05)]
 out["family_tracks"] = {str(n): [dict(f=f, field_over_E=x, fields_per_cell=y) for f, x, y in v]
                         for n, v in fam_t.items()}
 out["family_arenas"] = {str(n): [dict(f=f, diameter_over_E=x, fields_per_cell=y) for f, x, y in v]
                         for n, v in fam_a.items()}
+
+# Sensitivities quoted in the text: read noise eta on the ventral CA3 radius at
+# 10^6 units, and the size of the space of far places (side over r).
+r_v, th_v, E_v, _ = TRACKS["rat CA3 ventral"]
+out["ventral_radius_over_E_with_noise"] = {
+    str(eta): float(emb.radius_threshold(th_v, 10 ** 6, R0, eta=eta)["R_over_r"] * r_v / E_v)
+    for eta in (0.0, 0.02, 0.05)}
+out["radius_over_r_vs_space"] = {
+    str(side): float(emb.radius_threshold(QINV(0.1), 10 ** 4, R0, L=int(side * R0))["R_over_r"])
+    for side in (107, 30, 10)}
+# kernel width each CA3 recording's own r and theta predict, 2 c(theta) r
+out["predicted_kernel_width_m"] = {
+    name: float(2 * emb.ThresholdMap(TRACKS[name][1]).w_over_r() * TRACKS[name][0])
+    for name in TRACKS if "CA3" in name}
 
 fs.apply()
 fig = plt.figure(figsize=(7.0, 2.7))
