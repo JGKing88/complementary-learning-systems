@@ -917,19 +917,28 @@ code has no radius.}
 \end{table}
 
 Across the family the field diameter runs from $0.66$ to $2.0$ times $R$ and
-the spacing from $2.0$ to $12$ times $R$. The two settings act on different
-things. The number of units sets the field size. More units give a longer
-radius for the same kernel, so a larger population reaches a given radius with
-a smaller $r$ and smaller fields. At 10\% active the field diameter falls from
-$1.5\,R$ at $10^3$ units to $0.98\,R$ at $10^4$ and $0.77\,R$ at $10^5$. The
-active share sets the gaps and leaves the field size nearly alone. At $10^5$
-units, as the active share falls from 20\% to 1\%, the spacing rises from
-$2.0$ to $6.1$ times $R$ while the diameter stays between $0.66$ and $0.99$ of
-$R$. With the measured radii at $N = 1024$ the diameters are $1.6$, $1.5$ and
-$1.5$ times $R$ at 20, 10 and 5\% active.
+the spacing from $2.0$ to $12$ times $R$. Every length in a unit's tuning is a
+multiple of $r$, so the family is easiest to read through $r$ and the
+threshold. The threshold sets the shape of the tuning. Raising it shrinks the
+fields and widens the gaps, both relative to $r$ (Table~\ref{tab:family}). The
+radius then fixes $r$ through equation~\eqref{eq:Rthr}, and that is where the
+number of units enters. More units give a longer radius for the same $r$, so a
+larger population reaches the given radius with a smaller $r$, and its fields
+and its gaps are both smaller. At 10\% active, from $10^3$ to $10^5$ units the
+field diameter falls from $1.5$ to $0.77$ times $R$ and the spacing from
+$4.2$ to $2.2$ times $R$.
 
-The threshold leaves field size alone because fields are about as wide as the
-kernel whatever the threshold. In units of the kernel's full width at half
+The two settings interact. A sparser code has a shorter radius for the same
+$r$, so it needs a larger $r$ to hold $R$, by an amount that depends on the
+number of units. At a fixed radius and number of units, lowering the active
+share from 20\% to 2\% widens the gaps two to four times. It changes the field
+diameter by less, and in a direction that depends on the population. Fields
+grow from $1.7$ to $2.0$ times $R$ at $10^3$ units, where sparse codes lose
+their radius quickly, and shrink from $0.99$ to $0.66$ of $R$ at $10^5$ units.
+
+Field size moves less than the gaps because fields are about as wide as the
+kernel whatever the threshold.
+In units of the kernel's full width at half
 height, $2w$, with $r = w/c(\theta)$,
 \begin{equation}
   \frac{D}{2w} = \frac{D(\theta)/r}{2c(\theta)}, \qquad
@@ -953,7 +962,8 @@ with a second, shorter scale would add small fields under the same long-range
 similarity. We keep to one scale here.
 
 So for a radius $R$ fixed by what the animal needs to navigate, the code
-offers a range of field sizes and gaps, and the two are set separately. For
+offers a range of field sizes and gaps, driven by $r$ and the threshold.
+For
 $R = 2$ grid periods at 10\% active and $N = 1024$, $r = 19$ cells, the
 half-height distance is $1.3$ periods, fields are $3.0$ periods across and
 $8.4$ periods apart, and a unit has $1.4$ fields per 100 square periods.
@@ -1345,35 +1355,34 @@ population similarity remains a decreasing function of distance, with
 half-height distance $c(\theta)\,r$ and a radius that needs enough units
 active at a place.
 
-The model answers a question their work leaves open. They write that the
-Gaussian process \textquotedbl invokes minimal assumptions other than a
-specification of a place cell's underlying input correlation
-structure\textquotedbl. Here the code's function specifies that structure. It is the
-similarity kernel the memory needs, and equations~\eqref{eq:c} and
-\eqref{eq:Rthr} tie its correlation length to the radius $R$. The
-model also says where the structure comes from. A projection of the grid code
-gives a kernel no wider than half the largest grid period, by
-Proposition~\ref{prop:readout}, and products of module phases remove that
-limit.
+The argument for the code runs as follows. Large place fields exist, and
+their statistics are those of a thresholded Gaussian process
+\citep{mainali2025}. Units of this code are generated in the same way, by a
+random projection of a population followed by a threshold. If place fields
+arise like that, and if grid cells drive place coding, then something must map
+the grid code onto a population whose correlations are much slower than its
+own, because a projection of the grid code itself has a kernel no wider than
+half the largest grid period (Proposition~\ref{prop:readout}). Their model
+leaves this open. They write that the Gaussian process \textquotedbl invokes
+minimal assumptions other than a specification of a place cell's underlying
+input correlation structure\textquotedbl. Products of module phases are such a
+map, and a three-stage network computes them. The structure the map should
+produce is set by function. It is the kernel whose radius covers the distances
+the memory has to compare, and equations~\eqref{eq:c} and \eqref{eq:Rthr} tie
+its correlation length to that radius.
 
-Two predictions follow. Because fields are about as wide as the kernel
-(Section~\ref{sec:lock}), a population that carries a wide kernel has large
-fields, with several irregular fields per cell in a large enough space. Large
-fields then have a reason. They are what a similarity that respects distance
-looks like in single cells. A kernel wider than half the largest grid period
-cannot come from a readout of the grid code. Intermediate and ventral CA3 have
-such a kernel in the one study that measured both the fields and the kernel,
-and we predict that the finding will hold when repeated, with a
-population-vector correlation of the shape $\kappa_\theta$ and a field size
-between $0.75$ and $1.5$ kernel widths on a track. For a radius set by
-function, the code offers a range of field sizes and gaps, set by the number
-of units and the active share. With the radius at half the size of the
-environment, equation~\eqref{eq:rule}, one such setting reproduces ventral
-CA3 on an 18 m track, at 6\% active and about $2\times10^4$ units, and
-another reproduces dorsal CA1 on a belt under a metre. No setting gives a
-kernel narrower than a quarter of the environment, so dorsal populations in
-larger spaces, whose kernels are $0.05$ to $0.13$ of it, have shorter radii
-or another origin.
+For a radius set that way the code offers a range of field sizes and gaps,
+driven by $r$ and the threshold (Section~\ref{sec:lock}). With the radius at
+half the size of the environment, equation~\eqref{eq:rule}, one setting
+reproduces ventral CA3 on an 18 m track, at 6\% active and about
+$2\times10^4$ units, and another reproduces dorsal CA1 on a belt under a
+metre. No setting gives a kernel narrower than a quarter of the environment,
+so dorsal populations in larger spaces, whose kernels are $0.05$ to $0.13$ of
+it, have shorter radii or another origin. Intermediate and ventral CA3 also
+have kernels wider than half the largest grid period, which a readout of grid
+cells cannot give. We predict that the ventral finding will hold when
+repeated, with a population-vector correlation of the shape $\kappa_\theta$
+and a field size between $0.75$ and $1.5$ kernel widths on a track.
 
 \bibliographystyle{abbrvnat}
 \bibliography{refs}
