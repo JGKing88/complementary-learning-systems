@@ -1,20 +1,25 @@
-"""Figure 3: the constrained family against recordings.
+"""Figure 3: the model against recordings.
 
 Run from the repo root:
     python paper/embedding/fig3_recordings.py
 
 Panels
   a  field size against the full width of the population-vector kernel, for
-     every population where both were measured, with the model's band
-  b  field size and kernel width in units of the local grid spacing
+     every study that reports both on a track, with the model's band and the
+     widest kernel a readout of grid cells can have
+  b  kernel width and field size as a share of the environment size E, against
+     the model with the range set to R = E / 2 (kernel width = E)
   c  field length the model predicts on a track once the kernel width is
-     fixed, against the active share, with the three CA3 levels of
-     Kjelstrup et al. (2008)
+     fixed to the measured one, against the active share, for the three CA3
+     levels of Kjelstrup et al. (2008)
+
+E is the longest distance between two places in the environment: the length
+of a track, half the length of a closed belt.
 
 Every number below is taken from the literature review in
 docs/LITERATURE_PLACE_FIELDS_POPULATION_SIMILARITY.md (branch
-worktree-tuning-viewer). Values marked "fig" were read from published
-figures there.
+worktree-tuning-viewer). Kernel distances were read from published figures
+there.
 """
 import json
 import sys
@@ -27,56 +32,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import emb
 import figstyle as fs
 
-# (kernel full width at 0.5 [lo, hi], field size [lo, hi]) in metres
+# name: environment size E, kernel full width at 0.5 (lo, hi), field size
+# (lo, hi), all in metres, and the region.
 PAIRS = {
-    # Kjelstrup et al. 2008, 18 m track. Kernel: dorsal 0.5 at about 0.4 m
-    # (fig); intermediate and ventral full widths 3.71 and 6.66 m. Fields:
-    # mean +- s.e.m. of 0.98 +- 0.03, 3.73 +- 0.43, 5.52 +- 0.54 m.
-    "CA3 dorsal": dict(fw=(0.8, 0.8), size=(0.95, 1.01), region="CA3"),
-    "CA3 intermediate": dict(fw=(3.71, 3.71), size=(3.30, 4.16), region="CA3"),
-    "CA3 ventral": dict(fw=(6.66, 6.66), size=(4.98, 6.06), region="CA3"),
-    # Dorsal CA1, each from one study that measured both on a track.
-    # Resnik et al. 2012, mouse, 1.4 m track: 0.5 at 9.0 cm, median field 19 cm.
-    "Resnik": dict(fw=(0.18, 0.18), size=(0.19, 0.19), region="CA1"),
-    # Mao et al. 2017, mouse, 1.5 m belt: 0.5 at 13.4 cm; fields 37.0 +- 0.8 cm.
-    "Mao CA1": dict(fw=(0.268, 0.268), size=(0.362, 0.378), region="CA1"),
+    # Kjelstrup et al. 2008, 18 m track, 16.5 m analysed. Kernel: dorsal 0.5
+    # at about 0.4 m; intermediate and ventral full widths 3.71 and 6.66 m.
+    # Fields: mean +- s.e.m. of 0.98 +- 0.03, 3.73 +- 0.43, 5.52 +- 0.54 m.
+    "CA3 ventral": dict(E=16.5, fw=(6.66, 6.66), size=(4.98, 6.06), region="CA3"),
+    "CA3 intermediate": dict(E=16.5, fw=(3.71, 3.71), size=(3.30, 4.16), region="CA3"),
+    "CA3 dorsal": dict(E=16.5, fw=(0.8, 0.8), size=(0.95, 1.01), region="CA3"),
     # Blair et al. 2023, rat, 2.5 m path: 0.5 at 15-17 cm; fields about 45 cm
     # at half of the peak.
-    "Blair": dict(fw=(0.30, 0.34), size=(0.45, 0.45), region="CA1"),
-    # Mao et al. 2017, mouse retrosplenial cortex, same belt: 0.5 at 13.2 cm;
-    # fields 39.6 +- 1.2 cm.
-    "Mao RSC": dict(fw=(0.264, 0.264), size=(0.384, 0.408), region="RSC"),
+    "CA1 dorsal, 2.5 m": dict(E=2.5, fw=(0.30, 0.34), size=(0.45, 0.45), region="CA1"),
+    # Resnik et al. 2012, mouse, 1.4 m track: 0.5 at 9.0 cm, median field 19 cm.
+    "CA1 dorsal, 1.4 m": dict(E=1.4, fw=(0.18, 0.18), size=(0.19, 0.19), region="CA1"),
+    # Mao et al. 2017, mouse, closed 1.5 m belt: 0.5 at 13.4 cm; fields
+    # 37.0 +- 0.8 cm.
+    "CA1 dorsal, 0.75 m": dict(E=0.75, fw=(0.268, 0.268), size=(0.362, 0.378), region="CA1"),
+    # Mao et al. 2017, retrosplenial cortex, same belt: 0.5 at 13.2 cm; fields
+    # 39.6 +- 1.2 cm.
+    "retrosplenial, 0.75 m": dict(E=0.75, fw=(0.264, 0.264), size=(0.384, 0.408), region="RSC"),
 }
 REGION_COL = {"CA3": fs.INK, "CA1": fs.BLUE, "RSC": fs.AQUA}
 REGION_NAME = {"CA3": "CA3, three levels", "CA1": "dorsal CA1",
                "RSC": "retrosplenial"}
 
-# Sizes over the local grid spacing: (field [lo, hi], kernel width [lo, hi]).
-# CA3 levels are paired with Brun et al. 2008 on the same track (dorsal
-# 0.91-1.71 m, intermediate 2.02-3.01 m, ventral 2.69-3.70 m). None where a
-# quantity was not measured.
-BRUN = {"dorsal": (0.91, 1.71), "intermediate": (2.02, 3.01),
-        "ventral": (2.69, 3.70)}
-
-
-def over(x, spacing):
-    return (x / spacing[1], x / spacing[0])
-
-
-GRID_UNITS = [
-    ("CA3 ventral", over(5.52, BRUN["ventral"]), over(6.66, BRUN["ventral"])),
-    ("CA3 intermediate", over(3.73, BRUN["intermediate"]),
-     over(3.71, BRUN["intermediate"])),
-    ("CA3 dorsal", over(0.98, BRUN["dorsal"]), over(0.8, BRUN["dorsal"])),
-    # mouse dorsal CA1 fields of 19 to 37 cm (Resnik 2012, Mao 2017) over the
-    # 36 cm mouse grid spacing of Mallory et al. 2018
-    ("CA1 dorsal (mouse)", (0.52, 1.02), None),
-    ("MEC non-grid (rat)", (0.40, 0.50), None),
-    ("MEC non-grid (mouse)", (1.55, 1.55), None),
-]
+# Largest grid spacing on the 18 m track (Brun et al. 2008, ventral sites).
+LAM_MAX = (2.69, 3.70)
 
 out = {}
-F_BAND = (0.01, 0.20)
 ratio = {}
 for f in (0.01, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50):
     th = emb.QINV(f)
@@ -85,8 +69,12 @@ for f in (0.01, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50):
                     diam=(emb.field_diameter(th) / two_R if f < 0.5 else None),
                     spacing=(emb.field_spacing(th) / two_R if f < 0.5 else None))
 out["ratio_size_over_kernel_width"] = {str(k): v for k, v in ratio.items()}
-out["observed_ratio"] = {k: [v["size"][0] / v["fw"][1], v["size"][1] / v["fw"][0]]
-                         for k, v in PAIRS.items()}
+out["observed_field_over_kernel"] = {
+    k: [v["size"][0] / v["fw"][1], v["size"][1] / v["fw"][0]] for k, v in PAIRS.items()}
+out["observed_kernel_over_E"] = {
+    k: [v["fw"][0] / v["E"], v["fw"][1] / v["E"]] for k, v in PAIRS.items()}
+out["observed_field_over_E"] = {
+    k: [v["size"][0] / v["E"], v["size"][1] / v["E"]] for k, v in PAIRS.items()}
 
 fs.apply()
 fig, axs = plt.subplots(1, 3, figsize=(7.0, 2.55),
@@ -101,10 +89,12 @@ x = np.geomspace(0.1, 20, 50)
 lo, hi = ratio[0.01]["track"], ratio[0.5]["track"]
 ax.fill_between(x, lo * x, hi * x, color=fs.ORANGE, alpha=0.22, lw=0)
 ax.plot(x, ratio[0.1]["track"] * x, color=fs.ORANGE, lw=0.9)
-ax.axvspan(2 * BRUN["ventral"][0], 3 * BRUN["ventral"][1], color=fs.RULE,
-           alpha=0.6, lw=0)
-ax.text(np.sqrt(2 * 2.69 * 3 * 3.70), 0.125, "2 to 3 of the\nlargest grid\nperiods",
-        fontsize=6, ha="center", va="bottom", color=fs.INK_2)
+# a readout of grid cells cannot give a kernel wider than half the largest
+# grid period
+ax.axvspan(LAM_MAX[0] / 2, LAM_MAX[1] / 2, color=fs.RULE, alpha=0.7, lw=0)
+ax.text(np.sqrt(LAM_MAX[0] * LAM_MAX[1]) / 2 * 0.93, 0.125,
+        "half the largest\ngrid period", fontsize=6, ha="right", va="bottom",
+        color=fs.INK_2)
 seen = set()
 for name, v in PAIRS.items():
     fw, sz = v["fw"], v["size"]
@@ -116,7 +106,7 @@ for name, v in PAIRS.items():
             label=None if v["region"] in seen else REGION_NAME[v["region"]])
     seen.add(v["region"])
 for lx, ly, s in ((1.0, 0.68, "dorsal"), (4.6, 2.6, "intermediate"),
-                  (2.2, 7.6, "ventral")):
+                  (7.9, 4.3, "ventral")):
     ax.text(lx, ly, s, fontsize=6.5, ha="left", va="center")
 ax.fill_between([], [], [], color=fs.ORANGE, alpha=0.22, lw=0,
                 label="model, 1 to 50% active")
@@ -137,39 +127,37 @@ fs.panel_label(ax, "a", dx=-0.2)
 
 # -- b ------------------------------------------------------------------------
 ax = axs[1]
-names = [g[0] for g in GRID_UNITS] + ["model"]
+names = list(PAIRS) + ["model, R = E / 2"]
 y = np.arange(len(names))[::-1]
-th10, th02 = emb.QINV(0.10), emb.QINV(0.02)
-for yi, (name, field, kern) in zip(y, GRID_UNITS):
-    ax.plot(field, [yi + 0.14] * 2, color=fs.ORANGE, lw=3, solid_capstyle="butt")
-    if field[0] == field[1]:
-        ax.plot([field[0]], [yi + 0.14], "|", color=fs.ORANGE, ms=6, mew=2)
-    if kern is not None:
-        ax.plot(kern, [yi - 0.14] * 2, color=fs.INK, lw=3, solid_capstyle="butt")
-# model: kernel full width of 2 to 4 periods; fields from the 2D diameter at
-# 2 to 20% active
-kern_m = (2.0, 4.0)
-r_lo = min(ratio[0.02]["diam"], ratio[0.20]["diam"])
-r_hi = max(ratio[0.02]["diam"], ratio[0.20]["diam"])
-field_m = (kern_m[0] * r_lo, kern_m[1] * r_hi)
-ax.plot(field_m, [y[-1] + 0.14] * 2, color=fs.ORANGE, lw=3, solid_capstyle="butt")
-ax.plot(kern_m, [y[-1] - 0.14] * 2, color=fs.INK, lw=3, solid_capstyle="butt")
+for yi, (name, v) in zip(y, PAIRS.items()):
+    fo = (v["size"][0] / v["E"], v["size"][1] / v["E"])
+    ko = (v["fw"][0] / v["E"], v["fw"][1] / v["E"])
+    for vals, dy, col in ((fo, 0.15, fs.ORANGE), (ko, -0.15, fs.INK)):
+        if vals[1] / vals[0] > 1.08:
+            ax.plot(vals, [yi + dy] * 2, color=col, lw=3, solid_capstyle="butt")
+        else:
+            ax.plot([np.sqrt(vals[0] * vals[1])], [yi + dy], "|", color=col,
+                    ms=6.5, mew=2.2)
+# model: kernel width E; field length on a track for 1 to 20% active
+ax.plot([ratio[0.01]["track"], ratio[0.2]["track"]], [y[-1] + 0.15] * 2,
+        color=fs.ORANGE, lw=3, solid_capstyle="butt")
+ax.plot([1.0], [y[-1] - 0.15], "|", color=fs.INK, ms=6.5, mew=2.2)
+ax.axvline(1.0, color=fs.RULE, lw=0.6, zorder=0)
 ax.axhline(0.5, color=fs.RULE, lw=0.6)
 ax.set_yticks(y)
 ax.set_yticklabels(names, fontsize=6.5)
 ax.set_xscale("log")
-ax.set_xlim(0.2, 8)
-ax.set_xticks([0.25, 0.5, 1, 2, 4])
-ax.set_xticklabels(["0.25", "0.5", "1", "2", "4"])
-ax.set_xlabel("size / local grid spacing")
+ax.set_xlim(0.035, 1.6)
+ax.set_xticks([0.05, 0.1, 0.2, 0.5, 1])
+ax.set_xticklabels(["0.05", "0.1", "0.2", "0.5", "1"])
+ax.set_xlabel("size / environment size E")
 ax.plot([], [], color=fs.ORANGE, lw=3, label="field")
 ax.plot([], [], color=fs.INK, lw=3, label="kernel width")
 ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.0), ncol=2,
           borderaxespad=0.0, fontsize=6.5, columnspacing=1.0)
 ax.tick_params(axis="y", length=0)
 ax.spines["left"].set_visible(False)
-fs.panel_label(ax, "b", dx=-0.52)
-out["model_field_over_period"] = field_m
+fs.panel_label(ax, "b", dx=-0.62)
 
 # -- c ------------------------------------------------------------------------
 ax = axs[2]
