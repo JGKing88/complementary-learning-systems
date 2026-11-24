@@ -65,10 +65,12 @@ $S(x,x') = c(x)\cdot c(x')\,/\,|c(x)|\,|c(x')|$. We ask that
   \label{eq:req}
 \end{equation}
 with $k$ falling smoothly and monotonically from $k(0)=1$, and with a range $R$
-longer than the largest grid period, so that the kernel spans a few periods.
+set by the distances over which places have to be compared. We keep $R$ free
+and express lengths in units of it where we can. The simulations use $R$ of
+about 1.5 grid periods.
 
 Neither population of the grid and place circuit of \citet{chandra2025} meets
-this (Fig.~\ref{fig:ideal}a). The grid code here has three modules with periods
+this at that range (Fig.~\ref{fig:ideal}a). The grid code here has three modules with periods
 $\lambda_\ell = 11, 12, 13$ cells, so positions live on a torus of side
 $L = 11\cdot12\cdot13 = 1716$ cells. Its dot product is a sum over modules of a
 function of the displacement modulo $\lambda_\ell$. It falls to one half within
@@ -743,8 +745,9 @@ apart, and a unit has $1.07$ fields per 100 square periods.
 \section{Comparison with recordings}\label{sec:data}
 
 The model makes three statements that recordings can test. The similarity of
-population vectors should fall smoothly over a range longer than the largest
-grid period. Fields should be about as wide as that kernel. And a cell should
+population vectors should fall smoothly with distance, and where its full
+width exceeds half the largest grid period the code cannot be a readout of
+grid cells. Fields should be about as wide as that kernel. And a cell should
 have several irregular fields, with the statistics of \citet{mainali2025} and a
 spacing set by the active share.
 
@@ -918,19 +921,30 @@ unless the wavelength $L/|n_1|$ equals $\lambda_\ell/|j|$ or $n_1 = 0$. The
 same holds along the second axis.
 \end{derivation}
 
-A random projection of the grid code followed by a threshold is the model of
+The proposition limits the kernel that a readout of the grid code can have. A
+random projection of the grid code followed by a threshold is the model of
 \citet{mainali2025} with the grid code as the input population, and it is the
-classical route from grid cells to place cells \citep{solstad2006}. By
-Proposition~\ref{prop:readout} its input has the grid code's own correlation
-function, which returns at every period. The correlation is $0.89$ at 12 cells
-and $0.83$ at 156 cells, and the correlation length is $1.7$ cells. At 10\%
-active its fields are $3.1$ cells across, a quarter of a period, and they
-repeat (Fig.~\ref{fig:grid}b,d,e). The input varies on the scale of a grid
-field everywhere, so moving the threshold changes how many of its peaks cross
-and never gives a field that is smooth over several periods. A threshold does
-mix the modules, and the mixing shows as a slow envelope over the fields in
-Fig.~\ref{fig:grid}e, but the fields under the envelope still repeat at the
-grid period.
+classical route from grid cells to place cells \citep{solstad2006}. Its input
+has the grid code's own correlation function, a sum over modules of functions
+that repeat at each module's period. A function with period $\lambda$ that is
+even in the displacement is also symmetric about $\lambda/2$, so it cannot
+fall monotonically over more than half a period. For one module of the model
+with bumps 0.25 to 0.35 of a period wide, the kernel with the mean rate
+removed falls to one half at 0.16 to 0.20 of the period. Wider bumps raise the
+floor and leave the range below a quarter of the period. A readout of the grid
+code therefore gives a kernel whose full width $2R$ is at most half the
+largest grid period.
+
+The simulations ask for more than that, $R = 1.5$ periods with three periods
+of 11 to 13 cells, and the limit shows. The correlation of the projection's
+input is $0.89$ at 12 cells and $0.83$ at 156 cells, and its correlation length
+is $1.7$ cells. At 10\% active its fields are $3.1$ cells across, a quarter of
+a period, and they repeat (Fig.~\ref{fig:grid}b,d,e). The input varies on the
+scale of a grid field everywhere, so moving the threshold changes how many of
+its peaks cross and never gives a field that is smooth over several periods. A
+threshold does mix the modules, and the mixing shows as a slow envelope over
+the fields in Fig.~\ref{fig:grid}e, but the fields under the envelope still
+repeat at the grid period.
 
 \begin{figure}[tbp]
   \centering
@@ -1028,8 +1042,8 @@ their threshold.
 \section{Summary of the argument}
 
 A memory that compares places by a dot product needs a code whose
-similarity is a smooth function of distance with a range longer than the
-largest grid period. Random Fourier features give such a code, with range $1.18\,r$,
+similarity is a smooth function of distance, with a range $R$ set by the
+distances it has to compare. Random Fourier features give such a code, with range $1.18\,r$,
 resolution $\eta r$ under unit noise $\eta$, and a frozen error of
 $1/\sqrt{2M}$. A rotation leaves all of that unchanged and makes every unit a
 Gaussian random function whose covariance is the population kernel. A
@@ -1044,19 +1058,20 @@ structure\textquotedbl. Here the code's function specifies that structure. It is
 similarity kernel the memory needs, and equation~\eqref{eq:c} ties its
 correlation length to the range $R$. The
 model also says where the structure comes from. A projection of the grid code
-cannot produce it, by Proposition~\ref{prop:readout}, and products of module
-phases can.
+gives a kernel no wider than half the largest grid period, by
+Proposition~\ref{prop:readout}, and products of module phases remove that
+limit.
 
-Two predictions follow. Because the range must exceed the largest grid period
-and fields are about as wide as the kernel (Section~\ref{sec:lock}), a
-population that carries this code has fields larger than the largest grid
+Two predictions follow. Because fields are about as wide as the kernel
+(Section~\ref{sec:lock}), a population that carries a wide kernel has large
 fields, with several irregular fields per cell in a large enough space. Large
 fields then have a reason. They are what a similarity that respects distance
-looks like in single cells. Intermediate and ventral CA3 match in the one
-study that measured both the fields and the kernel, and we predict that the
-finding will hold when repeated, with a population-vector correlation of the
-shape $\kappa_\theta$ and a field size between $0.75$ and $1.5$ kernel widths
-on a track. And if the range $R$ is set to the scale of the current
+looks like in single cells. A kernel wider than half the largest grid period
+cannot come from a readout of the grid code. Intermediate and ventral CA3 have
+such a kernel in the one study that measured both the fields and the kernel,
+and we predict that the finding will hold when repeated, with a
+population-vector correlation of the shape $\kappa_\theta$ and a field size
+between $0.75$ and $1.5$ kernel widths on a track. And if the range $R$ is set to the scale of the current
 environment, field size and correlation length grow with the environment as
 \citet{mainali2025} found, at a threshold that fixes the number of fields.
 
