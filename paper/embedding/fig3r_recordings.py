@@ -1,4 +1,4 @@
-"""Figure 3 of the reduced draft: the family of codes with half-width a quarter
+"""Figure 3 of the reduced draft: the family of codes with half-width a sixth
 of the environment, against recorded field sizes and gaps.
 
 Run from the repo root:
@@ -7,11 +7,11 @@ Run from the repo root:
 Panels
   a  tracks: field length over the environment size E against the number of
      fields a cell has in the environment. The line is every code with
-     half-width w = E / 4, traced by the active share. Dots are recordings.
+     half-width w = E / 6, traced by the active share. Dots are recordings.
   b  the same for two-dimensional arenas, with field diameter
   c  each recording's half-width as a share of E: implied by its field sizes
      and gaps (bars), and measured from the population-vector correlation
-     where that exists (diamonds). The line is w = E / 4.
+     where that exists (diamonds). The line is w = E / 6.
 
 Field size and gaps fix r and theta as in fig3_recordings.py, whose data and
 counting rules this file shares. The implied half-width is c(theta) r.
@@ -34,7 +34,7 @@ import emb
 import figstyle as fs
 
 Q, QINV = emb.Q, emb.QINV
-RULE = 0.25                      # half-width over environment size
+RULE = 1 / 6                     # half-width over environment size
 _c = {}
 
 
@@ -146,7 +146,7 @@ for name, d in out["tracks"].items():
     s, fx, fy, ha = lab[name]
     ax.text(d["field_over_E"] * fx, d["fields_per_cell"] * fy, s, fontsize=6.5,
             ha=ha, va="center")
-ax.text(0.33, 0.2, "codes with\n$w = E/4$", fontsize=6.5, ha="right", va="center",
+ax.text(0.42, 0.12, "codes with\n$w = E/6$", fontsize=6.5, ha="left", va="center",
         color=fs.INK_2)
 ax.set_xscale("log")
 ax.set_yscale("log")
@@ -209,7 +209,7 @@ for yi, (name, implied, col) in zip(y, rows):
         m = np.sqrt(MEASURED[name][0] * MEASURED[name][1])
         ax.plot([m], [yi], "D", ms=3.8, color="white", mec=col, mew=0.9, zorder=5)
 ax.axvline(RULE, color=fs.ORANGE, lw=1.0)
-ax.text(RULE * 1.08, y[0] + 0.45, "$w = E/4$", fontsize=6.5, va="center", ha="left")
+ax.text(RULE * 1.12, 0.5, "$w = E/6$", fontsize=6.5, va="center", ha="left")
 ax.plot([], [], "|", color=fs.INK_2, ms=7, mew=2.2, label="from fields")
 ax.plot([], [], "D", ms=3.8, color="white", mec=fs.INK_2, mew=0.9, label="measured")
 ax.legend(loc="upper left", fontsize=6.5, handletextpad=0.3, borderaxespad=0.0)

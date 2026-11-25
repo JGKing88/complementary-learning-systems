@@ -146,105 +146,105 @@
  "family_tracks": [
   {
    "f": 0.5,
-   "field_over_E": 0.7450451055677626,
-   "fields_per_cell": 1.171100308241035
+   "field_over_E": 0.49669673704517503,
+   "fields_per_cell": 1.5066504623615526
   },
   {
    "f": 0.4,
-   "field_over_E": 0.6387410275583207,
-   "fields_per_cell": 1.0262318885778443
+   "field_over_E": 0.42582735170554714,
+   "fields_per_cell": 1.3393478328667663
   },
   {
    "f": 0.3,
-   "field_over_E": 0.5581157575916856,
-   "fields_per_cell": 0.8375228990031099
+   "field_over_E": 0.3720771717277904,
+   "fields_per_cell": 1.106284348504665
   },
   {
    "f": 0.2,
-   "field_over_E": 0.4930576968619755,
-   "fields_per_cell": 0.6056320411848009
+   "field_over_E": 0.3287051312413168,
+   "fields_per_cell": 0.8084480617772017
   },
   {
    "f": 0.14,
-   "field_over_E": 0.45848372256418457,
-   "fields_per_cell": 0.44535435198662054
+   "field_over_E": 0.3056558150427897,
+   "fields_per_cell": 0.5980315279799309
   },
   {
    "f": 0.1,
-   "field_over_E": 0.4362202094828628,
-   "fields_per_cell": 0.3292420154457073
+   "field_over_E": 0.2908134729885752,
+   "fields_per_cell": 0.443863023168561
   },
   {
    "f": 0.07,
-   "field_over_E": 0.41927384697766595,
-   "fields_per_cell": 0.2369553216939115
+   "field_over_E": 0.2795158979851106,
+   "fields_per_cell": 0.3204329825408673
   },
   {
    "f": 0.05,
-   "field_over_E": 0.4073676949794584,
-   "fields_per_cell": 0.17273923685215448
+   "field_over_E": 0.2715784633196389,
+   "fields_per_cell": 0.23410885527823172
   },
   {
    "f": 0.03,
-   "field_over_E": 0.3941566783765273,
-   "fields_per_cell": 0.10611186527034254
+   "field_over_E": 0.26277111891768484,
+   "fields_per_cell": 0.14416779790551384
   },
   {
    "f": 0.02,
-   "field_over_E": 0.3864202398138979,
-   "fields_per_cell": 0.07175712330604656
+   "field_over_E": 0.25761349320926524,
+   "fields_per_cell": 0.09763568495906982
   },
   {
    "f": 0.01,
-   "field_over_E": 0.3766898088119498,
-   "fields_per_cell": 0.03654704153409199
+   "field_over_E": 0.2511265392079665,
+   "fields_per_cell": 0.04982056230113799
   }
  ],
  "family_arenas": [
   {
    "f": 0.3,
-   "diameter_over_E": 0.9362350485573402,
-   "fields_per_cell": 1.2780593083238625
+   "diameter_over_E": 0.6241566990382268,
+   "fields_per_cell": 1.9305043133364648
   },
   {
    "f": 0.2,
-   "diameter_over_E": 0.7175116289330818,
-   "fields_per_cell": 1.020966343348061
+   "diameter_over_E": 0.4783410859553876,
+   "fields_per_cell": 1.6169365220506677
   },
   {
    "f": 0.14,
-   "diameter_over_E": 0.6275939479013581,
-   "fields_per_cell": 0.7981186078441858
+   "diameter_over_E": 0.41839596526757206,
+   "fields_per_cell": 1.2968896682175735
   },
   {
    "f": 0.1,
-   "diameter_over_E": 0.5760090342237687,
-   "fields_per_cell": 0.6160735546361664
+   "diameter_over_E": 0.3840060228158458,
+   "fields_per_cell": 1.018017622449578
   },
   {
    "f": 0.07,
-   "diameter_over_E": 0.539358467847786,
-   "fields_per_cell": 0.4592979207892145
+   "diameter_over_E": 0.3595723118985239,
+   "fields_per_cell": 0.7688374615883131
   },
   {
    "f": 0.05,
-   "diameter_over_E": 0.5147512372560648,
-   "fields_per_cell": 0.3437105588711577
+   "diameter_over_E": 0.3431674915040432,
+   "fields_per_cell": 0.5806641374163745
   },
   {
    "f": 0.03,
-   "diameter_over_E": 0.4884061585500624,
-   "fields_per_cell": 0.21770276966461719
+   "diameter_over_E": 0.3256041057000416,
+   "fields_per_cell": 0.3716024076532645
   },
   {
    "f": 0.02,
-   "diameter_over_E": 0.47340221606342425,
-   "fields_per_cell": 0.1500088641724814
+   "diameter_over_E": 0.31560147737561617,
+   "fields_per_cell": 0.25762322509146246
   },
   {
    "f": 0.01,
-   "diameter_over_E": 0.4549541823837118,
-   "fields_per_cell": 0.0783002447213525
+   "diameter_over_E": 0.30330278825580786,
+   "fields_per_cell": 0.13551816098924707
   }
  ]
 }

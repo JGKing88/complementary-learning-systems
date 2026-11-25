@@ -68,10 +68,10 @@ with $k$ falling smoothly and monotonically from $k(0)=1$. We describe the
 kernel by one length, its half-width $w$, the distance at which similarity has
 fallen to one half, $k(w) = 1/2$. The half-width sets how far the comparison
 reaches, and it is the functional choice. In our navigation experiments a
-half-width of a quarter of the environment is enough to navigate it
+half-width of a sixth of the environment is enough to navigate it
 [cross-reference to the navigation result], so where a value is needed we take
 \begin{equation}
-  w = E/4 ,
+  w = E/6 ,
   \label{eq:rule}
 \end{equation}
 with $E$ the longest distance between two places in the environment.
@@ -580,16 +580,16 @@ the same long-range similarity. We keep to one scale here.
 
 So for a half-width fixed by what the animal needs to navigate, the code
 offers a range of gaps and a narrow range of field sizes, both set by the
-threshold. With $w = E/4$, fields on a track are $0.38$ to $0.49$ of the
-environment long for 1 to 20\% active, and $0.75$ of it at 50\%. A cell has
-between $0.04$ and $1.2$ fields in the environment.
+threshold. With $w = E/6$, fields on a track are $0.25$ to $0.33$ of the
+environment long for 1 to 20\% active, and $0.50$ of it at 50\%. A cell has
+between $0.05$ and $1.5$ fields in the environment.
 
 \section{Comparison with recordings}\label{sec:data}
 
 A recording of place fields reports how large the fields are and how far
 apart. In this code those two numbers fix the length scale $r$ and the
 threshold, and with them the half-width. We place recordings against the
-family of codes whose half-width is a quarter of the environment, and we
+family of codes whose half-width is a sixth of the environment, and we
 compare each recording's half-width with that rule.
 
 \begin{figure}[tbp]
@@ -598,14 +598,14 @@ compare each recording's half-width with that rule.
   \caption{\textbf{Field sizes and gaps against the family of codes.}
   \textbf{a}, Tracks. Field length as a share of the environment size $E$,
   against the number of fields a cell has in the environment, counting cells
-  without fields. The line is every code with half-width $w = E/4$,
+  without fields. The line is every code with half-width $w = E/6$,
   equation~\eqref{eq:rule}, traced by the active share. Dots are recordings:
   bat CA1 in tunnels and rat CA1 on a 48 m track (blue), and rat CA3 at three
   dorsoventral levels on an 18 m track (black).
   \textbf{b}, The same for rat CA1 in square arenas, with field diameter.
   \textbf{c}, Half-width as a share of $E$ for each recording, from its field
   sizes and gaps (bars) and from the population-vector correlation where it
-  was measured (diamonds). The line is $w = E/4$.}
+  was measured (diamonds). The line is $w = E/6$.}
   \label{fig:data}
 \end{figure}
 
@@ -643,25 +643,24 @@ with a zero-truncated Poisson distribution, the correction that
 above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$. The half-width they imply is
 $w = c(\theta)\,r$.
 
-\subsection{Recordings against the family with half-width a quarter of the environment}
+\subsection{Recordings against the family with half-width a sixth of the environment}
 
-With $w = E/4$ the family has few, large fields (Fig.~\ref{fig:data}a,b). On a
-track, as the active share runs from 1 to 50\%, fields are $0.38$ to $0.75$ of
-$E$ long and a cell has $0.04$ to $1.2$ of them in the environment. In an
-arena, for 1 to 30\% active, fields are $0.45$ to $0.94$ of $E$ across and a
-cell has $0.08$ to $1.3$.
+With $w = E/6$ the family has few, large fields (Fig.~\ref{fig:data}a,b). On a
+track, as the active share runs from 1 to 50\%, fields are $0.25$ to $0.50$ of
+$E$ long and a cell has $0.05$ to $1.5$ of them in the environment. In an
+arena, for 1 to 30\% active, fields are $0.30$ to $0.62$ of $E$ across and a
+cell has $0.14$ to $1.9$.
 
-No recording with both numbers lies on that family. Ventral CA3 is the
-closest. A cell there has about one field on the track, as the family does at
-40\% active, but the fields are $0.33$ of $E$ long where the family's are
-$0.64$. Ventral CA3 lies instead on the family with half-width $0.16$ of $E$,
-at 26\% active, a factor of $1.6$ below the rule. Dorsal recordings in spaces
-of a metre or more have fields $0.01$ to $0.26$ of $E$ in size, below the
-family's smallest, which are $0.38$ of $E$ on a track and $0.45$ in an arena.
-In the largest spaces a dorsal cell has several fields. The exception is the
-closed belt of $E = 0.75$ m, where mouse CA1 and retrosplenial fields are
-$0.49$ and $0.53$ of $E$ long \citep{mao2017}, inside the family's range.
-That study does not give the number of fields per cell.
+One recording with both numbers lies on that family. In ventral CA3 a cell has
+$1.0$ field on the track and the fields are $0.33$ of $E$ long. At 26\% active
+the family has $1.0$ field per cell and fields $0.35$ of $E$ long. Dorsal
+recordings in spaces of a metre or more have fields $0.01$ to $0.26$ of $E$ in
+size, below the family's smallest, which are $0.25$ of $E$ on a track and
+$0.30$ in an arena. In the largest spaces a dorsal cell has several fields.
+On the closed belt of $E = 0.75$ m, mouse CA1 and retrosplenial fields are
+$0.49$ and $0.53$ of $E$ long \citep{mao2017}, at the family's upper end,
+which is $0.50$ at 50\% active. That study does not give the number of fields
+per cell.
 
 The same comparison can be read as a half-width (Fig.~\ref{fig:data}c,
 Table~\ref{tab:pops}). The half-width of ventral CA3 is $0.16$ of $E$ from its
@@ -674,10 +673,10 @@ measured in a 3.5 by 2.5 m arena, from our analysis of the recordings of
 \citet{tanni2022}. Dorsal CA3 on the 18 m track has $0.02$ to $0.04$, and
 dorsal CA1 on tracks of 48 to 200 m about $0.01$.
 
-So no recorded population has a half-width of a quarter of its environment.
-Ventral CA3 on a long track, and dorsal populations on a belt under a metre,
-come closest, at a fifth to a sixth. Dorsal populations in spaces of a metre
-or more are a factor of $2.5$ to $30$ below the rule. Two trends organise the
+So two kinds of recording have a half-width near a sixth of the environment,
+ventral CA3 on a long track, at $0.16$ to $0.20$, and dorsal populations on a
+belt under a metre, at $0.18$. Dorsal populations in spaces of a metre or more
+are a factor of $1.6$ to $20$ below the rule. Two trends organise the
 recordings. For dorsal populations the half-width's share of the environment
 falls as the environment grows, which is the trend of \citet{mainali2025},
 whose correlation length grows less than in proportion to the size of the
@@ -713,7 +712,7 @@ rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.66 (4.9\%) & 0.037 & 0.024 
 rat CA3 intermediate & 16.5 & 0.23 & 1.2 & 2.0 & 0.78 (22\%) & 0.11 & 0.11 & as above\\
 rat CA3 ventral & 16.5 & 0.33 & 1.0 & 2.8 & 0.65 (26\%) & 0.16 & 0.20 & as above\\
 \midrule
-family with $w = E/4$, track & any & 0.38 to 0.75 & 0.04 to 1.2 & & & 0.25 & & equation~\eqref{eq:rule}\\
+family with $w = E/6$, track & any & 0.25 to 0.50 & 0.05 to 1.5 & & & 0.17 & & equation~\eqref{eq:rule}\\
 \bottomrule
 \end{tabular}
 \caption{\textbf{Field sizes, gaps and half-widths.} $E$ is the longest
@@ -921,12 +920,12 @@ function of distance with half-width $c(\theta)\,r$.
 
 At a fixed half-width the code is a one-parameter family. The threshold sets
 how many fields a cell has and how far apart they are, and field size stays
-near the kernel's width. With the half-width at a quarter of the environment,
-equation~\eqref{eq:rule}, fields are $0.4$ to $0.75$ of the environment long
-and a cell has about one or fewer. No recorded population has a half-width
-that large. Ventral CA3 on an 18 m track, and dorsal populations on a belt
-under a metre, reach a fifth to a sixth of the environment, and dorsal
-populations in larger spaces a tenth to a hundredth.
+near the kernel's width. With the half-width at a sixth of the environment,
+equation~\eqref{eq:rule}, fields are $0.25$ to $0.50$ of the environment long
+and a cell has $1.5$ or fewer. Ventral CA3 on an 18 m track lies on that
+family at 26\% active, and dorsal populations on a belt under a metre have
+the same half-width. Dorsal populations in larger spaces have a tenth to a
+hundredth of the environment.
 
 The argument for the code runs as follows. Large place fields exist, and
 place fields have the statistics of a thresholded Gaussian process
