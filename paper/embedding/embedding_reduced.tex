@@ -252,10 +252,10 @@ of the code would vary from place to place by $\sqrt{2/N}$.
 \paragraph{Relation to the model of Mainali et al.} \citet{mainali2025} model
 the input to a CA1 cell as a draw $h(x)$ from a stationary Gaussian process
 with covariance $\rho(x-x')$, and its firing rate as
-$\max\bigl(h(x) - \theta\sqrt{\rho(0)},\,0\bigr)$. They show that field
-statistics depend on two numbers, the normalised threshold $\theta$ and the
-correlation length $\sqrt{-\rho(0)/\rho''(0)}$, and they simulate with a
-Gaussian $\rho$. For the kernel \eqref{eq:k}, $k''(0) = -1/r^2$, so the
+$\max\bigl(h(x) - \theta\sqrt{\rho(0)},\,0\bigr)$. They show that at high thresholds, for any
+smooth covariance, field statistics depend on two numbers, the normalised
+threshold $\theta$ and the correlation length $\sqrt{-\rho(0)/\rho''(0)}$, and
+they simulate with a Gaussian $\rho$. For the kernel \eqref{eq:k}, $k''(0) = -1/r^2$, so the
 correlation length is $r$. With the threshold of the next subsection, each unit
 of the rotated code therefore follows their model with correlation length $r$
 and the same $\theta$, exactly in the limit of many waves and up to the gain $\gamma_i$ and
@@ -330,7 +330,8 @@ threshold keeps the similarity property.
 
 \emph{Similarity is still a decreasing function of distance alone.} Since
 $\Lambda_\theta > 0$, $G_\theta$ is increasing, and $\rho = K_M(x-x')$ depends
-only on the displacement.
+only on the displacement and falls with distance, up to its fluctuations of
+order $1/\sqrt{2M}$.
 
 \emph{It sits on a floor, which uniform inhibition removes.} Rates are
 nonnegative, so two unrelated places still have dot product
@@ -549,8 +550,30 @@ The reason is clearest in the sparse limit. There each unit's fields are
 isolated discs of radius about $r/\theta$, and the similarity of two places is
 the overlap of the same discs seen from two positions, which falls to one half
 at a displacement that is a fixed fraction of the disc. Both lengths scale as
-$r/\theta$, so their ratio tends to a constant, slowly, as the threshold
-rises. The argument needs only that a unit's tuning has one spatial scale. A
+$r/\theta$, so their ratio tends to a constant as the threshold rises,
+\begin{equation}
+  c(\theta)\,\theta \to 1.95, \qquad \frac{D}{2w} \to 0.73, \qquad
+  \frac{\bar\ell}{2w} \to 0.64 .
+  \label{eq:sparse}
+\end{equation}
+\begin{derivation}
+Take $\theta$ large and two places with $1 - \rho = s/\theta^2$. Given
+$u > \theta$, the excess is $u - \theta = a/\theta$ with $a$ exponential with
+mean one. Write $v = \rho u + \sqrt{1-\rho^2}\,\xi$ with $\xi$ standard normal.
+Then $1 - \rho^2 \approx 2s/\theta^2$ and
+$\theta\,(v - \theta) \approx a - s + \sqrt{2s}\,\xi$. The mean rate is
+negligible, so
+$\kappa_\theta \to \E\bigl[a\,\pos{a - s + \sqrt{2s}\,\xi}\bigr]/\E[a^2]$, a
+function of $s$ alone, with $\E[a^2] = 2$. It equals one half at
+$s_* = 1.90$. For the kernel \eqref{eq:k},
+$1 - \rho \approx |\Delta|^2/2r^2$, so the half-width is
+$w = \sqrt{2s_*}\,r/\theta = 1.95\,r/\theta$. With
+$D \to 2\sqrt2\,r/\theta$ and $\bar\ell \to \sqrt{2\pi}\,r/\theta$ this gives
+$D/2w \to 1/\sqrt{s_*}$ and $\bar\ell/2w \to \sqrt{\pi/4s_*}$.
+\end{derivation}
+\noindent The approach is slow. At 1\% active $c\,\theta$ is $1.45$ and
+$D/2w$ is $0.91$, and at one part in $10^8$ they are $1.81$ and $0.77$. The
+argument needs only that a unit's tuning has one spatial scale. A
 code of this kind therefore cannot have a wide kernel and small fields. A
 frequency density with a second, shorter scale would add small fields under
 the same long-range similarity. We keep to one scale here.
@@ -599,20 +622,24 @@ has $E\,e^{-\theta^2/2}/2\pi r + f$ fields on it. In an arena the field
 diameter and the number of fields per unit area do the same through
 equation~\eqref{eq:fieldstats}, and a square of side $s$ shows
 $\nu(\theta)s^2 + 2(s/r)\,e^{-\theta^2/2}/2\pi + f$ fields per cell, the second
-term counting fields cut by its edges.
+term counting fields cut by its edges. Both counts are the expected Euler
+characteristic of the active region in a finite domain \citep{adler2007},
+which \citet{mainali2025} use in the same form.
 
 This is the fit that \citet{mainali2025} made to dorsal CA1. Their correlation
 length is $r$ and their normalised threshold is $\theta$
 (Section~\ref{sec:gp}), so we take their fitted values for bats in tunnels of
 6, 130 and 200 m \citep{eliav2021} and for rats in arenas of 0.5 to
-18.6 m$^2$ \citep{harland2021}, with their correlation lengths in metres. We
+18.6 m$^2$ \citep{harland2021}. Their table of fitted values states no unit
+for the correlation length, and we read it in metres. We
 add two recordings ourselves. On a 48 m track, rat CA1 fields were $0.65$ m
 long on average with $0.074$ fields per metre per cell \citep{rich2014}. On an
 18 m track, of which 16.5 m was analysed, CA3 fields were $0.98$, $3.73$ and
 $5.52$ m long at dorsal, intermediate and ventral sites, with $1.5$, $1.7$
 and $1.6$ fields per running direction among cells that had fields
 \citep{kjelstrup2008}. We convert those counts to a number of fields per cell
-with a zero-truncated Poisson distribution, and to a rate with the count
+with a zero-truncated Poisson distribution, the correction that
+\citet{mainali2025} apply to the arena data, and to a rate with the count
 above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$. The half-width they imply is
 $w = c(\theta)\,r$.
 
@@ -770,9 +797,10 @@ even in the displacement is also symmetric about $\lambda/2$, so it cannot
 fall monotonically over more than half a period. For one module of the model
 with bumps 0.25 to 0.35 of a period wide, the kernel with the mean rate
 removed falls to one half at 0.16 to 0.20 of the period. Wider bumps raise the
-floor and leave the half-width below a quarter of the period. A
-readout of the grid code therefore gives a kernel whose full width at half
-height, $2w$, is at most half the largest grid period. And because the kernel repeats, a place one period away is as similar as the
+floor, and the half-width approaches a quarter of the period only as a bump
+becomes as wide as the period, where a cell's tuning is one cosine along each
+axis. For a grid code of this form a readout therefore gives a kernel whose
+full width at half height, $2w$, is at most half the largest grid period. And because the kernel repeats, a place one period away is as similar as the
 place itself.
 
 Figure~\ref{fig:grid} asks for more than that, $w = 1.5$ periods with three
@@ -908,7 +936,7 @@ arise like that, and if grid cells drive place coding, then something must map
 the grid code onto a population whose correlations are much slower than its
 own, because a projection of the grid code itself has a kernel no wider than
 half the largest grid period (Section~\ref{sec:grid}). Their model leaves this
-open. They write that the Gaussian process \textquotedbl invokes minimal
+open. They write that their model \textquotedbl invokes minimal
 assumptions other than a specification of a place cell's underlying input
 correlation structure\textquotedbl. Products of module phases are such a map,
 and a three-stage network computes them. The structure the map should produce
