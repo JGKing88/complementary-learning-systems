@@ -37,6 +37,12 @@ class EncoderModelConfig:
     ideal_n_freq: int = 512
     ideal_seed: int = 0
     ideal_init: str = "random"          # "integer" | "noisy" | "random"
+    # ideal_threshold-specific (analysis/hopfield_probe/ideal_threshold.py):
+    # the ideal code at ideal_r, a Haar rotation drawn from ideal_rot_seed,
+    # then a threshold at ideal_theta standard deviations, mean rate removed.
+    # No trainable parameters.
+    ideal_theta: float = 0.0
+    ideal_rot_seed: int = 0
 
     @property
     def in_dim(self) -> int:

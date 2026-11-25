@@ -44,18 +44,27 @@ source scripts/cls_env.sh
 # then ends the script silently.
 SUFFIX=""
 if [ "$SMOKE" = "1" ]; then SUFFIX=_smoke; fi
+# CKPT scores another Agent-HaSH checkpoint under the same protocol. Its
+# results go to OUT, which then has to be set too.
+DEFAULT_CKPT="$CLS_CKPTS/navigate_navp2_d0_base_s42_22133273/navigate_u725.pt"
+ckpt=${CKPT:-$DEFAULT_CKPT}
+if [ "$ckpt" != "$DEFAULT_CKPT" ] && [ -z "${OUT:-}" ]; then
+  echo "ERROR: CKPT is set, so OUT must be set as well" >&2; exit 1
+fi
 OUT=${OUT:-$CLS_RESULTS/cosyne2027/agenthash_heldout$SUFFIX}
+LABEL=${LABEL:-d0_base u725}
+if [ ! -f "$ckpt" ]; then echo "ERROR: no checkpoint at $ckpt" >&2; exit 1; fi
 mkdir -p "$OUT"
-ckpt="$CLS_CKPTS/navigate_navp2_d0_base_s42_22133273/navigate_u725.pt"
 scaffold=$(python -u -m analysis.continual.prep_scaffold \
     --ckpt "$ckpt" --cache_root "$CLS_SCAFFOLD_CACHE" --static_vectorhash | tail -n 1)
+echo "[cosyne-hash] checkpoint: $ckpt"
 echo "[cosyne-hash] scaffold cache: $scaffold"
 
 for seed in $SEEDS; do
   echo; echo "=== seed $seed  ($(date))"
   python -u -m analysis.continual.agenthash \
       --out "$OUT/agenthash_s${seed}.json" \
-      --run_name "d0_base u725, controls' schedule, held-out T_eval=$T_EVAL, seed $seed" \
+      --run_name "$LABEL, controls' schedule, held-out T_eval=$T_EVAL, seed $seed" \
       --ckpt "$ckpt" --device cuda \
       --n_envs "$N_ENVS" --iters_per_block "$ITERS_PER_BLOCK" \
       --max_steps "$MAX_STEPS" --heldout_eval_steps "$T_EVAL" \

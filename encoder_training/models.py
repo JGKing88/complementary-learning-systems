@@ -179,6 +179,10 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
         enc = _IdealNetEncoder(r=cfg.ideal_r, n_freq=cfg.ideal_n_freq,
                                seed=cfg.ideal_seed, lambdas=cfg.lambdas,
                                trainable_harmonics=True, init=cfg.ideal_init)
+    elif cfg.encoder_type == "ideal_threshold":
+        # The ideal code, a fixed rotation, a threshold, mean rate removed.
+        from analysis.hopfield_probe.ideal_threshold import from_config
+        enc = from_config(cfg)
     else:
         raise ValueError(f"Unknown encoder_type: {cfg.encoder_type}")
     if device is not None:
