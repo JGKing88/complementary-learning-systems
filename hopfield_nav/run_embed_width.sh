@@ -1,15 +1,17 @@
 #!/bin/bash
 # Does the embedding half-width w = E/6 navigate? Agent-HaSH trained from
-# scratch with d0_base's recipe on three thresholded ideal codes, then scored
+# scratch with d0_base's recipe on four thresholded ideal codes, then scored
 # with the held-out protocol of cosyne2027/run_agenthash_heldout.sh.
 #
-# The three encoders are analysis/hopfield_probe/ideal_threshold.py checkpoints:
+# The four encoders are analysis/hopfield_probe/ideal_threshold.py checkpoints:
 # 1024 units, 26% active (theta = 0.64), mean rate removed, in a 20 x 20 arena
 # (E = 28.3 cells):
 #
 #     E6  r =  5.0   w = 0.17 E
 #     E4  r =  7.5   w = 0.25 E
 #     E3  r = 10.0   w = 0.34 E
+#     Eref r = 19.0  w = 0.645 E, the half-width of d0_base's trained encoder
+#                    (0.64 E), so this one separates width from kind of code
 #
 # Each training job is VARIANT=d0_base of run_nav_p2.sh with ENCODER_OVERRIDE.
 # The schedule is 725 updates instead of d0_base's 1200, because d0_base hit
@@ -22,7 +24,7 @@
 # This script only prints the sbatch commands. SUBMIT=1 runs them.
 #
 #     bash hopfield_nav/run_embed_width.sh                # print
-#     SUBMIT=1 bash hopfield_nav/run_embed_width.sh       # submit 6 + 6 jobs
+#     SUBMIT=1 bash hopfield_nav/run_embed_width.sh       # submit 8 + 8 jobs
 #     SMOKE=1 SUBMIT=1 bash hopfield_nav/run_embed_width.sh   # E6, 3 updates
 
 set -euo pipefail
@@ -30,12 +32,16 @@ set -euo pipefail
 REPO=${REPO:-/orcd/home/002/jackking/cls/.claude/worktrees/embedding-paper-section}
 RUNS=${CLS_RUNS:-/orcd/pool/003/jackking/cls_runs}
 ENC=$RUNS/encoders/ideal_threshold
-WIDTHS=${WIDTHS:-"E6:5.0 E4:7.5 E3:10.0"}
+WIDTHS=${WIDTHS:-"E6:5.0 E4:7.5 E3:10.0 Eref:19.0"}
 SEEDS=${SEEDS:-"42 43"}
 UPDATES=${UPDATES:-725}
 PARTITION=${PARTITION:-ou_bcs_normal}
-TRAIN_TIME=${TRAIN_TIME:-10:00:00}
+TRAIN_TIME=${TRAIN_TIME:-12:00:00}
 EVAL_TIME=${EVAL_TIME:-04:00:00}
+# Offline: the stored W&B key was rejected (401) on 2026-11-24. The trainer
+# still gets --use_wandb, and the run directory under $CLS_RUNS/wandb can be
+# uploaded later with `wandb sync`. WANDB_MODE=online restores d0_base's logging.
+WANDB_MODE=${WANDB_MODE:-offline}
 SUBMIT=${SUBMIT:-0}
 SMOKE=${SMOKE:-0}
 PREFIX=embw
@@ -64,7 +70,7 @@ for wr in $WIDTHS; do
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
     run "VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE=$encoder" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
-        "WANDB_NAME=$name SAVE_DIR=$save" \
+        "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
         "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \
         "--job-name=$name $REPO/hopfield_nav/run_nav_p2.sh"
     train=$JOB

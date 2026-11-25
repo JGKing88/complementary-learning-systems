@@ -53,10 +53,11 @@ def main() -> int:
     for d in sorted(RESULTS.glob(f"{a.prefix}_*_s*")):
         m = re.fullmatch(rf"{a.prefix}_(\w+?)_s(\d+)", d.name)
         s = score(d) if m else None
-        if s is None:
+        w = encoder_width(m.group(1)) if m else None
+        if s is None or w is None:          # no results yet, or a smoke run
             continue
         rows.append({"run": d.name, "width": m.group(1), "train_seed": int(m.group(2)),
-                     "w_over_E": encoder_width(m.group(1)), **s})
+                     "w_over_E": w, **s})
     rows.sort(key=lambda r: (r["w_over_E"] or 0, r["train_seed"]))
     d0 = score(D0_RESULTS)
     if d0 is not None:
