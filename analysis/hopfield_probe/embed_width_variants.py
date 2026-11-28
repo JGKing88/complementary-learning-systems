@@ -30,6 +30,7 @@ import json
 
 import numpy as np
 import torch
+from scipy.stats import rankdata
 
 from . import ideal_threshold as it
 from .encode import Field
@@ -58,7 +59,15 @@ def summarise(dist, err, qlen):
         ql.append(float(qlen[m].mean()))
     mid, acc, ql = map(np.array, (mid, acc, ql))
     far = ql[mid > 14].mean()
-    return {"acc45": acc.tolist(), "r90": crossing(mid, acc, 0.9),
+    # How well the length of q tells a usable direction from an unusable one:
+    # the probability that a cell within 45 degrees has a longer q than one
+    # that is not (area under the ROC curve; 0.5 is no information).
+    good = err < 45
+    ranks = rankdata(qlen)
+    n1, n0 = good.sum(), (~good).sum()
+    auc = float((ranks[good].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)) if n1 and n0 else None
+    return {"acc45": acc.tolist(), "q_len": ql.tolist(), "gate_auc": auc,
+            "r90": crossing(mid, acc, 0.9),
             "r50": crossing(mid, acc, 0.5),
             "err_near": float(np.median(err[dist <= 2])),
             "acc45_all": float((err < 45).mean()),
@@ -119,6 +128,9 @@ def main() -> int:
     p.add_argument("--k", type=int, default=5)
     p.add_argument("--n_worlds", type=int, default=16)
     p.add_argument("--units", type=int, nargs="+", default=[1024, 4096])
+    p.add_argument("--alphas", type=float, nargs="+", default=None,
+                   help="sweep alpha with Hebbian storage and the forward "
+                        "projection, in place of the variant list")
     p.add_argument("--out", default=None)
     a = p.parse_args()
     torch.set_num_threads(4)
@@ -133,16 +145,22 @@ def main() -> int:
         "alpha 0.1": ("hebb", 0.1, "forward"),
         "alpha 0.5, central": ("hebb", 0.5, "central"),
     }
+    if a.alphas:
+        variants = {f"alpha {al:g}": ("hebb", al, "forward") for al in a.alphas}
     res = {}
     for units in a.units:
         res[str(units)] = run(a.r, units // 2, variants, a.n_worlds, a.k)
         print(f"\nr = {a.r:g} cells, {units} units, K = {a.k}")
         print(f"  {'variant':34s} {'r90':>5s} {'r50':>5s} {'all':>5s} {'near':>5s} "
-              f"{'|q| peak':>9s} {'far/peak':>8s}")
+              f"{'|q| peak':>9s} {'far/peak':>8s} {'gate':>5s} {'step':>7s}")
         for name, s in res[str(units)].items():
             f = lambda v: "  n/a" if v is None else f"{v:5.1f}"
+            al = variants[name][1]
+            # recalled = normalize(current + step * match * goal) for one goal
+            step = "inf" if al >= 1 else f"{al * 100.0 / ((1 - al) * units):7.3f}"
             print(f"  {name:34s} {f(s['r90'])} {f(s['r50'])} {s['acc45_all']:5.2f} "
-                  f"{s['err_near']:5.1f} {s['q_peak']:9.4f} {s['q_far_over_peak']:8.2f}")
+                  f"{s['err_near']:5.1f} {s['q_peak']:9.4f} {s['q_far_over_peak']:8.2f} "
+                  f"{s['gate_auc']:5.2f} {step:>7s}")
     if a.out:
         with open(a.out, "w") as f:
             json.dump({"r": a.r, "k": a.k, "edges": EDGES.tolist(), "results": res},
