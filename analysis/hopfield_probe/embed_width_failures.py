@@ -8,7 +8,7 @@ start to the goal, over the scored episodes (last 20% of each block).
 """
 import json, glob, numpy as np
 R='/orcd/pool/003/jackking/cls_runs/results/'
-runs=[('E/6',['embed_width/embw_E6_s42','embed_width/embw_E6_s43']),('E/4',['embed_width/embw_E4_s42','embed_width/embw_E4_s43']),
+runs=[('E/6',['embed_width/embw_E6_s42','embed_width/embw_E6_s43']),('E/6, alpha 0.95',['embed_width/embw_E6a95_s42','embed_width/embw_E6a95_s43']),('E/4',['embed_width/embw_E4_s42','embed_width/embw_E4_s43']),
       ('E/3',['embed_width/embw_E3_s42','embed_width/embw_E3_s43']),('r=19',['embed_width/embw_Eref_s42','embed_width/embw_Eref_s43']),
       ('d0_base',['cosyne2027/agenthash_heldout'])]
 edges=[0,4,8,12,16,20,30]
