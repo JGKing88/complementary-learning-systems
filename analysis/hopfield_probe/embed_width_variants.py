@@ -86,7 +86,7 @@ def run(r: float, n_freq: int, variants: dict, n_worlds: int, k: int) -> dict:
     acc = {name: ([], [], []) for name in variants}
     for w in sample_worlds(base):
         mems = {}
-        for name, (rule, alpha, readout) in variants.items():
+        for name, (rule, alpha, readout, *_) in variants.items():
             cfg = dataclasses.replace(base, storage_rule=rule, alpha=alpha,
                                       zero_diag=(rule == "hebb"))
             if rule not in mems:
@@ -106,10 +106,11 @@ def run(r: float, n_freq: int, variants: dict, n_worlds: int, k: int) -> dict:
             d = np.hypot(dx, dy)
             keep = d > 0
             bear = np.arctan2(dy, dx)
-            for name, (rule, alpha, readout) in variants.items():
+            for name, (rule, alpha, readout, *depth) in variants.items():
                 cfg = dataclasses.replace(base, storage_rule=rule, alpha=alpha,
                                           zero_diag=(rule == "hebb"))
-                rec = recall_trajectory(mems[rule], cues, (1,), cfg)[1]
+                n = depth[0] if depth else 1      # recall steps
+                rec = recall_trajectory(mems[rule], cues, (n,), cfg)[n]
                 if readout == "forward":
                     q = np.einsum("bij,bj->bi", basis, rec - cues)
                 else:
@@ -131,6 +132,9 @@ def main() -> int:
     p.add_argument("--alphas", type=float, nargs="+", default=None,
                    help="sweep alpha with Hebbian storage and the forward "
                         "projection, in place of the variant list")
+    p.add_argument("--depths", type=int, nargs="+", default=[1],
+                   help="with --alphas: recall steps to read q at (the "
+                        "agent's input_hopfield_multistep)")
     p.add_argument("--out", default=None)
     a = p.parse_args()
     torch.set_num_threads(4)
@@ -146,7 +150,8 @@ def main() -> int:
         "alpha 0.5, central": ("hebb", 0.5, "central"),
     }
     if a.alphas:
-        variants = {f"alpha {al:g}": ("hebb", al, "forward") for al in a.alphas}
+        variants = {f"alpha {al:g}, {n} step{'s' if n > 1 else ''}":
+                    ("hebb", al, "forward", n) for al in a.alphas for n in a.depths}
     res = {}
     for units in a.units:
         res[str(units)] = run(a.r, units // 2, variants, a.n_worlds, a.k)
@@ -156,8 +161,11 @@ def main() -> int:
         for name, s in res[str(units)].items():
             f = lambda v: "  n/a" if v is None else f"{v:5.1f}"
             al = variants[name][1]
-            # recalled = normalize(current + step * match * goal) for one goal
-            step = "inf" if al >= 1 else f"{al * 100.0 / ((1 - al) * units):7.3f}"
+            # recalled = normalize(current + step * match * goal) for one goal;
+            # n steps compound to (1 + step)^n - 1 while the recall is linear
+            n = variants[name][3] if len(variants[name]) > 3 else 1
+            one = al * 100.0 / ((1 - al) * units) if al < 1 else float("inf")
+            step = "inf" if al >= 1 else f"{(1 + one) ** n - 1:7.3f}"
             print(f"  {name:34s} {f(s['r90'])} {f(s['r50'])} {s['acc45_all']:5.2f} "
                   f"{s['err_near']:5.1f} {s['q_peak']:9.4f} {s['q_far_over_peak']:8.2f} "
                   f"{s['gate_auc']:5.2f} {step:>7s}")
