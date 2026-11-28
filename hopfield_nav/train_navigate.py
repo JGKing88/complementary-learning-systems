@@ -1076,6 +1076,7 @@ CFG_FIELDS: dict[str, tuple[str, ...]] = {
     "encoder_checkpoint": ("encoder_checkpoint",),
     "encoder_gain": ("encoder_gain",),
     "hopfield_beta": ("hopfield.beta",),
+    "hopfield_alpha": ("hopfield.alpha",),
     "fwhm_ratio": ("fwhm_ratio",),
     "num_worlds": ("num_worlds",),
     "envs_per_world": ("envs_per_world",),
@@ -1557,6 +1558,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "magnitude. Overriding it now also applies to the "
                         "model, which it previously did not -- see "
                         "encoder_io.load_encoder.")
+    p.add_argument("--hopfield_alpha", type=float, default=None,
+                   help="Mixing of the recall step: x' = normalize((1 - alpha) "
+                        "x + alpha tanh(beta W x)). 1 (the default) returns the "
+                        "stored pattern at full length whatever the match. "
+                        "Below 1 the recalled vector is the current code plus "
+                        "a step toward the stored one that scales with the "
+                        "match, which removes the readout's constant offset "
+                        "far from the goal (analysis/hopfield_probe/"
+                        "embed_width_variants.py). The step is alpha * beta / "
+                        "((1 - alpha) * units), so beta then sets the length "
+                        "of q.")
     p.add_argument("--hopfield_beta", type=float, default=None,
                    help="Sharpness of the Hopfield recall: the update is "
                         "tanh(beta * W x). Defaults to the encoder's gain, "

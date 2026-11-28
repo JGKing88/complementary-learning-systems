@@ -26,6 +26,10 @@
 #     bash hopfield_nav/run_embed_width.sh                # print
 #     SUBMIT=1 bash hopfield_nav/run_embed_width.sh       # submit 8 + 8 jobs
 #     SMOKE=1 SUBMIT=1 bash hopfield_nav/run_embed_width.sh   # E6, 3 updates
+#
+# ALPHA sets the recall's mixing (--hopfield_alpha) and adds it to the run name:
+#     ALPHA=0.95 WIDTHS=E6:5.0 SUBMIT=1 bash hopfield_nav/run_embed_width.sh
+# trains embw_E6a95_s42 and embw_E6a95_s43.
 
 set -euo pipefail
 
@@ -36,7 +40,7 @@ WIDTHS=${WIDTHS:-"E6:5.0 E4:7.5 E3:10.0 Eref:19.0"}
 SEEDS=${SEEDS:-"42 43"}
 UPDATES=${UPDATES:-725}
 PARTITION=${PARTITION:-ou_bcs_normal}
-TRAIN_TIME=${TRAIN_TIME:-12:00:00}
+TRAIN_TIME=${TRAIN_TIME:-10:00:00}
 EVAL_TIME=${EVAL_TIME:-04:00:00}
 # Offline: the stored W&B key was rejected (401) on 2026-11-24. The trainer
 # still gets --use_wandb, and the run directory under $CLS_RUNS/wandb can be
@@ -44,6 +48,12 @@ EVAL_TIME=${EVAL_TIME:-04:00:00}
 WANDB_MODE=${WANDB_MODE:-offline}
 SUBMIT=${SUBMIT:-0}
 SMOKE=${SMOKE:-0}
+ALPHA=${ALPHA:-}
+ALPHA_ENV=""; ALPHA_TAG=""
+if [ -n "$ALPHA" ]; then
+  ALPHA_ENV="HOPFIELD_ALPHA=$ALPHA "
+  ALPHA_TAG="a$(printf '%.0f' "$(echo "$ALPHA * 100" | bc -l)")"
+fi
 PREFIX=embw
 if [ "$SMOKE" = "1" ]; then
   WIDTHS="E6:5.0"; SEEDS=42; UPDATES=3; PREFIX=embw_smoke
@@ -64,11 +74,11 @@ for wr in $WIDTHS; do
   [ -f "$encoder" ] || { echo "ERROR: no encoder at $encoder" >&2; exit 1; }
   prev_eval=""
   for seed in $SEEDS; do
-    name=${PREFIX}_${tag}_s${seed}
+    name=${PREFIX}_${tag}${ALPHA_TAG}_s${seed}
     save=$RUNS/agent_ckpts/navigate_$name
     last=navigate_u$UPDATES.pt
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
-    run "VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE=$encoder" \
+    run "${ALPHA_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE=$encoder" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
         "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
         "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \
