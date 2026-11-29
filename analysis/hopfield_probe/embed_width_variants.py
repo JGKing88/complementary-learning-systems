@@ -75,8 +75,9 @@ def summarise(dist, err, qlen):
             "q_far_over_peak": float(far / ql.max())}
 
 
-def run(r: float, n_freq: int, variants: dict, n_worlds: int, k: int) -> dict:
-    enc = it.from_config(it.model_config(r=r, theta=THETA, n_freq=n_freq))
+def run(r: float, n_freq: int, variants: dict, n_worlds: int, k: int,
+        theta: float = THETA) -> dict:
+    enc = it.from_config(it.model_config(r=r, theta=theta, n_freq=n_freq))
     enc.eval().requires_grad_(False)
     base = ProbeConfig(n_worlds=n_worlds, n_envs_per_world=k, k_values=(k,),
                        steps=(1,), env_size=20)
@@ -126,6 +127,9 @@ def run(r: float, n_freq: int, variants: dict, n_worlds: int, k: int) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--r", type=float, default=5.0)
+    p.add_argument("--theta", type=float, default=THETA,
+                   help="threshold in standard deviations (0.64 is 26%% active, "
+                        "1.2816 is 10%%)")
     p.add_argument("--k", type=int, default=5)
     p.add_argument("--n_worlds", type=int, default=16)
     p.add_argument("--units", type=int, nargs="+", default=[1024, 4096])
@@ -154,8 +158,8 @@ def main() -> int:
                     ("hebb", al, "forward", n) for al in a.alphas for n in a.depths}
     res = {}
     for units in a.units:
-        res[str(units)] = run(a.r, units // 2, variants, a.n_worlds, a.k)
-        print(f"\nr = {a.r:g} cells, {units} units, K = {a.k}")
+        res[str(units)] = run(a.r, units // 2, variants, a.n_worlds, a.k, a.theta)
+        print(f"\nr = {a.r:g} cells, theta = {a.theta:g}, {units} units, K = {a.k}")
         print(f"  {'variant':34s} {'r90':>5s} {'r50':>5s} {'all':>5s} {'near':>5s} "
               f"{'|q| peak':>9s} {'far/peak':>8s} {'gate':>5s} {'step':>7s}")
         for name, s in res[str(units)].items():
@@ -171,7 +175,8 @@ def main() -> int:
                   f"{s['gate_auc']:5.2f} {step:>7s}")
     if a.out:
         with open(a.out, "w") as f:
-            json.dump({"r": a.r, "k": a.k, "edges": EDGES.tolist(), "results": res},
+            json.dump({"r": a.r, "theta": a.theta, "k": a.k, "edges": EDGES.tolist(),
+                       "results": res},
                       f, indent=1)
     return 0
 
