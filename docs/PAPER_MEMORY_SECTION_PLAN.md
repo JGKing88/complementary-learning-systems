@@ -52,7 +52,7 @@ store anything, in weights or in activity, solve it?
 | the same controls with the encoded state as an extra input | slow weights | new |
 | idea 3, a plain GRU | activity | new, recipe in §2.6 |
 | idea 3 with the encoded state as an extra input | activity | new |
-| Agent-HaSH (d0_base u725, its own view without the panorama, §2.5) | Hebbian memory on scaffold keys | rescore at goal radius 1 (Fig 3 used 0.5 to match the controls; it trained at 1.0) |
+| Agent-HaSH, trained with the panorama (§6, decision 3) | Hebbian memory on scaffold keys | goal radius 1 (Fig 3 scored d0_base at 0.5 to match the controls; it trained at 1.0) |
 
 The encoded state is ξ(x), the scaffold encoder's pattern at the agent's
 true cell, the same pattern Agent-HaSH's memory stores and reads. The arms
@@ -63,6 +63,26 @@ arena it is in, much as XdG's oracle task id does. It could cut interference
 for the controls, and it gives idea 3 its position without learning path
 integration. Use the encoder's output, not the raw grid code, which is
 periodic and does not separate arenas as well.
+
+Three safeguards for the 1024-number input:
+
+- It enters through one linear layer into the recurrent core, so the core's
+  width is unchanged. It has unit norm, so it does not swamp the other inputs
+  in scale, but at hidden 128 it adds about 400k input weights.
+- Check plasticity P for the arm. If the network still learns each new arena,
+  the input did not break learning, and a failure cannot be put down to
+  optimisation.
+- One extra arm feeds ξ through a fixed random projection to about 128
+  numbers (arenas stay nearly orthogonal). If the effect holds there, it comes
+  from the arena information, not from the extra parameters.
+
+A possible outcome to plan for: for the controls, nearly orthogonal inputs per
+arena send each arena's gradient into weight directions the other arenas do
+not use, which is why a Hebbian memory on these keys does not interfere. The
+controls with ξ may then forget much less. If so, the scaffold alone prevents
+interference even in slow weights, and what Agent-HaSH adds is speed: one
+write per arena against 200 updates of oracle labels, with no change to the
+controller. §2.7's cost readout carries that result.
 
 Idea 3 answers a specific objection: the task might not need explicit goal
 storage (a path memory, say). Idea 3 is judged only on behaviour and decides
@@ -127,16 +147,13 @@ state. Two changes from Fig 3:
   Agent-HaSH's memory stores, so it needs no separate store flag.
 
 The view (decided 2026-11-29): the near-wall code at wall resolution 4 plus
-the distal panorama (`--distal_amp 1.0`) for the controls and idea 3. The
-panorama gives a single view its absolute heading. Agent-HaSH stays d0_base,
-which was trained without it, and keeps its own view. This is fair and
-conservative: the panorama has its own seed stream, so walls and goals are the
-same arenas, and Agent-HaSH's memory reads the encoded state, not the view (the
-view only serves its search and steering). The alternatives get an extra cue
-Agent-HaSH does not use. Only if an alternative beat Agent-HaSH on some metric
-would a panorama-trained Agent-HaSH be needed, to rule the cue out. Part 2 is
-unaffected: its memories read the encoded state, and the encoder does not see
-the view.
+the distal panorama (`--distal_amp 1.0`), for every part 1 model and for
+Agent-HaSH. The panorama also gives a single view its absolute heading, so it
+changes the task for everyone; the comparison is fair only on identical envs.
+d0_base was trained without the panorama, so Agent-HaSH needs a panorama-
+trained model (§6, decision 3). Part 2 is unaffected: its memories read the
+encoded state, not views. The encoder maps grid codes to patterns and does not
+see the view either.
 
 ### 2.6 Training
 
@@ -197,6 +214,10 @@ failure, not only score it.
 - Which goals are lost: success on each arena by the order it arrived.
 - Holding against searching: path ratio on held-out trials. A model that
   holds the goal goes nearly straight; one that searches does not.
+- Cost of learning an arena: the episodes and gradient updates each model
+  needs before it reaches the goal reliably in a new arena (from a[k, k]
+  over the arena's 200 updates). Agent-HaSH and idea 3 change no weights at
+  test; the controls need gradient updates on oracle labels.
 
 Expected from earlier runs (other settings, not cited): the controls lose
 earlier arenas; idea 3 holds the first two or three goals and later ones
@@ -340,6 +361,8 @@ and width; for idea 3, steps to reach each P and ACC level.
 | exact-keys control for the LSTM at matching N | part 2 item 4, S7 | `recall_grid.py` with goal-pattern values |
 | controls pretraining with Agent-HaSH's inputs, without and with the encoded state | part 1 | suite exists; new input channels |
 | controls, every method, goal radius 1, both arms, 5 and 20 arenas | part 1 | suite exists |
+| Agent-HaSH retrained with the panorama (§6, decision 3) | part 1 and the rest of the paper | retrain (decided); recipe on hold |
+| controls and idea 3 with ξ through a fixed random projection to ~128 | part 1, attribution check | new arm |
 | Agent-HaSH on Fig 3's schedule at goal radius 1 | part 1 | evaluation, `run_agenthash_heldout.sh GOAL_RADIUS=1` |
 | idea 3, DAgger recipe, 4 sizes × 2 seeds × both arms | part 1 | recipe in §2.6 |
 | idea 3 on Fig 3's schedule (held-out episodes from state copies) | part 1 | protocol change |
@@ -349,14 +372,29 @@ and width; for idea 3, steps to reach each P and ACC level.
 
 ## 6. Open decisions
 
-Decided 2026-11-29: PPO controls run; the controls are main text; the
-controls and idea 3 see the near-wall code plus the distal panorama, and
-Agent-HaSH stays d0_base without it (§2.5).
+Decided 2026-11-29: PPO controls run; the controls are main text; the view is
+the near-wall code plus the distal panorama.
 
 1. S1: rerun idea 4 in the agent with the new interface, or report the earlier
    runs as a different setting.
 2. S4: keep idea 2 as supplementary evidence for the keys experiment, or drop
    it.
-3. The controls' labels: keep the oracle's goal-directed labels from the first
+3. Which Agent-HaSH sees the panorama. d0_base, the paper's model so far, was
+   trained without it. The panorama runs that exist all use the `task3r_k2_h128`
+   recipe (search, store once, continue; hidden 128; oracle store), wall
+   resolution 4, goal radius 1:
+   - `task3r_k2_h128_distal` (raw q, Hebbian storage; seed 42, two runs);
+   - `task3r_k2_h128_distal_qmag` (unit q plus its magnitude, Hebbian storage;
+     seed 42);
+   - `task3r_k2_h128_distal_qmag_proj` (projection storage, which is not a
+     Hebbian sum; seeds 42 and 43).
+
+   Jack, 2026-11-29: retrain an Agent-HaSH with the panorama; which recipe is
+   on hold. Options: retrain the d0_base recipe with the panorama, keeping the paper's
+   recipe; or adopt a Hebbian `task3r` panorama run, which matches this
+   section's store-at-the-goal protocol but differs from d0_base. Either way,
+   the paper's other results (Fig 3, the keys experiment) should move to the
+   same model, so the paper has one Agent-HaSH.
+4. The controls' labels: keep the oracle's goal-directed labels from the first
    episode (an advantage to the controls, so conservative), or give them
    search labels before the find, as idea 3's teacher does.
