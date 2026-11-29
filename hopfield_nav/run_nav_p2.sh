@@ -119,6 +119,9 @@ INPUT_ENCODED_STATE=${INPUT_ENCODED_STATE:-0}
 # run up to and including P35 trained with "1 2 3"; a P2 number is therefore
 # not comparable to a post-2026-09-06 one on this axis.
 INPUT_HOPFIELD_MULTISTEP=${INPUT_HOPFIELD_MULTISTEP:-"1"}
+# "none" turns the slot off: q then reaches the policy once, through the signal
+# slot. An empty value cannot say that, because the line above reads it as unset.
+if [ "$INPUT_HOPFIELD_MULTISTEP" = "none" ]; then INPUT_HOPFIELD_MULTISTEP=""; fi
 
 # --- optimization (v35's) --------------------------------------------------
 LR=${LR:-3e-4}

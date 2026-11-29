@@ -30,6 +30,11 @@
 # ALPHA sets the recall's mixing (--hopfield_alpha) and adds it to the run name:
 #     ALPHA=0.95 WIDTHS=E6:5.0 SUBMIT=1 bash hopfield_nav/run_embed_width.sh
 # trains embw_E6a95_s42 and embw_E6a95_s43.
+#
+# Q_ONLY=1 turns the multi-step input slot off, so the policy gets raw q once
+# (d0_base feeds it twice: the signal slot and the depth-1 multi-step slot), and
+# adds "q" to the run name. A WIDTHS entry "d0:" is d0_base's own trained encoder.
+#     ALPHA=0.95 Q_ONLY=1 WIDTHS="Eref:19.0 d0:" SUBMIT=1 bash hopfield_nav/run_embed_width.sh
 
 set -euo pipefail
 
@@ -54,6 +59,10 @@ if [ -n "$ALPHA" ]; then
   ALPHA_ENV="HOPFIELD_ALPHA=$ALPHA "
   ALPHA_TAG="a$(printf '%.0f' "$(echo "$ALPHA * 100" | bc -l)")"
 fi
+Q_ONLY=${Q_ONLY:-0}
+Q_ENV=""; Q_TAG=""
+if [ "$Q_ONLY" = "1" ]; then Q_ENV="INPUT_HOPFIELD_MULTISTEP=none "; Q_TAG=q; fi
+D0_ENCODER="$RUNS/sweeps/w52_attract_fwhm/001_att0.5_seed=43/encoder_final.pt"
 PREFIX=embw
 if [ "$SMOKE" = "1" ]; then
   WIDTHS="E6:5.0"; SEEDS=42; UPDATES=3; PREFIX=embw_smoke
@@ -71,14 +80,15 @@ run() {
 for wr in $WIDTHS; do
   tag=${wr%%:*}; r=${wr##*:}
   encoder=$ENC/${tag}_r${r}_t0.64_n1024/encoder_final.pt
+  if [ "$tag" = "d0" ]; then encoder=$D0_ENCODER; fi
   [ -f "$encoder" ] || { echo "ERROR: no encoder at $encoder" >&2; exit 1; }
   prev_eval=""
   for seed in $SEEDS; do
-    name=${PREFIX}_${tag}${ALPHA_TAG}_s${seed}
+    name=${PREFIX}_${tag}${ALPHA_TAG}${Q_TAG}_s${seed}
     save=$RUNS/agent_ckpts/navigate_$name
     last=navigate_u$UPDATES.pt
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
-    run "${ALPHA_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE=$encoder" \
+    run "${ALPHA_ENV}${Q_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
         "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
         "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \

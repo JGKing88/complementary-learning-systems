@@ -53,8 +53,11 @@ def main() -> int:
     for d in sorted(RESULTS.glob(f"{a.prefix}_*_s*")):
         m = re.fullmatch(rf"{a.prefix}_(\w+?)_s(\d+)", d.name)
         s = score(d) if m else None
-        # A run name may carry the recall's alpha after the width: E6a95.
-        w = encoder_width(re.sub(r"a\d+$", "", m.group(1))) if m else None
+        # A run name may carry the recall's alpha and "q" (raw q once, no
+        # multi-step slot) after the width: E6a95, Erefa95q. "d0" is d0_base's
+        # trained encoder.
+        tag = re.sub(r"(a\d+)?q?$", "", m.group(1)) if m else None
+        w = D0_W_OVER_E if tag == "d0" else encoder_width(tag) if m else None
         if s is None or w is None:          # no results yet, or a smoke run
             continue
         rows.append({"run": d.name, "width": m.group(1), "train_seed": int(m.group(2)),
