@@ -67,14 +67,13 @@ $S(x,x') = c(x)\cdot c(x')\,/\,|c(x)|\,|c(x')|$. We ask that
 with $k$ falling smoothly and monotonically from $k(0)=1$. We describe the
 kernel by one length, its half-width $w$, the distance at which similarity has
 fallen to one half, $k(w) = 1/2$. The half-width sets how far the comparison
-reaches, and it is the functional choice. In our navigation experiments a
-half-width of a sixth of the environment is enough to navigate it
-[cross-reference to the navigation result], so where a value is needed we take
-\begin{equation}
-  w = E/6 ,
-  \label{eq:rule}
-\end{equation}
-with $E$ the longest distance between two places in the environment.
+reaches, and it is the functional choice. We leave it free. As a guide, write
+$E$ for the longest distance between two places in the environment. In our
+navigation agent, with 1024 units and 26\% of them active, a half-width of
+$E/4$ gives success $1.00$ on held-out arenas, with paths $1.55$ times the
+shortest, and $E/6$ gives $0.96$ to $0.98$ [cross-reference to the navigation
+result]. We expect the half-width needed to fall slowly as units are added,
+and the agent was run at one size.
 
 Neither population of the grid and place circuit of \citet{chandra2025} has
 such a kernel (Fig.~\ref{fig:ideal}a). The grid code here
@@ -500,8 +499,8 @@ the code's units have it (Fig.~\ref{fig:fields}e).
 \subsection{At a fixed half-width the threshold sets the gaps}\label{sec:lock}
 
 Sections~\ref{sec:threshold} and \ref{sec:fieldstats} give every quantity as a
-function of $r$ and $\theta$. The functional choice, however, fixes the
-half-width $w$. Since $w = c(\theta)\,r$ and the number of units does not
+function of $r$ and $\theta$. Function constrains the half-width $w$, so
+it is more useful to take $w$ and the threshold as the two settings. Since $w = c(\theta)\,r$ and the number of units does not
 enter, a fixed half-width leaves one free setting, the threshold, and
 $r = w/c(\theta)$ follows from it. The result is a family of codes with the
 same half-width and different place tuning (Table~\ref{tab:family},
@@ -578,36 +577,20 @@ code of this kind therefore cannot have a wide kernel and small fields. A
 frequency density with a second, shorter scale would add small fields under
 the same long-range similarity. We keep to one scale here.
 
-So for a half-width fixed by what the animal needs to navigate, the code
-offers a range of gaps and a narrow range of field sizes, both set by the
-threshold. With $w = E/6$, fields on a track are $0.25$ to $0.33$ of the
-environment long for 1 to 20\% active, and $0.50$ of it at 50\%. A cell has
-between $0.05$ and $1.5$ fields in the environment.
+So the code has two free settings, the half-width and the threshold. The
+half-width sets field size within a factor of two, and the threshold sets how
+many fields a cell has and how far apart they are.
 
 \section{Comparison with recordings}\label{sec:data}
 
 A recording of place fields reports how large the fields are and how far
 apart. In this code those two numbers fix the length scale $r$ and the
-threshold, and with them the half-width. We place recordings against the
-family of codes whose half-width is a sixth of the environment, and we
-compare each recording's half-width with that rule.
-
-\begin{figure}[tbp]
-  \centering
-  \includegraphics[width=\textwidth]{fig3r_recordings.pdf}
-  \caption{\textbf{Field sizes and gaps against the family of codes.}
-  \textbf{a}, Tracks. Field length as a share of the environment size $E$,
-  against the number of fields a cell has in the environment, counting cells
-  without fields. The line is every code with half-width $w = E/6$,
-  equation~\eqref{eq:rule}, traced by the active share. Dots are recordings:
-  bat CA1 in tunnels and rat CA1 on a 48 m track (blue), and rat CA3 at three
-  dorsoventral levels on an 18 m track (black).
-  \textbf{b}, The same for rat CA1 in square arenas, with field diameter.
-  \textbf{c}, Half-width as a share of $E$ for each recording, from its field
-  sizes and gaps (bars) and from the population-vector correlation where it
-  was measured (diamonds). The line is $w = E/6$.}
-  \label{fig:data}
-\end{figure}
+threshold, and with them the half-width. The code has two free settings, so a
+recording's field size and field count place it at one member of the family.
+We look at where recordings fall in two units. The grid period is the unit of
+the mechanism, because it decides whether a population could read grid cells
+directly. The size of the environment is the unit of function, because it
+says how much of the space the comparison covers.
 
 \subsection{Field size and gaps fix the length scale and the threshold}
 
@@ -643,45 +626,131 @@ with a zero-truncated Poisson distribution, the correction that
 above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$. The half-width they imply is
 $w = c(\theta)\,r$.
 
-\subsection{Recordings against the family with half-width a sixth of the environment}
+\subsection{Fields and kernels in grid periods}\label{sec:gridunits}
 
-With $w = E/6$ the family has few, large fields (Fig.~\ref{fig:data}a,b). On a
-track, as the active share runs from 1 to 50\%, fields are $0.25$ to $0.50$ of
-$E$ long and a cell has $0.05$ to $1.5$ of them in the environment. In an
-arena, for 1 to 30\% active, fields are $0.30$ to $0.62$ of $E$ across and a
-cell has $0.14$ to $1.9$.
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig3g_grid_periods.pdf}
+  \caption{\textbf{The code and the recordings in grid periods.}
+  \textbf{a}, Field length on a track against the half-width, both over the
+  largest grid period, for the code at five active shares
+  (equations~\eqref{eq:track} and \eqref{eq:c}). Black dots are CA3 at three
+  dorsoventral levels on an 18 m track, at the measured half-width and mean
+  field length, with the largest grid period taken as 3.7 m. Each black line
+  shows where its dot moves as the largest grid period goes from 10 m to
+  2.7 m.
+  \textbf{b}, The grid period that a direct readout of grid cells would need,
+  $4w$, for each rat recording, from its field sizes and gaps (bars) and from
+  its measured kernel (diamonds). Grey bands are grid spacings measured in
+  rats: five modules in boxes, the fifth uncertain and drawn lighter, and the
+  intermediate and ventral sites on the 18 m track. The dashed line is the
+  spacing estimated for the ventral pole.}
+  \label{fig:gridunits}
+\end{figure}
 
-One recording with both numbers lies on that family. In ventral CA3 a cell has
-$1.0$ field on the track and the fields are $0.33$ of $E$ long. At 26\% active
-the family has $1.0$ field per cell and fields $0.35$ of $E$ long. Dorsal
-recordings in spaces of a metre or more have fields $0.01$ to $0.26$ of $E$ in
-size, below the family's smallest, which are $0.25$ of $E$ on a track and
-$0.30$ in an arena. In the largest spaces a dorsal cell has several fields.
-On the closed belt of $E = 0.75$ m, mouse CA1 and retrosplenial fields are
-$0.49$ and $0.53$ of $E$ long \citep{mao2017}, at the family's upper end,
-which is $0.50$ at 50\% active. That study does not give the number of fields
-per cell.
+The code's lengths do not depend on the grid period. The network of
+Section~\ref{sec:grid} computes it from grid cells at any half-width.
+Fig.~\ref{fig:gridunits}a shows what it gives in that unit. Field length on a
+track is $1.5$ to $3.0$ half-widths as the active share runs from 1 to 50\%
+(Table~\ref{tab:family}), so the code occupies a narrow band, and the band
+runs past one grid period without a break.
 
-The same comparison can be read as a half-width (Fig.~\ref{fig:data}c,
-Table~\ref{tab:pops}). The half-width of ventral CA3 is $0.16$ of $E$ from its
-fields and $0.20$ of $E$ as measured from the population-vector correlation
-\citep{kjelstrup2008}. Mouse dorsal CA1 and retrosplenial cortex on a closed
-belt of $E = 0.75$ m have a measured half-width of $0.18$ of $E$
-\citep{mao2017}. Intermediate CA3 has $0.11$, and bat CA1 in a 6 m tunnel
-$0.10$. Rat CA1 in arenas has $0.06$ to $0.07$ from its fields, and $0.08$
-measured in a 3.5 by 2.5 m arena, from our analysis of the recordings of
-\citet{tanni2022}. Dorsal CA3 on the 18 m track has $0.02$ to $0.04$, and
-dorsal CA1 on tracks of 48 to 200 m about $0.01$.
+The three CA3 populations recorded on an 18 m track \citep{kjelstrup2008}
+have both a measured half-width, $0.4$, $1.9$ and $3.3$ m at dorsal,
+intermediate and ventral sites, and a mean field length, $0.98$, $3.73$ and
+$5.52$ m. Their fields are $2.4$, $2.0$ and $1.7$ half-widths long, inside
+the band at every level. Where they sit along the band depends on the largest
+grid period, which is not known for these animals. The largest spacing
+measured on that track is $2.7$ to $3.7$ m, at sites three quarters of the
+way down the medial entorhinal cortex \citep{brun2008}, and extrapolating the
+ratio between modules to the ventral pole gives about 10 m
+\citep{stensola2012}. With $3.7$ m the three half-widths are $0.11$, $0.50$
+and $0.90$ grid periods. With 10 m they are $0.04$, $0.19$ and $0.33$.
 
-So two kinds of recording have a half-width near a sixth of the environment,
-ventral CA3 on a long track, at $0.16$ to $0.20$, and dorsal populations on a
-belt under a metre, at $0.18$. Dorsal populations in spaces of a metre or more
-are a factor of $1.6$ to $20$ below the rule. Two trends organise the
-recordings. For dorsal populations the half-width's share of the environment
-falls as the environment grows, which is the trend of \citet{mainali2025},
-whose correlation length grows less than in proportion to the size of the
-space. And it rises along the dorsoventral axis, from $0.02$ to $0.11$ and
-$0.20$ on the same track.
+\paragraph{The grid period a direct readout would need.}
+Section~\ref{sec:grid} shows that for a grid code of this form a readout has
+a half-width of at most a quarter of the largest period it reads. Turned
+around, a population with half-width $w$ that read grid cells directly would
+need a grid period of at least $4w$. That is a lower bound. Bumps $0.25$ to
+$0.35$ of a period wide give a half-width of $0.16$ to $0.20$ of the period,
+which asks for a period of 5 to 6 half-widths, and a threshold narrows the
+kernel further. Fig.~\ref{fig:gridunits}b sets $4w$ for each rat recording
+against the grid spacings measured in rats. Five modules have been measured
+in boxes, with spacings from $0.39$ to $1.72$ m, the fifth uncertain, all in
+the dorsal half of the medial entorhinal cortex \citep{stensola2012}. On the
+18 m track, spacing at intermediate and ventral sites was $2.0$ to $3.7$ m
+\citep{brun2008}.
+
+Rat CA1 in arenas of $0.5$ and $2.2$ m$^2$ needs a period of $0.26$ and
+$0.60$ m, which the smallest modules supply. In arenas of $8.2$ to
+$18.6$ m$^2$ and on the 48 m track it needs $1.0$ to $1.6$ m, the fourth
+module or the fifth. Dorsal CA3 on the 18 m track needs $1.6$ to $2.4$ m.
+Intermediate CA3 needs $7.4$ m, twice the largest spacing measured and inside
+the 10 m estimate. Ventral CA3 needs $10$ to $13$ m, more than any measured
+spacing and at or beyond the estimate. So one recorded population, ventral
+CA3, has a kernel that no known grid period could give by direct readout.
+Intermediate CA3 has one only if grid periods of more than 7 m exist. Dorsal
+populations in spaces of several metres need the largest modules, and in
+small spaces the small modules are enough.
+
+Two cautions apply. No study has the kernel and the grid spacing from the
+same animals. And spacing on a track is a one-dimensional section of the
+lattice, so it need not equal the spacing measured in a box.
+
+\subsection{Half-width and active share in units of the environment}\label{sec:eunits}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig3m_family_map.pdf}
+  \caption{\textbf{Recordings on the family of codes, in units of the
+  environment.}
+  \textbf{a}, Tracks. Field length over the environment size $E$ against the
+  number of fields a cell has in the environment, counting cells without
+  fields. Solid lines are codes of one half-width, from $E/3$ to $E/100$,
+  each traced by the active share from 50\% at the top to 1\% at the bottom.
+  Dashed lines join codes of one active share. Dots are recordings: bat CA1
+  in tunnels and rat CA1 on a 48 m track (blue), and rat CA3 at three
+  dorsoventral levels on an 18 m track (black).
+  \textbf{b}, The same for rat CA1 in arenas, with field diameter. The open
+  dot is our analysis of a 3.5 by 2.5 m arena, with the range over four rats.
+  \textbf{c}, Half-width as a share of $E$ for each recording, from its field
+  sizes and gaps (bars) and from the population-vector correlation where it
+  was measured (diamonds). Vertical lines are the half-widths of panels a
+  and b.}
+  \label{fig:data}
+\end{figure}
+
+Dividing by the size of the environment puts every recording on one map
+(Fig.~\ref{fig:data}a,b). Solid lines are codes of one half-width and dashed
+lines codes of one active share. A recording's field size over $E$ and its
+fields per cell fix a point, and the point reads off a half-width and an
+active share (Table~\ref{tab:pops}). Field size alone gives the half-width
+within a factor of two, and the field count then gives the active share.
+
+Half-widths span a factor of twenty (Fig.~\ref{fig:data}c). The half-width of
+ventral CA3 is $0.16$ of $E$ from its fields and $0.20$ of $E$ as measured
+from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal
+CA1 and retrosplenial cortex on a closed belt of $E = 0.75$ m have a measured
+half-width of $0.18$ of $E$ \citep{mao2017}. That study gives no field
+counts, so it appears only in panel c. Intermediate CA3 has $0.11$, and bat
+CA1 in a 6 m tunnel $0.10$. Rat CA1 in arenas has $0.06$ to $0.07$ from its
+fields, and $0.08$ measured in a 3.5 by 2.5 m arena, from our analysis of the
+recordings of \citet{tanni2022}. Dorsal CA3 on the 18 m track has $0.02$ to
+$0.04$, and dorsal CA1 on tracks of 48 to 200 m about $0.01$.
+
+For comparison, our navigation agent reaches every goal with a half-width of
+a quarter of the environment and $0.96$ to $0.98$ of them with a sixth
+(Section~\ref{sec:ideal}). Ventral CA3 and the dorsal populations on a belt
+under a metre, at $0.16$ to $0.20$, are the recordings closest to that range.
+Dorsal populations in spaces of a metre or more have half-widths of a tenth
+to a hundredth of the environment, so their comparison covers a part of the
+space.
+
+Two trends organise the recordings. For dorsal populations the half-width's
+share of the environment falls as the environment grows, which is the trend
+of \citet{mainali2025}, whose correlation length grows less than in
+proportion to the size of the space. And it rises along the dorsoventral
+axis, from $0.02$ to $0.11$ and $0.20$ on the same track.
 
 Where a half-width was measured, it agrees with the one the fields imply. For
 CA3 the fields give $0.60$, $1.85$ and $2.61$ m at dorsal, intermediate and
@@ -711,8 +780,6 @@ mouse retrosplenial, belt & 0.75 & 0.53 & & & & & 0.18 & \citealt{mao2017}\\
 rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.66 (4.9\%) & 0.037 & 0.024 & \citealt{kjelstrup2008}\\
 rat CA3 intermediate & 16.5 & 0.23 & 1.2 & 2.0 & 0.78 (22\%) & 0.11 & 0.11 & as above\\
 rat CA3 ventral & 16.5 & 0.33 & 1.0 & 2.8 & 0.65 (26\%) & 0.16 & 0.20 & as above\\
-\midrule
-family with $w = E/6$, track & any & 0.25 to 0.50 & 0.05 to 1.5 & & & 0.17 & & equation~\eqref{eq:rule}\\
 \bottomrule
 \end{tabular}
 \caption{\textbf{Field sizes, gaps and half-widths.} $E$ is the longest
@@ -736,16 +803,6 @@ the smoothing of the rate maps took the fields from $0.19$ to $0.26$ of $E$
 across down to $0.12$ to $0.14$, and doubled their number. The measured
 half-width moved by a tenth.
 
-\subsection{The limit for a readout of grid cells}
-
-The measured kernels also test the limit of Section~\ref{sec:grid}, that a
-readout of grid cells cannot give a kernel wider than half the largest grid
-period. On the 18 m track the intermediate and ventral CA3 kernels are $3.7$
-and $6.7$ m wide at half height \citep{kjelstrup2008}, which is $1.2$ to
-$1.8$ and $1.8$ to $2.5$ grid spacings at the matching level of the medial
-entorhinal cortex \citep{brun2008}. Both exceed half the largest grid spacing
-on that track, which is $1.35$ to $1.85$ m. Every dorsal kernel is inside it.
-
 \subsection{Data and analyses that would test the model}
 
 The most direct test is the population-vector correlation against distance in
@@ -755,7 +812,9 @@ have it for rat CA1 in one arena. The recordings of \citet{rich2014} on a
 \citet{eliav2021} in a 200 m tunnel would give it for larger spaces. A repeat
 of the ventral CA3 recording with simultaneously recorded cells, in
 environments of several sizes, with fields counted in every cell, would test
-the candidate population and the rule \eqref{eq:rule} directly.
+the candidate population directly. Grid cells recorded in the same animals
+would give the largest grid period, which the comparison of
+Fig.~\ref{fig:gridunits} has to take from other studies.
 
 \section{From the grid code to the ideal code}\label{sec:grid}
 
@@ -918,14 +977,20 @@ threshold then gives multi-field place cells generated as in
 \citet{mainali2025}, and the population similarity remains a decreasing
 function of distance with half-width $c(\theta)\,r$.
 
-At a fixed half-width the code is a one-parameter family. The threshold sets
-how many fields a cell has and how far apart they are, and field size stays
-near the kernel's width. With the half-width at a sixth of the environment,
-equation~\eqref{eq:rule}, fields are $0.25$ to $0.50$ of the environment long
-and a cell has $1.5$ or fewer. Ventral CA3 on an 18 m track lies on that
-family at 26\% active, and dorsal populations on a belt under a metre have
-the same half-width. Dorsal populations in larger spaces have a tenth to a
-hundredth of the environment.
+The code has two free settings, the half-width and the threshold. The
+half-width sets field size, which stays within a factor of two of the
+kernel's full width, and the threshold sets how many fields a cell has and
+how far apart they are. Field size and field count therefore place a
+recording at one half-width and one active share. Recorded half-widths run
+from a sixth of the environment in ventral CA3 to a hundredth in dorsal CA1
+on long tracks, and where a half-width was measured it agrees with the one
+the fields imply. In our navigation agent a half-width of a quarter of the
+environment reaches every goal.
+
+A population with half-width $w$ that read grid cells directly would need a
+grid period of at least $4w$. Dorsal populations in rats need $0.3$ to
+$2.4$ m, which measured grid modules supply. Ventral CA3 needs $10$ to
+$13$ m, more than any grid period measured.
 
 The argument for the code runs as follows. Large place fields exist, and
 place fields have the statistics of a thresholded Gaussian process
@@ -942,9 +1007,9 @@ and a three-stage network computes them. The structure the map should produce
 is set by function. It is the kernel whose half-width covers the distances the
 animal has to navigate. The two premises come from different populations. The
 statistics of a thresholded Gaussian process have been tested in dorsal CA1,
-whose fields are small enough for a readout of the largest grid modules, and
-kernels too wide for such a readout have been recorded only in intermediate
-and ventral CA3, in one study. The argument applies in full to a population in
+whose fields are small enough for a readout of the largest grid modules, and a
+kernel too wide for such a readout has been recorded only in ventral CA3, and
+in intermediate CA3 unless grid periods of more than 7 m exist, in one study. The argument applies in full to a population in
 which both hold, and that has not been tested.
 
 \bibliographystyle{abbrvnat}
