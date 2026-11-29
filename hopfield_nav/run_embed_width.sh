@@ -35,6 +35,13 @@
 # (d0_base feeds it twice: the signal slot and the depth-1 multi-step slot), and
 # adds "q" to the run name. A WIDTHS entry "d0:" is d0_base's own trained encoder.
 #     ALPHA=0.95 Q_ONLY=1 WIDTHS="Eref:19.0 d0:" SUBMIT=1 bash hopfield_nav/run_embed_width.sh
+#
+# PANORAMA sets the distal panorama's amplitude (--distal_amp) and adds "p" to
+# the run name. A WIDTHS entry may carry a threshold as a third field, for an
+# active share other than 26%: "E6f10:5.76:1.2816" is w = E/6 at 10% active.
+#     ALPHA=0.95 Q_ONLY=1 PANORAMA=1.0 \
+#       WIDTHS="E6:5.0 E4:7.5 E6f10:5.76:1.2816 E4f10:8.64:1.2816" \
+#       SUBMIT=1 bash hopfield_nav/run_embed_width.sh
 
 set -euo pipefail
 
@@ -62,6 +69,9 @@ fi
 Q_ONLY=${Q_ONLY:-0}
 Q_ENV=""; Q_TAG=""
 if [ "$Q_ONLY" = "1" ]; then Q_ENV="INPUT_HOPFIELD_MULTISTEP=none "; Q_TAG=q; fi
+PANORAMA=${PANORAMA:-}
+P_ENV=""; P_TAG=""
+if [ -n "$PANORAMA" ]; then P_ENV="DISTAL_AMP=$PANORAMA "; P_TAG=p; fi
 D0_ENCODER="$RUNS/sweeps/w52_attract_fwhm/001_att0.5_seed=43/encoder_final.pt"
 PREFIX=embw
 if [ "$SMOKE" = "1" ]; then
@@ -78,17 +88,18 @@ run() {
 }
 
 for wr in $WIDTHS; do
-  tag=${wr%%:*}; r=${wr##*:}
-  encoder=$ENC/${tag}_r${r}_t0.64_n1024/encoder_final.pt
+  IFS=: read -r tag r theta <<< "$wr"
+  theta=${theta:-0.64}
+  encoder=$ENC/${tag}_r${r}_t${theta}_n1024/encoder_final.pt
   if [ "$tag" = "d0" ]; then encoder=$D0_ENCODER; fi
   [ -f "$encoder" ] || { echo "ERROR: no encoder at $encoder" >&2; exit 1; }
   prev_eval=""
   for seed in $SEEDS; do
-    name=${PREFIX}_${tag}${ALPHA_TAG}${Q_TAG}_s${seed}
+    name=${PREFIX}_${tag}${ALPHA_TAG}${Q_TAG}${P_TAG}_s${seed}
     save=$RUNS/agent_ckpts/navigate_$name
     last=navigate_u$UPDATES.pt
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
-    run "${ALPHA_ENV}${Q_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
+    run "${ALPHA_ENV}${Q_ENV}${P_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
         "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
         "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \

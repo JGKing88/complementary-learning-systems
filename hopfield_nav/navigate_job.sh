@@ -78,6 +78,7 @@ _bool static-vectorhash               "${STATIC_VECTORHASH:-}"
 # --- Environment -----------------------------------------------------------
 _arg  size                            "${SIZE:-}"
 _arg  observation_size                "${OBSERVATION_SIZE:-}"
+_arg  distal_amp                      "${DISTAL_AMP:-}"
 _arg  movement_mode                   "${MOVEMENT_MODE:-}"
 _arg  goal_reward                     "${GOAL_REWARD:-}"
 _arg  goal_radius                     "${GOAL_RADIUS:-}"
