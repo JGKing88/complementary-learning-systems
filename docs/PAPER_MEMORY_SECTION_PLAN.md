@@ -1,9 +1,13 @@
-# Paper section plan: why this memory (2026-11-29)
+# Paper section plan: why this memory (2026-11-29, revision 2)
 
 One section of the Agent-HaSH paper, for a neuroscience audience. It answers
 the question a reader asks after the main results: is Agent-HaSH's memory the
 right solution, or would another memory do as well? Agreed with Jack on
 2026-11-29; the design discussion is in `GRID_MLP_NAV_PLAN.md` §7 and §7b.
+
+Every number in the paper comes from runs in the paper's setting. Earlier runs
+in other settings set the training recipes and say what to expect; they are
+not cited as results.
 
 ## 0. The argument
 
@@ -27,7 +31,7 @@ do better.
 
 - Before it, in the main results: the keys experiment. A Hebbian memory works
   with scaffold keys and fails with non-scaffold keys (views). It runs on the
-  offline test of §3, so one test runs through both.
+  offline test of §3.4, so one test runs through both.
 - The positive case for Agent-HaSH (scaffold keys that separate arenas, a
   direction read from the memory's geometry) comes from those earlier
   sections. This section opens by pointing back to them; on its own it argues
@@ -35,156 +39,283 @@ do better.
 
 ## 2. Part 1: alternatives with no memory prior
 
-**Question.** Does the task need a memory prior at all, or can a network that
-is free to store anything, in weights or in activity, solve it?
+### 2.1 Question
 
-**Models.**
+Does the task need a memory prior at all, or can a network that is free to
+store anything, in weights or in activity, solve it?
+
+### 2.2 Models
 
 | model | where goals live | status |
 |---|---|---|
-| continual-learning controls (naive, EWC, SI, XdG + SI, replay, CLEAR, multi-head, ...) | slow weights, learned by SGD across updates | run (Cosyne Fig 3, 8 seeds, 5 and 20 arenas) |
-| idea 3, a plain GRU | activity; weights fixed at test | to run with the recipe below |
-| Agent-HaSH (d0_base u725) | Hebbian memory on scaffold keys | run (Fig 3) |
+| continual-learning controls (naive, EWC, SI, XdG + SI, replay, CLEAR, multi-head, ...) | slow weights | rerun at goal radius 1 |
+| the same controls with the grid code as an extra input | slow weights | new |
+| idea 3, a plain GRU | activity | new, recipe in §2.6 |
+| Agent-HaSH (d0_base u725) | Hebbian memory on scaffold keys | rescore at goal radius 1 (Fig 3 used 0.5 to match the controls; the model trained at 1.0) |
+
+The controls with the grid code ask whether the scaffold alone, without a
+fast memory, rescues learning in weights. Arenas sit at different places on
+the scaffold, so the grid code tells the network which arena it is in, much as
+XdG's oracle task id does. It could cut interference.
 
 Idea 3 answers a specific objection: the task might not need explicit goal
 storage (a path memory, say). Idea 3 is judged only on behaviour and decides
 for itself what to keep. Every trial starts at a random cell, so whatever it
 keeps has to locate the goal from anywhere.
 
-**Protocol.** Fig 3's schedule, so the controls' runs are reused: 5 and 20
-arenas, 200 updates per arena; each update is one store-allowed episode in the
-current arena (200-step cap), then one held-out episode from a random start in
-every arena seen so far (100-step cap). Goal radius 0.5, sampled actions,
-metrics P (plasticity), ACC (final success) and F (forgetting) from the
-success matrix a[k, j]. For idea 3, nothing updates its weights: its state
-carries through the store-allowed episodes, and each held-out episode runs
-from a copy of the state, so evaluation does not change its memory (as
-Agent-HaSH's held-out episodes do not store).
+### 2.3 How each model learns across arenas
 
-**Inputs.** The controls' observation (foveal ray-cast view, previous action;
-no previous reward, which leaks goal proximity). Idea 3 also gets the store
-flag, the same at-goal signal Agent-HaSH's memory gets, in place of reward.
-Recommended: give idea 3 the agent's grid code as well, so it need not learn
-path integration, and state it as an advantage over the controls.
+This is the main difference between the models, and the section should make
+it explicit.
 
-**Training, best case.** Behaviour cloning on oracle moves, as the controls are
-trained (`CONTINUAL_CONTROLS_PLAN.md` §1.2): an exact target every step and no
-exploration problem, so a failure is strong evidence.
+| | before the test | during the test | where a new goal goes |
+|---|---|---|---|
+| controls | behaviour cloning on a pool of training arenas | gradient steps on each new arena in turn (200 updates per arena), with each method's protection against forgetting | the weights |
+| idea 3 | trained across many lifetimes of several arenas each, by backpropagation through whole lifetimes; then frozen | no weight updates; the state carries through the whole test | the activity |
+| Agent-HaSH | controller trained by RL across many arenas; then frozen | no weight updates; one Hebbian write per arena | the memory's synapses |
 
-- Idea 3 recipe: the generic recipe of `GRID_MLP_NAV_PLAN.md` §7.6 (agreed
-  2026-11-12, never run), with the auxiliary goal-vector loss removed, since it
-  imposes goal storage, the prior this baseline must lack. Supervised DAgger
-  on protocol-order lifetimes, the student driving from the start and the
-  teacher only labelling. Hidden 256, 512, 1024, 2048, the same env-step budget
-  per size, two seeds. One arm with the single-arena grid-decode pretraining
-  and one without, if compute allows.
-- Secondary rows, RL under Agent-HaSH's own training: idea 3 already has PPO
-  runs (GRU 128 and 512, 4000 updates, 154M env steps; `GRID_MLP_NAV_PLAN.md`
-  §10.13). Their checkpoints can be scored on Fig 3's schedule without
-  retraining. PPO versions of the strongest controls (naive, EWC, XdG + SI,
-  CLEAR) are optional.
+Idea 3 and Agent-HaSH share a structure: everything is trained beforehand and
+frozen, and only the memory changes at test. The controls instead learn at
+test. They also receive the goal through their labels (oracle moves toward
+it) from their first episode in an arena, an advantage the other two do not
+have; idea 3 and Agent-HaSH must find the goal and keep it. The controls plan
+already defines idea 3's setup as its "in-context adaptation with zero weight
+updates" control (`CONTINUAL_CONTROLS_PLAN.md` §5.2), called there the one
+result that would hurt the claim. Idea 3 extends it by carrying the state
+across arenas instead of resetting it for each.
 
-**Where each model fails.** The figure must locate the failure, not only score
-it.
+### 2.4 Task and protocol
 
-- Learning a new arena against keeping old ones: P against F, per model.
+Fig 3's schedule: 5 and 20 arenas, 200 updates per arena; each update is one
+store-allowed episode in the current arena (200-step cap), then one held-out
+episode from a random start in every arena seen so far (100-step cap). Goal
+radius 1, as Agent-HaSH trains. Sampled actions. Metrics: P (plasticity),
+ACC (final success) and F (forgetting) from the success matrix a[k, j], and
+path ratio on successful trials.
+
+For idea 3 an "update" changes no weights. Its state carries through the
+store-allowed episodes, and each held-out episode runs from a copy of the
+state, so evaluation does not change its memory, as Agent-HaSH's held-out
+episodes do not store.
+
+### 2.5 Inputs
+
+- Controls: their own observation (foveal ray-cast view, previous action; no
+  previous reward, which leaks goal proximity). The second arm adds the grid
+  code.
+- Idea 3: the controls' observation, the store flag in place of reward (the
+  same at-goal signal Agent-HaSH's memory gets) and the grid code, so it need
+  not learn path integration. The grid code is an advantage over the plain
+  controls and is stated as one; the controls with the grid code are the like
+  for like.
+
+### 2.6 Training
+
+Best case for both: behaviour cloning on oracle moves, an exact target every
+step and no exploration problem.
+
+**Controls.** The existing suite (`CONTINUAL_CONTROLS_PLAN.md`): pretraining
+on the training pool, then sequential cloning on each test arena with each
+method, rerun at goal radius 1, without and with the grid code. 8 seeds, each
+method's configuration reselected by the suite's own rule.
+
+**Idea 3.** Supervised DAgger on lifetimes laid out as the protocol. The
+teacher searches (toward the nearest unvisited cell) before the arena's goal
+is found and goes straight to it after; the student drives from the start and
+the teacher only labels. No auxiliary goal-vector loss: it would impose goal
+storage, the prior this baseline must lack. Hidden 256, 512, 1024 and 2048,
+the same env-step budget per size, two seeds each.
+
+Earlier idea 3 and idea 4 runs, in a different protocol, taught several
+things about training a recurrent network on revisits. They are recipe
+choices here:
+
+1. Train whole lifetimes in protocol order, with the state carried across
+   trials and arenas and the gradient running through the whole lifetime.
+   Storing a goal pays only many steps later.
+2. Start every trial at a random cell and move the agent after each goal
+   touch. A walker that heads to a found goal lets the network re-read the
+   goal from its own path instead of holding it.
+3. Let the student drive from the start. Teacher-driven stages left a gap
+   between the teacher's states and the student's.
+4. Redraw walls and move arenas across the scaffold every update, with many
+   arenas per update. A fixed set of arenas was memorised.
+5. Weight the loss so each arrival position gets equal gradient. In
+   protocol-order lifetimes the last-arriving goal gets a small share, and
+   recall fell with arrival order.
+6. Use a curriculum on the number of arenas per lifetime. Recurrent memories
+   held about as many goals as they were trained on.
+7. Use Adam at 3e-4. At 1e-3 no recurrent memory passed about 3 goals.
+8. Two or more seeds, scored at four or more checkpoints and reported as a
+   series; scores swung 0.2 to 0.3 between checkpoints.
+
+**RL, secondary rows.** Under Agent-HaSH's own training: idea 3 with PPO
+(earlier checkpoints exist, GRU 128 and 512, but come from another protocol;
+rerun or at least rescore on Fig 3's schedule) and, optionally, PPO versions
+of the strongest controls (naive, EWC, XdG + SI, CLEAR).
+
+### 2.7 Where each model fails
+
+The figure has to locate each failure, not only score it.
+
+- Learning a new arena against keeping old ones: P against F.
 - Which goals are lost: success on each arena by the order it arrived.
-- Recall against re-search: steps per revisit against steps per first search.
-  A model that revisits as slowly as it searches holds nothing.
+- Holding against searching: path ratio on held-out trials. A model that
+  holds the goal goes nearly straight; one that searches does not.
 
-Existing evidence: the controls lose earlier arenas (ACC 0.07 to 0.36 at 20
-arenas against Agent-HaSH's 0.98). Idea 3 trained with a teacher (and the
-auxiliary loss) holds about two goals well and later ones poorly, 0.45 to 0.82
-after the find against 1.0; under RL it never uses a found goal, revisiting at
-its search rate (0.32 to 0.40) in search time (70 to 87 steps).
+Expected from earlier runs (other settings, not cited): the controls lose
+earlier arenas; idea 3 holds the first two or three goals and later ones
+poorly; under RL idea 3 never uses a found goal.
 
 ## 3. Part 2: Agent-HaSH's memory prior, only the write varied
 
-**Question.** Given scaffold keys, a separate memory and the store at the
-goal, must the goal be stored in synapses, or could activity hold it?
+### 3.1 Question
 
-**Models.**
+Given scaffold keys, a separate memory and the store at the goal, must the
+goal be stored in synapses, or could activity hold it?
 
-- Hebbian: Agent-HaSH's memory. W = Σ ξ(goal) ξ(goal)ᵀ over the encoder
-  patterns of each arena's goal; a read multiplies W by the current cell's
-  pattern.
-- Activity: idea 4's LSTM, weights frozen after training, so goals live only
-  in its state.
+### 3.2 The shared interface
 
-Same inputs for both: each step, the scaffold encoder's pattern at the current
-cell (d0_base's encoder) and the store flag. Idea 4's earlier runs used views
-plus its own grid phases, so it is retrained. Use the encoder's output, not the
-raw grid code: the raw code is periodic, and only the encoder makes arenas
-nearly orthogonal.
+Both memories plug into the same slot as Agent-HaSH's memory.
 
-**Test, offline.** N held-out arenas, each written once (a walk through the
-goal, flag on the first arrival), then reads at random cells of every arena
-from copies of the final state. A read is correct when the decoded goal is
-within 1.5 cells (chance about 0.02). For Hebbian, decode the recalled pattern
-to the nearest cell's pattern in that arena; also report the direction error
-of q, which is what the controller uses. N from 1 to 100.
-`analysis/idea4/eval_many.py` runs this for idea 4 and already reports
-accuracy by visit position; Hebbian has to be added.
+- In, each step: ξ(x), the scaffold encoder's pattern at the current cell
+  (d0_base's encoder, 1024 numbers), and the store flag, which is 1 at the
+  first arrival at the arena's goal. Use the encoder's output, not the raw
+  grid code: the raw code is periodic, and only the encoder makes arenas
+  nearly orthogonal.
+- Out, each step: an estimate of the current arena's goal pattern, ξ(goal),
+  in the same 1024-number space.
+- From the output to a goal and a direction, the same for both: the goal is
+  the cell of the arena whose pattern is nearest the output; the direction is
+  Agent-HaSH's q, the output minus ξ(x) projected onto the encoder's local
+  map. Because the output lives in Agent-HaSH's space, idea 4 can drop into
+  Agent-HaSH's controller unchanged (supplement S1).
 
-This test is easier than the agent: supervised, an exact target on every
-read, no exploration and no drift from the agent's own behaviour. It bounds
-from above what a memory can do inside the agent.
+### 3.3 The two memories
 
-**Training.** Hebbian: none. Idea 4: `analysis/idea4/train_experience.py`,
-the §7b.11 recipe (Adam 3e-4, strict gate), loss on decoded goal phases at
-reads away from the goal plus confidence. Arms:
+- Synapses (Agent-HaSH's memory). At the flag, add ξ(goal) ξ(goal)ᵀ to the
+  weight matrix W. At every step, read W ξ(x): the sum of the stored goal
+  patterns, each weighted by its similarity to the current cell, so the
+  current arena's goal dominates. Nothing is trained.
+- Activity (idea 4). An LSTM steps on [ξ(x), flag], and a linear readout of
+  its state gives the goal estimate. Its weights are trained (§3.5) and then
+  frozen, so at test a goal can live only in the state.
 
-- fixed training length N_train = 3, 6, 12, no curriculum;
-- a curriculum on lifetime length, as far as it gets;
-- width 2048 for all arms, 1024 for the curriculum arm as a size check; two
-  seeds for the curriculum arm.
+### 3.4 The offline test
 
-**Where activity fails.** The main risk is that idea 4 on scaffold keys holds
-most goals at the N it was trained on: the keys are nearly orthogonal, close to
-the exact-keys test in which an LSTM at width 2048 held 17.5 of 20
-(`GRID_MLP_NAV_PLAN.md` §7b.10). A plot of goals held at one N could then show
-a near tie. The figure rests instead on what is structural.
+N held-out arenas at random places on the scaffold. Each is written once: a
+walk through the arena that passes the goal, with the flag on at the first
+arrival. Then reads at random cells of every arena, from copies of the final
+state. A read is correct when the decoded goal is within 1.5 cells (chance
+about 0.02). Also reported: the direction error of q, and the confidence on
+arenas never written. N from 1 to 100. `analysis/idea4/eval_many.py` runs
+this for idea 4 and reports accuracy by visit position; it needs the
+encoder-pattern inputs and the Hebbian memory added.
 
-1. Capacity follows the training length. Train at N_train, test at 2N, 5N and
-   beyond. Earlier networks trained on 6 goals held about 6 or fewer when
-   tested on 20 (§7b.10). Hebbian storage has no N in its training.
-2. Which goals are lost: accuracy by visit position (the arena runs held the
-   first two and the newest, §7b.14).
+This test is easier than the agent: supervised, an exact target on every read,
+no exploration and no drift from the agent's own behaviour. It bounds from
+above what a memory can do inside the agent.
+
+### 3.5 Training idea 4
+
+`analysis/idea4/train_experience.py`, with the new inputs and output. Each
+training lifetime visits several arenas, each by a walk through its goal.
+Loss on every read: 1 − cos(output, ξ(goal of the current arena)) once that
+arena's goal is stored, plus a confidence loss (1 once stored, 0 before).
+Adam 3e-4 with the strict gate of `GRID_MLP_NAV_PLAN.md` §7b.11. Arms, all at
+width 2048:
+
+- fixed lifetime length N_train = 3, 6 and 12, no curriculum;
+- a curriculum on lifetime length, as far as it gets in the budget, two seeds;
+- the curriculum arm at width 1024, as a size check.
+
+### 3.6 Where activity fails
+
+The main risk is that idea 4 on scaffold keys holds most goals at the N it
+was trained on. The keys are nearly orthogonal, close to the exact-keys test
+in which an earlier LSTM at width 2048 held 17.5 of 20. A plot of goals held
+at one N could then show a near tie. The figure rests on what is structural.
+
+1. Capacity follows the training length. Train at N_train and test at 2N,
+   5N and beyond. Hebbian storage has no N in its training.
+2. Which goals are lost: accuracy by visit position.
 3. Cost: training steps to pass the strict gate at each N, on a log axis.
-   Earlier, each extra goal cost 2 to 3 times the training of the last
-   (§7b.11). Hebbian costs nothing.
-4. Room, as one line: with exact keys the same network can hold most of 20
-   goals, so the limit is learning to write, not state size.
+   Hebbian costs nothing.
+4. Room, as a control: the same LSTM on the exact-keys task (random keys,
+   identical at write and read) at the same N. If it holds most goals there,
+   the limit is learning to write, not state size.
 
 ## 4. Supplement
 
-- Idea 4 inside the agent (§7b.14 and §7b.15): controllers trained around it,
-  the memory trained by PPO, and DAgger on the agent's paths. Every final
-  agent searches (0.37 to 0.585 against 1.000).
-- Idea 1, the table: a different design that also works. It needs a dedicated
-  unit per goal, a winner-take-all read and a separately trained grid MLP. It
-  works on view keys because it picks one row instead of superimposing.
-- Idea 2, if kept: a meta-learned plastic network on view keys interferes,
-  doing worse than an untrained delta rule on centred views.
-- The grid MLP's training compared with the encoder's.
-- Idea 3 with the auxiliary goal loss: even with goal supervision it holds
-  about two goals.
+**S1. Idea 4 inside the agent.** Drop the retrained idea 4 into Agent-HaSH's
+controller in place of the Hebbian memory, possible because both output a
+goal pattern, and run the continual protocol. Two controllers: Agent-HaSH's
+as trained, and the same fine-tuned by PPO around idea 4. Expected from
+earlier runs (idea 1's controller, view inputs; §7b.14 and §7b.15): the memory
+breaks along the agent's own paths, PPO cannot train it, training it on
+recorded agent paths (DAgger) helps for 2 or 3 goals, and every final agent
+searches. Decide whether to rerun in the new interface or report the earlier
+runs as they are, labelled as a different setting.
+
+**S2. Idea 1, the table.** Model: key = the panorama view at the goal, value
+= the goal's grid code, read by best match to the live view; direction from
+the frozen grid MLP. Result to show: it matches or beats Agent-HaSH on the
+continual protocol and on navigation speed. Why it is not the main model: a
+dedicated unit per goal, a winner-take-all read and a separately trained
+direction network. Why it works on views when a Hebbian memory does not: it
+picks one row instead of summing all stored goals, so overlap between keys
+matters only if a wrong row wins. This links to the keys experiment.
+
+**S3. The grid MLP against the encoder.** Both are trained from random walks
+with odometry and see no goals. Show their training data, sample cost and the
+precision of the direction they give (`NN_CONTROL_PLAN.md` §1.8 and §6.4), and
+that Agent-HaSH gets its direction from the memory's geometry with no
+separate decoder.
+
+**S4. Idea 2, a meta-learned plastic network.** A small network that stores
+each goal with a few gradient steps on views, its starting weights and write
+rate meta-learned. Retention falls with N, and it does worse than an untrained
+delta rule on centred views. The cause is overlap between view keys: each
+write leaks into every goal. On nearly orthogonal keys a linear gradient write
+is the delta rule, which belongs with the Hebbian family. So idea 2 supports
+the keys experiment, not a separate claim about write rules. Earlier runs,
+labelled as such, or dropped.
+
+**S5. Idea 3 variants.** With the auxiliary goal-vector loss (goal storage
+imposed): how much it helps. Under RL: the curve of a network that never uses
+a found goal. Hidden-size curve in full.
+
+**S6. Continual-learning controls in full.** Every method, both inputs (with
+and without the grid code), 5 and 20 arenas, the per-arena success matrices,
+and the PPO versions if run.
+
+**S7. The exact-keys control for activity.** The §3.6 item 4 runs in full:
+goals held against N for the LSTM, with and without a curriculum, beside the
+Hebbian memory on the same random keys.
+
+**S8. Training cost in full.** For idea 4, the strict-gate steps at every N
+and width; for idea 3, steps to reach each P and ACC level.
 
 ## 5. Runs needed
 
 | run | for | status |
 |---|---|---|
-| Hebbian on the offline test, scaffold and view keys | keys experiment, part 2 reference | to add to `eval_many.py`; minutes |
-| idea 4 retrained on scaffold-pattern inputs, arms of §3 | part 2 | new input path in `train_experience.py`; scale of the §7b.11 arms |
-| idea 3, generic recipe without the auxiliary loss, 4 sizes × 2 seeds | part 1 | recipe planned in §7.6, never run |
-| idea 3 scored on Fig 3's schedule (new runs and the existing PPO checkpoints) | part 1 | needs held-out episodes from state copies in the protocol |
+| Hebbian on the offline test, scaffold and view keys | keys experiment, part 2 | add to `eval_many.py`; minutes |
+| idea 4 on encoder-pattern inputs and outputs, the §3.5 arms | part 2 | new input and output path in `train_experience.py` |
+| exact-keys control for the LSTM at matching N | part 2 item 4, S7 | `recall_grid.py` with goal-pattern values |
+| controls at goal radius 1, without and with the grid code | part 1 | suite exists; new input channel |
+| Agent-HaSH on Fig 3's schedule at goal radius 1 | part 1 | evaluation only, `run_agenthash_heldout.sh GOAL_RADIUS=1` |
+| idea 3, DAgger recipe, 4 sizes × 2 seeds | part 1 | recipe in §2.6 |
+| idea 3 on Fig 3's schedule (held-out episodes from state copies) | part 1 | protocol change |
+| idea 3 under PPO, rescored or rerun on Fig 3's schedule | part 1, secondary | |
 | PPO controls (naive, EWC, XdG + SI, CLEAR) | part 1, secondary | optional |
+| idea 4 in Agent-HaSH's controller | S1 | if rerun |
 
 ## 6. Open decisions
 
-1. Idea 3's inputs: add the grid code (recommended, stated as an advantage),
-   or match the controls exactly.
-2. Idea 4's output: goal phases decoded to a cell (as now) or the goal's
-   encoder pattern (as Hebbian stores).
-3. Whether the PPO controls are worth running, or the idea 3 PPO rows suffice
+1. Whether the PPO controls are worth running, or the idea 3 PPO rows suffice
    for "the ordering holds under Agent-HaSH's training".
+2. S1: rerun idea 4 in the agent with the new interface, or report the earlier
+   runs as a different setting.
+3. S4: keep idea 2 as supplementary evidence for the keys experiment, or drop
+   it.
