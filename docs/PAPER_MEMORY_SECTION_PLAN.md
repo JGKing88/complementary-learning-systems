@@ -48,15 +48,21 @@ store anything, in weights or in activity, solve it?
 
 | model | where goals live | status |
 |---|---|---|
-| continual-learning controls (naive, EWC, SI, XdG + SI, replay, CLEAR, multi-head, ...) | slow weights | rerun at goal radius 1 |
-| the same controls with the grid code as an extra input | slow weights | new |
+| continual-learning controls (naive, EWC, SI, XdG + SI, replay, CLEAR, multi-head, ...) | slow weights | rerun, §2.6 |
+| the same controls with the encoded state as an extra input | slow weights | new |
 | idea 3, a plain GRU | activity | new, recipe in §2.6 |
+| idea 3 with the encoded state as an extra input | activity | new |
 | Agent-HaSH (d0_base u725) | Hebbian memory on scaffold keys | rescore at goal radius 1 (Fig 3 used 0.5 to match the controls; the model trained at 1.0) |
 
-The controls with the grid code ask whether the scaffold alone, without a
-fast memory, rescues learning in weights. Arenas sit at different places on
-the scaffold, so the grid code tells the network which arena it is in, much as
-XdG's oracle task id does. It could cut interference.
+The encoded state is ξ(x), the scaffold encoder's pattern at the agent's
+true cell, the same pattern Agent-HaSH's memory stores and reads. The arms
+with it ask whether the scaffold alone, without a fast memory, rescues a
+network with no memory prior. Arenas sit at different places on the scaffold
+and the encoder makes them nearly orthogonal, so ξ(x) tells the network which
+arena it is in, much as XdG's oracle task id does. It could cut interference
+for the controls, and it gives idea 3 its position without learning path
+integration. Use the encoder's output, not the raw grid code, which is
+periodic and does not separate arenas as well.
 
 Idea 3 answers a specific objection: the task might not need explicit goal
 storage (a path memory, say). Idea 3 is judged only on behaviour and decides
@@ -76,9 +82,17 @@ it explicit.
 
 Idea 3 and Agent-HaSH share a structure: everything is trained beforehand and
 frozen, and only the memory changes at test. The controls instead learn at
-test. They also receive the goal through their labels (oracle moves toward
-it) from their first episode in an arena, an advantage the other two do not
-have; idea 3 and Agent-HaSH must find the goal and keep it. The controls plan
+test.
+
+The controls also learn the goal without finding it. A control never sees its
+labels as input; the labels are the oracle's moves and enter only the loss.
+But every oracle move points toward the goal, from the first episode in an
+arena, so each gradient step writes the goal's location into the weights
+whether or not the network ever reached it. Idea 3 and Agent-HaSH get the
+goal only when they reach it. This favours the controls, so it is kept: it
+makes their failure a conservative result. (A version with search labels
+before the find, as idea 3's teacher gives, would remove the advantage; no
+such fix was found in the controls' docs.) The controls plan
 already defines idea 3's setup as its "in-context adaptation with zero weight
 updates" control (`CONTINUAL_CONTROLS_PLAN.md` §5.2), called there the one
 result that would hurt the claim. Idea 3 extends it by carrying the state
@@ -100,14 +114,21 @@ episodes do not store.
 
 ### 2.5 Inputs
 
-- Controls: their own observation (foveal ray-cast view, previous action; no
-  previous reward, which leaks goal proximity). The second arm adds the grid
-  code.
-- Idea 3: the controls' observation, the store flag in place of reward (the
-  same at-goal signal Agent-HaSH's memory gets) and the grid code, so it need
-  not learn path integration. The grid code is an advantage over the plain
-  controls and is stated as one; the controls with the grid code are the like
-  for like.
+Every part 1 model gets the inputs Agent-HaSH's controller gets, minus the
+memory readout: the 60-ray foveal view at wall resolution 4, the previous
+action, the previous displacement and the previous reward (d0_base has all
+four on). The second arm of the controls and of idea 3 adds the encoded
+state. Two changes from Fig 3:
+
+- The controls ran at wall resolution 1 and without previous reward (the
+  suite turned it off on the grounds that the Hopfield agent does not get it,
+  but d0_base does). Both are matched to Agent-HaSH here.
+- The previous reward also gives idea 3 its at-goal signal, the same moment
+  Agent-HaSH's memory stores, so it needs no separate store flag.
+
+The view stays as Agent-HaSH's: d0_base has no distal panorama. The
+panorama was added for idea 1's view key and would require retraining
+Agent-HaSH.
 
 ### 2.6 Training
 
@@ -116,8 +137,9 @@ step and no exploration problem.
 
 **Controls.** The existing suite (`CONTINUAL_CONTROLS_PLAN.md`): pretraining
 on the training pool, then sequential cloning on each test arena with each
-method, rerun at goal radius 1, without and with the grid code. 8 seeds, each
-method's configuration reselected by the suite's own rule.
+method. Rerun at goal radius 1 with Agent-HaSH's inputs (§2.5), without and
+with the encoded state; the pretraining is redone with the same inputs. 8
+seeds, each method's configuration reselected by the suite's own rule.
 
 **Idea 3.** Supervised DAgger on lifetimes laid out as the protocol. The
 teacher searches (toward the nearest unvisited cell) before the arena's goal
@@ -149,14 +171,19 @@ choices here:
 8. Two or more seeds, scored at four or more checkpoints and reported as a
    series; scores swung 0.2 to 0.3 between checkpoints.
 
-**RL, secondary rows.** Under Agent-HaSH's own training: idea 3 with PPO
-(earlier checkpoints exist, GRU 128 and 512, but come from another protocol;
-rerun or at least rescore on Fig 3's schedule) and, optionally, PPO versions
-of the strongest controls (naive, EWC, XdG + SI, CLEAR).
+**RL rows.** Under Agent-HaSH's own training (PPO, reward only): idea 3
+(earlier checkpoints exist, GRU 128 and 512, but come from another protocol,
+so rerun) and the strongest controls: naive, EWC, XdG + SI and CLEAR. EWC and
+SI add a penalty to the PPO loss; CLEAR is an RL method already. Report P and
+ACC separately: under RL a control must also find each new goal from reward,
+so a low final score can mean it never learned the arena rather than that it
+forgot it.
 
 ### 2.7 Where each model fails
 
-The figure has to locate each failure, not only score it.
+The main figure shows every control method, both input arms, 5 and 20
+arenas, cloning and PPO, beside idea 3 and Agent-HaSH. It has to locate each
+failure, not only score it.
 
 - Learning a new arena against keeping old ones: P against F.
 - Which goals are lost: success on each arena by the order it arrived.
@@ -285,9 +312,9 @@ labelled as such, or dropped.
 imposed): how much it helps. Under RL: the curve of a network that never uses
 a found goal. Hidden-size curve in full.
 
-**S6. Continual-learning controls in full.** Every method, both inputs (with
-and without the grid code), 5 and 20 arenas, the per-arena success matrices,
-and the PPO versions if run.
+**S6. Per-arena detail for part 1.** The full success matrices a[k, j] for
+every model and arm (the main figure carries the summaries), and each control
+method's configuration selection.
 
 **S7. The exact-keys control for activity.** The §3.6 item 4 runs in full:
 goals held against N for the LSTM, with and without a curriculum, beside the
@@ -303,19 +330,26 @@ and width; for idea 3, steps to reach each P and ACC level.
 | Hebbian on the offline test, scaffold and view keys | keys experiment, part 2 | add to `eval_many.py`; minutes |
 | idea 4 on encoder-pattern inputs and outputs, the §3.5 arms | part 2 | new input and output path in `train_experience.py` |
 | exact-keys control for the LSTM at matching N | part 2 item 4, S7 | `recall_grid.py` with goal-pattern values |
-| controls at goal radius 1, without and with the grid code | part 1 | suite exists; new input channel |
+| controls pretraining with Agent-HaSH's inputs, without and with the encoded state | part 1 | suite exists; new input channels |
+| controls, every method, goal radius 1, both arms, 5 and 20 arenas | part 1 | suite exists |
 | Agent-HaSH on Fig 3's schedule at goal radius 1 | part 1 | evaluation only, `run_agenthash_heldout.sh GOAL_RADIUS=1` |
-| idea 3, DAgger recipe, 4 sizes × 2 seeds | part 1 | recipe in §2.6 |
+| idea 3, DAgger recipe, 4 sizes × 2 seeds × both arms | part 1 | recipe in §2.6 |
 | idea 3 on Fig 3's schedule (held-out episodes from state copies) | part 1 | protocol change |
-| idea 3 under PPO, rescored or rerun on Fig 3's schedule | part 1, secondary | |
-| PPO controls (naive, EWC, XdG + SI, CLEAR) | part 1, secondary | optional |
+| idea 3 under PPO on Fig 3's setup | part 1 | rerun |
+| PPO controls (naive, EWC, XdG + SI, CLEAR), both arms | part 1 | penalties added to the PPO loss; CLEAR as is |
 | idea 4 in Agent-HaSH's controller | S1 | if rerun |
 
 ## 6. Open decisions
 
-1. Whether the PPO controls are worth running, or the idea 3 PPO rows suffice
-   for "the ordering holds under Agent-HaSH's training".
-2. S1: rerun idea 4 in the agent with the new interface, or report the earlier
+Decided 2026-11-29: PPO controls run; the controls are main text.
+
+1. S1: rerun idea 4 in the agent with the new interface, or report the earlier
    runs as a different setting.
-3. S4: keep idea 2 as supplementary evidence for the keys experiment, or drop
+2. S4: keep idea 2 as supplementary evidence for the keys experiment, or drop
    it.
+3. The view: Agent-HaSH's own (fine wall code at resolution 4, no panorama) as
+   planned, or a view with fine and coarse components, which would mean
+   retraining Agent-HaSH on it.
+4. The controls' labels: keep the oracle's goal-directed labels from the first
+   episode (an advantage to the controls, so conservative), or give them
+   search labels before the find, as idea 3's teacher does.
