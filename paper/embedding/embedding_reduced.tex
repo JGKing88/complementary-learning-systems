@@ -626,76 +626,116 @@ with a zero-truncated Poisson distribution, the correction that
 above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$. The half-width they imply is
 $w = c(\theta)\,r$.
 
-\subsection{Fields and kernels in grid periods}\label{sec:gridunits}
+\subsection{Field sizes in grid periods}\label{sec:gridunits}
 
 \begin{figure}[tbp]
   \centering
   \includegraphics[width=\textwidth]{fig3g_grid_periods.pdf}
-  \caption{\textbf{The code and the recordings in grid periods.}
-  \textbf{a}, Field length on a track against the half-width, both over the
-  largest grid period, for the code at five active shares
-  (equations~\eqref{eq:track} and \eqref{eq:c}). Black dots are CA3 at three
-  dorsoventral levels on an 18 m track, at the measured half-width and mean
-  field length, with the largest grid period taken as 3.7 m. Each black line
-  shows where its dot moves as the largest grid period goes from 10 m to
-  2.7 m.
-  \textbf{b}, The grid period that a direct readout of grid cells would need,
-  $4w$, for each rat recording, from its field sizes and gaps (bars) and from
-  its measured kernel (diamonds). Grey bands are grid spacings measured in
-  rats: five modules in boxes, the fifth uncertain and drawn lighter, and the
-  intermediate and ventral sites on the 18 m track. The dashed line is the
-  spacing estimated for the ventral pole.}
+  \caption{\textbf{Field sizes in grid periods.}
+  \textbf{a}, The distribution of field lengths on a track for the code, in
+  units of the largest grid period, at four half-widths and three active
+  shares. Fields are runs above threshold along rows of whole-torus unit maps,
+  200 to 14000 fields per distribution. White dots are means. On the right,
+  the mean field length of CA3 at three dorsoventral levels on an 18 m track,
+  with the largest grid period taken as 3.7 m (dots) and as 10 m to 2.7 m
+  (lines).
+  \textbf{b}, The grid spacing that a direct readout of grid cells would need
+  to give each rat recording's fields, equation~\eqref{eq:spacing}. Grey bands
+  are grid spacings measured in rats: five modules in boxes, the fifth
+  uncertain and drawn lighter, and the intermediate and ventral sites on the
+  18 m track. The dashed line is the spacing estimated for the ventral pole.}
   \label{fig:gridunits}
 \end{figure}
 
 The code's lengths do not depend on the grid period. The network of
 Section~\ref{sec:grid} computes it from grid cells at any half-width.
-Fig.~\ref{fig:gridunits}a shows what it gives in that unit. Field length on a
-track is $1.5$ to $3.0$ half-widths as the active share runs from 1 to 50\%
-(Table~\ref{tab:family}), so the code occupies a narrow band, and the band
-runs past one grid period without a break.
+Fig.~\ref{fig:gridunits}a shows the field sizes that gives, measured in grid
+periods. At a half-width of half a grid period, fields on a track average
+$0.8$ to $1.0$ periods. At one period they average $1.5$ to $2.1$, at two
+$3.2$ to $4.3$ and at four $6.2$ to $8.4$, the larger value at 26\% active
+and the smaller at 2\%. The means are within 6\% of
+equation~\eqref{eq:track}. Each distribution is broad. Its 5th and 95th
+percentiles are a factor of 7 to 11 apart, so a population with fields of one
+period on average has fields from a quarter of a period to three periods.
 
-The three CA3 populations recorded on an 18 m track \citep{kjelstrup2008}
-have both a measured half-width, $0.4$, $1.9$ and $3.3$ m at dorsal,
-intermediate and ventral sites, and a mean field length, $0.98$, $3.73$ and
-$5.52$ m. Their fields are $2.4$, $2.0$ and $1.7$ half-widths long, inside
-the band at every level. Where they sit along the band depends on the largest
-grid period, which is not known for these animals. The largest spacing
-measured on that track is $2.7$ to $3.7$ m, at sites three quarters of the
-way down the medial entorhinal cortex \citep{brun2008}, and extrapolating the
-ratio between modules to the ventral pole gives about 10 m
-\citep{stensola2012}. With $3.7$ m the three half-widths are $0.11$, $0.50$
-and $0.90$ grid periods. With 10 m they are $0.04$, $0.19$ and $0.33$.
+CA3 fields on an 18 m track average $0.98$, $3.73$ and $5.52$ m at dorsal,
+intermediate and ventral sites \citep{kjelstrup2008}. Their size in grid
+periods depends on the largest grid period, which is not known for these
+animals. The largest spacing measured on that track is $2.7$ to $3.7$ m, at
+sites three quarters of the way down the medial entorhinal cortex
+\citep{brun2008}, and extrapolating the ratio between modules to the ventral
+pole gives about 10 m \citep{stensola2012}. With $3.7$ m the three field
+lengths are $0.26$, $1.0$ and $1.5$ grid periods, and with 10 m they are
+$0.10$, $0.37$ and $0.55$. The code gives fields of one to one and a half
+periods at half-widths of half a period to one period, and the half-widths
+measured for intermediate and ventral CA3, $1.9$ and $3.3$ m, are $0.50$ and
+$0.90$ of $3.7$ m.
 
-\paragraph{The grid period a direct readout would need.}
-Section~\ref{sec:grid} shows that for a grid code of this form a readout has
-a half-width of at most a quarter of the largest period it reads. Turned
-around, a population with half-width $w$ that read grid cells directly would
-need a grid period of at least $4w$. That is a lower bound. Bumps $0.25$ to
-$0.35$ of a period wide give a half-width of $0.16$ to $0.20$ of the period,
-which asks for a period of 5 to 6 half-widths, and a threshold narrows the
-kernel further. Fig.~\ref{fig:gridunits}b sets $4w$ for each rat recording
-against the grid spacings measured in rats. Five modules have been measured
-in boxes, with spacings from $0.39$ to $1.72$ m, the fifth uncertain, all in
-the dorsal half of the medial entorhinal cortex \citep{stensola2012}. On the
-18 m track, spacing at intermediate and ventral sites was $2.0$ to $3.7$ m
-\citep{brun2008}.
+\paragraph{The grid spacing a direct readout would need.} Could fields of a
+given size be read straight from grid cells? A random projection of any
+population gives each cell an input whose covariance is the population's
+kernel, as in Section~\ref{sec:gp}. Field sizes then follow from the
+threshold and from the correlation length of that kernel,
+$\sigma = \sqrt{-\rho(0)/\rho''(0)}$. On a track the mean field length is
+$2\pi\sigma\,\Qt(\theta)\,e^{\theta^2/2}$ for any smooth stationary Gaussian
+input, by the derivation of equation~\eqref{eq:track}. For grid cells the
+correlation length is limited by the grid spacing. With the mean rate removed,
+grid cells on hexagonal lattices whose largest spacing is $\lambda$ have
+\begin{equation}
+  \sigma \;\le\; \frac{\sqrt3}{2\sqrt2\,\pi}\,\lambda = 0.195\,\lambda .
+  \label{eq:spacing}
+\end{equation}
+\begin{derivation}
+The kernel of one module, with the mean rate removed, is periodic on the
+module's lattice, so
+$\rho(\Delta) = \sum_{k}a_k\cos(k\cdot\Delta)$ over the nonzero vectors $k$ of
+the reciprocal lattice, with $a_k\ge0$ because $\rho$ is a covariance, and
+$\sum_ka_k = \rho(0)$. Then
+$-\partial_a\partial_b\rho(0) = \sum_ka_k\,k_ak_b$. For bumps that share the
+lattice's sixfold symmetry the weights $a_k$ do too, and the sum is
+$\tfrac12\sum_ka_k|k|^2\,\delta_{ab}$. Every $|k|$ is at least the shortest
+reciprocal vector, $4\pi/\sqrt3\lambda$ for a hexagonal lattice of spacing
+$\lambda$, so $-\rho''(0)/\rho(0)\ge 8\pi^2/3\lambda^2$ along any direction,
+which is \eqref{eq:spacing}. Equality holds when each cell's tuning has only
+the lowest harmonics. The kernel of several modules is a weighted sum of
+theirs, so the bound holds with the largest spacing. For a square lattice of
+period $\lambda$, as in our simulations, the shortest vector is $2\pi/\lambda$
+and the bound is $\sqrt2\,\lambda/2\pi = 0.225\,\lambda$.
+\end{derivation}
+\noindent Numerically, Gaussian bumps $0.2$, $0.35$ and $0.6$ of the spacing
+wide on a hexagonal lattice give $\sigma = 0.11$, $0.17$ and $0.195$ of the
+spacing. In terms of field size, a direct readout of grid cells has a mean
+field length of at most $1.22\,\lambda\,\Qt(\theta)\,e^{\theta^2/2}$, which
+is $0.61$ of the spacing at 50\% active, $0.28$ at 10\% and $0.18$ at 1\%.
 
-Rat CA1 in arenas of $0.5$ and $2.2$ m$^2$ needs a period of $0.26$ and
-$0.60$ m, which the smallest modules supply. In arenas of $8.2$ to
-$18.6$ m$^2$ and on the 48 m track it needs $1.0$ to $1.6$ m, the fourth
-module or the fifth. Dorsal CA3 on the 18 m track needs $1.6$ to $2.4$ m.
-Intermediate CA3 needs $7.4$ m, twice the largest spacing measured and inside
-the 10 m estimate. Ventral CA3 needs $10$ to $13$ m, more than any measured
-spacing and at or beyond the estimate. So one recorded population, ventral
-CA3, has a kernel that no known grid period could give by direct readout.
-Intermediate CA3 has one only if grid periods of more than 7 m exist. Dorsal
-populations in spaces of several metres need the largest modules, and in
-small spaces the small modules are enough.
+A recording whose field size and field count imply a correlation length $r$
+(Table~\ref{tab:pops}) would therefore need a grid spacing of at least
+$r/0.195 = 5.1\,r$ to be read directly from grid cells.
+Fig.~\ref{fig:gridunits}b sets that against the grid spacings measured in
+rats. Five modules have been measured in boxes, with spacings from $0.39$ to
+$1.72$ m, the fifth uncertain, all in the dorsal half of the medial
+entorhinal cortex \citep{stensola2012}. On the 18 m track, spacing at
+intermediate and ventral sites was $2.0$ to $3.7$ m \citep{brun2008}.
 
-Two cautions apply. No study has the kernel and the grid spacing from the
-same animals. And spacing on a track is a one-dimensional section of the
-lattice, so it need not equal the spacing measured in a box.
+Rat CA1 in arenas of $0.5$ and $2.2$ m$^2$ needs a spacing of $0.5$ and
+$1.0$ m, which the box modules supply. In arenas of $8.2$ to $18.6$ m$^2$ it
+needs $1.5$ to $2.4$ m and on the 48 m track $2.8$ m. That is more than the
+four well-sampled modules, whose largest spacing is $1.28$ m, and is reached
+only by the uncertain fifth or by the spacings seen at intermediate and
+ventral sites on the long track. Dorsal CA3 on the 18 m track needs $4.2$ m,
+intermediate CA3 $10$ m and ventral CA3 $14$ m, against a largest measured
+spacing of $3.7$ m and an estimate of about 10 m. So at all three levels the
+CA3 fields on that track are larger than a direct readout of any measured
+grid spacing would give, most clearly the ventral ones. The measured kernels
+agree. With a half-width of at most a quarter of the period
+(Section~\ref{sec:grid}), the three CA3 kernels would need periods of $1.6$,
+$7.4$ and $13$ m.
+
+Four cautions apply. No study has fields and grid spacing from the same
+animals. Spacing on a track is a one-dimensional section of the lattice, so
+it need not equal the spacing measured in a box. The correlation lengths come
+from field size and field count, which depend on how fields are detected. And
+the bound is for an input made of grid cells alone.
 
 \subsection{Half-width and active share in units of the environment}\label{sec:eunits}
 
@@ -813,7 +853,7 @@ have it for rat CA1 in one arena. The recordings of \citet{rich2014} on a
 of the ventral CA3 recording with simultaneously recorded cells, in
 environments of several sizes, with fields counted in every cell, would test
 the candidate population directly. Grid cells recorded in the same animals
-would give the largest grid period, which the comparison of
+would give the largest grid spacing, which the comparison of
 Fig.~\ref{fig:gridunits} has to take from other studies.
 
 \section{From the grid code to the ideal code}\label{sec:grid}
@@ -987,10 +1027,12 @@ on long tracks, and where a half-width was measured it agrees with the one
 the fields imply. In our navigation agent a half-width of a quarter of the
 environment reaches every goal.
 
-A population with half-width $w$ that read grid cells directly would need a
-grid period of at least $4w$. Dorsal populations in rats need $0.3$ to
-$2.4$ m, which measured grid modules supply. Ventral CA3 needs $10$ to
-$13$ m, more than any grid period measured.
+Read straight from grid cells, fields that imply a correlation length $r$
+would need a grid spacing of at least $5.1\,r$. Rat CA1 in small arenas needs
+$0.5$ to $1.0$ m, which measured grid modules supply. In large arenas and on
+a 48 m track it needs $1.5$ to $2.8$ m, more than the well-sampled dorsal
+modules. CA3 on an 18 m track needs $4$ to $14$ m, more than any grid spacing
+measured.
 
 The argument for the code runs as follows. Large place fields exist, and
 place fields have the statistics of a thresholded Gaussian process
@@ -1007,9 +1049,10 @@ and a three-stage network computes them. The structure the map should produce
 is set by function. It is the kernel whose half-width covers the distances the
 animal has to navigate. The two premises come from different populations. The
 statistics of a thresholded Gaussian process have been tested in dorsal CA1,
-whose fields are small enough for a readout of the largest grid modules, and a
-kernel too wide for such a readout has been recorded only in ventral CA3, and
-in intermediate CA3 unless grid periods of more than 7 m exist, in one study. The argument applies in full to a population in
+whose fields in rats are small enough for a readout of the largest grid
+spacings measured, and
+fields too large for such a readout have been recorded most clearly in
+intermediate and ventral CA3, in one study. The argument applies in full to a population in
 which both hold, and that has not been tested.
 
 \bibliographystyle{abbrvnat}
