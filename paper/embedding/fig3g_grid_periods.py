@@ -170,8 +170,9 @@ fs.panel_label(ax, "a", dx=-0.14, dy=1.06)
 
 # -- b: the grid spacing a direct readout would need ---------------------------------
 rows = []
-for name, (length, cnt) in CA3.items():
-    r, th = from_track(length, rate_from_count_among_active(cnt, 16.5, length))
+CA3FIT = json.loads((fs.FIGDIR / "ca3_track_fit.json").read_text())
+for name in CA3:
+    r = CA3FIT[name]["widest_field"]["r_m"]          # fitted on the finite track
     rows.append((f"rat CA3 {name}, 18 m track", (r, r), fs.INK))
 r48, _ = from_track(0.65, 0.074)
 rows.append(("rat CA1, 48 m track", (r48, r48), fs.BLUE))

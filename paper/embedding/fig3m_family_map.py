@@ -74,15 +74,21 @@ def arena_point(f, w_over_E):
 # process (their code: gaussian_filter(white noise, sigma), derivative variance
 # 0.5 / sigma^2). Its covariance is exp(-d^2 / 4 sigma^2), so r = sqrt(2) sigma.
 S2 = np.sqrt(2.0)
+# CA3 on the 18 m track: fitted by simulation on the finite track with the study's
+# field rule (analysis/recorded_kernels/ca3_track_fit.py), widest-field reading
+CA3FIT = {k: v["widest_field"] for k, v in
+          json.loads((fs.FIGDIR / "ca3_track_fit.json").read_text()).items()}
+# arena sides in m (Harland et al. 2021), keyed by the area label
+ARENA_DIMS = {0.5: (0.9, 0.6), 2.2: (1.8, 1.2), 8.2: (3.5, 2.35), 18.6: (5.3, 3.5)}
 # name: (r in m, theta, E in m, region)
 TRACKS = {
     "bat CA1, 6 m": (S2 * 1.0, 2.4, 6.0, "CA1"),
     "bat CA1, 130 m": (S2 * 2.2, 1.2, 130.0, "CA1"),
     "bat CA1, 200 m": (S2 * 2.4, 1.1, 200.0, "CA1"),
     "rat CA1, 48 m": (*from_track(0.65, 0.074), 48.0, "CA1"),
-    "rat CA3 dorsal, 18 m": (*from_track(0.98, rate_from_count_among_active(1.5, 16.5, 0.98)), 16.5, "CA3"),
-    "rat CA3 intermediate": (*from_track(3.73, rate_from_count_among_active(1.7, 16.5, 3.73)), 16.5, "CA3"),
-    "rat CA3 ventral": (*from_track(5.52, rate_from_count_among_active(1.6, 16.5, 5.52)), 16.5, "CA3"),
+    "rat CA3 dorsal, 18 m": (CA3FIT["dorsal"]["r_m"], CA3FIT["dorsal"]["theta"], 16.5, "CA3"),
+    "rat CA3 intermediate": (CA3FIT["intermediate"]["r_m"], CA3FIT["intermediate"]["theta"], 16.5, "CA3"),
+    "rat CA3 ventral": (CA3FIT["ventral"]["r_m"], CA3FIT["ventral"]["theta"], 16.5, "CA3"),
 }
 ARENAS = {0.5: (S2 * 0.1, 2.2), 2.2: (S2 * 0.2, 1.6), 8.2: (S2 * 0.3, 1.2), 18.6: (S2 * 0.4, 1.2)}
 # our analysis of Tanni et al. (2022), four rats: diameter / E, fields per cell
@@ -107,12 +113,15 @@ for name, (r, th, E, _) in TRACKS.items():
         field_over_E=float(emb.field_length_1d(th) * r / E),
         fields_per_cell=float(count_track(th, E / r)), w_over_E=float(c(th) * r / E))
 for area, (r, th) in ARENAS.items():
-    E = float(np.sqrt(2 * area))
+    a_, b_ = ARENA_DIMS[area]
+    E = float(np.hypot(a_, b_))
     out["arenas"][str(area)] = dict(
         r_m=float(r), theta=float(th), E_m=float(E),
         active_share=float(Q(th)), E_over_w=float(E / (c(th) * r)),
         diameter_over_E=float(emb.field_diameter(th) * r / E),
-        fields_per_cell=float(count_arena(th, np.sqrt(area) / r)), w_over_E=float(c(th) * r / E))
+        fields_per_cell=float(emb.field_density(th) * a_ * b_ / r ** 2
+                              + (a_ + b_) / r * np.exp(-th ** 2 / 2) / (2 * np.pi) + Q(th)),
+        w_over_E=float(c(th) * r / E))
 
 W_TRACK = [3, 6, 12, 25, 50, 100]          # the lines are w = E / k
 W_ARENA = [3, 6, 12, 25]

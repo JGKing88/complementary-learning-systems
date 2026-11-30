@@ -262,7 +262,7 @@ the fluctuations of $K_M$ otherwise. Their results for the distributions
 of field sizes, gaps and counts apply to these units, and
 Appendix~\ref{sec:same} checks that in simulation. The code differs from
 their model in two ways. Its units are tied together by \eqref{eq:popexact}, so
-the population carries the kernel without sampling error. And the correlation
+before the threshold the population carries the kernel without sampling error. And the correlation
 structure, which their model takes as given, is here fixed by what the
 population is for, and is computed from grid cells
 (Section~\ref{sec:grid}).
@@ -613,22 +613,36 @@ which \citet{mainali2025} use in the same form.
 This is the kind of fit that \citet{mainali2025} made to dorsal CA1, and we
 take their fitted values for bats in tunnels of 6, 130 and 200 m
 \citep{eliav2021} and for rats in arenas of 0.5 to 18.6 m$^2$
-\citep{harland2021}. Their normalised threshold is our $\theta$. The length
-they report, $\sigma$, is the width of the Gaussian filter that generates the
-process in their published code. That gives the covariance
-$e^{-d^2/4\sigma^2}$, so $r = \sqrt2\,\sigma$. Their table states no unit,
-and we read it in metres. With this reading their fit to the 200 m tunnel
-gives a mean field of $5.3$ m, against $5.7$ m in the published field lists.
-Reading $\sigma$ as $r$ would give $3.75$ m. We
+\citep{harland2021}. Their normalised threshold is our $\theta$, set from
+cells that have fields. The length they report can be read in two ways. Their
+paper defines it as the correlation length, which would make it our $r$.
+Their published code makes the process by passing white noise through a
+Gaussian filter of width $\sigma_{\mathrm f}$ and sets the variance of the
+derivative to $1/2\sigma_{\mathrm f}^2$. That is the covariance
+$e^{-d^2/4\sigma_{\mathrm f}^2}$, for which $r = \sqrt2\,\sigma_{\mathrm f}$,
+and the code's example for the 200 m tunnel uses $2.5$ where the paper
+reports $2.4$. We take the reported values to be $\sigma_{\mathrm f}$, in
+metres, although their table states no unit. The evidence is mostly for this
+reading. Their 200 m fit then gives a mean field of $5.3$ m against $5.7$ m
+in the published field lists, where the other reading gives $3.75$ m, and
+their 6 m fit gives $1.30$ m against $1.32$ m reported. One number goes the
+other way. The mean distance between fields in the 200 m tunnel is $22$ m in
+the lists, against $34$ m with this reading and $24$ m with the other. Their
+code has no model for arenas, so for the arena fits the conversion is by
+analogy. We
 add two recordings ourselves. On a 48 m track, rat CA1 fields were $0.65$ m
 long on average with $0.074$ fields per metre per cell \citep{rich2014}. On an
-18 m track, of which 16.5 m was analysed, CA3 fields were $0.98$, $3.73$ and
-$5.52$ m long at dorsal, intermediate and ventral sites, with $1.5$, $1.7$
-and $1.6$ fields per running direction among cells that had fields
-\citep{kjelstrup2008}. We convert those counts to a number of fields per cell
-with a zero-truncated Poisson distribution, the correction that
-\citet{mainali2025} apply to the arena data, and to a rate with the count
-above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$. The half-width they imply is
+18 m track, of which 16.5 m was analysed, the widest field of a CA3 cell was
+$0.98$, $3.73$ and $5.52$ m long on average at dorsal, intermediate and
+ventral sites, with $1.5$, $1.7$ and $1.6$ fields per running direction among
+cells that had fields \citep{kjelstrup2008}. A field there is a stretch
+firing above a fifth of the cell's peak rate. These fields are a large share
+of the track, so the formulas above do not apply. We fitted $r$ and $\theta$
+by simulation instead, with model cells on a 16.5 m track and the study's
+field rule, until the two published numbers were matched. This gives
+$r = 0.76$, $1.77$ and $2.33$ m with 8, 36 and 50\% active, where the
+formulas would give $0.81$, $2.0$ and $2.8$ m. Table~\ref{tab:pops} lists
+$r$ and $\theta$ for every recording. The half-width they imply is
 $w = c(\theta)\,r$.
 
 \subsection{Field sizes in grid periods}\label{sec:gridunits}
@@ -642,13 +656,14 @@ $w = c(\theta)\,r$.
   shares. Fields are runs above threshold along rows of whole-torus unit maps,
   200 to 14000 fields per distribution. White dots are means. On the right,
   the mean field length of CA3 at three dorsoventral levels on an 18 m track,
-  with the largest grid period taken as 3.7 m (dots) and as 10 m to 2.7 m
-  (lines).
+  with the largest grid period taken as 3.7 m, the mean spacing at the
+  most ventral entorhinal sites recorded on that track (dots), and as 10 m to
+  2.7 m (lines).
   \textbf{b}, The grid spacing that a direct readout of grid cells would need
   to give each rat recording's fields, equation~\eqref{eq:spacing}. Grey bands
   are grid spacings measured in rats: five modules in boxes, the fifth
-  uncertain and drawn lighter, and the intermediate and ventral sites on the
-  18 m track. The dashed line is the spacing estimated for the ventral pole.}
+  uncertain and drawn lighter, and the group means at intermediate and
+  ventral sites on the 18 m track. The dashed line is the spacing estimated for the ventral pole.}
   \label{fig:gridunits}
 \end{figure}
 
@@ -662,29 +677,48 @@ equation~\eqref{eq:track}. Each distribution is broad. Its 5th and 95th
 percentiles are a factor of 6.5 to 11 apart, so a population with fields of one
 period on average has fields from a quarter of a period to three periods.
 
-CA3 fields on an 18 m track average $0.98$, $3.73$ and $5.52$ m at dorsal,
-intermediate and ventral sites \citep{kjelstrup2008}. Their size in grid
-periods depends on the largest grid period, which is not known for these
-animals. The largest spacing measured on that track is $2.7$ to $3.7$ m, at
-sites three quarters of the way down the medial entorhinal cortex
-\citep{brun2008}, and extrapolating the ratio between modules to the ventral
-pole gives about 10 m \citep{stensola2012}. With $3.7$ m the three field
-lengths are $0.26$, $1.0$ and $1.5$ grid periods, and with 10 m they are
-$0.10$, $0.37$ and $0.55$. The code gives fields of one to one and a half
-periods at half-widths of half a period to one period, and the half-widths
-measured for intermediate and ventral CA3, $1.9$ and $3.3$ m, are $0.50$ and
-$0.90$ of $3.7$ m.
+On the 18 m track the widest field of a CA3 cell averages $0.98$, $3.73$
+and $5.52$ m at dorsal, intermediate and ventral sites \citep{kjelstrup2008}.
+Its size in grid periods depends on the largest grid period, which is not
+known for these animals. For entorhinal cells on that track, the distance
+between neighbouring fields was summarised per cell by its minimum and its
+median. At the most ventral sites recorded, three quarters of the way down
+the medial entorhinal cortex, the group means of those two were $2.7$ and
+$3.7$ m \citep{brun2008}. Single distances were longer, and extrapolating the
+ratio between modules to the ventral pole gives about 10 m
+\citep{stensola2012}. With $3.7$ m the three field lengths are $0.26$,
+$1.0$ and $1.5$ grid periods, and with 10 m they are $0.10$, $0.37$ and
+$0.55$. The code gives fields of one to one and a half periods at
+half-widths of half a period to one period, and the half-widths measured for
+intermediate and ventral CA3, $1.9$ and $3.3$ m, are $0.50$ and $0.90$ of
+$3.7$ m.
 
-\paragraph{The grid spacing a direct readout would need.} Could fields of a
-given size be read straight from grid cells? A random projection of any
-population gives each cell an input whose covariance is the population's
-kernel, as in Section~\ref{sec:gp}. Field sizes then follow from the
-threshold and from the correlation length of that kernel,
-$\sigma = \sqrt{-\rho(0)/\rho''(0)}$. On a track the mean field length is
-$2\pi\sigma\,\Qt(\theta)\,e^{\theta^2/2}$ for any smooth stationary Gaussian
-input, by the derivation of equation~\eqref{eq:track}. For grid cells the
-correlation length is limited by the grid spacing. With the mean rate removed,
-grid cells on hexagonal lattices whose largest spacing is $\lambda$ have
+\paragraph{Entorhinal and CA3 populations on the same track.} The most
+direct comparison needs no model. The same laboratory measured the
+population-vector correlation of entorhinal cells on that track. Its band
+width at a correlation of one half was $0.32$, $0.47$ and $0.67$ m at the
+three levels \citep{brun2008}, against $0.81$, $3.71$ and $6.66$ m for CA3
+\citep{kjelstrup2008}. So the CA3 population stays similar to itself over a
+distance $2.5$, $7.9$ and $9.9$ times longer than the entorhinal population
+at the matching level. A threshold can only narrow a kernel
+(Section~\ref{sec:threshold}), so a thresholded random projection of those
+entorhinal cells would have a band no wider than theirs. The two studies
+differ in how rate maps were normalised, and the cells come from different
+animals.
+
+\paragraph{The grid spacing a direct readout would need.} The same point can
+be put as a bound. Suppose each cell's input is a dense random projection of
+grid cells alone, with weights that do not depend on a grid cell's phase.
+The input is then close to a Gaussian process whose covariance is the grid
+population's kernel, as in Section~\ref{sec:gp}, and field sizes follow from
+the threshold and from the correlation length of that kernel,
+$\sqrt{-\rho(0)/\rho''(0)}$, which for our code is $r$. On a track the mean
+field length is $2\pi r\,\Qt(\theta)\,e^{\theta^2/2}$ for any smooth
+stationary Gaussian input, by the derivation of equation~\eqref{eq:track}.
+For grid cells the correlation length is limited by the grid spacing. With
+the mean rate removed, grid cells with bumps of sixfold symmetry on hexagonal
+lattices whose largest spacing is $\lambda$ have a correlation length
+$\sigma$ with
 \begin{equation}
   \sigma \;\le\; \frac{\sqrt3}{2\sqrt2\,\pi}\,\lambda = 0.195\,\lambda .
   \label{eq:spacing}
@@ -708,39 +742,43 @@ and the bound is $\sqrt2\,\lambda/2\pi = 0.225\,\lambda$.
 \end{derivation}
 \noindent Numerically, Gaussian bumps $0.2$, $0.35$ and $0.6$ of the spacing
 wide on a hexagonal lattice give $\sigma = 0.11$, $0.17$ and $0.195$ of the
-spacing. In terms of field size, a direct readout of grid cells has a mean
-field length of at most $1.22\,\lambda\,\Qt(\theta)\,e^{\theta^2/2}$, which
-is $0.61$ of the spacing at 50\% active, $0.28$ at 10\% and $0.18$ at 1\%.
+spacing. In terms of field size, for thresholds at or above zero a direct
+readout of grid cells has a mean field length of at most
+$1.22\,\lambda\,\Qt(\theta)\,e^{\theta^2/2}$, which is $0.61$ of the spacing
+at 50\% active, $0.28$ at 10\% and $0.18$ at 1\%.
 
-A recording whose field size and field count imply a correlation length $r$
+A recording whose fields imply a correlation length $r$
 (Table~\ref{tab:pops}) would therefore need a grid spacing of at least
-$r/0.195 = 5.1\,r$ to be read directly from grid cells.
-Fig.~\ref{fig:gridunits}b sets that against the grid spacings measured in
-rats. Five modules have been measured in boxes, with spacings from $0.39$ to
-$1.72$ m, the fifth uncertain, all in the dorsal half of the medial
-entorhinal cortex \citep{stensola2012}. On the 18 m track, spacing at
-intermediate and ventral sites was $2.0$ to $3.7$ m \citep{brun2008}.
+$r/0.195 = 5.1\,r$ under those assumptions. Fig.~\ref{fig:gridunits}b sets
+that against grid spacings measured in rats. Five modules have been measured
+in boxes, with spacings from $0.39$ to $1.72$ m, the fifth uncertain, all in
+the dorsal half of the medial entorhinal cortex \citep{stensola2012}. On the
+18 m track the group means at intermediate and ventral sites run from $2.0$
+to $3.7$ m \citep{brun2008}.
 
 Rat CA1 in an arena of $0.5$ m$^2$ needs a spacing of $0.7$ m, which the
 box modules supply. In an arena of $2.2$ m$^2$ it needs $1.5$ m, which only
 the uncertain fifth module reaches. In arenas of $8.2$ to $18.6$ m$^2$ and on
 the 48 m track it needs $2.2$ to $3.3$ m. That is more than any module
-measured in a box, and is reached only by the spacings seen at intermediate
-and ventral sites on the long track. Dorsal CA3 on the 18 m track needs $4.2$ m,
-intermediate CA3 $10$ m and ventral CA3 $14$ m, against a largest measured
-spacing of $3.7$ m and an estimate of about 10 m. So at all three levels the
-CA3 fields on that track are larger than a direct readout of any measured
-grid spacing would give, most clearly the ventral ones. The measured kernels
-give the same answer at the intermediate and ventral levels and not at the
-dorsal one. With a half-width of at most a quarter of the period
+measured in a box, and is within the group means at intermediate and ventral
+sites on the long track. CA3 on the 18 m track needs $3.9$ m at dorsal sites,
+$9.1$ m at intermediate sites and $12$ m at ventral sites. The dorsal value
+is at the top of the track means. The intermediate and ventral values are
+beyond them and near or beyond the 10 m estimate. The measured kernels give
+the same answer at the intermediate and ventral levels and not at the dorsal
+one. With a half-width of at most a quarter of the period
 (Section~\ref{sec:grid}), the three CA3 kernels would need periods of $1.6$,
 $7.4$ and $13$ m, and measured spacings supply $1.6$ m.
 
-Four cautions apply. No study has fields and grid spacing from the same
-animals. Spacing on a track is a one-dimensional section of the lattice, so
-it need not equal the spacing measured in a box. The correlation lengths come
-from field size and field count, which depend on how fields are detected. And
-the bound is for an input made of grid cells alone.
+Several cautions apply. No study has fields and grid spacing from the same
+animals. Spacing on a track is a one-dimensional section of the lattice. On
+this track the dorsal group means, $0.9$ and $1.7$ m, are two to three times
+the spacings measured in boxes at that level, so track values may overstate
+spacing. The correlation lengths come from field size and field count, which
+depend on how fields are detected. With half the smoothing our arena fit
+gives an $r$ a factor of $1.7$ smaller (Section~\ref{sec:fitpredict}). The
+arena values from \citet{mainali2025} depend on the reading of their length.
+And the bound is for an input made of grid cells alone.
 
 \subsection{Half-width and active share in units of the environment}\label{sec:eunits}
 
@@ -769,11 +807,14 @@ Dividing by the size of the environment puts every recording on one map
 (Fig.~\ref{fig:data}a,b). Solid lines are codes of one half-width and dashed
 lines codes of one active share. A recording's field size over $E$ and its
 fields per cell fix a point, and the point reads off a half-width and an
-active share (Table~\ref{tab:pops}). Field size alone gives the half-width
+active share (Table~\ref{tab:pops}). Each dot is drawn at the model's field
+size and field count for the $r$ and $\theta$ fitted to that recording, so
+the dots lie on the grid by construction. What the map compares is where
+different recordings fall. Field size alone gives the half-width
 within a factor of two, and the field count then gives the active share.
 
 Half-widths span a factor of twenty (Fig.~\ref{fig:data}c). The half-width of
-ventral CA3 is $0.16$ of $E$ from its fields and $0.20$ of $E$ as measured
+ventral CA3 is $0.15$ of $E$ from its fields and $0.20$ of $E$ as measured
 from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal CA1 and retrosplenial cortex on a closed 1.5 m belt, $E = 0.75$ m, have a measured
 half-width of $0.18$ of $E$ \citep{mao2017}. That study gives no field
 counts, so it appears only in panel c. Bat CA1 in a 6 m tunnel has $0.14$ and
@@ -795,14 +836,18 @@ Two trends organise the recordings. For dorsal populations the half-width's
 share of the environment falls as the environment grows, which is the trend
 of \citet{mainali2025}, whose correlation length grows less than in
 proportion to the size of the space. And it rises along the dorsoventral
-axis, from $0.02$ to $0.11$ and $0.20$ on the same track.
+axis, from $0.02$ to $0.11$ and $0.20$ on the same track. The first trend is
+not what a half-width set by the size of the space would give. Either dorsal
+populations compare places over a part of a large space, or the half-width
+that matters for navigation is not the one measured here. We do not resolve
+this.
 
 Where a half-width was measured, it can be set against the one the fields
-imply. For CA3 the fields give $0.60$, $1.85$ and $2.61$ m at dorsal,
-intermediate and ventral sites against $0.4$, $1.9$ and $3.3$ m measured,
-close at the intermediate and ventral sites and a factor of $1.5$ apart at the
-dorsal one. Those values come from published means, so the model could not be
-passed through the study's own processing. For rat CA1 in the 3.5 by 2.5 m
+imply. For CA3 the fields give $0.60$, $1.77$ and $2.45$ m at dorsal,
+intermediate and ventral sites against $0.4$, $1.9$ and $3.3$ m measured.
+That is $1.5$ times too wide at the dorsal site, 7\% too narrow at the
+intermediate one and 26\% too narrow at the ventral one. The three levels
+come from one study and are not independent tests. For rat CA1 in the 3.5 by 2.5 m
 arena we could do that, and Section~\ref{sec:fitpredict} gives the result.
 
 \begin{table}[tbp]
@@ -812,31 +857,37 @@ arena we could do that, and Section~\ref{sec:fitpredict} gives the result.
 \toprule
 recording & $E$ (m) & field size / $E$ & fields per cell & $r$ (m) & $\theta$ (active) & $w/E$ from fields & $w/E$ measured & source\\
 \midrule
-bat CA1, tunnel & 6 & 0.22 & 0.05 & 1.4 & 2.4 (0.8\%) & 0.14 & & \citealt{eliav2021,mainali2025}\\
-bat CA1, tunnel & 130 & 0.036 & 3.4 & 3.1 & 1.2 (12\%) & 0.020 & & as above\\
-bat CA1, tunnel & 200 & 0.026 & 5.3 & 3.4 & 1.1 (14\%) & 0.015 & & as above\\
+bat CA1, tunnel$^\dagger$ & 6 & 0.22 & 0.05 & 1.4 & 2.4 (0.8\%) & 0.14 & & \citealt{eliav2021,mainali2025}\\
+bat CA1, tunnel$^\dagger$ & 130 & 0.036 & 3.4 & 3.1 & 1.2 (12\%) & 0.020 & & as above\\
+bat CA1, tunnel$^\dagger$ & 200 & 0.026 & 5.3 & 3.4 & 1.1 (14\%) & 0.015 & & as above\\
 rat CA1, track & 48 & 0.014 & 3.6 & 0.54 & 1.66 (4.8\%) & 0.008 & & \citealt{rich2014}\\
-rat CA1, arena & 1.0 & 0.17 & 0.5 & 0.14 & 2.2 (1.4\%) & 0.091 & & \citealt{harland2021,mainali2025}\\
-rat CA1, arena & 2.1 & 0.21 & 1.3 & 0.28 & 1.6 (5.5\%) & 0.10 & & as above\\
-rat CA1, arena & 4.1 & 0.21 & 2.9 & 0.42 & 1.2 (12\%) & 0.088 & & as above\\
-rat CA1, arena & 6.1 & 0.18 & 3.5 & 0.57 & 1.2 (12\%) & 0.077 & & as above\\
+rat CA1, arena$^\dagger$ & 1.1 & 0.16 & 0.5 & 0.14 & 2.2 (1.4\%) & 0.084 & & \citealt{harland2021,mainali2025}\\
+rat CA1, arena$^\dagger$ & 2.2 & 0.21 & 1.3 & 0.28 & 1.6 (5.5\%) & 0.099 & & as above\\
+rat CA1, arena$^\dagger$ & 4.2 & 0.20 & 2.9 & 0.42 & 1.2 (12\%) & 0.084 & & as above\\
+rat CA1, arena$^\dagger$ & 6.4 & 0.18 & 3.5 & 0.57 & 1.2 (12\%) & 0.074 & & as above\\
 rat CA1, arena & 4.3 & 0.19 to 0.26 & 1.6 to 2.1 & 0.53 to 0.64 & 0.4 to 1.0 (15 to 35\%) & 0.11 to 0.14 & 0.14 & our analysis of \citealt{tanni2022}, Section~\ref{sec:fitpredict}\\
 mouse CA1, track & 1.4 & 0.14 & & & & & 0.064 & \citealt{resnik2012}\\
 mouse CA1, belt & 0.75 & 0.49 & & & & & 0.18 & \citealt{mao2017}\\
 mouse retrosplenial, belt & 0.75 & 0.53 & & & & & 0.18 & \citealt{mao2017}\\
-rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.65 (4.9\%) & 0.037 & 0.024 & \citealt{kjelstrup2008}\\
-rat CA3 intermediate & 16.5 & 0.23 & 1.2 & 2.0 & 0.78 (22\%) & 0.11 & 0.11 & as above\\
-rat CA3 ventral & 16.5 & 0.33 & 1.0 & 2.8 & 0.65 (26\%) & 0.16 & 0.20 & as above\\
+rat CA3 dorsal, track & 16.5 & 0.06 & 1.2 & 0.76 & 1.43 (8\%) & 0.036 & 0.024 & \citealt{kjelstrup2008}\\
+rat CA3 intermediate & 16.5 & 0.23 & 1.6 & 1.8 & 0.35 (36\%) & 0.11 & 0.11 & as above\\
+rat CA3 ventral & 16.5 & 0.33 & 1.6 & 2.3 & 0.00 (50\%) & 0.15 & 0.20 & as above\\
 \bottomrule
 \end{tabular}
 \caption{\textbf{Field sizes, gaps and half-widths.} $E$ is the longest
 distance in the environment: the length of a track, half the length of a
-closed belt, the diagonal of an arena. Field size is the mean field length on
-a track and the mean field diameter in an arena. Fields per cell counts cells
-without fields and fields cut by the ends of a track or the edges of an arena.
-$r$ and $\theta$ follow from those two columns, or come from the fits of
-\citet{mainali2025} with $r = \sqrt2\,\sigma$, and the half-width from fields
-is $c(\theta)\,r$. The
+closed belt, the diagonal of an arena. Field size is a field length on a
+track and a field diameter in an arena. It is the mean over fields, except
+for CA3, where it is the mean of each cell's widest field, and for the mouse
+track, where it is a median. Fields per cell counts cells without fields and
+fields cut by the ends of a track or the edges of an arena. For the rows
+marked $\dagger$ these two columns are not recorded values. They are the
+model's values at the parameters that \citet{mainali2025} fitted to cells
+with fields, with $r = \sqrt2\,\sigma_{\mathrm f}$. For the other rows $r$ and
+$\theta$ are fitted to the two columns, by simulation for CA3 and for our
+arena analysis and through the formulas for the 48 m track. The half-width
+from fields is $c(\theta)\,r$. For CA3 the measured value is half the band
+width that the study reports at a correlation of one half. The
 measured half-width is the distance at which the population-vector
 correlation falls to one half.}
 \label{tab:pops}
@@ -844,7 +895,7 @@ correlation falls to one half.}
 
 Three things limit these comparisons. The CA3 values come from one study that
 pooled cells across rats and has not been repeated. Its field counts are
-described as overestimates, its field length may be each cell's largest
+described as overestimates, its field length is the mean of each cell's widest
 field, and the track ends cut the longest fields. And field statistics depend
 on how fields are detected. In our analysis of the arena recordings, halving
 the smoothing of the rate maps took the fields from $0.19$ to $0.26$ of $E$
@@ -925,16 +976,19 @@ in one extension, to account for a cell's field count and field size being
 correlated between the two flight directions. That takes at least one more
 parameter, and we have not fitted it.
 
-\paragraph{What this shows.} Two numbers taken from single cells set the
-scale of the population-vector correlation to within about a fifth, and they
-do not give its shape. The fit also depends on processing. With half the
+\paragraph{What this shows.} In every comparison here a population of
+independent cells, each with its own waves, gives the same result as the
+code. A population-vector correlation averaged over places is the average of
+the cells' own spatial autocorrelations, so these are tests of the
+description of a single cell as a thresholded Gaussian process. They do not
+separate a population with one shared kernel from independent cells. Within
+that limit, two numbers taken from single cells set the scale of the
+population-vector correlation to within about a fifth in the mean over rats,
+and they do not give its shape. The fit also depends on processing. With half the
 smoothing, recorded fields are 2.2 to 3.5 times smaller in area and the
 fitted $r$ is $0.32$ to $0.39$ m, while the recorded correlation curve
-barely moves, so the model's curve is then too narrow by 12 to 21\%. And in
-every comparison here a population of independent cells, each with its own
-waves, gives the same result as the code. These tests bear on the
-description of a cell as a thresholded Gaussian process. They do not separate
-a population with one shared kernel from independent cells.
+barely moves, so the model's curve is then too narrow by 12 to 21\%. With rates in Hz
+the model's curve is then 16 to 65\% too narrow.
 
 \subsection{Data and analyses that would test the model}
 
@@ -960,8 +1014,8 @@ cannot supply them through any linear readout.
 \begin{proposition}\label{prop:readout}
 Let the grid code be $g(x) = (g_1(x),\dots,g_m(x))$ with module $\ell$ periodic
 with period $\lambda_\ell$ in each coordinate. Every linear readout
-$v\cdot g(x)$ has, apart from a constant, Fourier components only at
-wavelengths $\lambda_\ell/j$ for integers $j\ge1$ along each axis. Its longest wavelength is the largest grid
+$v\cdot g(x)$ has, apart from a constant, Fourier components that along each
+axis are constant or have a wavelength $\lambda_\ell/j$ for an integer $j\ge1$. Its longest wavelength is the largest grid
 period.
 \end{proposition}
 \begin{derivation}[Proof]
@@ -980,8 +1034,9 @@ same holds along the second axis.
 The proposition limits the kernel that a readout of the grid code can have. A
 random projection of the grid code followed by a threshold (here of the
 smoothed grid code, with dense Gaussian weights) is the model of
-\citet{mainali2025} with the grid code as the input population, and it is the
-classical route from grid cells to place cells \citep{solstad2006}. Its input
+\citet{mainali2025} with the grid code as the input population. It is close
+to the classical route from grid cells to place cells, which sums grid cells
+with chosen weights \citep{solstad2006}. Its input
 has the grid code's own correlation function, a sum over modules of functions
 that repeat at each module's period. A function with period $\lambda$ that is
 even in the displacement is also symmetric about $\lambda/2$, so it cannot
@@ -990,8 +1045,12 @@ with bumps 0.25 to 0.35 of a period wide, the kernel with the mean rate
 removed falls to one half at 0.16 to 0.20 of the period. Wider bumps raise the
 floor, and the half-width approaches a quarter of the period only as a bump
 becomes as wide as the period, where a cell's tuning is one cosine along each
-axis. For a grid code of this form a readout therefore gives a kernel whose
-full width at half height, $2w$, is at most half the largest grid period. And because the kernel repeats, a place one period away is as similar as the
+axis. In these simulations, with Gaussian bumps on square lattices, a readout's
+kernel has a full width at half height, $2w$, of at most half the largest grid
+period. For the lowest harmonics of a hexagonal lattice the value is $0.42$
+of the spacing. We have not proved a bound of this kind for every periodic
+code. The bound we do prove is on the correlation length,
+equation~\eqref{eq:spacing}. And because the kernel repeats, a place one period away is as similar as the
 place itself.
 
 Figure~\ref{fig:grid} asks for more than that, $w = 1.5$ periods with three
@@ -1115,7 +1174,7 @@ half-width sets field size, which stays within a factor of two of the
 kernel's full width, and the threshold sets how many fields a cell has and
 how far apart they are. Field size and field count therefore place a
 recording at one half-width and one active share. Recorded half-widths run
-from a sixth of the environment in ventral CA3 to a hundredth in dorsal CA1
+from about a sixth of the environment in ventral CA3 to a hundredth in dorsal CA1
 on long tracks. In the one recording where we could fit the two settings to
 single cells and predict the population, the predicted half-width is within
 about a fifth of the measured one, and the shape of the curve is not
@@ -1126,17 +1185,20 @@ Read straight from grid cells, fields that imply a correlation length $r$
 would need a grid spacing of at least $5.1\,r$. Rat CA1 in the smallest
 arena needs $0.7$ m, which measured grid modules supply. In arenas of 2 m$^2$
 and more and on a 48 m track it needs $1.5$ to $3.3$ m, more than the
-well-sampled dorsal modules. CA3 on an 18 m track needs $4$ to $14$ m, more than any grid spacing
-measured.
+well-sampled dorsal modules. CA3 on an 18 m track needs $4$ to $12$ m, where the mean spacing at
+the most ventral entorhinal sites recorded on that track is $3.7$ m. On that
+track the CA3 population's correlation is also $2.5$ to $10$ times wider than
+the entorhinal population's.
 
 The argument for the code runs as follows. Large place fields exist, and
-place fields have the statistics of a thresholded Gaussian process
-\citep{mainali2025}. Units of this code are generated in the same way, by a
+the sizes of place fields in dorsal CA1 follow the statistics of a
+thresholded Gaussian process \citep{mainali2025}, although cells differ from
+one another more than one threshold allows (Section~\ref{sec:fitpredict}). Units of this code are generated in the same way, by a
 random projection of a population followed by a threshold. If place fields
 arise like that, and if grid cells drive place coding, then something must map
 the grid code onto a population whose correlations are much slower than its
-own, because a projection of the grid code itself has a kernel no wider than
-half the largest grid period (Section~\ref{sec:grid}). Their model leaves this
+own, because a projection of the grid code has a correlation length of at most
+a fifth of the largest grid spacing (Section~\ref{sec:gridunits}). Their model leaves this
 open. They write that their model \textquotedbl invokes minimal
 assumptions other than a specification of a place cell's underlying input
 correlation structure\textquotedbl. Products of module phases are such a map,
