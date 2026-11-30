@@ -284,6 +284,22 @@ start in every arena seen so far (100-step cap).
 - Sample efficiency at test: final success against episodes per arena (10,
   50, 200), and the per-update learning curve in a new arena (from the
   per-update series, not the final-window a[k, k]).
+- Success against training experience: final success on the continual
+  protocol at checkpoints along each model's training, against environment
+  steps (log axis). It shows whether each curve has flattened within the
+  matched budget, so a failure cannot be put down to too little training.
+  - The models train differently (PPO, cloning, DAgger, meta-training) but
+    share the currency (environment steps) and the budget, which is what
+    allows one axis. The supervised models get a label every step against a
+    reward, which favours them; the caption says so.
+  - At least 5 log-spaced checkpoints per run, with seeds; single
+    evaluations swing too much to read a trend from fewer.
+  - Agent-HaSH and idea 3: score their own training checkpoints directly
+    (evaluation only).
+  - Controls and meta-learned controls: each point is a full test-time run
+    of sequential learning from that pretraining checkpoint. To bound the
+    cost, the best method per family at 5 arenas on Fig 3's schedule; 20
+    arenas only at the final checkpoint.
 - Success against N for every model. A 20-arena run's success matrix gives
   the final success after each block, so N = 1 to 20 comes from one run.
   Agent-HaSH and idea 3 change no weights at test, so they also run to N =
@@ -469,10 +485,11 @@ and reads get easier near the goal.
 | C | final success against episodes per arena (10, 50, 200): best control per family, meta-learned controls, idea 3, Agent-HaSH | sample efficiency at test |
 | D | success against N, every model; N to 50 for Agent-HaSH and idea 3; training N marked for idea 3, the meta-learned controls and Agent-HaSH | generalisation in N |
 | E | success against time since the arena was last seen | where goals are lost |
+| F | final success against environment steps of training, one curve per model (best method per family for the controls), at 5 arenas | sample efficiency in training; whether more training would help |
 
-No training-cost panel: the models' pretraining does different jobs, so their
-costs do not compare. Budgets are matched instead (§2.5). Clean training cost
-is part 2's panel F.
+Panel F is a learning curve per model on a shared axis, not a comparison of
+total costs: the models' training does different jobs, so only the shape
+(where each curve flattens, and at what level) is read across models.
 
 ### Figure: part 2, the storage
 
@@ -552,6 +569,7 @@ supports the keys experiment, not a claim about write rules.
 | idea 3 lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | build | `rollout/lifetime.py` protocol order |
 | idea 3: DAgger recipe, sizes, depth, two seeds, both arms | run | §2.5 |
 | Agent-HaSH and idea 3 at N = 50 | run | no weight updates at test |
+| training-curve evaluations: 5+ log-spaced checkpoints per model and seed on the protocol; for the controls and meta-learned controls, a test-time run per checkpoint (best method per family, 5 arenas) | run | panel F; checkpoints must be saved along training |
 | idea 3 on the protocol: held-out episodes from state copies | build | |
 | short schedules and per-update series in the protocol for every model | build | |
 | `run_agenthash_heldout.sh` on the new Agent-HaSH, with the held-out flags from main | build | it hardcodes d0_base and lacks `--heldout_eval_steps` on this branch |
