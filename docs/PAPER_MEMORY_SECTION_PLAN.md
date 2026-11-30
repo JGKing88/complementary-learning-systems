@@ -289,6 +289,11 @@ in-weights agents.
   memory's α).
 - Outer loss: the cloning loss on every arena of the lifetime, measured at
   its end, so forgetting is in the loss.
+- At test: plain gradient steps on each new arena (the point of meta-learning
+  is that plain steps stop interfering), and the best in-weights agent's
+  method. The full sweep of continual-learning methods is run once, from the
+  plain start (the in-weights agents); any other start is tested with plain
+  steps and that winner, a rule fixed now.
 - Trained short, tested long: meta-training uses a few steps per arena, so
   the 10-episode schedule is the closest test and its main readout.
 
@@ -800,7 +805,7 @@ much larger than the old controls' GRU of width 128.
 | best in-weights agent, without and with ξ, 10- and 50-episode schedules, 8 seeds | 32 |
 | best in-weights agent from Agent-HaSH's controller, without and with ξ, 200-episode schedule, 8 seeds | 16 |
 | PPO, naive and EWC, without and with ξ, 200-episode schedule, 8 seeds | 32 |
-| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ; tests on the 10- and 200-episode schedules, 8 seeds | 2 trainings, 64 tests |
+| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ; tests with plain steps and the best in-weights method, on the 10- and 200-episode schedules, 8 seeds | 2 trainings, 64 tests |
 | in-context agent: pilot (LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
 | in-context agent on the protocol: 3 schedules, N = 50 on the 10-episode schedule, the two one-variable conditions, held-out region | evaluation |
 | training-curve evaluations: 3+ log-spaced checkpoints per model and seed | evaluation |
