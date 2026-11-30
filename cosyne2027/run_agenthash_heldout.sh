@@ -61,6 +61,11 @@ echo "[cosyne-hash] checkpoint: $ckpt"
 echo "[cosyne-hash] scaffold cache: $scaffold"
 
 for seed in $SEEDS; do
+  # SKIP_DONE=1 scores only the seeds with no result file yet, to finish a job
+  # that ran out of time. A result file is written once, when its seed ends.
+  if [ "${SKIP_DONE:-0}" = "1" ] && [ -s "$OUT/agenthash_s${seed}.json" ]; then
+    echo "seed $seed already scored, skipping"; continue
+  fi
   echo; echo "=== seed $seed  ($(date))"
   python -u -m analysis.continual.agenthash \
       --out "$OUT/agenthash_s${seed}.json" \
