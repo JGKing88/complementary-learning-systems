@@ -137,6 +137,24 @@ F_LINE_A = np.geomspace(0.3, 0.01, 40)
 F_ISO_T = [0.5, 0.2, 0.1, 0.05, 0.01]
 F_ISO_A = [0.3, 0.1, 0.05, 0.01]
 
+# The other reading of Mainali's length: the reported value is r itself.
+BATS = ("bat CA1, 6 m", "bat CA1, 130 m", "bat CA1, 200 m")
+for name in BATS:
+    r, th, E, _ = TRACKS[name]
+    r = r / S2
+    out["tracks"][name]["alt"] = dict(
+        r_m=float(r), field_over_E=float(emb.field_length_1d(th) * r / E),
+        fields_per_cell=float(count_track(th, E / r)), w_over_E=float(c(th) * r / E))
+for area, (r, th) in ARENAS.items():
+    a_, b_ = ARENA_DIMS[area]
+    E = float(np.hypot(a_, b_))
+    r = r / S2
+    out["arenas"][str(area)]["alt"] = dict(
+        r_m=float(r), diameter_over_E=float(emb.field_diameter(th) * r / E),
+        fields_per_cell=float(emb.field_density(th) * a_ * b_ / r ** 2
+                              + (a_ + b_) / r * np.exp(-th ** 2 / 2) / (2 * np.pi) + Q(th)),
+        w_over_E=float(c(th) * r / E))
+
 fs.apply()
 fig = plt.figure(figsize=(7.0, 3.0))
 axs = [fig.add_axes(box) for box in ([0.075, 0.16, 0.255, 0.72],
@@ -171,6 +189,12 @@ lab = {"bat CA1, 6 m": ("bat, 6 m", 1.25, 1.35, "left"),
        "rat CA3 intermediate": ("interm.", 0.86, 1.4, "right"),
        "rat CA3 ventral": ("ventral", 1.1, 1.5, "left")}
 for name, d in out["tracks"].items():
+    if "alt" in d:           # a line between the two readings of the fitted length
+        ax.plot([d["alt"]["field_over_E"], d["field_over_E"]],
+                [d["alt"]["fields_per_cell"], d["fields_per_cell"]],
+                color=REGION_COL[TRACKS[name][3]], lw=1.6, zorder=5, solid_capstyle="round")
+        ax.plot([d["alt"]["field_over_E"]], [d["alt"]["fields_per_cell"]], "o", ms=3.4,
+                color="white", mec=REGION_COL[TRACKS[name][3]], mew=0.9, zorder=6)
     ax.plot([d["field_over_E"]], [d["fields_per_cell"]], "o", ms=4.4,
             color=REGION_COL[TRACKS[name][3]], mec="white", mew=0.6, zorder=6)
     s, fx, fy, ha = lab[name]
@@ -194,6 +218,11 @@ fs.panel_label(ax, "a", dx=-0.2, dy=1.06)
 ax = axs[1]
 draw_map(ax, W_ARENA, arena_point, F_LINE_A, F_ISO_A, (3, 25))
 for area, d in out["arenas"].items():
+    ax.plot([d["alt"]["diameter_over_E"], d["diameter_over_E"]],
+            [d["alt"]["fields_per_cell"], d["fields_per_cell"]],
+            color=fs.BLUE, lw=1.6, zorder=5, solid_capstyle="round")
+    ax.plot([d["alt"]["diameter_over_E"]], [d["alt"]["fields_per_cell"]], "o", ms=3.4,
+            color="white", mec=fs.BLUE, mew=0.9, zorder=6)
     ax.plot([d["diameter_over_E"]], [d["fields_per_cell"]], "o", ms=4.4,
             color=fs.BLUE, mec="white", mew=0.6, zorder=6)
     a_ = float(area)
@@ -230,13 +259,14 @@ rows = [("rat CA3 ventral", out["tracks"]["rat CA3 ventral"]["w_over_E"], fs.INK
         ("mouse CA1, 0.75 m belt", None, fs.BLUE),
         ("mouse RSC, 0.75 m belt", None, fs.AQUA),
         ("rat CA3 intermediate", out["tracks"]["rat CA3 intermediate"]["w_over_E"], fs.INK),
-        ("bat CA1, 6 m", out["tracks"]["bat CA1, 6 m"]["w_over_E"], fs.BLUE),
-        ("rat CA1, 3.5 x 2.5 m arena", (0.465 / 4.30, 0.602 / 4.30), fs.BLUE),
-        ("rat CA1, 0.5 to 18.6 m$^2$", (min(d["w_over_E"] for d in out["arenas"].values()),
+        ("bat CA1, 6 m", (out["tracks"]["bat CA1, 6 m"]["alt"]["w_over_E"],
+                          out["tracks"]["bat CA1, 6 m"]["w_over_E"]), fs.BLUE),
+        ("rat CA1, 3.5 x 2.5 m arena", (0.28 / 4.30, 0.602 / 4.30), fs.BLUE),   # two smoothings
+        ("rat CA1, 0.5 to 18.6 m$^2$", (min(d["alt"]["w_over_E"] for d in out["arenas"].values()),
                                          max(d["w_over_E"] for d in out["arenas"].values())), fs.BLUE),
         ("mouse CA1, 1.4 m track", None, fs.BLUE),
         ("rat CA3 dorsal, 18 m", out["tracks"]["rat CA3 dorsal, 18 m"]["w_over_E"], fs.INK),
-        ("bat CA1, 130 and 200 m", (out["tracks"]["bat CA1, 200 m"]["w_over_E"],
+        ("bat CA1, 130 and 200 m", (out["tracks"]["bat CA1, 200 m"]["alt"]["w_over_E"],
                                     out["tracks"]["bat CA1, 130 m"]["w_over_E"]), fs.BLUE),
         ("rat CA1, 48 m", out["tracks"]["rat CA1, 48 m"]["w_over_E"], fs.BLUE)]
 y = np.arange(len(rows))[::-1]
@@ -274,4 +304,4 @@ fs.save(fig, "fig3m_family_map")
 (fs.FIGDIR / "fig3m_numbers.json").write_text(json.dumps(out, indent=1))
 for k in ("tracks", "arenas"):
     for name, d in out[k].items():
-        print(name, {a: round(b, 3) for a, b in d.items()})
+        print(name, {a: round(b, 3) for a, b in d.items() if not isinstance(b, dict)})

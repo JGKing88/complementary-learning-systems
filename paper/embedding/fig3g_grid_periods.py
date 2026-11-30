@@ -172,13 +172,13 @@ fs.panel_label(ax, "a", dx=-0.14, dy=1.06)
 rows = []
 CA3FIT = json.loads((fs.FIGDIR / "ca3_track_fit.json").read_text())
 for name in CA3:
-    r = CA3FIT[name]["widest_field"]["r_m"]          # fitted on the finite track
-    rows.append((f"rat CA3 {name}, 18 m track", (r, r), fs.INK))
+    rr = [CA3FIT[name][k]["r_m"] for k in ("widest_field", "all_fields", "analytic_inversion")]
+    rows.append((f"rat CA3 {name}, 18 m track", (min(rr), max(rr)), fs.INK))   # three ways of fitting
 r48, _ = from_track(0.65, 0.074)
 rows.append(("rat CA1, 48 m track", (r48, r48), fs.BLUE))
-rows.append(("rat CA1, 3.5 x 2.5 m arena", (0.53, 0.64), fs.BLUE))   # fit by simulation
+rows.append(("rat CA1, 3.5 x 2.5 m arena", (0.32, 0.64), fs.BLUE))   # two smoothings
 for area, r in ARENAS.items():
-    rows.append((f"rat CA1, {area} m$^2$ arena", (r, r), fs.BLUE))
+    rows.append((f"rat CA1, {area} m$^2$ arena", (r / S2, r), fs.BLUE))        # two readings
 rows.sort(key=lambda q: -q[1][1])
 y = np.arange(len(rows))[::-1]
 top = len(rows) - 0.35
