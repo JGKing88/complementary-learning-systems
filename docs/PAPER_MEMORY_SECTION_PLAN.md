@@ -899,6 +899,7 @@ and leave most of a GPU idle, so pack several per GPU.
 | item | trigger |
 |---|---|
 | **priority 1:** grid-code arm for the best in-weights agent, the meta-learned in-weights agent and the in-context agent (DAgger), with the same runs as their ξ arms | none; runs first after wave 1, to complete the ablation ladder (§2.1) |
+| arena diversity: Agent-HaSH and the in-context agent (DAgger) trained on 20 fixed arenas (shared across both) instead of the stream, same total steps, 2 seeds each, tested on new arenas | none; runs after priority 1. Holds experience fixed and varies only the number of distinct arenas. Expected: Agent-HaSH transfers from 20 arenas (its memory carries what differs between arenas), the in-context agent memorises a small fixed set. Supplement figure, main text if the contrast is large; dropped from the story if they behave alike |
 | random-projection arm for the best in-weights agent | ξ helps the in-weights agents |
 | two-layer trunk arm of the meta-learned in-weights agents | the fully adapting arm shows promise |
 | in-context agent with k = 20 | it fails on long stays (one-variable condition 2) |
