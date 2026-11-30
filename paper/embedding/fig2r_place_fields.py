@@ -60,7 +60,11 @@ for R in R_ROWS:
 r0 = 16.0
 n0 = emb.draw_frequencies(M, r0, seed=0)
 ref = rng.integers(0, L, size=(500, 2))
+ref = ref[:125]                     # 125 places x 16 directions, the same number of pairs as before
 Y0 = emb.ideal_code(n0, ref) @ Qrot.T * np.sqrt(N)
+# The same 16 directions at every distance. The dot product of a finite draw depends
+# slightly on direction, so a few directions drawn afresh per distance give a jagged curve.
+ANGLES = 2 * np.pi * (np.arange(16) + 0.37) / 16
 dists = np.arange(0, 57, 1)
 F_ALL = [0.5, 0.35, 0.2, 0.1, 0.05, 0.02]
 kern = {f: [] for f in F_ALL}
@@ -68,7 +72,8 @@ kern_cos = {f: [] for f in F_ALL}
 kern["raw"], kern["rot"] = [], []
 Z0 = emb.ideal_code(n0, ref)
 for d in dists:
-    offs = emb.ring_offsets(d, 4, rng)
+    emb.ring_offsets(d, 4, rng)     # unused; keeps the random stream of the later panels unchanged
+    offs = np.rint(d * np.stack([np.cos(ANGLES), np.sin(ANGLES)], axis=1)).astype(int)
     Z1 = np.concatenate([emb.ideal_code(n0, ref + off) for off in offs])
     Y1 = Z1 @ Qrot.T * np.sqrt(N)
     Z0r, Y0r = np.tile(Z0, (len(offs), 1)), np.tile(Y0, (len(offs), 1))
@@ -90,8 +95,10 @@ def half_height(d, y):
     return float(d[i - 1] + (y[i - 1] - 0.5) / (y[i - 1] - y[i]))
 
 
-# the draw's own width, so the comparison is with this draw's kernel
-r_eff = half_height(dists, kern["raw"]) / C_LIN
+# Lengths are compared in units of the nominal r. The scale implied by this draw's own
+# half-width is recorded for reference (16.3 cells with 16 directions per distance).
+out["c_kernel_scale_from_half_width"] = half_height(dists, kern["raw"]) / C_LIN
+r_eff = r0
 out["c_r_eff"] = r_eff
 meas_R = {f: half_height(dists, kern[f]) / r_eff for f in F_ALL}
 meas_Rc = {f: half_height(dists, kern_cos[f]) / r_eff for f in F_ALL}

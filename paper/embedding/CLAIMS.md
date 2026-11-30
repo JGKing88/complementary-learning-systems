@@ -15,7 +15,7 @@ Approved by Jack on 2026-11-30. `embedding_reduced.tex` asserts these and nothin
 4. A rotation leaves every dot product unchanged. Exact.
 5. Each rotated unit is a Gaussian random function whose covariance is the population kernel, so it is one cell of the model of Mainali et al. with correlation length r. Proved, and checked in simulation in Appendix A.
 6. After a threshold, with the mean rate removed, similarity still falls with distance and is narrower. Its half-width is c(theta) r, with c from 1.05 to 0.62, independent of M and of the number of units. Proved and simulated.
-7. Field size, field count and spacing follow from r and theta by the stated formulas, for thresholds where fields are separate. Proved, simulated within 7%.
+7. Field size, field count and spacing follow from r and theta by the stated formulas, for thresholds where fields are separate. Proved, simulated within 2%.
 8. The code has two free settings, half-width and threshold. Field size stays within a factor of two of the kernel's full width, and the threshold sets how many fields there are. Derived and simulated.
 
 ### From grid cells (section 4 and the bound in section 3.2)

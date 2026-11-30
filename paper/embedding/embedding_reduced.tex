@@ -359,12 +359,9 @@ half-width of the thresholded code is
 The factor $c$ falls
 from $1.18$ without a threshold to $1.05$ at $50\%$ active, $0.82$ at $10\%$
 and $0.67$ at $2\%$ (Table~\ref{tab:family}, Fig.~\ref{fig:fields}b,c). Neither $M$
-nor the number of units enters. A finite draw of frequencies has a kernel slightly
-different from $k$. For the draw simulated here, with nominal $r = 16$, the
-kernel's half-width corresponds to $r = 16.4$ cells. With that value for $r$
-the simulated half-widths are 1 to 4\% below \eqref{eq:c}. They are within
-0.5\% of the prediction when $\kappa_\theta$ is applied to the draw's own
-$K_M$ instead of to $k$. 
+nor the number of units enters. In simulation at $r = 16$ the half-widths are within
+1.6\% of \eqref{eq:c} at active shares from 2 to 50\%, and within 0.7\% at
+5\% active and above. 
 
 \begin{figure}[tbp]
   \centering
@@ -378,7 +375,8 @@ $K_M$ instead of to $k$.
   \textbf{b}, Similarity against distance at fixed $r = 16$. The rotated code
   (open dots) has the dot product of the ideal code (black). Thresholded codes
   (dots, mean rate removed) follow $\kappa_\theta$ of
-  equation~\eqref{eq:kappa} applied to the measured kernel (lines).
+  equation~\eqref{eq:kappa} applied to the measured kernel (lines). Each
+  point averages 125 places and 16 directions.
   \textbf{c}, Half-width over $r$ against the active share, with the mean rate
   removed (filled dots, solid line) and without (open dots, dashed line).
   The solid line is equation~\eqref{eq:c}. The dashed line is the same
@@ -485,9 +483,8 @@ crossing rate.
 
 Units of the code follow these formulas (Fig.~\ref{fig:fields}d). Over 16
 units measured on the whole torus at active shares from 2 to 20\%, the number
-of fields is within 7\% of \eqref{eq:ec} and the three sizes are within 4\% of
-\eqref{eq:fieldstats} and \eqref{eq:track}, with $r = 16.4$ as above. With
-the nominal $r = 16$ the sizes agree within about 1\%. At 50\% active the
+of fields is within 1.2\% of \eqref{eq:ec} and the three sizes are within
+1.3\% of \eqref{eq:fieldstats} and \eqref{eq:track}. At 50\% active the
 active region of a unit in two dimensions is a single connected region, and
 the two-dimensional formulas do not apply.
 
