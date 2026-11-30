@@ -171,6 +171,21 @@ per element).
 Does the task need a memory prior at all, or can a network that is free to
 store anything, in weights or in activity, solve it?
 
+**An ablation ladder of Agent-HaSH.** The input arms remove Agent-HaSH's
+components one at a time, so part 1 also reads as an ablation study run on
+the alternative learners:
+
+| what the model has | input | what is ablated |
+|---|---|---|
+| Agent-HaSH | grid scaffold, metric encoder, memory | nothing |
+| scaffold and encoder, no memory | ξ | the memory module |
+| scaffold only | the grid code | the metric encoder and the memory module (wave 2, priority 1) |
+| senses only | the view | the scaffold, the encoder and the memory |
+
+ξ against the grid code isolates the encoder's contribution without a
+memory, as the keys experiment's "why the encoder?" cell does for the Hebbian
+memory.
+
 ### 2.2 Models
 
 | model | where a new goal goes | input arms |
@@ -698,7 +713,8 @@ easier near the goal.
 
 One color per model throughout: Agent-HaSH black, each continual-learning
 family its own hue, the meta-learned in-weights agent and the in-context
-agent their own hues. Without ξ solid or filled, with ξ dashed or open.
+agent their own hues. The ablation ladder by line style: view only solid or
+filled, grid code dotted, ξ dashed or open.
 Means over seeds with ±1 standard error.
 
 | panel | content | readout |
@@ -836,10 +852,11 @@ in-context agent's PPO arm (about 200 to 350) and the meta-learned agent's
 second seeds (about 100 to 300) are included. The in-weights runs step one episode at a time
 and leave most of a GPU idle, so pack several per GPU.
 
-### Wave 2: run only if triggered
+### Wave 2: priority 1 first, then triggered items
 
 | item | trigger |
 |---|---|
+| **priority 1:** grid-code arm for the best in-weights agent, the meta-learned in-weights agent and the in-context agent (DAgger), with the same runs as their ξ arms | none; runs first after wave 1, to complete the ablation ladder (§2.1) |
 | random-projection arm for the best in-weights agent | ξ helps the in-weights agents |
 | two-layer trunk arm of the meta-learned in-weights agents | the fully adapting arm shows promise |
 | in-context agent with k = 20 | it fails on long stays (one-variable condition 2) |
