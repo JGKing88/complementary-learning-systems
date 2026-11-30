@@ -20,7 +20,7 @@ classes tested here, not every possible memory.
 | part | what varies | models | test |
 |---|---|---|---|
 | 1. No memory prior | where a network keeps goals when nothing tells it what to store | continual-learning controls with plain or meta-learned pretraining (weights), idea 3 (activity), Agent-HaSH | the agent, on the continual protocol |
-| 2. Agent-HaSH's memory prior | how the goal is stored, with keys and store moment fixed | Hebbian, learned fast weights, LSTM (idea 4); scaffold keys and view keys | the memory alone, offline |
+| 2. Agent-HaSH's memory prior | how the goal is stored, with keys and store moment fixed | Hebbian, learned fast weights, LSTM (idea 4); ξ, grid-code and view keys | the memory alone, offline |
 
 **Two named readouts in both parts.**
 - Generalisation: to new arenas, to more arenas than training showed, and
@@ -340,8 +340,8 @@ start in every arena seen so far (100-step cap).
 
 1. Given scaffold keys, a separate memory and the store at the goal, must
    the goal be stored in synapses, or could activity hold it?
-2. Could a learned memory find its own keys from the senses and not need the
-   scaffold?
+2. Could a learned memory make its own keys, from the raw grid code without
+   the encoder, or from the senses without the scaffold?
 
 ### 3.2 The shared interface
 
@@ -394,17 +394,31 @@ only in its state. Width 2048 (state 4,096 numbers), with a width sweep (1024,
 LSTM's state. Fast weights at matched size and the LSTM width sweep answer
 "Hebbian wins by being bigger".
 
-### 3.4 Two key conditions
+### 3.4 Three key conditions
 
-| condition | key input | value at the flag |
-|---|---|---|
-| scaffold keys | ξ(x) every step | ξ(goal) |
-| view keys | the live view every step (near-wall code plus panorama) | ξ(goal); the LSTM sees ξ only at the flag |
+Each condition gives every memory one key format and nothing else, so within
+a condition only the storage varies.
 
-This makes a 2 × 3 grid. Its Hebbian-on-view cell is the keys experiment from
-the earlier section, shown again for reference. The panorama makes the view
-condition pressing: it gives every view an arena identity, so a learned key
-map on views might succeed.
+| condition | key input, every step | value at the flag | what it asks |
+|---|---|---|---|
+| ξ keys | ξ(x), the encoder's pattern | ξ(goal) | storage alone: all three memories get identical input |
+| grid keys | the grid code the encoder reads | ξ(goal) | can a learned memory replace the encoder? |
+| view keys | the live view (near-wall code plus panorama) | ξ(goal) | can a learned memory do without the scaffold? |
+
+In the grid and view conditions the LSTM sees ξ only at the flag, as the
+value; a ξ input every step would hand it the encoder's keys.
+
+- **Grid keys.** ξ is computed from the grid code, so the grid code carries
+  all of ξ's information, but not its separation: the raw code is periodic,
+  so different arenas are not nearly orthogonal in it. Making them so is the
+  encoder's job. A learned memory here has everything the scaffold knows and
+  has to learn its own keys.
+- **View keys.** The panorama gives every view an arena identity, so a
+  learned key map on views might succeed.
+
+This makes a 3 × 3 grid. Its Hebbian cells on grid keys and on view keys are
+the keys experiment from the earlier section ("why the encoder?" and "why the
+scaffold?"), shown again for reference.
 
 ### 3.5 Training the learned memories
 
@@ -416,7 +430,7 @@ lifetime visits several arenas, each by a walk through its goal.
   cosine to ξ(goal) is too flat: the encoder's cosine is 0.985 two cells away,
   so a cosine gate of 0.95 passes outputs about 4 cells off.
 - **Gate on decode accuracy** within 1.5 cells, not on cosine.
-- **Arms**, for fast weights and the LSTM, in both key conditions: fixed
+- **Arms**, for fast weights and the LSTM, in all three key conditions: fixed
   lifetime length N_train = 3, 6 and 12; a curriculum on lifetime length, two
   seeds; Adam 3e-4.
 - **Held-out scaffold region.** Training arenas never use one region of the
@@ -462,11 +476,16 @@ and reads get easier near the goal.
 - **Both learned memories fail:** learning a memory is the problem, and
   Hebbian's advantage is that its write is designed and its keys come from
   the scaffold.
-- **The LSTM holds most goals at its trained N** on scaffold keys (they are
+- **The LSTM holds most goals at its trained N** on ξ keys (they are
   nearly orthogonal, close to the exact-keys case): the decision rests on
   generalisation beyond the trained N, sequential reads and training cost.
   If idea 4 holds up on all of these offline, the agent test (S1) moves to the
   main text.
+- **Learned memories succeed on grid keys while Hebbian fails there:** the
+  encoder exists to make a fixed one-shot write work; a learned memory can
+  make its own keys from the grid code.
+- **Learned memories fail on grid keys too:** the encoder's separation of
+  arenas matters even for learned memories.
 - **Fast weights succeed on view keys:** the claim becomes "the scaffold
   supplies separated keys for free, where views need a learned key map".
   Weaker, but true, and better found by us than by a reviewer.
@@ -497,7 +516,7 @@ total costs: the models' training does different jobs, so only the shape
 |---|---|---|
 | A | schematic of the shared interface and the three memories | |
 | B | accuracy and q error against N on scaffold keys; Hebbian, fast weights, LSTM; training lengths marked | generalisation in N |
-| C | the 2 × 3 grid: scaffold keys against view keys for each memory, at fixed N | keys |
+| C | the 3 × 3 grid: ξ, grid-code and view keys for each memory, at fixed N | keys |
 | D | held-out scaffold region against trained region | generalisation in place |
 | E | accuracy against reads since the write (state carried); new writes after long reading | use |
 | F | training steps to reach the criterion against N, log axis | sample efficiency in training |
@@ -581,8 +600,8 @@ supports the keys experiment, not a claim about write rules.
 | new interface in `train_experience.py`: key input, value at the flag, goal-pattern output, cell-softmax loss, decode gate | build | |
 | fast-weights cell ported from `recall_probe.py` | build | |
 | `eval_many.py`: Hebbian, fast weights, sequential and interleaved reads, q error, confidence on unwritten arenas, held-out region | build | |
-| fast weights and LSTM, both key conditions, N_train 3, 6, 12 and curriculum; LSTM width sweep | run | |
-| Hebbian on the test, both key conditions, N to 1000 | run | minutes |
+| fast weights and LSTM, all three key conditions, N_train 3, 6, 12 and curriculum; LSTM width sweep | run | |
+| Hebbian on the test, all three key conditions, N to 1000 | run | minutes |
 | exact-keys control with 1024-number keys and values (S6) | run | `recall_grid.py` change |
 | idea 1 rerun (S2) | run | |
 
