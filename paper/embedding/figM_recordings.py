@@ -119,9 +119,9 @@ def track_point(f, w_over_E):
 RULE = 0.25                      # half-width over E at which the agent navigates the space
 NAV = "#7a2c0d"                  # the code with that half-width, in all three panels
 fig = plt.figure(figsize=(7.0, 3.3))
-ax_c = fig.add_axes([0.07, 0.15, 0.34, 0.74])
-ax_d = fig.add_axes([0.69, 0.15, 0.14, 0.66])
-ax_e = fig.add_axes([0.855, 0.15, 0.14, 0.66])
+ax_c = fig.add_axes([0.065, 0.15, 0.31, 0.74])
+ax_d = fig.add_axes([0.585, 0.15, 0.195, 0.66])
+ax_e = fig.add_axes([0.8, 0.15, 0.195, 0.66])
 
 # -- a: track recordings on the code's grid of half-widths and active shares --------
 KS = [3, 6, 12, 25, 50, 100]
@@ -132,7 +132,7 @@ for k, col in zip(KS, fs.ramp(fs.ORANGE, len(KS), lo=0.72)[::-1]):
     ax_c.text(xy[-1, 0] * 0.98, xy[-1, 1] * 0.8, f"E/{k}", fontsize=6.3, ha="right", va="top")
 xy = np.array([track_point(f, RULE) for f in F_LINE])
 ax_c.plot(xy[:, 0], xy[:, 1], color=NAV, lw=2.2, zorder=4, solid_capstyle="round")
-ax_c.annotate("E/4, the agent\nnavigates", xy=(xy[8, 0], xy[8, 1]), xytext=(0.62, 6.5), fontsize=6.5,
+ax_c.annotate("E/4, the agent\nnavigates", xy=(xy[8, 0], xy[8, 1]), xytext=(0.55, 6.5), fontsize=6.5,
               ha="center", va="center", color=NAV, linespacing=1.0,
               arrowprops=dict(arrowstyle="-", lw=0.6, color=NAV, shrinkA=1, shrinkB=2))
 for f in (0.5, 0.2, 0.1, 0.05, 0.01):
@@ -240,7 +240,7 @@ for ax_, label in ((ax_d, "field size $/\\ E$"), (ax_e, "half-width $w\\ /\\ E$"
 ax_d.set_yticks(y)
 ax_d.set_yticklabels([r_[0] for r_ in rows], fontsize=6.5)
 ax_e.set_yticks([])
-fs.panel_label(ax_d, "b", dx=-1.75, dy=1.2)
+fs.panel_label(ax_d, "b", dx=-1.02, dy=1.2)
 fs.save(fig, "figM5_recordings")
 
 (fs.FIGDIR / "figM_recordings_numbers.json").write_text(json.dumps(out, indent=1))
