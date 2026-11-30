@@ -1,0 +1,48 @@
+{
+ "1.1": {
+  "n_code_fields": 5788,
+  "mean_field_code": 1.579567380787837,
+  "mean_field_independent": 1.5666605504587157,
+  "mean_field_rice": 1.5609868531412676,
+  "mean_gap_code": 9.893505017989018,
+  "mean_gap_independent": 9.646682464454974,
+  "mean_gap_rice": 9.945110119469987,
+  "ks_fields": 0.022525077048196694,
+  "ks_fields_p": 0.09864604980537534,
+  "ks_gaps": 0.022909570813574347,
+  "ks_gaps_p": 0.10492525675218242,
+  "field_quantiles_code": [
+   0.562,
+   1.312,
+   2.812
+  ],
+  "field_quantiles_independent": [
+   0.562,
+   1.375,
+   2.875
+  ]
+ },
+ "2.4": {
+  "n_code_fields": 2520,
+  "mean_field_code": 0.9089400793650794,
+  "mean_field_independent": 0.9259345167652858,
+  "mean_field_rice": 0.9175533070067541,
+  "mean_gap_code": 81.99268013724742,
+  "mean_gap_independent": 81.82277981392727,
+  "mean_gap_rice": 111.01282619321597,
+  "ks_fields": 0.01904761904761905,
+  "ks_fields_p": 0.7379676670342781,
+  "ks_gaps": 0.014206589772480672,
+  "ks_gaps_p": 0.9154543938465004,
+  "field_quantiles_code": [
+   0.375,
+   0.875,
+   1.562
+  ],
+  "field_quantiles_independent": [
+   0.312,
+   0.875,
+   1.562
+  ]
+ }
+}

@@ -259,7 +259,8 @@ correlation length is $r$. With the threshold of the next subsection, each unit
 of the rotated code therefore follows their model with correlation length $r$
 and the same $\theta$, exactly in the limit of many waves and up to the gain $\gamma_i$ and
 the fluctuations of $K_M$ otherwise. Their results for the distributions
-of field sizes, gaps and counts apply to these units. The code differs from
+of field sizes, gaps and counts apply to these units, and
+Appendix~\ref{sec:same} checks that in simulation. The code differs from
 their model in two ways. Its units are tied together by \eqref{eq:popexact}, so
 the population carries the kernel without sampling error. And the correlation
 structure, which their model takes as given, is here fixed by what the
@@ -1057,5 +1058,48 @@ which both hold, and that has not been tested.
 
 \bibliographystyle{abbrvnat}
 \bibliography{refs}
+
+\appendix
+\renewcommand{\thefigure}{S\arabic{figure}}
+\setcounter{figure}{0}
+
+\section{Units of the code against independent Gaussian-process cells}\label{sec:same}
+
+The units of the code share one set of waves and their weights are rows of
+one orthogonal matrix. The cells of \citet{mainali2025} are independent draws
+from a Gaussian process. Fig.~\ref{fig:same} compares the two on the
+statistics they fit, at the thresholds they report for bat CA1 in a 200 m
+tunnel, $\theta = 1.1$, and in a 6 m tunnel, $\theta = 2.4$. Fields and gaps
+are runs above and below threshold along closed tracks. For the code a track
+is a row of a unit's map over the whole torus. Independent cells are made by
+filtering white noise on a closed track of the same length.
+
+The distributions agree. For field length the Kolmogorov-Smirnov distance
+between the code and independent cells is $0.023$ at $\theta = 1.1$, on 5800
+fields, and $0.019$ at $\theta = 2.4$, on 2500 fields. For gaps it is $0.023$
+and $0.014$. None of the four differs at the 5\% level. The code's mean field
+length is within 1.2\% of equation~\eqref{eq:track} at both thresholds. At
+$\theta = 2.4$ the field lengths follow the Rayleigh law that holds at high
+threshold, and at $\theta = 1.1$ both the code and independent cells depart
+from it in the same way. So sharing waves leaves a unit's statistics those of
+a Gaussian-process cell. What sharing changes is the population: its kernel is
+exact, where independent cells give it only up to sampling error
+(Section~\ref{sec:gp}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.8\textwidth]{figS1r_same_statistics.pdf}
+  \caption{\textbf{Units of the code have the field statistics of
+  independent Gaussian-process cells.}
+  \textbf{a}, Field lengths and gaps on a track, over the correlation length
+  $r$, at $\theta = 1.1$. Dots are units of the code, the line is independent
+  cells, and the dashed line is the law that holds at high threshold, with the
+  exact mean. Fields are measured on closed tracks $107\,r$ long and gaps on
+  closed tracks $343\,r$ long.
+  \textbf{b}, The same at $\theta = 2.4$. Here a closed track cuts the longest
+  gaps, for the code and for independent cells alike, so both fall below the
+  exponential law beyond about $250\,r$.}
+  \label{fig:same}
+\end{figure}
 
 \end{document}
