@@ -99,7 +99,7 @@ environments, and part 2 draws from the same generator:
 - arenas redrawn and moved to new places on the scaffold every update, so no
   model can memorise a fixed set (lesson 4, §2.5);
 - one scaffold region left out of every model's training placements;
-- the same held-out test pool of new arenas, placed in both regions;
+- the same test pool of new arenas, all placed in the held-out region;
 - the same budget in environment steps, Agent-HaSH's own **[recipe]**.
 
 Each model keeps its own training procedure in those environments (PPO,
@@ -134,13 +134,17 @@ which arena it is in. This holds for every model, Agent-HaSH included. It
 removes one excuse from part 1: a model that knows its arena and still loses
 the goal fails at storing, not at recognising.
 
-**New arenas and new places.** Every test arena is new: walls and goal never
-seen in training. Arenas are placed at random on the scaffold, and training
-moves them every update, so a new arena's scaffold positions have usually
-been visited inside other arenas. For a model that sees the scaffold's
-position code (ξ below) that familiarity could help, so the held-out region
-tests new places separately. For a model that never sees ξ, a new place is
-just a new arena.
+**Every test is on fully new environments.** Every test arena, in both parts
+and every figure, is new in all three ways: walls and panorama never seen,
+a goal position never seen, and scaffold positions in the region no model
+trained in. Training moves arenas all over the rest of the scaffold, so
+without the held-out region a new arena's positions would usually have been
+visited inside other arenas, and a model that sees the scaffold's position
+code (ξ or the grid code) could lean on that familiarity. The held-out region
+is large enough: a quarter of the 1,716 × 1,716 scaffold holds far more
+20 × 20 arenas than part 2's N = 1,000 needs. Testing in the trained region as
+well is a supplement diagnostic (S5, S7): does familiarity with positions
+help a model?
 
 **The encoded state ξ(x).** The scaffold encoder's pattern at the agent's
 true cell, 1024 numbers: the pattern Agent-HaSH's memory stores and reads.
@@ -398,8 +402,7 @@ five blocks of the same run.
   weights do not change:
   1. the training lifetime structure at N = 20 and 50 (only N changes);
   2. Fig 3's 200 episodes per arena at N = 10 (only the stay changes).
-- New places: every model is also tested on new arenas in the scaffold
-  region left out of training (§1).
+- Every test arena is a fully new environment in the held-out region (§1).
 
 ### 2.7 Readouts
 
@@ -437,8 +440,6 @@ five blocks of the same run.
   - the in-weights agents: no training N, since their pretraining mixes
     arenas and the sequence is the test itself; the curve shows forgetting as
     arenas pile up.
-- New places: success on test arenas in the held-out region against the
-  trained region, for every model; it matters for the ξ arms and Agent-HaSH.
 
 ### 2.8 Outcomes and how to read them
 
@@ -455,8 +456,7 @@ five blocks of the same run.
   send each arena's gradient into weight directions the others do not use,
   the reason a Hebbian memory on these keys does not interfere. Then the
   scaffold alone prevents interference, and Agent-HaSH's edge is sample
-  efficiency at test (panel C) and new places (panel G), if the ξ benefit
-  does not transfer to the held-out region.
+  efficiency at test (panel C).
 - **The meta-learned in-weights agents stop forgetting.** Untested in
   continuous navigation, and the plastic-network memory failed offline on
   view keys; ξ makes success more likely. If they succeed, learning in
@@ -592,8 +592,8 @@ arenas, with no agent. That is what "offline" means here.
   panorama. A training pool of 4,000 and a held-out pool of at least 1,000
   for tests (the default is 300, below the Hebbian memory's N = 1000). Each
   lifetime places its arenas at random offsets on the scaffold, with random
-  goal cells. Training placements avoid the held-out region; test arenas come
-  from both regions.
+  goal cells. Training placements avoid the held-out region; every test arena
+  is placed in it (§1).
 - **Movement.** Agent-like continuous movement (`analysis/idea4/motion.py`):
   unit steps in any direction from a float position, snapped to the nearest
   cell, facing the direction travelled, as the agent moves. Earlier memories
@@ -654,7 +654,7 @@ Two regimes, because one cannot do both jobs:
 
 | regime | what is written and read | N | measures |
 |---|---|---|---|
-| capacity | N held-out arenas, each written once by a search; then reads at random cells and headings of every arena, each from a copy of the final state | 1 to 300; Hebbian to 1000 | generalisation in N and in place |
+| capacity | N held-out arenas, each written once by a search; then reads at random cells and headings of every arena, each from a copy of the final state | 1 to 300; Hebbian to 1000 | generalisation in N |
 | use | the full lifetime structure of §3.5 on held-out arenas, scored on every step of the revisits with the state carried | up to about 20 to 50 | reading in sequence; whether new goals still get in after long reading |
 
 - The use regime grows as N²: block i revisits i arenas, so N = 300 would be
@@ -676,8 +676,6 @@ easier near the goal.
 
 - Generalisation in N: accuracy and q direction error against N, with the
   training length marked.
-- Generalisation in place: test arenas in the held-out scaffold region
-  against the trained region.
 - Use (use regime): accuracy against steps since the arena's write, state
   carried; success of each new arena's write after long reading.
 - Sample efficiency in training, as a learning curve: the number of goals a
@@ -725,7 +723,6 @@ Means over seeds with ±1 standard error.
 | D | success against N (1 to 20; to 50 for Agent-HaSH and the in-context agent), same models; one tick at the shared training N of 10 (or the N the curriculum reached, if lower) | generalisation in N |
 | E | forgetting curve: success on an arena against arenas learned since; inset, the in-context agent's two one-variable conditions as two bars | where goals are lost |
 | F | final success at 5 arenas against environment steps of training (log x), one curve per model, checkpoints as dots, the matched budget as a vertical line | sample efficiency in training; whether more training would help |
-| G | paired bars per model: success on new arenas in the trained scaffold region and in the held-out region | generalisation to new places |
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
@@ -744,7 +741,6 @@ lifetimes, with bands.
 | C | use regime: accuracy on an arena against steps since its write, state carried; inset, success of a new write against the reading before it | use |
 | D | learning curve: goals held (largest N passing the gate) against training steps (log x); Hebbian a flat line at its capacity from step 0, labelled "no training"; fast weights and activity memory as staircases from the curriculum's gate crossings, seeds thin and mean bold; the 300k-update budget as a dashed line | sample efficiency in training |
 | E | grouped bars at N = 20: accuracy on ξ keys against view keys for each memory; the Hebbian view-key bar outlined as the keys experiment's result | keys |
-| F | paired bars per memory at fixed N: test arenas in the trained region against the held-out region | generalisation in place |
 
 ---
 
@@ -782,6 +778,8 @@ test conditions (§2.6); the PPO arm's training curves and full results; the
 k = 20 arm if run.
 
 **S5. Part 1 in detail.**
+- Test arenas in the trained region against the held-out region, per model
+  and input arm: does familiarity with scaffold positions help?
 - Per-arena success matrices for every model and arm, and each method's
   configuration selection.
 - The best in-weights agent with the second pretraining (from Agent-HaSH's
@@ -800,7 +798,9 @@ the exact-keys task (random keys, identical at write and read), with
 fails in part 2: if it holds most goals there, its limit is learning to
 write, not state size.
 
-**S7. Part 2 in detail.** Accuracy and q error by distance; confidence on
+**S7. Part 2 in detail.** Test arenas in the trained region against the
+held-out region (does familiarity with positions help a memory?); accuracy
+and q error by distance; confidence on
 unwritten arenas; every arm's training curve; the neuron sweep if run.
 
 **S8. The plastic-network memory as a separate module (open, §7).** A
