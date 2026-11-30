@@ -112,6 +112,13 @@ for name, (r, th, E, _) in TRACKS.items():
         active_share=float(Q(th)), E_over_w=float(E / (c(th) * r)),
         field_over_E=float(emb.field_length_1d(th) * r / E),
         fields_per_cell=float(count_track(th, E / r)), w_over_E=float(c(th) * r / E))
+# CA3 dots are the published widest-field mean and the fitted model's count per cell
+_ca3 = json.loads((fs.FIGDIR / "ca3_track_fit.json").read_text())
+for key, name in (("dorsal", "rat CA3 dorsal, 18 m"), ("intermediate", "rat CA3 intermediate"),
+                  ("ventral", "rat CA3 ventral")):
+    m = _ca3[key]["widest_field"]["model"]
+    out["tracks"][name]["field_over_E"] = _ca3[key]["published"]["length_m"] / 16.5
+    out["tracks"][name]["fields_per_cell"] = m["share_with_field"] * m["mean_count"]
 for area, (r, th) in ARENAS.items():
     a_, b_ = ARENA_DIMS[area]
     E = float(np.hypot(a_, b_))
