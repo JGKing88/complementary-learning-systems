@@ -115,7 +115,7 @@ their independently drawn cells (Supplement, Appendix A). The threshold
 keeps the population property. With the mean rate removed, similarity is
 still a decreasing function of distance, with half-width $w = c(\theta)\,r$,
 where $c$ falls from $1.05$ at 50\% active to $0.62$ at 1\%
-(Fig.~\ref{fig:fields}b,c). Neither $M$ nor the number of units enters.
+(Fig.~\ref{fig:fields}b). Neither $M$ nor the number of units enters.
 
 \paragraph{The half-width sets field size, and the threshold sets how many
 fields.} Field size and number follow from $r$ and $\theta$ in closed form
@@ -125,26 +125,25 @@ within 7\%. The code therefore has two free settings, the half-width and the
 threshold. At a fixed half-width, field length on a track stays between
 $0.75$ and $1.5$ times the kernel's full width $2w$ as the active share runs
 from 1 to 50\%, while the spacing between fields grows from $2.8$ to $8.1$
-times $2w$ between 20 and 1\% active (Fig.~\ref{fig:fields}d). So a code of
+times $2w$ between 20 and 1\% active (Fig.~\ref{fig:fields}c). So a code of
 this kind cannot have a wide kernel and small fields. A population that
 compares places over a long distance has large fields.
 
 \begin{figure}[tbp]
   \centering
-  \includegraphics[width=\textwidth]{fig2r_place_fields.pdf}
+  \includegraphics[width=\textwidth]{figM2_place_fields.pdf}
   \caption{\textbf{Rotation and threshold give place fields.}
   \textbf{a}, One unit before the rotation, after it, and at four active
   shares, on a patch of 30 by 30 grid periods. Each row holds the half-width
   $w$ fixed.
-  \textbf{b}, Similarity against distance. The rotated code (open dots) has
-  the dot product of the code (black), and thresholded codes (dots) follow
-  the predicted curves (lines).
-  \textbf{c}, Half-width over $r$ against the active share, with the mean
-  rate removed (filled dots, solid line) and without (open dots, dashed
-  line).
-  \textbf{d}, Field diameter, field length on a track and field spacing, each
-  over the kernel's full width $2w$, simulated (dots) and predicted (lines).
-  \textbf{e}, Distribution of field areas against the exponential law.}
+  \textbf{b}, Similarity against distance, in units of $r$. The rotated code
+  (open dots) has the dot product of the code (black). With a threshold the
+  similarity falls faster, as predicted (dots simulated, lines predicted), so
+  the half-width is a smaller multiple of $r$.
+  \textbf{c}, Field diameter, field length on a track and the spacing between
+  fields, each over the kernel's full width $2w$, against the active share.
+  Dots are simulated units and lines the formulas. Field size stays near the
+  kernel's width while the spacing grows.}
   \label{fig:fields}
 \end{figure}
 

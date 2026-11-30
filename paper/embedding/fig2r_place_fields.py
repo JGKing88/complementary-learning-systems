@@ -285,5 +285,94 @@ ax.legend(loc="upper right", borderaxespad=0.0, fontsize=6.5)
 fs.panel_label(ax, "e", dx=-0.2)
 
 fs.save(fig, "fig2r_place_fields")
+
+# -- main-text version: example units, similarity, and field sizes ---------------
+fig = plt.figure(figsize=(7.0, 6.3))
+gs_top = fig.add_gridspec(3, 6, left=0.07, right=0.995, top=0.955, bottom=0.44,
+                          wspace=0.06, hspace=0.06)
+titles = ["one wave", "rotated", "50% active", "20%", "10%", "2%"]
+for i, R in enumerate(R_ROWS):
+    for j, (key, img) in enumerate(maps[R]):
+        ax = fig.add_subplot(gs_top[i, j])
+        if key in ("wave", "rot"):
+            v = 3.0 if key == "rot" else 1.5
+            ax.imshow(img.T, cmap=cmap_div, vmin=-v, vmax=v, origin="lower",
+                      interpolation="nearest")
+        else:
+            ax.imshow(img.T, cmap=cmap_rate, vmin=0,
+                      vmax=max(img.max(), 1e-6), origin="lower",
+                      interpolation="nearest")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for s in ax.spines.values():
+            s.set_visible(True)
+            s.set_linewidth(0.4)
+            s.set_color(fs.INK_MUTED)
+        if i == 0:
+            ax.set_title(titles[j], pad=3)
+        if j == 0:
+            ax.set_ylabel(f"w = {R / LAM:g}", labelpad=3)
+            if i == 0:
+                fs.panel_label(ax, "a", dx=-0.18, dy=1.05)
+        if i == 2 and j == 0:
+            lim = (ax.get_xlim(), ax.get_ylim())
+            ax.plot([0, 5 * LAM], [-22, -22], color=fs.INK, lw=1.5,
+                    clip_on=False, solid_capstyle="butt")
+            ax.text(5 * LAM + 12, -22, "5 grid periods", ha="left",
+                    va="center", fontsize=7)
+            ax.set_xlim(lim[0])
+            ax.set_ylim(lim[1])
+fig.text(0.012, 0.70, "half-width w (grid periods)", rotation=90,
+         va="center", ha="center", fontsize=fs.FONT_PT)
+
+gs_bot = fig.add_gridspec(1, 2, left=0.07, right=0.995, top=0.33, bottom=0.07,
+                          wspace=0.22)
+ax = fig.add_subplot(gs_bot[0, 0])
+x = dists / r_eff
+ax.plot(x, kern["raw"], color=fs.INK, lw=1.6, label="ideal code")
+ax.plot(x[::3], kern["rot"][::3], "o", ms=2.6, color="white", mec=fs.INK,
+        mew=0.7, label="rotated")
+cols = fs.ramp(fs.ORANGE, 3)
+for f, c in zip([0.5, 0.1, 0.02], cols):
+    ax.plot(x[::2], kern[f][::2], "o", ms=2.2, color=c,
+            label=f"{100 * f:g}% active")
+    ax.plot(x, TMAP[f].pearson(np.clip(kern["raw"], 0, 1)), color=c, lw=0.9)
+ax.axhline(0.5, color=fs.RULE, lw=0.6, zorder=0)
+ax.set_xlabel(r"distance $/\ r$")
+ax.set_ylabel("similarity")
+ax.set_xlim(0, 3.5)
+ax.set_ylim(-0.05, 1.02)
+ax.legend(loc="upper right", borderaxespad=0.0, handletextpad=0.4,
+          fontsize=6.5)
+fs.panel_label(ax, "b", dx=-0.1)
+
+ax = fig.add_subplot(gs_bot[0, 1])
+ff = np.geomspace(0.007, 0.25, 40)
+th = emb.QINV(ff)
+two_R = np.array([2 * emb.ThresholdMap(t, n=1501).w_over_r() for t in th])
+series = [("spacing", emb.field_spacing(th), "spacing", fs.INK),
+          ("diam", emb.field_diameter(th), "diameter", fs.ORANGE),
+          ("len1", emb.field_length_1d(th), "length on a track", fs.BLUE)]
+for key, y, name, c in series:
+    ax.plot(100 * ff, y / two_R, color=c, lw=1.1)
+    ax.plot([100 * f for f in F_FIELDS],
+            [meas[f][key] / (2 * meas[f]["w_over_r"]) for f in F_FIELDS],
+            "o", ms=3, color=c)
+ax.text(2.6, 7.6, "field spacing", fontsize=6.5)
+ax.text(0.9, 1.25, "field diameter", fontsize=6.5, color=fs.INK)
+ax.text(0.9, 0.52, "length on a track", fontsize=6.5, color=fs.INK)
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xticks([1, 10])
+ax.set_xticklabels(["1", "10"])
+ax.set_yticks([0.5, 1, 2, 5, 10])
+ax.set_yticklabels(["0.5", "1", "2", "5", "10"])
+ax.set_ylim(0.4, 12)
+ax.set_xlabel("active share (%)")
+ax.set_ylabel(r"size $/\ 2w$")
+fs.panel_label(ax, "c", dx=-0.1)
+
+fs.save(fig, "figM2_place_fields")
+
 (fs.FIGDIR / "fig2r_numbers.json").write_text(json.dumps(out, indent=1))
 print(json.dumps(out, indent=1))
