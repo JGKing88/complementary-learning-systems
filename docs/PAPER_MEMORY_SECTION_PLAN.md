@@ -420,56 +420,94 @@ This makes a 3 × 3 grid. Its Hebbian cells on grid keys and on view keys are
 the keys experiment from the earlier section ("why the encoder?" and "why the
 scaffold?"), shown again for reference.
 
-### 3.5 Training the learned memories
+### 3.5 Data
 
-`analysis/idea4/train_experience.py`, with the new interface. Each training
-lifetime visits several arenas, each by a walk through its goal.
+Everything in part 2 is synthetic: scripted movement through simulated
+arenas, with no agent. That is what "offline" means here.
+
+- **Arenas.** `EnvPool` (`analysis/idea2/lifetimes.py`): 20 × 20 arenas, each
+  with its own walls (wall resolution 4, 60 rays) and panorama. A training
+  pool of 4,000 and a separate held-out pool for tests. Each lifetime places
+  its arenas at random offsets on the scaffold, with random goal cells.
+  Training placements avoid one region of the scaffold; test arenas come from
+  both the trained and the held-out region.
+- **Movement.** Agent-like continuous movement (`analysis/idea4/motion.py`):
+  unit steps in any direction from a float position, snapped to the nearest
+  cell, facing the direction travelled, as the agent moves.
+  - A search is a wander from a random start, then an approach to the goal.
+    Its last step is the first arrival, where the flag is 1.
+  - A revisit is an approach from a random start, flag 0.
+
+  Earlier memories trained on one-cell steps along an axis broke on the
+  agent's own movement, where about a quarter of steps change cell
+  diagonally and a tenth do not change cell (`GRID_MLP_NAV_PLAN.md` §7b.14).
+- **Lifetime structure.** The same as idea 3's training lifetimes (§2.5):
+  block i is k consecutive trials in the new arena (the first a search, the
+  rest revisits), then one revisit to each earlier arena. Part 1 and part 2
+  share a trial structure, with scripted paths in place of the agent.
+- **Each step's input.** The condition's key at the current cell and heading
+  (ξ, the grid code or the view; §3.4), and the flag. At the flag, ξ(x) is
+  ξ(goal), the value. The Hebbian memory writes ξ(goal) at the flag and reads
+  on every step.
+
+### 3.6 Training the learned memories
+
+`analysis/idea4/train_experience.py`, with the new interface and the data of
+§3.5. Its current one-cell walks and lifetime structure both change.
 - **Loss: score against the arena's cells.** A softmax over the similarity
   of the output to every cell's pattern in the current arena, cross-entropy to
-  the goal cell, plus a confidence term (1 once stored, 0 before). A plain
-  cosine to ξ(goal) is too flat: the encoder's cosine is 0.985 two cells away,
-  so a cosine gate of 0.95 passes outputs about 4 cells off.
+  the goal cell.
+  - Applied on every step once the current arena's goal is stored, at cells
+    more than 1.5 cells from the goal. Closer than that, the cell's own
+    pattern is nearly the answer, so a memory could score without
+    remembering.
+  - A confidence term on every step: 1 once the current arena's goal is
+    stored, 0 before.
+  - Not a plain cosine to ξ(goal), which is too flat: the encoder's cosine is
+    0.985 two cells away, so a cosine gate of 0.95 passes outputs about 4
+    cells off.
 - **Gate on decode accuracy** within 1.5 cells, not on cosine.
-- **Arms**, for fast weights and the LSTM, in all three key conditions: fixed
-  lifetime length N_train = 3, 6 and 12; a curriculum on lifetime length, two
-  seeds; Adam 3e-4.
-- **Held-out scaffold region.** Training arenas never use one region of the
-  scaffold; test arenas come from both.
+- **Arms**, for fast weights and the LSTM, in all three key conditions:
+  training lifetimes of N_train = 3, 6 and 12 arenas, no curriculum; a
+  curriculum on lifetime length, two seeds; Adam 3e-4.
 
-### 3.6 The offline test
+### 3.7 The offline test
 
-N held-out arenas, each written once: a walk through the arena that passes
-the goal, the flag on at the first arrival. Three ways to read:
-1. **Copy reads:** reads at random cells of every arena, each from a copy of
-   the final state.
-2. **Sequential reads:** walks through the arenas with the state carried
-   through every read, as in use. A Hebbian read leaves W unchanged; a
-   recurrent memory's state changes on every read.
-3. **Interleaved:** new writes after long reading, to test whether a new goal
-   still gets in.
+Two regimes, because one cannot do both jobs:
 
-N from 1 to 300, the Hebbian memory to 1000. A read is correct when the
-decoded goal is within 1.5 cells (chance about 0.02). Also measured: q's
-direction error, and confidence on arenas never written.
+| regime | what is written and read | N | measures |
+|---|---|---|---|
+| capacity | N held-out arenas, each written once by a search; then reads at random cells of every arena, each from a copy of the final state | 1 to 300; Hebbian to 1000 | generalisation in N and in place |
+| use | the full lifetime structure of §3.5 on held-out arenas, scored on every step with the state carried | up to about 20 to 50 | reading in sequence; whether new goals still get in after long reading |
+
+- The use regime grows as N²: block i revisits i arenas, so N = 300 would be
+  about 45,000 trials. The capacity regime stays cheap.
+- Only the use regime shows what reading does. A Hebbian read leaves W
+  unchanged; a recurrent memory's state changes on every step, reads
+  included. Each new arena's write in the use regime also comes after long
+  reading, so it shows whether new goals still get in.
+- A read is correct when the decoded goal is within 1.5 cells (chance about
+  0.02). Also measured: q's direction error, and confidence on held-out
+  arenas never written.
 
 What the test is for: it removes the agent's failure modes (exploration,
 drift onto its own paths, a controller learning to use the readout). It is
 not an upper bound on agent success, since navigation needs only a direction
 and reads get easier near the goal.
 
-### 3.7 Readouts
+### 3.8 Readouts
 
 - Generalisation in N: accuracy and q direction error against N, with the
   training length marked.
 - Generalisation in place: test arenas in the held-out scaffold region
   against the trained region.
-- Use: accuracy against reads since the write, state carried; success of a
-  new write after long reading.
+- Use (use regime): accuracy against steps since the arena's write, state
+  carried; success of each new arena's write after long reading.
 - Sample efficiency in training: steps to reach the decode criterion at each
   N, per learned memory. Hebbian needs none.
 - Accuracy and q error by distance from the goal.
 
-### 3.8 Outcomes and how to read them
+### 3.9 Outcomes and how to read them
 
 - **Fast weights succeed and the LSTM fails** (same training): storage in
   activity is the problem.
@@ -533,7 +571,7 @@ into Agent-HaSH's controller in place of the Hebbian memory, possible because
 all output a goal pattern. Needs a unit-norm output, a target before the store
 (ξ(x) or the Hebbian read), and the memory frozen during any PPO fine-tune of
 the controller (PPO at the controller's learning rate erased idea 4 before).
-Moves to the main text if idea 4 holds up offline (§3.8).
+Moves to the main text if idea 4 holds up offline (§3.9).
 
 **S2. Idea 1, the table.** Rerun in the paper's setting. Key: the panorama
 view at the goal; value: the goal's grid code; read by best match; direction
@@ -598,8 +636,9 @@ supports the keys experiment, not a claim about write rules.
 | item | kind | notes |
 |---|---|---|
 | new interface in `train_experience.py`: key input, value at the flag, goal-pattern output, cell-softmax loss, decode gate | build | |
+| `motion.py` movement and the §3.5 lifetime structure in `train_experience.py` and `eval_many.py` | build | replaces the one-cell walks |
 | fast-weights cell ported from `recall_probe.py` | build | |
-| `eval_many.py`: Hebbian, fast weights, sequential and interleaved reads, q error, confidence on unwritten arenas, held-out region | build | |
+| `eval_many.py`: Hebbian, fast weights, the capacity and use regimes (§3.7), q error, confidence on unwritten arenas, held-out region | build | |
 | fast weights and LSTM, all three key conditions, N_train 3, 6, 12 and curriculum; LSTM width sweep | run | |
 | Hebbian on the test, all three key conditions, N to 1000 | run | minutes |
 | exact-keys control with 1024-number keys and values (S6) | run | `recall_grid.py` change |
