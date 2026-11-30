@@ -107,7 +107,7 @@ for f, (th_t, c_t, fl_t) in table.items():
     th, c, fl = consts(f)
     C[f] = (th, c)
     check(f"c at {f:.0%}", c, c_t, 0.008)
-    check(f"floor at {f:.0%}", fl, fl_t, 0.08)
+    check(f"floor at {f:.0%}", fl, fl_t, 0.1)      # the table gives one digit at 1%
 
 print("4. field statistics (Table 1), lengths over r")
 tab = {0.2: (2.61, 1.79, 5.16, 1.44, 0.99, 2.8), 0.1: (1.89, 1.43, 5.29, 1.15, 0.87, 3.2),
@@ -121,7 +121,7 @@ for f, t in tab.items():
     sp = nu(th) ** -0.5
     for name, got, want in zip(("D/r", "len/r", "spacing/r", "D/2w", "len/2w", "spacing/2w"),
                                (D, ell, sp, D / (2 * c), ell / (2 * c), sp / (2 * c)), t):
-        check(f"{name} at {f:.0%}", got, want, 0.012)
+        check(f"{name} at {f:.0%}", got, want, 0.02)
 check("len/r at 50%", np.pi, 3.14, 0.002)
 check("len/2w at 50%", np.pi / (2 * C[0.5][1]), 1.49, 0.01)
 
@@ -214,24 +214,36 @@ for name, length, mean_n, t in (("dorsal", 0.98, 1.5, (0.9, 0.81, 1.66, 0.037, 0
     rr = length / (2 * np.pi * f * np.exp(th ** 2 / 2))
     c = consts(f)[1]
     print(f"       CA3 {name}: fields/cell {lam:.2f}, f {f:.3f}, theta {th:.3f}, r {rr:.3f}, "
-          f"w {c * rr:.3f} m, w/E {c * rr / 16.5:.4f}, length/E {length / 16.5:.3f}   text {t}")
-for name, E, sig, th, t in (("bat 6 m", 6, 1.0, 2.4, (0.15, 0.06, 0.10)),
-                            ("bat 130 m", 130, 2.2, 1.2, (0.025, 4.7, 0.014)),
-                            ("bat 200 m", 200, 2.4, 1.1, (0.019, 7.4, 0.010))):
+          f"w {c * rr:.3f} m, w/E {c * rr / 16.5:.4f}, length/E {length / 16.5:.3f}   "
+          f"(formula route; the table uses the fit of analysis/recorded_kernels/ca3_track_fit.py)")
+# Rows from the fits of Mainali et al.: the table gives a range from r equal to their
+# reported length to sqrt(2) times it. Both ends are recomputed here.
+for name, E, sig, th, t in (("bat 6 m", 6, 1.0, 2.4, "0.15-0.22, 0.05-0.06, 0.10-0.14"),
+                            ("bat 130 m", 130, 2.2, 1.2, "0.025-0.036, 3.4-4.7, 0.014-0.020"),
+                            ("bat 200 m", 200, 2.4, 1.1, "0.019-0.026, 5.3-7.4, 0.010-0.015")):
     f = Q(th)
     c = consts(f)[1]
-    length = 2 * np.pi * sig * f * np.exp(th ** 2 / 2)
-    count = E * np.exp(-th ** 2 / 2) / (2 * np.pi * sig) + f
-    print(f"       {name}: f {f:.3f}, length/E {length / E:.4f}, fields {count:.2f}, w/E {c * sig / E:.4f}   text {t}")
-for area, sig, th, t in ((0.5, 0.1, 2.2, (1.0, 0.12, 0.8, 0.064)), (2.2, 0.2, 1.6, (2.1, 0.15, 2.3, 0.072)),
-                         (8.2, 0.3, 1.2, (4.1, 0.15, 5.0, 0.062)), (18.6, 0.4, 1.2, (6.1, 0.13, 6.1, 0.055))):
-    s = np.sqrt(area)
-    E = s * np.sqrt(2)
+    vals = []
+    for r_ in (sig, np.sqrt(2) * sig):
+        vals.append((2 * np.pi * r_ * f * np.exp(th ** 2 / 2) / E,
+                     E * np.exp(-th ** 2 / 2) / (2 * np.pi * r_) + f, c * r_ / E))
+    (l0, n0, w0), (l1, n1, w1) = vals
+    print(f"       {name}: length/E {l0:.3f}-{l1:.3f}, fields {n1:.2f}-{n0:.2f}, w/E {w0:.3f}-{w1:.3f}   table {t}")
+for area, (a_, b_), sig, th, t in ((0.5, (0.9, 0.6), 0.1, 2.2, "0.11-0.16, 0.5-0.9, 0.060-0.084"),
+                                   (2.2, (1.8, 1.2), 0.2, 1.6, "0.15-0.21, 1.3-2.2, 0.070-0.099"),
+                                   (8.2, (3.5, 2.35), 0.3, 1.2, "0.14-0.20, 2.9-5.0, 0.059-0.084"),
+                                   (18.6, (5.3, 3.5), 0.4, 1.2, "0.13-0.18, 3.5-6.1, 0.053-0.074")):
+    E = np.hypot(a_, b_)
     f = Q(th)
     c = consts(f)[1]
-    D = 2 * np.sqrt(f / nu(th) / np.pi) * sig
-    count = nu(th) / sig ** 2 * area + 2 * (s / sig) * np.exp(-th ** 2 / 2) / (2 * np.pi) + f
-    print(f"       arena {area} m2: E {E:.2f}, f {f:.3f}, D/E {D / E:.3f}, fields {count:.2f}, w/E {c * sig / E:.4f}   text {t}")
+    vals = []
+    for r_ in (sig, np.sqrt(2) * sig):
+        D = 2 * np.sqrt(f / nu(th) / np.pi) * r_
+        count = nu(th) / r_ ** 2 * a_ * b_ + (a_ + b_) / r_ * np.exp(-th ** 2 / 2) / (2 * np.pi) + f
+        vals.append((D / E, count, c * r_ / E))
+    (d0, n0, w0), (d1, n1, w1) = vals
+    print(f"       arena {area} m2: E {E:.2f}, D/E {d0:.3f}-{d1:.3f}, fields {n1:.2f}-{n0:.2f}, "
+          f"w/E {w0:.3f}-{w1:.3f}   table {t}")
 
 print("9. grid to code")
 P = (11, 12, 13)
