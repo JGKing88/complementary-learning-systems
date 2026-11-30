@@ -1,6 +1,6 @@
 # Paper section plan: why this memory
 
-Revision 5, 2026-11-30. One section of the Agent-HaSH paper, written for a
+Revision 6, 2026-11-30. One section of the Agent-HaSH paper, written for a
 neuroscience audience. Decisions are agreed with Jack; background is in
 `GRID_MLP_NAV_PLAN.md` (§7, §7b, §10) and `CONTINUAL_CONTROLS_PLAN.md`.
 
@@ -19,8 +19,18 @@ classes tested here, not every possible memory.
 
 | part | what varies | models | test |
 |---|---|---|---|
-| 1. No memory prior | where a network keeps goals when nothing tells it what to store | continual-learning controls with plain or meta-learned pretraining (weights), idea 3 (activity), Agent-HaSH | the agent, on the continual protocol |
-| 2. Agent-HaSH's memory prior | how the goal is stored, with keys and store moment fixed | Hebbian, learned fast weights, LSTM (idea 4); ξ, grid-code and view keys | the memory alone, offline |
+| 1. No memory prior | where a network keeps goals when nothing tells it what to store | continual-learning controls with plain or meta-learned pretraining (weights), the in-context agent (activity), Agent-HaSH | the agent, on the continual protocol |
+| 2. Agent-HaSH's memory prior | how the goal is stored, with keys and store moment fixed | Hebbian memory, fast-weight memory, activity memory; ξ, grid-code and view keys | the memory alone, offline |
+
+**Names.** Four models come from `GRID_MLP_NAV_PLAN.md`, where they are
+numbered:
+
+| name here | there | what it is |
+|---|---|---|
+| lookup-table memory | idea 1 | a row per goal, keyed by the panorama view at the goal |
+| plastic-network memory | idea 2 | a small network that stores goals by gradient steps |
+| in-context agent | idea 3 | one recurrent network that navigates and holds goals in its activity |
+| activity memory | idea 4 | a separate recurrent module (an LSTM) that holds goals in its activity |
 
 **Two named readouts in both parts.**
 - Generalisation: to new arenas, to more arenas than training showed, and
@@ -67,10 +77,10 @@ no N in training.
 | | what happens at the goal | what comes next |
 |---|---|---|
 | Agent-HaSH's training | teleport to a random cell of the same arena; the controller's state carries | more search and revisits in the same rollout, so a store pays off on the next touch |
-| idea 3's and the meta-learned controls' training | the trial ends | k consecutive trials in the new arena, then a pass over the earlier arenas (§2.5) |
+| the in-context agent's and the meta-learned controls' training | the trial ends | k consecutive trials in the new arena, then a pass over the earlier arenas (§2.5) |
 | every test | the trial ends on arrival (`evaluation/protocols.py`, ENDS_ON_ARRIVAL) | the next trial starts at a random cell |
 
-For idea 3, teleporting and starting a new trial in the same arena are the
+For the in-context agent, teleporting and starting a new trial in the same arena are the
 same experience: its state carries either way, and supervised training has no
 returns. What matters is consecutive trials in the new arena.
 
@@ -108,7 +118,7 @@ store anything, in weights or in activity, solve it?
 |---|---|---|
 | continual-learning controls | the controller's weights, by gradient steps at test | without ξ; with ξ; with ξ through a fixed random projection |
 | meta-learned controls | the controller's weights, by gradient steps at test; pretraining meta-learned so that sequential steps do not interfere | without ξ; with ξ |
-| idea 3, a plain GRU | its activity; weights frozen at test | without ξ; with ξ |
+| in-context agent, a plain GRU | its activity; weights frozen at test | without ξ; with ξ |
 | Agent-HaSH | its memory's synapses, one Hebbian write per arena | (none) |
 
 Part 1 then crosses where goals live with how the network was prepared:
@@ -116,7 +126,7 @@ Part 1 then crosses where goals live with how the network was prepared:
 | | plain pretraining | meta-learned across lifetimes |
 |---|---|---|
 | weights | continual-learning controls | meta-learned controls |
-| activity | (not meaningful) | idea 3 |
+| activity | (not meaningful) | in-context agent |
 
 **Controls.** Every behaviour-cloning method in the suite (naive, EWC, SI,
 XdG + SI, replay, CLEAR, multi-head, ...), plus PPO versions with one method
@@ -130,12 +140,12 @@ per family:
 network whose starting point is trained so that gradient steps on a new arena
 leave the earlier ones intact. The controls plan names this its strongest
 control (`CONTINUAL_CONTROLS_PLAN.md` §5.1, OML and ANML), never run. It is
-also idea 2's original question (can meta-learning make gradient writes in
+also the original question of the plastic-network memory (can meta-learning make gradient writes in
 weights stop interfering?), asked of the controller's own weights instead of
 a separate module on view keys.
 
-**Idea 3** answers one objection: the task might not need explicit goal
-storage. Idea 3 is judged only on behaviour and decides for itself what to
+**The in-context agent** answers one objection: the task might not need explicit goal
+storage. It is judged only on behaviour and decides for itself what to
 keep. Every trial starts at a random cell, so whatever it keeps has to locate
 the goal from anywhere.
 
@@ -151,19 +161,19 @@ information, not from the extra input weights (about 400k at hidden 128).
 |---|---|---|---|
 | controls | pretraining on many arenas (§2.5) | gradient steps on each new arena in turn, with each method's protection against forgetting | the weights |
 | meta-learned controls | meta-trained across short lifetimes of arenas learned in sequence (§2.5) | plain gradient steps on each new arena in turn, plus the best regular method | the weights |
-| idea 3 | trained across many lifetimes of several arenas, gradient through whole lifetimes; then frozen | no weight updates; the state carries through the test | the activity |
+| in-context agent | trained across many lifetimes of several arenas, gradient through whole lifetimes; then frozen | no weight updates; the state carries through the test | the activity |
 | Agent-HaSH | controller trained by RL across many arenas; then frozen | no weight updates; one Hebbian write per arena | the memory's synapses |
 
-The controls plan already names idea 3's setup as its in-context control
+The controls plan already names this setup as its in-context control
 (`CONTINUAL_CONTROLS_PLAN.md` §5.2), "the one result that would genuinely
-hurt" the claim. Idea 3 extends it by carrying the state across arenas instead
+hurt" the claim. The in-context agent extends it by carrying the state across arenas instead
 of resetting it for each.
 
 **The controls learn the goal without finding it.** A control never sees its
 labels; they are the oracle's moves and enter only the loss. But every oracle
 move points toward the goal from the first episode in an arena, so each
 gradient step writes the goal into the weights whether or not the network
-reached it. Idea 3 and Agent-HaSH get the goal only when they reach it. This
+reached it. The in-context agent and Agent-HaSH get the goal only when they reach it. This
 favours the controls (open decision, §7).
 
 ### 2.4 Inputs
@@ -198,21 +208,21 @@ under sampled evaluation by the suite's own rule.
 **Meta-learned controls.** The same network, inputs and arenas as the
 controls.
 - Outer loop: learns the controller's starting weights, and optionally a
-  learning rate per weight (idea 2's α), across many lifetimes.
+  learning rate per weight (the plastic-network memory's α), across many lifetimes.
 - Inner loop: one lifetime of a few arenas learned in sequence, a few cloning
-  steps per arena on oracle moves, in the trial structure of idea 3's
+  steps per arena on oracle moves, in the trial structure of the in-context agent's
   lifetimes.
 - Outer loss: the cloning loss on every arena of the lifetime, measured at
   its end, so forgetting is in the loss.
 - First version: OML's split (meta-learn the representation, update only the
   head in the inner loop) with first-order gradients. Backpropagating through
   200 steps per arena is out of reach, so this is trained short and tested
-  long, like idea 3.
+  long, like the in-context agent.
 - At test: plain gradient steps on each new arena (OML's claim is that plain
   steps stop interfering), and the best regular method on top.
 
-**Idea 3: train short, test long.** No network can be trained on a whole test
-lifetime (at 20 arenas, Fig 3's schedule is about 4,000 episodes), so idea 3
+**In-context agent: train short, test long.** No network can be trained on a whole test
+lifetime (at 20 arenas, Fig 3's schedule is about 4,000 episodes), so the in-context agent
 trains on short lifetimes and the test measures length generalisation.
 - Supervised DAgger: the teacher searches (toward the nearest unvisited cell)
   before the arena's goal is found and goes straight to it after; the
@@ -235,7 +245,7 @@ trains on short lifetimes and the test measures length generalisation.
 - Reported twice: on held-out lifetimes of the training length, and on the
   long test schedules.
 
-**Matched budget.** Idea 3's training, the controls' pretraining and the
+**Matched budget.** The in-context agent's training, the controls' pretraining and the
 meta-learned controls' meta-training use the same number of environment
 steps, stated in the methods.
 
@@ -267,7 +277,7 @@ the current arena (200-step cap), then one held-out episode from a random
 start in every arena seen so far (100-step cap).
 - 200 updates per arena, as in Fig 3, plus short schedules of 10 and 50 for
   every model. The short schedules measure sample efficiency at test.
-- Idea 3 changes no weights in an update. Its state carries through the
+- The in-context agent changes no weights in an update. Its state carries through the
   store-allowed episodes, and each held-out episode runs from a copy of the
   state, so evaluation does not change its memory, as Agent-HaSH's held-out
   episodes do not store.
@@ -294,7 +304,7 @@ start in every arena seen so far (100-step cap).
     reward, which favours them; the caption says so.
   - At least 5 log-spaced checkpoints per run, with seeds; single
     evaluations swing too much to read a trend from fewer.
-  - Agent-HaSH and idea 3: score their own training checkpoints directly
+  - Agent-HaSH and the in-context agent: score their own training checkpoints directly
     (evaluation only).
   - Controls and meta-learned controls: each point is a full test-time run
     of sequential learning from that pretraining checkpoint. To bound the
@@ -302,10 +312,10 @@ start in every arena seen so far (100-step cap).
     arenas only at the final checkpoint.
 - Success against N for every model. A 20-arena run's success matrix gives
   the final success after each block, so N = 1 to 20 comes from one run.
-  Agent-HaSH and idea 3 change no weights at test, so they also run to N =
+  Agent-HaSH and the in-context agent change no weights at test, so they also run to N =
   50; the controls stop at 20 (50 × 200 gradient updates per run). The curve
   means different things:
-  - idea 3 and the meta-learned controls: generalisation beyond the lifetime
+  - the in-context agent and the meta-learned controls: generalisation beyond the lifetime
     length they were trained on (marked);
   - Agent-HaSH: its controller using a memory fuller than it trained with
     (marked; the memory itself has no N in training);
@@ -314,7 +324,7 @@ start in every arena seen so far (100-step cap).
 
 ### 2.8 Outcomes and how to read them
 
-- **Controls and idea 3 fail, Agent-HaSH succeeds.** The expected result:
+- **The controls and the in-context agent fail, Agent-HaSH succeeds.** The expected result:
   without a memory prior, neither weights nor activity keeps the goals.
 - **The controls with ξ forget much less.** Nearly orthogonal inputs send each
   arena's gradient into weight directions the others do not use, the reason a
@@ -323,13 +333,13 @@ start in every arena seen so far (100-step cap).
   one write per arena against many updates. The short schedules carry this
   result.
 - **The meta-learned controls stop forgetting.** OML and ANML worked on
-  classification; continuous navigation is untested, and idea 2 failed
+  classification; continuous navigation is untested, and the plastic-network memory failed
   offline on view keys. With ξ, nearly orthogonal inputs make it more likely.
   If they succeed, learning in weights is possible here, and Agent-HaSH's edge
   is sample efficiency at test (one write against many gradient steps) and
   generalisation in N beyond their training length.
-- **Idea 3 with ξ matches Agent-HaSH at 5 arenas.** Read it through
-  generalisation in N: idea 3 is trained on up to 6 arenas, so 20 and 50
+- **The in-context agent with ξ matches Agent-HaSH at 5 arenas.** Read it through
+  generalisation in N: it is trained on up to 6 arenas, so 20 and 50
   arenas and retention against time decide it.
 
 ---
@@ -361,37 +371,38 @@ All three memories fill the slot Agent-HaSH's memory fills.
 
 | | where the goal is stored | the maps around it |
 |---|---|---|
-| Hebbian | synapses | fixed |
-| fast weights | synapses | learned |
-| LSTM (idea 4) | activity | learned |
+| Hebbian memory | synapses | fixed |
+| fast-weight memory | synapses | learned |
+| activity memory (an LSTM) | activity | learned |
 
-Fast weights against the LSTM changes only where the goal is stored. Hebbian
-against fast weights changes only designed against learned. Without the
-middle row, an LSTM failure could mean only that learned memories are hard.
+The fast-weight memory against the activity memory changes only where the
+goal is stored. The Hebbian memory against the fast-weight memory changes
+only designed against learned. Without the middle row, a failure of the
+activity memory could mean only that learned memories are hard.
 
-**Hebbian (Agent-HaSH's memory).** At the flag, add ξ(goal) ξ(goal)ᵀ to the
+**Hebbian memory (Agent-HaSH's).** At the flag, add ξ(goal) ξ(goal)ᵀ to the
 matrix W. Each step, read W ξ(x): the sum of the stored goal patterns, each
 weighted by its similarity to the current cell, so the current arena's goal
 dominates. Nothing is trained. W is 1024 × 1024.
 
-**Fast weights.** A matrix M, zero at the start of each lifetime, and three
+**Fast-weight memory.** A matrix M, zero at the start of each lifetime, and three
 learned maps. Each step:
 1. Key: k = normalise(W_k · key input).
 2. Write, only at the flag: M ← M + k vᵀ, with v = W_v ξ(x).
 3. Read: y = Mᵀ k; output = normalise(W_r y).
 
-W_k, W_v and W_r are trained exactly as the LSTM is (same data, loss,
+W_k, W_v and W_r are trained exactly as the activity memory is (same data, loss,
 optimiser, curriculum), then frozen; at test only M changes. M has 4,096
-numbers, the size of the LSTM's state. The cell exists in
+numbers, the size of the activity memory's state. The cell exists in
 `analysis/idea4/recall_probe.py` and has to be ported to the arena trainer.
 
-**LSTM (idea 4).** Steps on [key input, flag, value input]; a linear readout
-of its state gives the output. Trained, then frozen, so at test a goal lives
+**Activity memory.** An LSTM steps on [key input, flag, value input], and a
+linear readout of its state gives the output. Trained, then frozen, so at test a goal lives
 only in its state. Width 2048 (state 4,096 numbers), with a width sweep (1024,
 2048, 4096).
 
 **Size.** Hebbian's matrix has about a million numbers, 256 times the
-LSTM's state. Fast weights at matched size and the LSTM width sweep answer
+activity memory's state. The fast-weight memory at matched size and the LSTM width sweep answer
 "Hebbian wins by being bigger".
 
 ### 3.4 Three key conditions
@@ -405,7 +416,7 @@ a condition only the storage varies.
 | grid keys | the grid code the encoder reads | ξ(goal) | can a learned memory replace the encoder? |
 | view keys | the live view (near-wall code plus panorama) | ξ(goal) | can a learned memory do without the scaffold? |
 
-In the grid and view conditions the LSTM sees ξ only at the flag, as the
+In the grid and view conditions the activity memory sees ξ only at the flag, as the
 value; a ξ input every step would hand it the encoder's keys.
 
 - **Grid keys.** ξ is computed from the grid code, so the grid code carries
@@ -441,7 +452,7 @@ arenas, with no agent. That is what "offline" means here.
   Earlier memories trained on one-cell steps along an axis broke on the
   agent's own movement, where about a quarter of steps change cell
   diagonally and a tenth do not change cell (`GRID_MLP_NAV_PLAN.md` §7b.14).
-- **Lifetime structure.** The same as idea 3's training lifetimes (§2.5):
+- **Lifetime structure.** The same as the in-context agent's training lifetimes (§2.5):
   block i is k consecutive trials in the new arena (the first a search, the
   rest revisits), then one revisit to each earlier arena. Part 1 and part 2
   share a trial structure, with scripted paths in place of the agent.
@@ -467,7 +478,7 @@ arenas, with no agent. That is what "offline" means here.
     0.985 two cells away, so a cosine gate of 0.95 passes outputs about 4
     cells off.
 - **Gate on decode accuracy** within 1.5 cells, not on cosine.
-- **Arms**, for fast weights and the LSTM, in all three key conditions:
+- **Arms**, for the fast-weight and activity memories, in all three key conditions:
   training lifetimes of N_train = 3, 6 and 12 arenas, no curriculum; a
   curriculum on lifetime length, two seeds; Adam 3e-4.
 
@@ -509,22 +520,22 @@ and reads get easier near the goal.
 
 ### 3.9 Outcomes and how to read them
 
-- **Fast weights succeed and the LSTM fails** (same training): storage in
+- **The fast-weight memory succeeds and the activity memory fails** (same training): storage in
   activity is the problem.
 - **Both learned memories fail:** learning a memory is the problem, and
   Hebbian's advantage is that its write is designed and its keys come from
   the scaffold.
-- **The LSTM holds most goals at its trained N** on ξ keys (they are
+- **The activity memory holds most goals at its trained N** on ξ keys (they are
   nearly orthogonal, close to the exact-keys case): the decision rests on
   generalisation beyond the trained N, sequential reads and training cost.
-  If idea 4 holds up on all of these offline, the agent test (S1) moves to the
+  If the activity memory holds up on all of these offline, the agent test (S1) moves to the
   main text.
 - **Learned memories succeed on grid keys while Hebbian fails there:** the
   encoder exists to make a fixed one-shot write work; a learned memory can
   make its own keys from the grid code.
 - **Learned memories fail on grid keys too:** the encoder's separation of
   arenas matters even for learned memories.
-- **Fast weights succeed on view keys:** the claim becomes "the scaffold
+- **The fast-weight memory succeeds on view keys:** the claim becomes "the scaffold
   supplies separated keys for free, where views need a learned key map".
   Weaker, but true, and better found by us than by a reviewer.
 - **Learned memories fail on view keys:** the scaffold is necessary.
@@ -538,9 +549,9 @@ and reads get easier near the goal.
 | panel | content | readout |
 |---|---|---|
 | A | schematic of how each model takes in a new goal: weights, activity, memory | |
-| B | final success and forgetting at 5 and 20 arenas: every control method (cloning and PPO, each input arm), the meta-learned controls, idea 3 (each arm), Agent-HaSH | ACC, F |
-| C | final success against episodes per arena (10, 50, 200): best control per family, meta-learned controls, idea 3, Agent-HaSH | sample efficiency at test |
-| D | success against N, every model; N to 50 for Agent-HaSH and idea 3; training N marked for idea 3, the meta-learned controls and Agent-HaSH | generalisation in N |
+| B | final success and forgetting at 5 and 20 arenas: every control method (cloning and PPO, each input arm), the meta-learned controls, the in-context agent (each arm), Agent-HaSH | ACC, F |
+| C | final success against episodes per arena (10, 50, 200): best control per family, meta-learned controls, in-context agent, Agent-HaSH | sample efficiency at test |
+| D | success against N, every model; N to 50 for Agent-HaSH and the in-context agent; training N marked for the in-context agent, the meta-learned controls and Agent-HaSH | generalisation in N |
 | E | success against time since the arena was last seen | where goals are lost |
 | F | final success against environment steps of training, one curve per model (best method per family for the controls), at 5 arenas | sample efficiency in training; whether more training would help |
 
@@ -553,7 +564,7 @@ total costs: the models' training does different jobs, so only the shape
 | panel | content | readout |
 |---|---|---|
 | A | schematic of the shared interface and the three memories | |
-| B | accuracy and q error against N on scaffold keys; Hebbian, fast weights, LSTM; training lengths marked | generalisation in N |
+| B | accuracy and q error against N on ξ keys; Hebbian, fast-weight and activity memories; training lengths marked | generalisation in N |
 | C | the 3 × 3 grid: ξ, grid-code and view keys for each memory, at fixed N | keys |
 | D | held-out scaffold region against trained region | generalisation in place |
 | E | accuracy against reads since the write (state carried); new writes after long reading | use |
@@ -566,14 +577,14 @@ total costs: the models' training does different jobs, so only the shape
 Supplement numbers follow the ground rule: rerun in the paper's setting, or
 left out.
 
-**S1. The learned memories inside the agent.** Drop idea 4 (and fast weights)
+**S1. The learned memories inside the agent.** Drop the activity memory (and the fast-weight memory)
 into Agent-HaSH's controller in place of the Hebbian memory, possible because
 all output a goal pattern. Needs a unit-norm output, a target before the store
 (ξ(x) or the Hebbian read), and the memory frozen during any PPO fine-tune of
-the controller (PPO at the controller's learning rate erased idea 4 before).
-Moves to the main text if idea 4 holds up offline (§3.9).
+the controller (PPO at the controller's learning rate erased the activity memory before).
+Moves to the main text if the activity memory holds up offline (§3.9).
 
-**S2. Idea 1, the table.** Rerun in the paper's setting. Key: the panorama
+**S2. The lookup-table memory.** Rerun in the paper's setting. Key: the panorama
 view at the goal; value: the goal's grid code; read by best match; direction
 from the frozen grid MLP. It works on views because it picks one row instead
 of summing all stored goals, so overlap between keys matters only when a wrong
@@ -586,7 +597,7 @@ Agent-HaSH gets its direction from the memory's geometry with no separate
 decoder. Source: `NN_CONTROL_PLAN.md` §1.8 and §6.4, which exists only at
 commit 9050eaf.
 
-**S4. Idea 3 variants.** With the auxiliary goal-vector loss; with the
+**S4. In-context agent variants.** With the auxiliary goal-vector loss; with the
 grid-decode pretraining; under PPO; the full size and depth curves.
 
 **S5. Part 1 in detail.** Per-arena success matrices for every model and arm;
@@ -594,15 +605,15 @@ each control method's configuration selection; both pretrainings per method;
 the random-projection arm; the meta-learned controls' meta-training curves and
 their OML split against full meta-learning, if both are run.
 
-**S6. Room for activity.** The LSTM and fast weights on the exact-keys task
+**S6. Room for activity.** The activity and fast-weight memories on the exact-keys task
 (random keys, identical at write and read), with 1024-number keys and values
-to match part 2. If the LSTM holds most goals there, its limit is learning to
+to match part 2. If the activity memory holds most goals there, its limit is learning to
 write, not state size.
 
 **S7. Part 2 in detail.** Accuracy and q error by distance; confidence on
 unwritten arenas; every arm's training curve.
 
-**S8. Idea 2 as a separate module (open, §7).** A meta-learned plastic
+**S8. The plastic-network memory as a separate module (open, §7).** A meta-learned plastic
 network on views. Its question is now asked in part 1 by the meta-learned
 controls. The module's own failure came from overlap between view keys, so it
 supports the keys experiment, not a claim about write rules.
@@ -623,11 +634,11 @@ supports the keys experiment, not a claim about write rules.
 | controls: two pretrainings × three input arms; every cloning method and the four PPO methods; 5 and 20 arenas; 10, 50, 200 episodes per arena; 8 seeds | run | |
 | meta-training loop around the controls' cloning step: lifetimes of arenas in sequence, outer loss over all arenas, OML split, first-order | build | reuses the controls' stack |
 | meta-learned controls: both input arms, 8 seeds, plain steps and the best regular method at test | run | |
-| idea 3 lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | build | `rollout/lifetime.py` protocol order |
-| idea 3: DAgger recipe, sizes, depth, two seeds, both arms | run | §2.5 |
-| Agent-HaSH and idea 3 at N = 50 | run | no weight updates at test |
+| in-context agent lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | build | `rollout/lifetime.py` protocol order |
+| in-context agent: DAgger recipe, sizes, depth, two seeds, both arms | run | §2.5 |
+| Agent-HaSH and the in-context agent at N = 50 | run | no weight updates at test |
 | training-curve evaluations: 5+ log-spaced checkpoints per model and seed on the protocol; for the controls and meta-learned controls, a test-time run per checkpoint (best method per family, 5 arenas) | run | panel F; checkpoints must be saved along training |
-| idea 3 on the protocol: held-out episodes from state copies | build | |
+| in-context agent on the protocol: held-out episodes from state copies | build | |
 | short schedules and per-update series in the protocol for every model | build | |
 | `run_agenthash_heldout.sh` on the new Agent-HaSH, with the held-out flags from main | build | it hardcodes d0_base and lacks `--heldout_eval_steps` on this branch |
 
@@ -638,11 +649,11 @@ supports the keys experiment, not a claim about write rules.
 | new interface in `train_experience.py`: key input, value at the flag, goal-pattern output, cell-softmax loss, decode gate | build | |
 | `motion.py` movement and the §3.5 lifetime structure in `train_experience.py` and `eval_many.py` | build | replaces the one-cell walks |
 | fast-weights cell ported from `recall_probe.py` | build | |
-| `eval_many.py`: Hebbian, fast weights, the capacity and use regimes (§3.7), q error, confidence on unwritten arenas, held-out region | build | |
-| fast weights and LSTM, all three key conditions, N_train 3, 6, 12 and curriculum; LSTM width sweep | run | |
+| `eval_many.py`: the Hebbian and fast-weight memories, the capacity and use regimes (§3.7), q error, confidence on unwritten arenas, held-out region | build | |
+| fast-weight and activity memories, all three key conditions, N_train 3, 6, 12 and curriculum; LSTM width sweep | run | |
 | Hebbian on the test, all three key conditions, N to 1000 | run | minutes |
 | exact-keys control with 1024-number keys and values (S6) | run | `recall_grid.py` change |
-| idea 1 rerun (S2) | run | |
+| lookup-table memory rerun (S2) | run | |
 
 ## 7. Open decisions
 
@@ -651,10 +662,10 @@ supports the keys experiment, not a claim about write rules.
 2. The reward function carried by the reward channels, fixed with decision 1.
 3. The controls' labels: keep the oracle's goal-directed labels from the
    first episode (conservative), or give search labels before the find, as
-   idea 3's teacher does.
+   the in-context agent's teacher does.
 4. S1 in the main text or the supplement: decide after part 2's offline
    results.
-5. S8, idea 2 as a separate module: keep (rerun) or drop, now that its
+5. S8, the plastic-network memory as a separate module: keep (rerun) or drop, now that its
    question is asked in part 1.
 
 ## 8. Checks for the Agent-HaSH section (not this one)
