@@ -91,7 +91,7 @@ MEASURED = {
     "rat CA3 ventral": 3.33 / 16.5,
     "rat CA3 intermediate": 1.855 / 16.5,
     "rat CA3 dorsal, 18 m": 0.4 / 16.5,
-    "rat CA1, 3.5 x 2.5 m arena": np.sqrt(0.34 * 0.37) / 4.30,
+    "rat CA1, 3.5 x 2.5 m arena": 0.597 / 4.30,          # rates in Hz, mean over rats
     "mouse CA1, 0.75 m belt": 0.134 / 0.75,
     "mouse RSC, 0.75 m belt": 0.132 / 0.75,
     "mouse CA1, 1.4 m track": 0.09 / 1.4,
@@ -215,7 +215,7 @@ rows = [("rat CA3 ventral", out["tracks"]["rat CA3 ventral"]["w_over_E"], fs.INK
         ("mouse RSC, 0.75 m belt", None, fs.AQUA),
         ("rat CA3 intermediate", out["tracks"]["rat CA3 intermediate"]["w_over_E"], fs.INK),
         ("bat CA1, 6 m", out["tracks"]["bat CA1, 6 m"]["w_over_E"], fs.BLUE),
-        ("rat CA1, 3.5 x 2.5 m arena", (0.35 / 4.30, 0.39 / 4.30), fs.BLUE),
+        ("rat CA1, 3.5 x 2.5 m arena", (0.465 / 4.30, 0.602 / 4.30), fs.BLUE),
         ("rat CA1, 0.5 to 18.6 m$^2$", (min(d["w_over_E"] for d in out["arenas"].values()),
                                          max(d["w_over_E"] for d in out["arenas"].values())), fs.BLUE),
         ("mouse CA1, 1.4 m track", None, fs.BLUE),

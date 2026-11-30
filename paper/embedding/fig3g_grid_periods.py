@@ -175,7 +175,7 @@ for name, (length, cnt) in CA3.items():
     rows.append((f"rat CA3 {name}, 18 m track", (r, r), fs.INK))
 r48, _ = from_track(0.65, 0.074)
 rows.append(("rat CA1, 48 m track", (r48, r48), fs.BLUE))
-rows.append(("rat CA1, 3.5 x 2.5 m arena", (0.39, 0.46), fs.BLUE))
+rows.append(("rat CA1, 3.5 x 2.5 m arena", (0.53, 0.64), fs.BLUE))   # fit by simulation
 for area, r in ARENAS.items():
     rows.append((f"rat CA1, {area} m$^2$ arena", (r, r), fs.BLUE))
 rows.sort(key=lambda q: -q[1][1])

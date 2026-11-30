@@ -725,7 +725,7 @@ intermediate and ventral sites was $2.0$ to $3.7$ m \citep{brun2008}.
 Rat CA1 in an arena of $0.5$ m$^2$ needs a spacing of $0.7$ m, which the
 box modules supply. In an arena of $2.2$ m$^2$ it needs $1.5$ m, which only
 the uncertain fifth module reaches. In arenas of $8.2$ to $18.6$ m$^2$ and on
-the 48 m track it needs $2.0$ to $2.9$ m. That is more than any module
+the 48 m track it needs $2.2$ to $3.3$ m. That is more than any module
 measured in a box, and is reached only by the spacings seen at intermediate
 and ventral sites on the long track. Dorsal CA3 on the 18 m track needs $4.2$ m,
 intermediate CA3 $10$ m and ventral CA3 $14$ m, against a largest measured
@@ -778,9 +778,10 @@ from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal
 CA1 and retrosplenial cortex on a closed belt of $E = 0.75$ m have a measured
 half-width of $0.18$ of $E$ \citep{mao2017}. That study gives no field
 counts, so it appears only in panel c. Bat CA1 in a 6 m tunnel has $0.14$ and
-intermediate CA3 $0.11$. Rat CA1 in arenas has $0.08$ to $0.10$ from its
-fields, and $0.08$ measured in a 3.5 by 2.5 m arena, from our analysis of the
-recordings of \citet{tanni2022}. Dorsal CA3 on the 18 m track has $0.02$ to
+intermediate CA3 $0.11$. Rat CA1 in arenas has $0.08$ to $0.14$ from its
+fields. In a 3.5 by 2.5 m arena, from our analysis of the recordings of
+\citet{tanni2022}, the measured value is $0.14$ with rates in Hz and $0.08$
+with each cell z-scored (Section~\ref{sec:fitpredict}). Dorsal CA3 on the 18 m track has $0.02$ to
 $0.04$, and dorsal CA1 on tracks of 48 to 200 m $0.01$ to $0.02$.
 
 For comparison, our navigation agent reaches every goal with a half-width of
@@ -798,11 +799,13 @@ of \citet{mainali2025}, whose correlation length grows less than in
 proportion to the size of the space. And it rises along the dorsoventral
 axis, from $0.02$ to $0.11$ and $0.20$ on the same track.
 
-Where a half-width was measured, it agrees with the one the fields imply. For
-CA3 the fields give $0.60$, $1.85$ and $2.61$ m at dorsal, intermediate and
-ventral sites against $0.4$, $1.9$ and $3.3$ m measured. For rat CA1 in the
-3.5 by 2.5 m arena they give $35$ to $39$ cm in four rats against $34$ to
-$37$ cm measured.
+Where a half-width was measured, it can be set against the one the fields
+imply. For CA3 the fields give $0.60$, $1.85$ and $2.61$ m at dorsal,
+intermediate and ventral sites against $0.4$, $1.9$ and $3.3$ m measured,
+close at the intermediate and ventral sites and a factor of $1.5$ apart at the
+dorsal one. Those values come from published means, so the model could not be
+passed through the study's own processing. For rat CA1 in the 3.5 by 2.5 m
+arena we could do that, and Section~\ref{sec:fitpredict} gives the result.
 
 \begin{table}[tbp]
 \centering\small
@@ -819,7 +822,7 @@ rat CA1, arena & 1.0 & 0.17 & 0.5 & 0.14 & 2.2 (1.4\%) & 0.091 & & \citealt{harl
 rat CA1, arena & 2.1 & 0.21 & 1.3 & 0.28 & 1.6 (5.5\%) & 0.10 & & as above\\
 rat CA1, arena & 4.1 & 0.21 & 2.9 & 0.42 & 1.2 (12\%) & 0.088 & & as above\\
 rat CA1, arena & 6.1 & 0.18 & 3.5 & 0.57 & 1.2 (12\%) & 0.077 & & as above\\
-rat CA1, arena & 4.3 & 0.19 to 0.26 & 1.6 to 2.1 & 0.39 to 0.46 & 0.7 to 1.3 (10 to 24\%) & 0.08 to 0.09 & 0.08 & our analysis of \citealt{tanni2022}\\
+rat CA1, arena & 4.3 & 0.19 to 0.26 & 1.6 to 2.1 & 0.53 to 0.64 & 0.4 to 1.0 (15 to 35\%) & 0.11 to 0.14 & 0.14 & our analysis of \citealt{tanni2022}, Section~\ref{sec:fitpredict}\\
 mouse CA1, track & 1.4 & 0.14 & & & & & 0.064 & \citealt{resnik2012}\\
 mouse CA1, belt & 0.75 & 0.49 & & & & & 0.18 & \citealt{mao2017}\\
 mouse retrosplenial, belt & 0.75 & 0.53 & & & & & 0.18 & \citealt{mao2017}\\
@@ -849,6 +852,87 @@ on how fields are detected. In our analysis of the arena recordings, halving
 the smoothing of the rate maps took the fields from $0.19$ to $0.26$ of $E$
 across down to $0.12$ to $0.14$, and doubled their number. The measured
 half-width moved by a tenth.
+
+\subsection{Fitting two numbers and predicting the rest}\label{sec:fitpredict}
+
+\citet{mainali2025} fit their two parameters to two means and then ask whether
+the model gives distributions it was not fitted to. A unit of our code is the
+same object as one of their cells, so it inherits those results
+(Appendix~\ref{sec:same}). What our code adds is a statement about the
+population, so the test we add is of the population-vector correlation. We
+ran it on rat CA1 in a 3.5 by 2.5 m arena \citep{tanni2022}, with four rats
+and 123 to 204 cells each.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig5r_fit_predict.pdf}
+  \caption{\textbf{Two fitted numbers against statistics that were not
+  fitted, for rat CA1 in a 3.5 by 2.5 m arena.} For each rat, $r$ and $\theta$
+  were fitted so that model populations, processed like the recordings, match
+  the mean field area and the mean number of fields per cell.
+  \textbf{a}, Population-vector correlation against distance, with each cell
+  z-scored over places, the first half of the session against the second,
+  divided by its value at zero distance. Lines are means over the four rats
+  and bands the range over rats.
+  \textbf{b}, The same with rates in Hz.
+  \textbf{c}, Field diameter, pooled over rats, 1251 recorded fields.
+  \textbf{d}, The number of fields per cell, pooled over rats.}
+  \label{fig:fitpredict}
+\end{figure}
+
+\paragraph{The fit.} Following their procedure, the fit is by simulation. For
+each rat we generated model populations with the rat's number of cells and
+its occupancy, applied the smoothing and the field detection of the
+recordings, and adjusted $r$ and $\theta$ until the mean field area and the
+mean number of fields per cell, counting cells without fields, matched the
+data. This gave $r = 0.53$ to $0.64$ m and $\theta = 0.4$ to $1.0$, or 15 to
+35\% active. Inverting the formulas of Section~\ref{sec:fieldstats} directly
+gives an $r$ 20 to 36\% smaller, because the recordings count as a field what
+exceeds a fifth of the cell's own peak and because the walls cut fields.
+
+\paragraph{The population-vector correlation.} With each cell z-scored
+(Fig.~\ref{fig:fitpredict}a), the model's curve has a half-width of $36$ to
+$47$ cm in the four rats against $34$ to $37$ cm recorded, which is 7 to 30\%
+too wide. It reaches one tenth at $75$ cm in the mean over rats, as the
+recordings do, and within 8\% of them in each rat. Both curves go negative beyond a metre, to about $-0.09$. That is an effect of z-scoring cells
+inside an arena only four to six $r$ across, and the model has it too. The
+shape differs. The recorded curve is more peaked, $0.68$ against $0.76$ at
+25 cm, and higher in the middle, $-0.01$ against $-0.04$ at 1 m. With rates
+in Hz (Fig.~\ref{fig:fitpredict}b) the half-widths are $60$ and $55$ cm, but
+the recorded curve levels off at $0.25$ beyond 2 m, between $0.03$ and
+$0.44$ in single rats, where the model's falls to zero. Giving each model
+cell the mean rate of a recorded cell accounts for about a third of that
+floor.
+
+\paragraph{Single cells.} The recorded fields are smaller in the middle of
+the distribution, with a median diameter of $61$ cm against $76$ cm, and alike at the top, $139$ against $146$ cm at the 90th percentile
+(Fig.~\ref{fig:fitpredict}c). The recordings have more cells with no field,
+12.5\% against 4.5\%, and more with four or more, and the variance of the
+count is twice the model's (Fig.~\ref{fig:fitpredict}d). So recorded cells
+differ from one another more than cells with one $r$ and one threshold do.
+
+\paragraph{Bats.} The public files for the 200 m tunnel \citep{eliav2021}
+list field sizes, distances between field peaks and field counts for 331
+cell-directions, without rate maps, so the population-vector correlation
+cannot be computed. Fitted in the same way, the model gives the field-size
+distribution, with the median and the 90th percentile within 2 to 8\% of the
+data. It cannot match field size, spacing and count together. Fitted to size
+and spacing it has $8.2$ fields per cell-direction against $4.9$ recorded.
+The reason is again differences between cells. The variance of the count is
+$17.8$ against about $3$, and a fifth of cell-directions have a single field
+where the model has almost none. \citet{mainali2025} address this with a
+spread of thresholds across cells, which we have not fitted.
+
+\paragraph{What this shows.} Two numbers taken from single cells set the
+scale of the population-vector correlation to within about a fifth, and they
+do not give its shape. The fit also depends on processing. With half the
+smoothing, recorded fields are 2.2 to 3.5 times smaller in area and the
+fitted $r$ is $0.32$ to $0.39$ m, while the recorded correlation curve
+barely moves, so the model's curve is then too narrow by 12 to 21\%. And in
+every comparison here a population of independent cells, each with its own
+waves, gives the same result as the code. These tests bear on the
+description of a cell as a thresholded Gaussian process. They do not separate
+a population with one shared kernel from independent cells.
 
 \subsection{Data and analyses that would test the model}
 
@@ -1030,14 +1114,16 @@ kernel's full width, and the threshold sets how many fields a cell has and
 how far apart they are. Field size and field count therefore place a
 recording at one half-width and one active share. Recorded half-widths run
 from a sixth of the environment in ventral CA3 to a hundredth in dorsal CA1
-on long tracks, and where a half-width was measured it agrees with the one
-the fields imply. In our navigation agent a half-width of a quarter of the
+on long tracks. In the one recording where we could fit the two settings to
+single cells and predict the population, the predicted half-width is within
+about a fifth of the measured one, and the shape of the curve is not
+reproduced. In our navigation agent a half-width of a quarter of the
 environment reaches every goal.
 
 Read straight from grid cells, fields that imply a correlation length $r$
 would need a grid spacing of at least $5.1\,r$. Rat CA1 in the smallest
 arena needs $0.7$ m, which measured grid modules supply. In arenas of 2 m$^2$
-and more and on a 48 m track it needs $1.5$ to $2.9$ m, more than the
+and more and on a 48 m track it needs $1.5$ to $3.3$ m, more than the
 well-sampled dorsal modules. CA3 on an 18 m track needs $4$ to $14$ m, more than any grid spacing
 measured.
 
