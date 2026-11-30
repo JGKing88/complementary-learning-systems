@@ -293,7 +293,8 @@ agent trains on short lifetimes, and the test measures generalisation.
 **Matched budget.** The in-context agent's training, the in-weights agents'
 pretraining and the meta-learned in-weights agents' meta-training use the
 same number of environment steps as Agent-HaSH's own training **[recipe]**
-(d0_base u725: about 9M environment steps; confirm from its run record),
+(d0_base u725: 725 updates of 1,280 episodes, 928k episodes and about 186M
+environment steps; both its regimes run every episode to the 200-step cap),
 stated in the methods.
 
 **Recipe choices from earlier runs** (lessons, not results):
