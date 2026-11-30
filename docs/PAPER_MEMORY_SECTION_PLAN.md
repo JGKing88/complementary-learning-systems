@@ -1,6 +1,6 @@
 # Paper section plan: why this memory
 
-Revision 6, 2026-11-30. One section of the Agent-HaSH paper, written for a
+Revision 7, 2026-11-30. One section of the Agent-HaSH paper, written for a
 neuroscience audience. Decisions are agreed with Jack; background is in
 `GRID_MLP_NAV_PLAN.md` (§7, §7b, §10) and `CONTINUAL_CONTROLS_PLAN.md`.
 
@@ -19,18 +19,19 @@ classes tested here, not every possible memory.
 
 | part | what varies | models | test |
 |---|---|---|---|
-| 1. No memory prior | where a network keeps goals when nothing tells it what to store | continual-learning controls with plain or meta-learned pretraining (weights), the in-context agent (activity), Agent-HaSH | the agent, on the continual protocol |
+| 1. No memory prior | where a network keeps goals when nothing tells it what to store | in-weights agents with plain or meta-learned pretraining (weights), the in-context agent (activity), Agent-HaSH | the agent, on the continual protocol |
 | 2. Agent-HaSH's memory prior | how the goal is stored, with keys and store moment fixed | Hebbian memory, fast-weight memory, activity memory; ξ, grid-code and view keys | the memory alone, offline |
 
-**Names.** Four models come from `GRID_MLP_NAV_PLAN.md`, where they are
-numbered:
+**Names.** Five models carry over from earlier work, where they had other
+names:
 
-| name here | there | what it is |
+| name here | earlier name | what it is |
 |---|---|---|
-| lookup-table memory | idea 1 | a row per goal, keyed by the panorama view at the goal |
-| plastic-network memory | idea 2 | a small network that stores goals by gradient steps |
-| in-context agent | idea 3 | one recurrent network that navigates and holds goals in its activity |
-| activity memory | idea 4 | a separate recurrent module (an LSTM) that holds goals in its activity |
+| lookup-table memory | idea 1 (`GRID_MLP_NAV_PLAN.md`) | a row per goal, keyed by the panorama view at the goal |
+| plastic-network memory | idea 2 (`GRID_MLP_NAV_PLAN.md`) | a small network that stores goals by gradient steps |
+| in-context agent | idea 3 (`GRID_MLP_NAV_PLAN.md`) | one recurrent network that navigates and holds goals in its activity |
+| activity memory | idea 4 (`GRID_MLP_NAV_PLAN.md`) | a separate recurrent module (an LSTM) that holds goals in its activity |
+| in-weights agents | the continual-learning controls (`CONTINUAL_CONTROLS_PLAN.md`, Cosyne Fig 3) | a controller that learns each new arena by gradient steps on its weights, with a continual-learning method (naive, EWC, replay, ...) |
 
 **Two named readouts in both parts.**
 - Generalisation: to new arenas, to more arenas than training showed, and
@@ -77,7 +78,7 @@ no N in training.
 | | what happens at the goal | what comes next |
 |---|---|---|
 | Agent-HaSH's training | teleport to a random cell of the same arena; the controller's state carries | more search and revisits in the same rollout, so a store pays off on the next touch |
-| the in-context agent's and the meta-learned controls' training | the trial ends | k consecutive trials in the new arena, then a pass over the earlier arenas (§2.5) |
+| the in-context agent's and the meta-learned in-weights agents' training | the trial ends | k consecutive trials in the new arena, then a pass over the earlier arenas (§2.5) |
 | every test | the trial ends on arrival (`evaluation/protocols.py`, ENDS_ON_ARRIVAL) | the next trial starts at a random cell |
 
 For the in-context agent, teleporting and starting a new trial in the same arena are the
@@ -116,8 +117,8 @@ store anything, in weights or in activity, solve it?
 
 | model | where a new goal goes | input arms |
 |---|---|---|
-| continual-learning controls | the controller's weights, by gradient steps at test | without ξ; with ξ; with ξ through a fixed random projection |
-| meta-learned controls | the controller's weights, by gradient steps at test; pretraining meta-learned so that sequential steps do not interfere | without ξ; with ξ |
+| in-weights agents | the controller's weights, by gradient steps at test | without ξ; with ξ; with ξ through a fixed random projection |
+| meta-learned in-weights agents | the controller's weights, by gradient steps at test; pretraining meta-learned so that sequential steps do not interfere | without ξ; with ξ |
 | in-context agent, a plain GRU | its activity; weights frozen at test | without ξ; with ξ |
 | Agent-HaSH | its memory's synapses, one Hebbian write per arena | (none) |
 
@@ -125,10 +126,10 @@ Part 1 then crosses where goals live with how the network was prepared:
 
 | | plain pretraining | meta-learned across lifetimes |
 |---|---|---|
-| weights | continual-learning controls | meta-learned controls |
+| weights | in-weights agents | meta-learned in-weights agents |
 | activity | (not meaningful) | in-context agent |
 
-**Controls.** Every behaviour-cloning method in the suite (naive, EWC, SI,
+**In-weights agents.** Every behaviour-cloning method in the suite (naive, EWC, SI,
 XdG + SI, replay, CLEAR, multi-head, ...), plus PPO versions with one method
 per family:
 - naive;
@@ -136,10 +137,10 @@ per family:
 - CLEAR with V-trace restored (replay; the repo's CLEAR has it stripped);
 - XdG + SI (isolation).
 
-**Meta-learned controls** are the strongest form of learning in weights: a
+**Meta-learned in-weights agents** are the strongest form of learning in weights: a
 network whose starting point is trained so that gradient steps on a new arena
-leave the earlier ones intact. The controls plan names this its strongest
-control (`CONTINUAL_CONTROLS_PLAN.md` §5.1, OML and ANML), never run. It is
+leave the earlier ones intact. The plan for the continual-learning controls names this its
+strongest control (`CONTINUAL_CONTROLS_PLAN.md` §5.1, OML and ANML), never run. It is
 also the original question of the plastic-network memory (can meta-learning make gradient writes in
 weights stop interfering?), asked of the controller's own weights instead of
 a separate module on view keys.
@@ -159,22 +160,22 @@ information, not from the extra input weights (about 400k at hidden 128).
 
 | | before the test | during the test | a new goal goes into |
 |---|---|---|---|
-| controls | pretraining on many arenas (§2.5) | gradient steps on each new arena in turn, with each method's protection against forgetting | the weights |
-| meta-learned controls | meta-trained across short lifetimes of arenas learned in sequence (§2.5) | plain gradient steps on each new arena in turn, plus the best regular method | the weights |
+| in-weights agents | pretraining on many arenas (§2.5) | gradient steps on each new arena in turn, with each method's protection against forgetting | the weights |
+| meta-learned in-weights agents | meta-trained across short lifetimes of arenas learned in sequence (§2.5) | plain gradient steps on each new arena in turn, plus the best regular method | the weights |
 | in-context agent | trained across many lifetimes of several arenas, gradient through whole lifetimes; then frozen | no weight updates; the state carries through the test | the activity |
 | Agent-HaSH | controller trained by RL across many arenas; then frozen | no weight updates; one Hebbian write per arena | the memory's synapses |
 
-The controls plan already names this setup as its in-context control
+The plan for the continual-learning controls already names this setup as its in-context control
 (`CONTINUAL_CONTROLS_PLAN.md` §5.2), "the one result that would genuinely
 hurt" the claim. The in-context agent extends it by carrying the state across arenas instead
 of resetting it for each.
 
-**The controls learn the goal without finding it.** A control never sees its
-labels; they are the oracle's moves and enter only the loss. But every oracle
+**The in-weights agents learn the goal without finding it.** An in-weights agent never sees
+its labels; they are the oracle's moves and enter only the loss. But every oracle
 move points toward the goal from the first episode in an arena, so each
 gradient step writes the goal into the weights whether or not the network
 reached it. The in-context agent and Agent-HaSH get the goal only when they reach it. This
-favours the controls (open decision, §7).
+favours the in-weights agents (open decision, §7).
 
 ### 2.4 Inputs
 
@@ -190,10 +191,10 @@ Agent-HaSH is retrained (§7). The ξ arms add ξ.
 
 ### 2.5 Training
 
-**Controls: Agent-HaSH's controller without its memory.** The same network
+**In-weights agents: Agent-HaSH's controller without its memory.** The same network
 and action head as the retrained Agent-HaSH's controller (d0_base's is a
 vanilla RNN of width 1024), the same inputs, and the same training arenas,
-redrawn every update (the current controls pretrain on a fixed pool of 32).
+redrawn every update (the existing continual-learning controls pretrain on a fixed pool of 32).
 Two pretrainings, and each method reports the better:
 
 | pretraining | what it answers |
@@ -205,8 +206,8 @@ Test-time learning is the same for both: behaviour cloning on oracle moves
 with each method, and the PPO rows. Each method's configuration is reselected
 under sampled evaluation by the suite's own rule.
 
-**Meta-learned controls.** The same network, inputs and arenas as the
-controls.
+**Meta-learned in-weights agents.** The same network, inputs and arenas as the
+in-weights agents.
 - Outer loop: learns the controller's starting weights, and optionally a
   learning rate per weight (the plastic-network memory's α), across many lifetimes.
 - Inner loop: one lifetime of a few arenas learned in sequence, a few cloning
@@ -245,8 +246,8 @@ trains on short lifetimes and the test measures length generalisation.
 - Reported twice: on held-out lifetimes of the training length, and on the
   long test schedules.
 
-**Matched budget.** The in-context agent's training, the controls' pretraining and the
-meta-learned controls' meta-training use the same number of environment
+**Matched budget.** The in-context agent's training, the in-weights agents' pretraining and the
+meta-learned in-weights agents' meta-training use the same number of environment
 steps, stated in the methods.
 
 **Recipe choices from earlier runs** (lessons, not results):
@@ -306,33 +307,33 @@ start in every arena seen so far (100-step cap).
     evaluations swing too much to read a trend from fewer.
   - Agent-HaSH and the in-context agent: score their own training checkpoints directly
     (evaluation only).
-  - Controls and meta-learned controls: each point is a full test-time run
+  - In-weights agents and meta-learned in-weights agents: each point is a full test-time run
     of sequential learning from that pretraining checkpoint. To bound the
     cost, the best method per family at 5 arenas on Fig 3's schedule; 20
     arenas only at the final checkpoint.
 - Success against N for every model. A 20-arena run's success matrix gives
   the final success after each block, so N = 1 to 20 comes from one run.
   Agent-HaSH and the in-context agent change no weights at test, so they also run to N =
-  50; the controls stop at 20 (50 × 200 gradient updates per run). The curve
+  50; the in-weights agents stop at 20 (50 × 200 gradient updates per run). The curve
   means different things:
-  - the in-context agent and the meta-learned controls: generalisation beyond the lifetime
+  - the in-context agent and the meta-learned in-weights agents: generalisation beyond the lifetime
     length they were trained on (marked);
   - Agent-HaSH: its controller using a memory fuller than it trained with
     (marked; the memory itself has no N in training);
-  - the controls: no training N; the curve shows forgetting as arenas pile
+  - the in-weights agents: no training N; the curve shows forgetting as arenas pile
     up.
 
 ### 2.8 Outcomes and how to read them
 
-- **The controls and the in-context agent fail, Agent-HaSH succeeds.** The expected result:
+- **The in-weights agents and the in-context agent fail, Agent-HaSH succeeds.** The expected result:
   without a memory prior, neither weights nor activity keeps the goals.
-- **The controls with ξ forget much less.** Nearly orthogonal inputs send each
+- **The in-weights agents with ξ forget much less.** Nearly orthogonal inputs send each
   arena's gradient into weight directions the others do not use, the reason a
   Hebbian memory on these keys does not interfere. Then the scaffold alone
   prevents interference, and Agent-HaSH's edge is sample efficiency at test:
   one write per arena against many updates. The short schedules carry this
   result.
-- **The meta-learned controls stop forgetting.** OML and ANML worked on
+- **The meta-learned in-weights agents stop forgetting.** OML and ANML worked on
   classification; continuous navigation is untested, and the plastic-network memory failed
   offline on view keys. With ξ, nearly orthogonal inputs make it more likely.
   If they succeed, learning in weights is possible here, and Agent-HaSH's edge
@@ -549,11 +550,11 @@ and reads get easier near the goal.
 | panel | content | readout |
 |---|---|---|
 | A | schematic of how each model takes in a new goal: weights, activity, memory | |
-| B | final success and forgetting at 5 and 20 arenas: every control method (cloning and PPO, each input arm), the meta-learned controls, the in-context agent (each arm), Agent-HaSH | ACC, F |
-| C | final success against episodes per arena (10, 50, 200): best control per family, meta-learned controls, in-context agent, Agent-HaSH | sample efficiency at test |
-| D | success against N, every model; N to 50 for Agent-HaSH and the in-context agent; training N marked for the in-context agent, the meta-learned controls and Agent-HaSH | generalisation in N |
+| B | final success and forgetting at 5 and 20 arenas: every continual-learning method (cloning and PPO, each input arm), the meta-learned in-weights agents, the in-context agent (each arm), Agent-HaSH | ACC, F |
+| C | final success against episodes per arena (10, 50, 200): best in-weights agent per family, meta-learned in-weights agents, in-context agent, Agent-HaSH | sample efficiency at test |
+| D | success against N, every model; N to 50 for Agent-HaSH and the in-context agent; training N marked for the in-context agent, the meta-learned in-weights agents and Agent-HaSH | generalisation in N |
 | E | success against time since the arena was last seen | where goals are lost |
-| F | final success against environment steps of training, one curve per model (best method per family for the controls), at 5 arenas | sample efficiency in training; whether more training would help |
+| F | final success against environment steps of training, one curve per model (best method per family for the in-weights agents), at 5 arenas | sample efficiency in training; whether more training would help |
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
@@ -601,8 +602,8 @@ commit 9050eaf.
 grid-decode pretraining; under PPO; the full size and depth curves.
 
 **S5. Part 1 in detail.** Per-arena success matrices for every model and arm;
-each control method's configuration selection; both pretrainings per method;
-the random-projection arm; the meta-learned controls' meta-training curves and
+each continual-learning method's configuration selection; both pretrainings per method;
+the random-projection arm; the meta-learned in-weights agents' meta-training curves and
 their OML split against full meta-learning, if both are run.
 
 **S6. Room for activity.** The activity and fast-weight memories on the exact-keys task
@@ -615,7 +616,7 @@ unwritten arenas; every arm's training curve.
 
 **S8. The plastic-network memory as a separate module (open, §7).** A meta-learned plastic
 network on views. Its question is now asked in part 1 by the meta-learned
-controls. The module's own failure came from overlap between view keys, so it
+in-weights agents. The module's own failure came from overlap between view keys, so it
 supports the keys experiment, not a claim about write rules.
 
 ---
@@ -627,17 +628,17 @@ supports the keys experiment, not a claim about write rules.
 | item | kind | notes |
 |---|---|---|
 | Agent-HaSH retrained with the panorama, 3+ seeds | run | recipe on hold (§7); pre-loaded goals below the largest test N |
-| controls rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | build | the controls' stack lacks both channels and bounds |
-| ξ for the controls: arenas placed on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | build | the full ξ table is about 12 GB; parallel workers cannot each load it |
-| identical arenas across the controls, agenthash.py and train_navigate | build and check | placement differs today |
-| PPO path with a value head in the controls' stack; CLEAR with V-trace restored | build | |
-| controls: two pretrainings × three input arms; every cloning method and the four PPO methods; 5 and 20 arenas; 10, 50, 200 episodes per arena; 8 seeds | run | |
-| meta-training loop around the controls' cloning step: lifetimes of arenas in sequence, outer loss over all arenas, OML split, first-order | build | reuses the controls' stack |
-| meta-learned controls: both input arms, 8 seeds, plain steps and the best regular method at test | run | |
+| in-weights agents rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | build | the existing continual-learning controls' code lacks both channels and bounds |
+| ξ for the in-weights agents: arenas placed on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | build | the full ξ table is about 12 GB; parallel workers cannot each load it |
+| identical arenas across the in-weights agents, agenthash.py and train_navigate | build and check | placement differs today |
+| PPO path with a value head in the continual-learning controls' code; CLEAR with V-trace restored | build | |
+| in-weights agents: two pretrainings × three input arms; every cloning method and the four PPO methods; 5 and 20 arenas; 10, 50, 200 episodes per arena; 8 seeds | run | |
+| meta-training loop around the in-weights agents' cloning step: lifetimes of arenas in sequence, outer loss over all arenas, OML split, first-order | build | reuses the continual-learning controls' code |
+| meta-learned in-weights agents: both input arms, 8 seeds, plain steps and the best regular method at test | run | |
 | in-context agent lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | build | `rollout/lifetime.py` protocol order |
 | in-context agent: DAgger recipe, sizes, depth, two seeds, both arms | run | §2.5 |
 | Agent-HaSH and the in-context agent at N = 50 | run | no weight updates at test |
-| training-curve evaluations: 5+ log-spaced checkpoints per model and seed on the protocol; for the controls and meta-learned controls, a test-time run per checkpoint (best method per family, 5 arenas) | run | panel F; checkpoints must be saved along training |
+| training-curve evaluations: 5+ log-spaced checkpoints per model and seed on the protocol; for the in-weights agents and meta-learned in-weights agents, a test-time run per checkpoint (best method per family, 5 arenas) | run | panel F; checkpoints must be saved along training |
 | in-context agent on the protocol: held-out episodes from state copies | build | |
 | short schedules and per-update series in the protocol for every model | build | |
 | `run_agenthash_heldout.sh` on the new Agent-HaSH, with the held-out flags from main | build | it hardcodes d0_base and lacks `--heldout_eval_steps` on this branch |
@@ -660,7 +661,7 @@ supports the keys experiment, not a claim about write rules.
 1. Agent-HaSH's retraining recipe: d0_base's or `task3r_k2_h128`'s, with the
    panorama. On hold.
 2. The reward function carried by the reward channels, fixed with decision 1.
-3. The controls' labels: keep the oracle's goal-directed labels from the
+3. The in-weights agents' labels: keep the oracle's goal-directed labels from the
    first episode (conservative), or give search labels before the find, as
    the in-context agent's teacher does.
 4. S1 in the main text or the supplement: decide after part 2's offline
