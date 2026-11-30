@@ -156,7 +156,9 @@ per element).
   the one in-weights agent carried through Figure 6's panels C to G, without
   and with ξ. Every in-weights method appears in panel B.
 - The in-context agent at its best size (from the pilot, §2.5) by the same
-  measure.
+  measure, trained by DAgger; its PPO-trained version appears in panel B.
+- The meta-learned in-weights agent, without and with ξ, in every main
+  panel: it is the strongest case for learning in weights.
 - Anything in the supplement moves to the main text if it changes the story,
   for example if it matches Agent-HaSH.
 
@@ -175,7 +177,7 @@ store anything, in weights or in activity, solve it?
 |---|---|---|
 | in-weights agents | the controller's weights, by gradient steps at test | without ξ; with ξ |
 | meta-learned in-weights agents | the controller's weights, by gradient steps at test, from a meta-learned start | without ξ; with ξ |
-| in-context agent | its activity; weights frozen at test | without ξ; with ξ |
+| in-context agent | its activity; weights frozen at test; trained by DAgger (main) and by PPO | without ξ; with ξ |
 | Agent-HaSH | its memory's synapses, one Hebbian write per arena | (none) |
 
 Part 1 then crosses where goals live with how the network was prepared:
@@ -318,6 +320,12 @@ agent trains on short lifetimes, and the test measures generalisation.
   with two seeds.
 - Trained until its training curve (panel F) has flattened, capped at the
   matched budget.
+- PPO arm: the same network at the chosen size, trained by PPO from reward
+  on the same lifetimes with its state carried, without and with ξ, two
+  seeds, to the matched budget. It asks whether the ordering holds under
+  Agent-HaSH's own kind of training. Earlier PPO runs from scratch never used
+  a goal they had found (`GRID_MLP_NAV_PLAN.md` §10.13), so DAgger stays the
+  main, best-case arm.
 - One-goal pass check: before reading a multi-arena failure as memory, the
   model must reach a goal it has found reliably and by a near-straight path.
   Otherwise the failure may be in turning position into direction.
@@ -754,7 +762,8 @@ decoder. Source: `NN_CONTROL_PLAN.md` §1.8 and §6.4, on branch
 `worktree-nn-generalization-control` (commit 9050eaf).
 
 **S4. In-context agent in detail.** The pilot sizes; the two one-variable
-test conditions (§2.6); the k = 20 arm if run.
+test conditions (§2.6); the PPO arm's training curves and full results; the
+k = 20 arm if run.
 
 **S5. Part 1 in detail.**
 - Per-arena success matrices for every model and arm, and each method's
@@ -805,8 +814,9 @@ much larger than the old controls' GRU of width 128.
 | best in-weights agent, without and with ξ, 10- and 50-episode schedules, 8 seeds | 32 |
 | best in-weights agent from Agent-HaSH's controller, without and with ξ, 200-episode schedule, 8 seeds | 16 |
 | PPO, naive and EWC, without and with ξ, 200-episode schedule, 8 seeds | 32 |
-| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ; tests with plain steps and the best in-weights method, on the 10- and 200-episode schedules, 8 seeds | 2 trainings, 64 tests |
+| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ, 2 seeds each; tests with plain steps and the best in-weights method, on the 10- and 200-episode schedules, 8 seeds | 4 trainings, 64 tests |
 | in-context agent: pilot (LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
+| in-context agent by PPO: the chosen size, without and with ξ, 2 seeds, to the matched budget | 4 trainings |
 | in-context agent on the protocol: 3 schedules, N = 50 on the 10-episode schedule, the two one-variable conditions, held-out region | evaluation |
 | training-curve evaluations: 3+ log-spaced checkpoints per model and seed | evaluation |
 
@@ -819,9 +829,11 @@ much larger than the old controls' GRU of width 128.
 | Hebbian on ξ, view and grid keys, N to 1000 | evaluation, minutes |
 | capacity and use regimes, held-out region, for every memory | evaluation |
 
-**Estimated cost:** about 800 to 2,800 GPU-hours, most likely 1,400 to 2,000,
-or 1 to 2 weeks on 8 GPUs (training N = 10 roughly doubles the in-context and
-meta-learned agents' cost per update against N = 6). The in-weights runs step one episode at a time
+**Estimated cost:** about 1,000 to 3,500 GPU-hours, most likely 1,700 to
+2,600, or 1.5 to 2 weeks on 8 GPUs. Training N = 10 roughly doubles the
+in-context and meta-learned agents' cost per update against N = 6; the
+in-context agent's PPO arm (about 200 to 350) and the meta-learned agent's
+second seeds (about 100 to 300) are included. The in-weights runs step one episode at a time
 and leave most of a GPU idle, so pack several per GPU.
 
 ### Wave 2: run only if triggered
@@ -886,11 +898,10 @@ lookup-table and plastic-network memory reruns.
 4. S1 and the wave 2 items: decide when their triggers are read.
 5. S8, the plastic-network memory as a separate module: keep (rerun) or drop,
    now that its question is asked in part 1.
-6. A hybrid arm (proposed 2026-11-30): the trained in-context agent that also
-   learns by gradient steps at test (naive cloning), with its state carried,
-   so both activity and weights can hold goals. Test runs only, from the
-   existing in-context checkpoints; needs the in-weights test loop to carry
-   the state across episodes.
+6. Dropped (2026-11-30): a hybrid arm, the in-context agent also learning by
+   gradient steps at test. Its question (activity and weights together)
+   combines two questions already asked, and matters only if each half
+   partly works.
 
 ## 8. Checks for the Agent-HaSH section (not this one)
 
