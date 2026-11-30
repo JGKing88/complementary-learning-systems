@@ -583,8 +583,8 @@ arenas, with no agent. That is what "offline" means here.
 - **Gate on decode accuracy:** 0.9 within 1.5 cells, averaged over the last
   500 lifetimes (the strict gate's window), before the curriculum moves on.
 - **Budget:** 300k updates per arm, as in `GRID_MLP_NAV_PLAN.md` §7b.11.
-  Steps to criterion (panel F) are read inside it; an arm that never passes
-  is shown as above the budget.
+  The learning curve (panel G) is read inside it: the training step at which
+  the curriculum passes the gate at each N.
 - **Arms**, for the fast-weight and activity memories, in all three key
   conditions: training lifetimes of N_train = 3, 6 and 12 arenas, no
   curriculum; a curriculum on lifetime length, two seeds; Adam 3e-4. At
@@ -623,8 +623,10 @@ easier near the goal.
   against the trained region.
 - Use (use regime): accuracy against steps since the arena's write, state
   carried; success of each new arena's write after long reading.
-- Sample efficiency in training: steps to reach the gate at each N, per
-  learned memory. Hebbian needs none.
+- Sample efficiency in training, as a learning curve: the number of goals a
+  memory holds (the largest N whose gate it has passed) against training
+  steps, from the curriculum arms. Hebbian holds its full capacity from step
+  0, with no training.
 - Accuracy and q error by distance from the goal.
 
 ### 3.9 Outcomes and how to read them
@@ -686,7 +688,7 @@ total costs: the models' training does different jobs, so only the shape
 | D | the 3 × 3 grid: ξ, grid-code and view keys for each memory, at fixed N | keys |
 | E | held-out scaffold region against trained region | generalisation in place |
 | F | use regime: accuracy against steps since the write; new writes after long reading | use |
-| G | training steps to reach the gate against N, log axis | sample efficiency in training |
+| G | learning curve: goals held (largest N passing the gate) against training steps, log x axis; Hebbian a flat line at its capacity from step 0; fast weights and activity memory as staircases from the curriculum's gate crossings | sample efficiency in training |
 
 ---
 
