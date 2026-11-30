@@ -218,6 +218,13 @@ for f, c in zip([0.5, 0.1, 0.02], cols):
             label=f"{100 * f:g}% active")
     ax.plot(x, TMAP[f].pearson(np.clip(kern["raw"], 0, 1)), color=c, lw=0.9)
 ax.axhline(0.5, color=fs.RULE, lw=0.6, zorder=0)
+# mark each curve's half-width, the distance where it crosses one half
+for key_, col_ in zip(["raw", 0.5, 0.1, 0.02], [fs.INK] + list(cols)):
+    xh = half_height(dists, kern[key_]) / r_eff
+    ax.plot([xh, xh], [-0.05, 0.5], color=col_, lw=0.7, ls=(0, (2, 2)), zorder=1)
+    ax.plot([xh], [0.5], "o", ms=4.2, color=col_, mec="white", mew=0.6, zorder=6)
+ax.text(half_height(dists, kern["raw"]) / r_eff + 0.07, 0.53, "half-width $w$", fontsize=6.5,
+        ha="left", va="bottom")
 ax.set_xlabel(r"distance $/\ r$")
 ax.set_ylabel("similarity")
 ax.set_xlim(0, 3.5)
@@ -345,6 +352,13 @@ for f, c in zip([0.5, 0.1, 0.02], cols):
             label=f"{100 * f:g}% active")
     ax.plot(x, TMAP[f].pearson(np.clip(kern["raw"], 0, 1)), color=c, lw=0.9)
 ax.axhline(0.5, color=fs.RULE, lw=0.6, zorder=0)
+# mark each curve's half-width, the distance where it crosses one half
+for key_, col_ in zip(["raw", 0.5, 0.1, 0.02], [fs.INK] + list(cols)):
+    xh = half_height(dists, kern[key_]) / r_eff
+    ax.plot([xh, xh], [-0.05, 0.5], color=col_, lw=0.7, ls=(0, (2, 2)), zorder=1)
+    ax.plot([xh], [0.5], "o", ms=4.2, color=col_, mec="white", mew=0.6, zorder=6)
+ax.text(half_height(dists, kern["raw"]) / r_eff + 0.07, 0.53, "half-width $w$", fontsize=6.5,
+        ha="left", va="bottom")
 ax.set_xlabel(r"distance $/\ r$")
 ax.set_ylabel("similarity")
 ax.set_xlim(0, 3.5)
