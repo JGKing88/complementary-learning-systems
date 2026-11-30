@@ -610,12 +610,16 @@ term counting fields cut by its edges. Both counts are the expected Euler
 characteristic of the active region in a finite domain \citep{adler2007},
 which \citet{mainali2025} use in the same form.
 
-This is the fit that \citet{mainali2025} made to dorsal CA1. Their correlation
-length is $r$ and their normalised threshold is $\theta$
-(Section~\ref{sec:gp}), so we take their fitted values for bats in tunnels of
-6, 130 and 200 m \citep{eliav2021} and for rats in arenas of 0.5 to
-18.6 m$^2$ \citep{harland2021}. Their table of fitted values states no unit
-for the correlation length, and we read it in metres. We
+This is the kind of fit that \citet{mainali2025} made to dorsal CA1, and we
+take their fitted values for bats in tunnels of 6, 130 and 200 m
+\citep{eliav2021} and for rats in arenas of 0.5 to 18.6 m$^2$
+\citep{harland2021}. Their normalised threshold is our $\theta$. The length
+they report, $\sigma$, is the width of the Gaussian filter that generates the
+process in their published code. That gives the covariance
+$e^{-d^2/4\sigma^2}$, so $r = \sqrt2\,\sigma$. Their table states no unit,
+and we read it in metres. With this reading their fit to the 200 m tunnel
+gives a mean field of $5.3$ m, against $5.7$ m in the published field lists.
+Reading $\sigma$ as $r$ would give $3.75$ m. We
 add two recordings ourselves. On a 48 m track, rat CA1 fields were $0.65$ m
 long on average with $0.074$ fields per metre per cell \citep{rich2014}. On an
 18 m track, of which 16.5 m was analysed, CA3 fields were $0.98$, $3.73$ and
@@ -718,12 +722,12 @@ $1.72$ m, the fifth uncertain, all in the dorsal half of the medial
 entorhinal cortex \citep{stensola2012}. On the 18 m track, spacing at
 intermediate and ventral sites was $2.0$ to $3.7$ m \citep{brun2008}.
 
-Rat CA1 in arenas of $0.5$ and $2.2$ m$^2$ needs a spacing of $0.5$ and
-$1.0$ m, which the box modules supply. In arenas of $8.2$ to $18.6$ m$^2$ it
-needs $1.5$ to $2.4$ m and on the 48 m track $2.8$ m. That is more than the
-four well-sampled modules, whose largest spacing is $1.28$ m, and is reached
-only by the uncertain fifth or by the spacings seen at intermediate and
-ventral sites on the long track. Dorsal CA3 on the 18 m track needs $4.2$ m,
+Rat CA1 in an arena of $0.5$ m$^2$ needs a spacing of $0.7$ m, which the
+box modules supply. In an arena of $2.2$ m$^2$ it needs $1.5$ m, which only
+the uncertain fifth module reaches. In arenas of $8.2$ to $18.6$ m$^2$ and on
+the 48 m track it needs $2.0$ to $2.9$ m. That is more than any module
+measured in a box, and is reached only by the spacings seen at intermediate
+and ventral sites on the long track. Dorsal CA3 on the 18 m track needs $4.2$ m,
 intermediate CA3 $10$ m and ventral CA3 $14$ m, against a largest measured
 spacing of $3.7$ m and an estimate of about 10 m. So at all three levels the
 CA3 fields on that track are larger than a direct readout of any measured
@@ -773,16 +777,17 @@ ventral CA3 is $0.16$ of $E$ from its fields and $0.20$ of $E$ as measured
 from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal
 CA1 and retrosplenial cortex on a closed belt of $E = 0.75$ m have a measured
 half-width of $0.18$ of $E$ \citep{mao2017}. That study gives no field
-counts, so it appears only in panel c. Intermediate CA3 has $0.11$, and bat
-CA1 in a 6 m tunnel $0.10$. Rat CA1 in arenas has $0.06$ to $0.07$ from its
+counts, so it appears only in panel c. Bat CA1 in a 6 m tunnel has $0.14$ and
+intermediate CA3 $0.11$. Rat CA1 in arenas has $0.08$ to $0.10$ from its
 fields, and $0.08$ measured in a 3.5 by 2.5 m arena, from our analysis of the
 recordings of \citet{tanni2022}. Dorsal CA3 on the 18 m track has $0.02$ to
-$0.04$, and dorsal CA1 on tracks of 48 to 200 m about $0.01$.
+$0.04$, and dorsal CA1 on tracks of 48 to 200 m $0.01$ to $0.02$.
 
 For comparison, our navigation agent reaches every goal with a half-width of
 a quarter of the environment and $0.96$ to $0.98$ of them with a sixth
-(Section~\ref{sec:ideal}). Ventral CA3 and the dorsal populations on a belt
-under a metre, at $0.16$ to $0.20$, are the recordings closest to that range.
+(Section~\ref{sec:ideal}). Ventral CA3, the dorsal populations on a belt
+under a metre and bat CA1 in a 6 m tunnel, at $0.14$ to $0.20$, are the
+recordings closest to that range.
 Dorsal populations in spaces of a metre or more have half-widths of a tenth
 to a hundredth of the environment, so their comparison covers a part of the
 space.
@@ -806,14 +811,14 @@ $37$ cm measured.
 \toprule
 recording & $E$ (m) & field size / $E$ & fields per cell & $r$ (m) & $\theta$ (active) & $w/E$ from fields & $w/E$ measured & source\\
 \midrule
-bat CA1, tunnel & 6 & 0.15 & 0.06 & 1.0 & 2.4 (0.8\%) & 0.10 & & \citealt{eliav2021,mainali2025}\\
-bat CA1, tunnel & 130 & 0.025 & 4.7 & 2.2 & 1.2 (12\%) & 0.014 & & as above\\
-bat CA1, tunnel & 200 & 0.019 & 7.4 & 2.4 & 1.1 (14\%) & 0.010 & & as above\\
+bat CA1, tunnel & 6 & 0.22 & 0.05 & 1.4 & 2.4 (0.8\%) & 0.14 & & \citealt{eliav2021,mainali2025}\\
+bat CA1, tunnel & 130 & 0.036 & 3.4 & 3.1 & 1.2 (12\%) & 0.020 & & as above\\
+bat CA1, tunnel & 200 & 0.026 & 5.3 & 3.4 & 1.1 (14\%) & 0.015 & & as above\\
 rat CA1, track & 48 & 0.014 & 3.6 & 0.54 & 1.66 (4.8\%) & 0.008 & & \citealt{rich2014}\\
-rat CA1, arena & 1.0 & 0.12 & 0.8 & 0.1 & 2.2 (1.4\%) & 0.064 & & \citealt{harland2021,mainali2025}\\
-rat CA1, arena & 2.1 & 0.15 & 2.3 & 0.2 & 1.6 (5.5\%) & 0.072 & & as above\\
-rat CA1, arena & 4.1 & 0.15 & 5.0 & 0.3 & 1.2 (12\%) & 0.062 & & as above\\
-rat CA1, arena & 6.1 & 0.13 & 6.1 & 0.4 & 1.2 (12\%) & 0.055 & & as above\\
+rat CA1, arena & 1.0 & 0.17 & 0.5 & 0.14 & 2.2 (1.4\%) & 0.091 & & \citealt{harland2021,mainali2025}\\
+rat CA1, arena & 2.1 & 0.21 & 1.3 & 0.28 & 1.6 (5.5\%) & 0.10 & & as above\\
+rat CA1, arena & 4.1 & 0.21 & 2.9 & 0.42 & 1.2 (12\%) & 0.088 & & as above\\
+rat CA1, arena & 6.1 & 0.18 & 3.5 & 0.57 & 1.2 (12\%) & 0.077 & & as above\\
 rat CA1, arena & 4.3 & 0.19 to 0.26 & 1.6 to 2.1 & 0.39 to 0.46 & 0.7 to 1.3 (10 to 24\%) & 0.08 to 0.09 & 0.08 & our analysis of \citealt{tanni2022}\\
 mouse CA1, track & 1.4 & 0.14 & & & & & 0.064 & \citealt{resnik2012}\\
 mouse CA1, belt & 0.75 & 0.49 & & & & & 0.18 & \citealt{mao2017}\\
@@ -828,8 +833,9 @@ distance in the environment: the length of a track, half the length of a
 closed belt, the diagonal of an arena. Field size is the mean field length on
 a track and the mean field diameter in an arena. Fields per cell counts cells
 without fields and fields cut by the ends of a track or the edges of an arena.
-$r$ and $\theta$ follow from those two columns, or are the fitted values of
-\citet{mainali2025}, and the half-width from fields is $c(\theta)\,r$. The
+$r$ and $\theta$ follow from those two columns, or come from the fits of
+\citet{mainali2025} with $r = \sqrt2\,\sigma$, and the half-width from fields
+is $c(\theta)\,r$. The
 measured half-width is the distance at which the population-vector
 correlation falls to one half.}
 \label{tab:pops}
@@ -1029,10 +1035,10 @@ the fields imply. In our navigation agent a half-width of a quarter of the
 environment reaches every goal.
 
 Read straight from grid cells, fields that imply a correlation length $r$
-would need a grid spacing of at least $5.1\,r$. Rat CA1 in small arenas needs
-$0.5$ to $1.0$ m, which measured grid modules supply. In large arenas and on
-a 48 m track it needs $1.5$ to $2.8$ m, more than the well-sampled dorsal
-modules. CA3 on an 18 m track needs $4$ to $14$ m, more than any grid spacing
+would need a grid spacing of at least $5.1\,r$. Rat CA1 in the smallest
+arena needs $0.7$ m, which measured grid modules supply. In arenas of 2 m$^2$
+and more and on a 48 m track it needs $1.5$ to $2.9$ m, more than the
+well-sampled dorsal modules. CA3 on an 18 m track needs $4$ to $14$ m, more than any grid spacing
 measured.
 
 The argument for the code runs as follows. Large place fields exist, and

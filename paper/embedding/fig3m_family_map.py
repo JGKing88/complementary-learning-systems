@@ -70,17 +70,21 @@ def arena_point(f, w_over_E):
             count_arena(th, c(th) / w_over_E / np.sqrt(2)))
 
 
+# Mainali et al. report the width sigma of the Gaussian filter that generates their
+# process (their code: gaussian_filter(white noise, sigma), derivative variance
+# 0.5 / sigma^2). Its covariance is exp(-d^2 / 4 sigma^2), so r = sqrt(2) sigma.
+S2 = np.sqrt(2.0)
 # name: (r in m, theta, E in m, region)
 TRACKS = {
-    "bat CA1, 6 m": (1.0, 2.4, 6.0, "CA1"),
-    "bat CA1, 130 m": (2.2, 1.2, 130.0, "CA1"),
-    "bat CA1, 200 m": (2.4, 1.1, 200.0, "CA1"),
+    "bat CA1, 6 m": (S2 * 1.0, 2.4, 6.0, "CA1"),
+    "bat CA1, 130 m": (S2 * 2.2, 1.2, 130.0, "CA1"),
+    "bat CA1, 200 m": (S2 * 2.4, 1.1, 200.0, "CA1"),
     "rat CA1, 48 m": (*from_track(0.65, 0.074), 48.0, "CA1"),
     "rat CA3 dorsal, 18 m": (*from_track(0.98, rate_from_count_among_active(1.5, 16.5, 0.98)), 16.5, "CA3"),
     "rat CA3 intermediate": (*from_track(3.73, rate_from_count_among_active(1.7, 16.5, 3.73)), 16.5, "CA3"),
     "rat CA3 ventral": (*from_track(5.52, rate_from_count_among_active(1.6, 16.5, 5.52)), 16.5, "CA3"),
 }
-ARENAS = {0.5: (0.1, 2.2), 2.2: (0.2, 1.6), 8.2: (0.3, 1.2), 18.6: (0.4, 1.2)}
+ARENAS = {0.5: (S2 * 0.1, 2.2), 2.2: (S2 * 0.2, 1.6), 8.2: (S2 * 0.3, 1.2), 18.6: (S2 * 0.4, 1.2)}
 # our analysis of Tanni et al. (2022), four rats: diameter / E, fields per cell
 TANNI = ((0.19, 0.26), (1.6, 2.1))
 MEASURED = {
@@ -98,12 +102,14 @@ BACK = dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.85)
 out = {"tracks": {}, "arenas": {}}
 for name, (r, th, E, _) in TRACKS.items():
     out["tracks"][name] = dict(
+        r_m=float(r), theta=float(th), E_m=float(E),
         active_share=float(Q(th)), E_over_w=float(E / (c(th) * r)),
         field_over_E=float(emb.field_length_1d(th) * r / E),
         fields_per_cell=float(count_track(th, E / r)), w_over_E=float(c(th) * r / E))
 for area, (r, th) in ARENAS.items():
     E = float(np.sqrt(2 * area))
     out["arenas"][str(area)] = dict(
+        r_m=float(r), theta=float(th), E_m=float(E),
         active_share=float(Q(th)), E_over_w=float(E / (c(th) * r)),
         diameter_over_E=float(emb.field_diameter(th) * r / E),
         fields_per_cell=float(count_arena(th, np.sqrt(area) / r)), w_over_E=float(c(th) * r / E))
@@ -176,7 +182,7 @@ for area, d in out["arenas"].items():
             color=fs.BLUE, mec="white", mew=0.6, zorder=6)
     a_ = float(area)
     if a_ == 0.5:
-        pos, ha, va = (d["diameter_over_E"], d["fields_per_cell"] * 0.8), "center", "top"
+        pos, ha, va = (d["diameter_over_E"] * 1.2, d["fields_per_cell"]), "left", "center"
     elif a_ == 8.2:
         pos, ha, va = (d["diameter_over_E"] * 1.2, d["fields_per_cell"] * 0.92), "left", "center"
     else:

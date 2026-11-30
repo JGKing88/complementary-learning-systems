@@ -113,7 +113,8 @@ CA3 = {"dorsal": (0.98, 1.5), "intermediate": (3.73, 1.7), "ventral": (5.52, 1.6
 LAM_MEASURED, LAM_RANGE = 3.70, (10.0, 2.69)
 MODULES = [(0.39, 0.49), (0.48, 0.60), (0.65, 0.93), (0.97, 1.28), (1.36, 1.72)]
 TRACK_BAND, ESTIMATE = (2.02, 3.70), 10.0
-ARENAS = {0.5: 0.1, 2.2: 0.2, 8.2: 0.3, 18.6: 0.4}       # area (m^2): fitted correlation length (m)
+S2 = np.sqrt(2.0)       # Mainali et al. report a filter width sigma; r = sqrt(2) sigma
+ARENAS = {0.5: S2 * 0.1, 2.2: S2 * 0.2, 8.2: S2 * 0.3, 18.6: S2 * 0.4}   # area (m^2): r (m)
 
 out = {"a": {k: {a: b for a, b in v.items() if a != "log10_lengths"} for k, v in sim.items()},
        "a_ca3_field_over_period": {}, "b_spacing_needed_m": {},
