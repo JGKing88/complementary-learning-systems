@@ -1,0 +1,289 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{array,booktabs,graphicx,microtype,caption}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage[round]{natbib}
+\usepackage[colorlinks,allcolors=black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}}
+\emergencystretch=2em
+% Let large figures sit at the top of a text page instead of drifting to the end.
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.05}
+\renewcommand{\floatpagefraction}{0.8}
+\setcounter{topnumber}{2}
+\setcounter{totalnumber}{3}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\sinc}{\operatorname{sinc}}
+\newcommand{\Qt}{\bar\Phi}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\pos}[1]{[#1]_+}
+
+% Derivations are set apart so they can be moved to a supplement.
+\newenvironment{derivation}[1][Derivation]
+  {\begingroup\small\begin{proof}[#1]}
+  {\end{proof}\endgroup}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+
+\title{The embedding code: main-text draft}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent\emph{Draft of the main-text material on the embedding code. The
+first part belongs in the model description and the second in the results.
+\textquotedbl Supplement\textquotedbl\ refers to the long version, \texttt{embedding\_reduced.pdf},
+by its section numbers. Every statement here is one of the claims listed in
+\texttt{CLAIMS.md}.}
+
+\section*{Model description: an embedding whose similarity tracks distance}
+
+The memory compares two population vectors by their dot product, so the code
+it stores should make that dot product say how far apart two places are. We
+ask for a population whose similarity is a smooth, decreasing function of
+distance alone, and we describe that function by its half-width $w$, the
+distance at which similarity falls to one half. Neither population of the
+grid and place circuit of \citet{chandra2025} has this property
+(Fig.~\ref{fig:code}a). The grid code is as similar to a place one period
+away as to a neighbouring place, and the sparse hippocampal layer is
+dissimilar for any two different places.
+
+We build such a population from $M$ plane waves. Draw frequency vectors
+$\omega_k \sim \mathcal{N}(0, r^{-2}I_2)$ and set
+\begin{equation}
+  z(x) = \frac{1}{\sqrt M}\Bigl(\cos\omega_k\!\cdot\!x,\ \sin\omega_k\!\cdot\!x\Bigr)_{k=1}^{M},
+  \qquad
+  z(x)\cdot z(x+\Delta) = \frac1M\sum_{k}\cos(\omega_k\!\cdot\!\Delta)
+  \;\approx\; e^{-|\Delta|^2/2r^2}.
+  \label{eq:z}
+\end{equation}
+The dot product depends on the displacement alone and equals the Gaussian on
+average \citep{rahimi2007}. Its half-width is $w = 1.18\,r$, set by $r$. The
+number of waves does not move it. It sets how closely the Gaussian is
+realised, with fluctuations of $1/\sqrt{2M}$, which is $0.03$ at $M = 512$
+(Fig.~\ref{fig:code}b,c).
+
+Two further steps turn this population into place cells. A random rotation
+$Q$ mixes the waves, $y(x) = Qz(x)$, and each unit then fires above a
+threshold, $a_i(x) = \pos{\sqrt N\,y_i(x) - \theta}$, with a uniform
+inhibition that removes the mean rate. A share $f = \Qt(\theta)$ of the
+$N = 2M$ units is active at any place. The half-width is the functional
+setting, the distance over which the memory can compare places. In our
+navigation agent a half-width of a quarter of the environment is enough
+[cross-reference to the navigation result]. A small network computes $z$
+from grid cells, as the results show.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig1r_ideal_code.pdf}
+  \caption{\textbf{The code and its kernel.}
+  \textbf{a}, Similarity against distance for the grid code, the hippocampal
+  layer of the grid and place circuit, and the code ($r = 16$ cells,
+  $M = 512$). One grid period is 12 cells.
+  \textbf{b}, Dot product of the code at three values of $r$, with the
+  Gaussian (dashed) and the half-width $w$ (dots).
+  \textbf{c}, The code at three values of $M$. Lines are means over
+  directions and bands the range over directions.}
+  \label{fig:code}
+\end{figure}
+
+\section*{Results: the embedding is a population of place cells with large fields}
+
+\paragraph{Rotation and a threshold give place cells and keep the kernel.}
+A rotation leaves every dot product unchanged, so the rotated code has the
+same kernel. What changes is the tuning of single units. Each rotated unit
+is a sum of all $M$ waves with random weights, which makes it a Gaussian
+random function of position whose covariance is the population's kernel
+(Supplement 2.2). After the threshold each unit fires in several irregular
+fields (Fig.~\ref{fig:fields}a). This is the generative model that
+\citet{mainali2025} proposed for CA1 place fields, a thresholded Gaussian
+process, with correlation length $r$ and their normalised threshold
+$\theta$. Units of the code have the field-length and gap distributions of
+their independently drawn cells (Supplement, Appendix A). The threshold
+keeps the population property. With the mean rate removed, similarity is
+still a decreasing function of distance, with half-width $w = c(\theta)\,r$,
+where $c$ falls from $1.05$ at 50\% active to $0.62$ at 1\%
+(Fig.~\ref{fig:fields}b,c). Neither $M$ nor the number of units enters.
+
+\paragraph{The half-width sets field size, and the threshold sets how many
+fields.} Field size and number follow from $r$ and $\theta$ in closed form
+(Supplement 2.4). On a track the mean field length is
+$2\pi r\,\Qt(\theta)\,e^{\theta^2/2}$, and simulated units match the formulas
+within 7\%. The code therefore has two free settings, the half-width and the
+threshold. At a fixed half-width, field length on a track stays between
+$0.75$ and $1.5$ times the kernel's full width $2w$ as the active share runs
+from 1 to 50\%, while the spacing between fields grows from $2.8$ to $8.1$
+times $2w$ between 20 and 1\% active (Fig.~\ref{fig:fields}d). So a code of
+this kind cannot have a wide kernel and small fields. A population that
+compares places over a long distance has large fields.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig2r_place_fields.pdf}
+  \caption{\textbf{Rotation and threshold give place fields.}
+  \textbf{a}, One unit before the rotation, after it, and at four active
+  shares, on a patch of 30 by 30 grid periods. Each row holds the half-width
+  $w$ fixed.
+  \textbf{b}, Similarity against distance. The rotated code (open dots) has
+  the dot product of the code (black), and thresholded codes (dots) follow
+  the predicted curves (lines).
+  \textbf{c}, Half-width over $r$ against the active share, with the mean
+  rate removed (filled dots, solid line) and without (open dots, dashed
+  line).
+  \textbf{d}, Field diameter, field length on a track and field spacing, each
+  over the kernel's full width $2w$, simulated (dots) and predicted (lines).
+  \textbf{e}, Distribution of field areas against the exponential law.}
+  \label{fig:fields}
+\end{figure}
+
+\paragraph{Grid cells cannot supply large fields directly, and products of
+module phases can.} Large fields are a problem for any account in which grid
+cells drive place cells through random connections. The model of
+\citet{mainali2025} takes the correlation structure of a place cell's input
+as given. They write that their model \textquotedbl invokes minimal assumptions other
+than a specification of a place cell's underlying input correlation
+structure\textquotedbl. If that input is a random projection of grid cells, its
+correlations are those of the grid code, which repeat at the grid period.
+No linear readout of a grid code contains a wavelength longer than the
+largest grid period (Supplement 4.1). We show that a random projection of
+grid cells, with weights that ignore a cell's phase and with its mean
+removed, has a correlation length of at most $0.195$ of the largest grid
+spacing (Supplement 3.2). Its fields then average at most $0.28$ of that
+spacing at 10\% active and $0.61$ at 50\%. In simulation, a thresholded
+random projection of a three-module grid code has fields a quarter of a
+period across, and they repeat (Fig.~\ref{fig:grid}d,e).
+
+Long wavelengths appear when modules are multiplied. The cosine of the
+difference between the phases of two modules with periods of 12 and 13 cells
+has a wavelength of 156 cells. In general every wave on the torus is a
+product of one periodic factor per module (Supplement 4.2), and a network of
+three stages computes these products. It reads each module's phase, forms
+integer combinations of the phases, and outputs their cosines and sines
+(Fig.~\ref{fig:grid}a). Run on the grid code, the network reproduces the
+code of equation~\eqref{eq:z} to $2\times10^{-9}$. After rotation and
+threshold, with a half-width of $1.5$ grid periods, its units have fields
+$3.5$ periods across, where the projection of the grid code has fields of
+$0.26$ periods. The network turns the grid code into the slowly varying
+population that large place fields need, and field size is then set by $r$
+and no longer by the grid period.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig4_grid_to_code.pdf}
+  \caption{\textbf{From the grid code to the code.}
+  \textbf{a}, The network. A linear readout and an arctangent give each
+  module's phase along each axis, integer combinations of the phases give
+  the angles of the $M$ waves, and their cosines and sines are the code.
+  \textbf{b}, Wavelengths available to a linear readout of the grid code
+  (blue) and used by the code (orange). The dashed line is the largest grid
+  period.
+  \textbf{c}, The phases of two modules and the cosine of their difference.
+  \textbf{d}, Similarity along one axis at 10\% active for a thresholded
+  random projection of the grid code and for the network's code after
+  rotation and threshold.
+  \textbf{e}, Two units of each on a patch of 18 by 18 grid periods.}
+  \label{fig:grid}
+\end{figure}
+
+\paragraph{Recorded populations: CA3 on a long track.} Three comparisons
+with recordings follow, in order of how directly they bear on the model. The
+first needs no model. \citet{kjelstrup2008} recorded CA3 at three
+dorsoventral levels on an 18 m track, and \citet{brun2008} recorded medial
+entorhinal cells on the same track. The population-vector correlation stays
+above one half over a band $0.81$, $3.71$ and $6.66$ m wide in dorsal,
+intermediate and ventral CA3, against $0.32$, $0.47$ and $0.67$ m for
+entorhinal cells at the matching levels (Fig.~\ref{fig:bio}a). The
+intermediate and ventral CA3 populations therefore stay similar to
+themselves over 8 and 10 times the distance that the entorhinal population
+does. With the mean input removed a threshold can only narrow a kernel, so
+these CA3 kernels are not a thresholded random projection of the recorded
+entorhinal cells. Something between the two must slow the correlations. The
+bound above gives the same answer. Read directly from grid cells, the fields
+of intermediate and ventral CA3 would need grid spacings of 9 to 11 m and 12
+to 14 m, where the mean spacing in the most ventral entorhinal group
+recorded on that track was $3.7$ m. For the dorsal level, and for dorsal CA1
+in arenas and on tracks, the same calculation gives $0.5$ to $4.4$ m, which
+is within the uncertainty of measured grid spacings, and the data do not
+decide (Supplement 3.2).
+
+\paragraph{Field size goes with kernel width as in the code.} In the code a
+field on a track is $1.5$ to $3.0$ half-widths long. On the 18 m track the
+widest field of a CA3 cell averaged $0.98$, $3.73$ and $5.52$ m at the three
+levels, which is $2.4$, $2.0$ and $1.7$ of the measured half-widths. Taking
+the largest grid period as $3.7$ m, those fields are $0.26$, $1.0$ and $1.5$
+grid periods long, and the code gives fields of that size at half-widths of
+half a period to one period (Fig.~\ref{fig:bio}b). Fitting $r$ and $\theta$
+to the CA3 fields by simulation and predicting the half-width gives $0.60$,
+$1.77$ and $2.45$ m against $0.4$, $1.9$ and $3.3$ m measured. The three
+levels come from one study and are not independent tests.
+
+\paragraph{Half-widths across recordings.} A recording's field size and
+field count place it at one half-width and one active share of the code
+(Fig.~\ref{fig:bio}c). As a share of the longest distance $E$ in the
+environment, the half-width is largest in ventral CA3, $0.20$ measured, and
+on a short belt in mouse CA1 and retrosplenial cortex, $0.18$
+\citep{mao2017}. It is $0.10$ to $0.14$ for bat CA1 in a 6 m tunnel, $0.05$
+to $0.14$ for rat CA1 in arenas, and $0.01$ to $0.04$ for dorsal populations
+on tracks of 16 m and more (Fig.~\ref{fig:bio}d). Our agent navigates with a
+half-width of $E/4$, so ventral CA3 and populations in small spaces are the
+closest to a code that compares places across the whole environment. In
+dorsal populations the share falls as the environment grows, which is not
+what a half-width set by the size of the space would give. We leave this
+open.
+
+\paragraph{Limits.} Where we have recordings, in rat CA1 in a 3.5 by 2.5 m
+arena \citep{tanni2022}, we fitted $r$ and $\theta$ to single-cell field
+statistics and compared what was not fitted. The model gives the scale of
+the population-vector correlation, with a half-width 7 to 30\% too wide in
+four rats, and not its shape. Recorded cells differ from one another more
+than one threshold allows. The variance of the number of fields per cell is
+twice the model's in that arena and six times in bat CA1 in a 200 m tunnel
+(Supplement 3.4). None of these tests separates our population, whose units
+share one kernel, from independently drawn cells. The CA3 comparisons rest
+on one study that has not been repeated, the entorhinal values come from
+another, and no study has kernels and grid spacing from the same animals.
+
+\paragraph{The argument.} If place fields arise by random projection and a
+threshold, and if grid cells drive place coding, then kernels like those of
+intermediate and ventral CA3 need a population between the two whose
+correlations are slower than the grid code's. Products of module phases give
+such a population, and its correlation structure is set by function, by the
+distance over which the memory has to compare places.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figM3_biology.pdf}
+  \caption{\textbf{The code against recordings.}
+  \textbf{a}, Width of the band over which the population-vector correlation
+  stays above one half, on one 18 m track, for entorhinal cells and for CA3
+  at three dorsoventral levels. Numbers are the ratios.
+  \textbf{b}, Field lengths on a track for the code, in units of the largest
+  grid period, at four half-widths and three active shares. White dots are
+  means. On the right, the mean of each CA3 cell's widest field, with the
+  largest grid period taken as 3.7 m (dots) and as 10 m to 2.7 m (lines).
+  \textbf{c}, Tracks. Field length over the environment size $E$ against the
+  number of fields per cell. Solid lines are codes of one half-width, dashed
+  lines codes of one active share. Dots are recordings, with a line between
+  the two readings of the length fitted by \citet{mainali2025} where it
+  applies.
+  \textbf{d}, Half-width as a share of $E$, from field sizes and gaps (bars)
+  and measured (diamonds). The line marks $E/4$.}
+  \label{fig:bio}
+\end{figure}
+
+\bibliographystyle{abbrvnat}
+\bibliography{refs}
+
+\end{document}
