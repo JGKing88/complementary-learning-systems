@@ -149,8 +149,8 @@ Setting $k(w) = 1/2$ gives the half-width
   w = r\sqrt{2\ln 2} \approx 1.18\,r .
   \label{eq:wr}
 \end{equation}
-The half-width is proportional to $r$, and the number of waves $M$ does not
-move it (Fig.~\ref{fig:ideal}b). The code has these two parameters. $r$ sets the
+The half-width is proportional to $r$ (Fig.~\ref{fig:ideal}b), and the
+number of waves $M$ does not move it (Fig.~\ref{fig:ideal}c). The code has these two parameters. $r$ sets the
 half-width, and $M$ sets how closely $K_M$ follows $k$. Away from the origin
 $K_M$ fluctuates about $k$ with standard deviation $1/\sqrt{2M}$, because it
 is a mean of $M$ cosines that each have variance close to $1/2$ there. That
@@ -656,11 +656,10 @@ The code's lengths do not depend on the grid period. The network of
 Section~\ref{sec:grid} computes it from grid cells at any half-width.
 Fig.~\ref{fig:gridunits}a shows the field sizes that gives, measured in grid
 periods. At a half-width of half a grid period, fields on a track average
-$0.8$ to $1.0$ periods. At one period they average $1.5$ to $2.1$, at two
-$3.2$ to $4.3$ and at four $6.2$ to $8.4$, the larger value at 26\% active
+$0.8$ to $1.0$ periods. At one period they average $1.5$ to $2.1$, at two $3.2$ to $4.2$ and at four $6.2$ to $8.4$, the larger value at 26\% active
 and the smaller at 2\%. The means are within 6\% of
 equation~\eqref{eq:track}. Each distribution is broad. Its 5th and 95th
-percentiles are a factor of 7 to 11 apart, so a population with fields of one
+percentiles are a factor of 6.5 to 11 apart, so a population with fields of one
 period on average has fields from a quarter of a period to three periods.
 
 CA3 fields on an 18 m track average $0.98$, $3.73$ and $5.52$ m at dorsal,
@@ -732,9 +731,10 @@ intermediate CA3 $10$ m and ventral CA3 $14$ m, against a largest measured
 spacing of $3.7$ m and an estimate of about 10 m. So at all three levels the
 CA3 fields on that track are larger than a direct readout of any measured
 grid spacing would give, most clearly the ventral ones. The measured kernels
-agree. With a half-width of at most a quarter of the period
+give the same answer at the intermediate and ventral levels and not at the
+dorsal one. With a half-width of at most a quarter of the period
 (Section~\ref{sec:grid}), the three CA3 kernels would need periods of $1.6$,
-$7.4$ and $13$ m.
+$7.4$ and $13$ m, and measured spacings supply $1.6$ m.
 
 Four cautions apply. No study has fields and grid spacing from the same
 animals. Spacing on a track is a one-dimensional section of the lattice, so
@@ -774,8 +774,7 @@ within a factor of two, and the field count then gives the active share.
 
 Half-widths span a factor of twenty (Fig.~\ref{fig:data}c). The half-width of
 ventral CA3 is $0.16$ of $E$ from its fields and $0.20$ of $E$ as measured
-from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal
-CA1 and retrosplenial cortex on a closed belt of $E = 0.75$ m have a measured
+from the population-vector correlation \citep{kjelstrup2008}. Mouse dorsal CA1 and retrosplenial cortex on a closed 1.5 m belt, $E = 0.75$ m, have a measured
 half-width of $0.18$ of $E$ \citep{mao2017}. That study gives no field
 counts, so it appears only in panel c. Bat CA1 in a 6 m tunnel has $0.14$ and
 intermediate CA3 $0.11$. Rat CA1 in arenas has $0.08$ to $0.14$ from its
@@ -786,12 +785,11 @@ $0.04$, and dorsal CA1 on tracks of 48 to 200 m $0.01$ to $0.02$.
 
 For comparison, our navigation agent reaches every goal with a half-width of
 a quarter of the environment and $0.96$ to $0.98$ of them with a sixth
-(Section~\ref{sec:ideal}). Ventral CA3, the dorsal populations on a belt
-under a metre and bat CA1 in a 6 m tunnel, at $0.14$ to $0.20$, are the
-recordings closest to that range.
-Dorsal populations in spaces of a metre or more have half-widths of a tenth
-to a hundredth of the environment, so their comparison covers a part of the
-space.
+(Section~\ref{sec:ideal}). Ventral CA3, the dorsal populations on a 1.5 m
+belt and bat CA1 in a 6 m tunnel, at $0.14$ to $0.20$, are the recordings
+closest to that range. Rat CA1 in arenas has $0.08$ to $0.14$, and dorsal
+populations on tracks of 16 m and more have $0.01$ to $0.04$, so their
+comparison covers a part of the space.
 
 Two trends organise the recordings. For dorsal populations the half-width's
 share of the environment falls as the environment grows, which is the trend
@@ -826,7 +824,7 @@ rat CA1, arena & 4.3 & 0.19 to 0.26 & 1.6 to 2.1 & 0.53 to 0.64 & 0.4 to 1.0 (15
 mouse CA1, track & 1.4 & 0.14 & & & & & 0.064 & \citealt{resnik2012}\\
 mouse CA1, belt & 0.75 & 0.49 & & & & & 0.18 & \citealt{mao2017}\\
 mouse retrosplenial, belt & 0.75 & 0.53 & & & & & 0.18 & \citealt{mao2017}\\
-rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.66 (4.9\%) & 0.037 & 0.024 & \citealt{kjelstrup2008}\\
+rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.65 (4.9\%) & 0.037 & 0.024 & \citealt{kjelstrup2008}\\
 rat CA3 intermediate & 16.5 & 0.23 & 1.2 & 2.0 & 0.78 (22\%) & 0.11 & 0.11 & as above\\
 rat CA3 ventral & 16.5 & 0.33 & 1.0 & 2.8 & 0.65 (26\%) & 0.16 & 0.20 & as above\\
 \bottomrule
@@ -850,7 +848,7 @@ described as overestimates, its field length may be each cell's largest
 field, and the track ends cut the longest fields. And field statistics depend
 on how fields are detected. In our analysis of the arena recordings, halving
 the smoothing of the rate maps took the fields from $0.19$ to $0.26$ of $E$
-across down to $0.12$ to $0.14$, and doubled their number. The measured
+across down to $0.12$ to $0.14$, and raised their number 1.4 to 2.1 times. The measured
 half-width moved by a tenth.
 
 \subsection{Fitting two numbers and predicting the rest}\label{sec:fitpredict}
@@ -895,10 +893,9 @@ exceeds a fifth of the cell's own peak and because the walls cut fields.
 $47$ cm in the four rats against $34$ to $37$ cm recorded, which is 7 to 30\%
 too wide. It reaches one tenth at $75$ cm in the mean over rats, as the
 recordings do, and within 8\% of them in each rat. Both curves go negative beyond a metre, to about $-0.09$. That is an effect of z-scoring cells
-inside an arena only four to six $r$ across, and the model has it too. The
+inside an arena only four to seven $r$ across, and the model has it too. The
 shape differs. The recorded curve is more peaked, $0.68$ against $0.76$ at
-25 cm, and higher in the middle, $-0.01$ against $-0.04$ at 1 m. With rates
-in Hz (Fig.~\ref{fig:fitpredict}b) the half-widths are $60$ and $55$ cm, but
+25 cm, and higher in the middle, $-0.01$ against $-0.04$ at 1 m. With rates in Hz (Fig.~\ref{fig:fitpredict}b) the half-widths of the mean curves are $60$ cm recorded and $55$ cm for the model, but
 the recorded curve levels off at $0.25$ beyond 2 m, between $0.03$ and
 $0.44$ in single rats, where the model's falls to zero. Giving each model
 cell the mean rate of a recorded cell accounts for about a third of that
@@ -914,10 +911,12 @@ differ from one another more than cells with one $r$ and one threshold do.
 \paragraph{Bats.} The public files for the 200 m tunnel \citep{eliav2021}
 list field sizes, distances between field peaks and field counts for 331
 cell-directions, without rate maps, so the population-vector correlation
-cannot be computed. Fitted in the same way, the model gives the field-size
-distribution, with the median and the 90th percentile within 2 to 8\% of the
-data. It cannot match field size, spacing and count together. Fitted to size
-and spacing it has $8.2$ fields per cell-direction against $4.9$ recorded.
+cannot be computed. Fitted in the same way, the model gives the middle and
+the top of the field-size distribution, with the median and the 90th
+percentile within 5\% of the data. Its 10th percentile is off by 13 to 33\%,
+in a direction that depends on a field-selection step we could not
+reproduce. It cannot match field size, spacing and count together. Fitted to size
+and spacing it has $8.3$ fields per cell-direction against $4.9$ recorded.
 The reason is again differences between cells. The variance of the count is
 $17.8$ against about $3$, and a fifth of cell-directions have a single field
 where the model has almost none. \citet{mainali2025} fit one threshold per
@@ -1177,8 +1176,7 @@ length is within 1.2\% of equation~\eqref{eq:track} at both thresholds. At
 $\theta = 2.4$ the field lengths follow the Rayleigh law that holds at high
 threshold, and at $\theta = 1.1$ both the code and independent cells depart
 from it in the same way. So sharing waves leaves a unit's statistics those of
-a Gaussian-process cell. What sharing changes is the population: its kernel is
-exact, where independent cells give it only up to sampling error
+a Gaussian-process cell. Sharing changes the population. Before the threshold its kernel is exact, where independent cells give it only up to sampling error
 (Section~\ref{sec:gp}).
 
 \begin{figure}[tbp]
