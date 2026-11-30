@@ -92,15 +92,50 @@ same as the in-context agent's and the meta-learned in-weights agents', and
 the tests at 20 and 50 arenas show it using a fuller memory than it trained
 with. The memory itself has no N in training.
 
-**Shared training environments.** Every part 1 model trains in the same
-environments, and part 2 draws from the same generator:
-- the same arena generator: walls (wall resolution 4, 60 rays), panorama,
-  goal draw;
-- arenas redrawn and moved to new places on the scaffold every update, so no
-  model can memorise a fixed set (lesson 4, §2.5);
-- one scaffold region left out of every model's training placements;
-- the same test pool of new arenas, all placed in the held-out region;
-- the same budget in environment steps, Agent-HaSH's own **[recipe]**.
+**Shared training environments.** Every part 1 model trains on exactly the
+same arenas, and part 2 draws from the same generator. The spec, mostly
+existing generator flags (`EnvConfig`, `run_nav_p2.sh`):
+
+| setting | value | flag |
+|---|---|---|
+| generator | on | `--env_generator` |
+| arena | 20 × 20 cells | |
+| view | 60 rays, wall resolution 4, panorama at amplitude 1 | `--observation_size 60 --wall_resolution 4 --distal_amp 1.0` |
+| goal radius | 1 | `--goal_radius 1.0` |
+| training region | one half of the scaffold, e.g. the left half | `--place_region rect:0,0,858,1716` |
+| spacing | arenas at least 80 cells apart, where the encoder's patterns stop correlating | `--place_margin 80` |
+| placements | redrawn every update | `--refresh_place 1` |
+| walls and panorama | redrawn every update from the training range of wall seeds; the panorama is drawn from the arena's seed, so a new wall seed gives a new panorama (check once before training) | `--refresh_wall 1`, `--wall_seeds` |
+| goals | redrawn every update; 20% of goal cells reserved for tests | `--refresh_goal 1`, `goal_val_frac 0.2` |
+| arenas per update | 20, for every model (below) | |
+| pre-loaded goals (Agent-HaSH) | 0 to 9 per rollout, drawn from the training half only (today `sample_distractors` draws from anywhere but the current arena, test half included) | `n_train_distractors_min 0`, `max 9`; region-aware sampling is a build |
+| exploit/explore assignment | reshuffled every update | `--regime_assignment shuffle` |
+| test arenas | the other half, 80 cells apart, walls from outside the training seed range, goals in the reserved cells | `--split place=ood`, with the held-out wall and goal splits |
+| budget | Agent-HaSH's own; d0_base's reference is 725 updates × 1,280 episodes, about 186M steps | **[recipe]** |
+
+This is close to an existing arm, `ood_place_rp` in `run_nav_p2.sh` (half the
+scaffold, placements redrawn every update); d0_base trained that way showed
+no gap on the other half.
+
+**The same arenas for every model.** One seeded stream of arenas, shared by
+all models: update u gives every model the stream's next 20 arenas, in the
+same order. Training seed s uses stream s, so Agent-HaSH's seed 1 and the
+in-context agent's seed 1 train on the same arenas. With the same number of
+updates, every model sees identical walls, panoramas, goals and placements.
+
+| model | one update uses the stream's next 20 arenas as |
+|---|---|
+| Agent-HaSH | 20 parallel training arenas, as d0_base |
+| in-weights agents (pretraining) | the arenas of that update's cloning batch |
+| in-context agent | two lifetimes of 10 arenas, in stream order |
+| meta-learned in-weights agent | two inner lifetimes of 10 arenas, in stream order |
+
+Experience per arena is matched as well. Agent-HaSH spends about 12,800 steps
+per arena per update (64 episodes of 200 steps); the lifetime models come
+close by the number of parallel rows sharing each lifetime (about 30 rows at
+about 400 steps per arena per row, at k = 4). Steps will not match exactly,
+since Agent-HaSH's episodes run to the 200-step cap while lifetime trials end
+at the goal, so each model's actual steps are reported.
 
 Each model keeps its own training procedure in those environments (PPO,
 behaviour cloning, DAgger lifetimes, meta-training): the in-context agent
@@ -140,11 +175,12 @@ a goal position never seen, and scaffold positions in the region no model
 trained in. Training moves arenas all over the rest of the scaffold, so
 without the held-out region a new arena's positions would usually have been
 visited inside other arenas, and a model that sees the scaffold's position
-code (ξ or the grid code) could lean on that familiarity. The held-out region
-is large enough: a quarter of the 1,716 × 1,716 scaffold holds far more
-20 × 20 arenas than part 2's N = 1,000 needs. Testing in the trained region as
-well is a supplement diagnostic (S5, S7): does familiarity with positions
-help a model?
+code (ξ or the grid code) could lean on that familiarity. At the 80-cell
+spacing, the held-out half holds about 119 arenas (measured for this split,
+2026-09-11): enough for part 1's N of up to 50 and for part 2's main capacity
+curve to about 100 (§3.7). Testing in the trained region as well is a
+supplement diagnostic (S5, S7): does familiarity with positions help a
+model?
 
 **The encoded state ξ(x).** The scaffold encoder's pattern at the agent's
 true cell, 1024 numbers: the pattern Agent-HaSH's memory stores and reads.
@@ -589,11 +625,10 @@ arenas, with no agent. That is what "offline" means here.
 
 - **Arenas.** The shared generator (§1) through `EnvPool`
   (`analysis/idea2/lifetimes.py`): 20 × 20 arenas, each with its own walls and
-  panorama. A training pool of 4,000 and a held-out pool of at least 1,000
-  for tests (the default is 300, below the Hebbian memory's N = 1000). Each
-  lifetime places its arenas at random offsets on the scaffold, with random
-  goal cells. Training placements avoid the held-out region; every test arena
-  is placed in it (§1).
+  panorama. Training arenas come from the training half and test arenas from
+  the held-out half, 80 cells apart, as in part 1 (§1); the shared stream
+  supplies them. Each lifetime places its arenas at random offsets within its
+  half, with random goal cells.
 - **Movement.** Agent-like continuous movement (`analysis/idea4/motion.py`):
   unit steps in any direction from a float position, snapped to the nearest
   cell, facing the direction travelled, as the agent moves. Earlier memories
@@ -654,11 +689,16 @@ Two regimes, because one cannot do both jobs:
 
 | regime | what is written and read | N | measures |
 |---|---|---|---|
-| capacity | N held-out arenas, each written once by a search; then reads at random cells and headings of every arena, each from a copy of the final state | 1 to 300; Hebbian to 1000 | generalisation in N |
+| capacity | N held-out arenas, each written once by a search; then reads at random cells and headings of every arena, each from a copy of the final state | 1 to about 100 (the held-out half's capacity at 80-cell spacing) | generalisation in N |
 | use | the full lifetime structure of §3.5 on held-out arenas, scored on every step of the revisits with the state carried | up to about 20 to 50 | reading in sequence; whether new goals still get in after long reading |
 
-- The use regime grows as N²: block i revisits i arenas, so N = 300 would be
-  about 45,000 visits. The capacity regime stays cheap.
+- The use regime grows as N²: block i revisits i arenas, so N = 100 would be
+  about 5,000 visits. The capacity regime stays cheap.
+- Beyond about 100 arenas the held-out half has no room at the 80-cell
+  spacing. A supplement curve (S7) goes further with closer spacing, labelled
+  as such: closer arenas have correlated patterns, so it measures how crowded
+  the scaffold gets as well as the memory. Past some N, the scaffold's room
+  rather than the memory may limit Agent-HaSH.
 - Only the use regime shows what reading does. A Hebbian read leaves W
   unchanged; a recurrent memory's state changes on every step, reads
   included. Each new arena's write in the use regime also comes after long
@@ -737,7 +777,7 @@ lifetimes, with bands.
 | panel | content | readout |
 |---|---|---|
 | A | schematic of the shared slot (ξ(x) and the flag in; a goal pattern out; nearest cell for the goal, q for the direction) and the three memories, each annotated with neurons, changing store and fixed weights; a side label, N² store for synapses against N for activity | |
-| B | accuracy against N written (log x, 1 to 300; Hebbian to 1000) on ξ keys; triangles mark training lengths; q direction error on a twin axis; chance as a dotted line | generalisation in N |
+| B | accuracy against N written (log x, 1 to about 100) on ξ keys; triangles mark training lengths; q direction error on a twin axis; chance as a dotted line | generalisation in N |
 | C | use regime: accuracy on an arena against steps since its write, state carried; inset, success of a new write against the reading before it | use |
 | D | learning curve: goals held (largest N passing the gate) against training steps (log x); Hebbian a flat line at its capacity from step 0, labelled "no training"; fast weights and activity memory as staircases from the curriculum's gate crossings, seeds thin and mean bold; the 300k-update budget as a dashed line | sample efficiency in training |
 | E | grouped bars at N = 20: accuracy on ξ keys against view keys for each memory; the Hebbian view-key bar outlined as the keys experiment's result | keys |
@@ -798,8 +838,10 @@ the exact-keys task (random keys, identical at write and read), with
 fails in part 2: if it holds most goals there, its limit is learning to
 write, not state size.
 
-**S7. Part 2 in detail.** Test arenas in the trained region against the
-held-out region (does familiarity with positions help a memory?); accuracy
+**S7. Part 2 in detail.** Capacity beyond about 100 arenas with closer
+spacing, labelled as scaffold crowding (§3.7); test arenas in the trained
+region against the held-out region (does familiarity with positions help a
+memory?); accuracy
 and q error by distance; confidence on
 unwritten arenas; every arm's training curve; the neuron sweep if run.
 
@@ -842,7 +884,7 @@ much larger than the old controls' GRU of width 128.
 |---|---|
 | fast-weight and activity memories on ξ keys, 1,024 neurons: N_train 6 and 12, curriculum with 2 seeds | 8 trainings |
 | fast-weight and activity memories on view keys, curriculum, one seed | 2 trainings |
-| Hebbian on ξ, view and grid keys, N to 1000 | evaluation, minutes |
+| Hebbian on ξ, view and grid keys, N to about 100 | evaluation, minutes |
 | capacity and use regimes, held-out region, for every memory | evaluation |
 
 **Estimated cost:** about 1,000 to 3,500 GPU-hours, most likely 1,700 to
@@ -878,7 +920,10 @@ lookup-table and plastic-network memory reruns.
 
 | item | notes |
 |---|---|
-| shared environment spec: arena generator, redraw and move every update, held-out scaffold region, held-out test pool | one config used by every model; check identical arenas across the in-weights agents, `agenthash.py` and `train_navigate` (placement differs today) |
+| shared environment spec (§1) and one seeded arena stream read by every model's code: `train_navigate` (Agent-HaSH, the in-context agent's lifetime stage), the in-weights agents' code and the meta-learning loop | check the arenas are identical across codebases (placement differs today) |
+| pre-loaded goals drawn from the training half only | `rollout/distractors.py`; affects Agent-HaSH and any model using pre-loaded goals |
+| check that `--refresh_wall` reseeds the panorama | one test before training |
+| rows per lifetime set to match Agent-HaSH's steps per arena (about 30) | in-context and meta-learned agents |
 | Agent-HaSH retraining with up to 9 pre-loaded goals and arenas redrawn every update | **[recipe]** |
 | in-weights agents rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | the existing continual-learning controls' code lacks both channels and bounds |
 | ξ for the in-weights agents: arenas on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | the full ξ table is about 12 GB; parallel workers cannot each load it |
@@ -896,7 +941,7 @@ lookup-table and plastic-network memory reruns.
 | new interface in `train_experience.py`: key input, value ξ(s) at the flag, pattern and confidence outputs, cell-softmax loss with learned temperature, decode gate | |
 | ξ in the part 2 pipeline: the encoder on GPU for all cells of each arena | `train_experience.py` works in 12 grid phases today |
 | `motion.py` movement with non-pursuing revisits, the §3.5 lifetime structure and copy reads, in `train_experience.py` and `eval_many.py` | replaces the one-cell walks |
-| training placements that avoid the held-out region; held-out arena pool of 1,000+ | `--n_eval_envs` defaults to 300 |
+| part 2 arenas from the shared generator and stream: training half for training, held-out half at 80-cell spacing for tests | replaces `EnvPool`'s own placement |
 | fast-weight cell ported from `recall_probe.py`, readout from y only, 1024 × 1024 | |
 | `eval_many.py`: the Hebbian and fast-weight memories (both key forms), the capacity and use regimes, q error, confidence AUC, held-out region | |
 
@@ -929,5 +974,6 @@ Checks a reviewer will ask for, which belong with the main Agent-HaSH results:
   If the agent goes to the new place, it follows the memory, not its weights.
 - Retention against time since the arena was last seen.
 - First-find rates: how fast the agent finds a goal it has never stored.
-- Hebbian capacity: the memory alone to N = 1000.
+- Hebbian capacity: the memory alone as N grows, and where the scaffold's
+  room (arenas that fit at a given spacing) limits it.
 - Seeds: three or more training seeds for every Agent-HaSH result.
