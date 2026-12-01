@@ -2018,3 +2018,223 @@ nearly double anything binary can reach.
 
 Raw: `probe_sat10`; the ladder page carries both as the tabs `10% β=1e6` and
 `10% gain=1e6, β=1e6`.
+
+### 10.21 One env per gradient step breaks att0.5
+
+`w64_seb_att0.5` is att0.5's config with `single_env_batch=True` and nothing
+else changed except step-matching: 118 steps/epoch × 600 epochs = 70,800 steps
+against att0.5's 72,000. Each 50×50 env is 2500 points, under batch_size 4096,
+so each step is one whole env. Both arms were probed in one call
+(`run_seb_att05.sh`, gain 100, β = gain, the `run_att_low.sh` settings). The
+att0.5 rows reproduce §10.9's numbers.
+
+| (K=5, s=1) | \|err\| | acc45 | exact | basin | disc | **cont** | dead, all K |
+|---|---|---|---|---|---|---|---|
+| att0.5, 4 seeds | 7.0–8.7° | 0.995–1.000 | 0.962–0.989 | 24.4–27.7 | 0.997–1.000 | **0.984–0.993** | 0.00 (0.04–0.12 at K=20) |
+| one env per step, 4 seeds | 90.4–90.8° | 0.241–0.244 | 0.575–0.699 | 6.1–9.3 | 0.079–0.096 | **0.042–0.047** | 1.00 |
+
+The direction readout is at chance (90° mean error, acc45 0.24 against a
+chance rate of 0.25) on every seed, with no seed spread. r_min is 0 and the
+alias ceiling is 0.93.
+
+This does not repeat `ur_seb_C`, where step composition did not move r_min.
+That config had no coding-rate term; att0.5 has `rate_lambda` 0.5, which is a
+statistic over the batch. In mixed batches it can spread codes across all 118
+envs. With one env per batch it only sees one env's 2500 points. The loss
+converges (0.067) and the gain reaches 100, so the training ran.
+
+The arena-wide statistic that separates the arms is the probe's
+`cos_floor_mean`, the mean cosine between distant codes: **0.009** for att0.5
+against **0.169** for one env per step. att0.5's distant codes are orthogonal;
+the one-env codes share a common direction.
+
+CORRECTION (11-04). An earlier version of this section cited the training
+log's participation ratio, 429 for att0.5 against 8–9 here. That number is
+computed on the first batch of each epoch, which is a mixed batch in one arm
+and a single env in the other, so it does not compare the two. Use
+`cos_floor_mean`.
+
+So for att0.5, which environments share a step matters, even though the loss
+sees no cross-env pair in either arm. The rate term is the only batch-level
+term in the config, which makes it the candidate; §10.22 tests it directly.
+
+Raw: `results/probe_seb_att05/g100`; encoders `sweeps/w64_seb_att0.5`.
+
+### 10.22 A queue of past codes for the rate term rescues most of it
+
+`--rate_queue N` lets the rate term see the current env's codes plus a FIFO of
+up to N detached codes from earlier steps. Gradient flows only through the
+current batch, and the loss still holds no cross-env pair. The term divides by
+the total row count, so a queue also weakens the per-row push on the current
+rows. w65 left `rate_lambda` at 0.5. w66 scales it by (N + 2500)/4096 (1.53
+and 5.19), which gives each current row att0.5's per-row gradient. Same probe
+settings as §10.21, 4 seeds per arm.
+
+| arm | \|err\| | acc45 | **cont** | dead K=3 / K=20 | cos_floor | alias ceiling |
+|---|---|---|---|---|---|---|
+| att0.5, mixed batches | 7–9° | 0.995–1.00 | **0.984–0.993** | 0.00 / 0.04–0.12 | 0.009 | 0.88 |
+| one env per step (w64) | 90° | 0.24 | **0.042–0.047** | 1.00 / 1.00 | 0.169 | 0.93 |
+| + 10k queue (w65) | 27–29° | 0.81–0.83 | **0.18–0.22** | 0.71–0.79 / 0.96–1.00 | 0.152 | 0.988 |
+| + 40k queue (w65) | 34–38° | 0.69–0.74 | **0.14** | 0.75–0.79 / 0.92–1.00 | 0.177 | 0.994 |
+| + 10k queue, rescaled (w66) | 15–17° | 0.94–0.96 | **0.79–0.87** | 0.08–0.17 / 0.62–0.83 | 0.086–0.094 | 0.95 |
+| + 40k queue, rescaled (w66) | 9–11° | 0.98–0.99 | **0.84–0.92** | 0.00–0.04 / 0.50–0.62 | 0.037–0.048 | 0.94–0.95 |
+
+(cos_floor and alias ceiling for w66 are from seeds 42–43; the others from
+seed 42.)
+
+Without the rescale the queue barely helps, and the bigger queue is worse,
+because the rows that get gradient get a 3× / 10× weaker push. With it, the
+bigger queue is better on every column. `cos_floor` (mean cosine between
+distant codes) falls 0.17 → 0.09 → 0.04 as the queue grows, against att0.5's
+0.009, and reach rises with it. The 40k arm is level with the production
+encoders in `arm_summary`'s reference rows (v35 0.867, L7 0.76–0.81), but
+still 0.07–0.15 below att0.5, and it dies at K=20 half the time where att0.5
+does not.
+
+The remaining gap tracks `cos_floor`, which has not reached att0.5's value.
+The direct next test is a larger queue (the full 295k points is ~118 steps of
+history), with the same rescale. A queue that long holds codes from ~1 epoch
+ago, so staleness may then limit it; a decaying running covariance is the
+alternative if it does.
+
+Raw: `results/probe_seb_queue/g100`, `results/probe_seb_queue_r/g100`;
+encoders `sweeps/w65_seb_queue`, `sweeps/w66_seb_queue_rescaled`.
+
+### 10.23 Pushing the queue: 40k at the matched strength is near the optimum
+
+w67, seeds 42–44, same probe settings. `rate_lambda` = mult × 0.5 × (N + 2500)/4096.
+`q40k_fresh` is a diagnostic: it stores point indices and re-encodes them
+with the current weights at every step (no gradient), so the queue is never
+stale. It replays past inputs, so it is not a candidate method.
+
+| arm | rate_lambda | \|err\| | **cont** | dead K=3 / K=20 | cos_floor (s42) | alias (s42) |
+|---|---|---|---|---|---|---|
+| w66 q40k, 1× (§10.22) | 5.19 | 9–11° | **0.84–0.92** | 0.00–0.04 / 0.50–0.62 | 0.037 | 0.95 |
+| q40k fresh, 1× | 5.19 | 8–10° | **0.90–0.94** | 0.00 / 0.42–0.54 | 0.033 | 0.96 |
+| q100k, 1× | 12.5 | 15–19° | **0.64–0.71** | 0.17–0.25 / 0.58–0.96 | 0.070 | 0.98 |
+| q295k, 1× | 36.3 | 71–78° | **0.08–0.12** | 0.92–1.00 / 1.00 | 0.113 | 0.998 |
+| q40k, 2× | 10.4 | 81–90° | **0.05–0.09** | 1.00 / 1.00 | **0.020** | **0.80** |
+
+Three readings.
+
+**Staleness costs about 0.04 of reach at 40k.** The fresh queue beats the
+plain one on every column, but it does not close the gap to att0.5 (0.98–0.99,
+K=20 dead 0.04–0.12). Something other than stale codes holds the rest.
+
+**2× strength is past a cliff.** It gives the best-spread codes of any
+one-env arm (cos_floor 0.020, alias 0.80) and exact retrieval of 0.999, but
+the direction readout is at chance. That is the failure the
+`coding_rate_loss` docstring records at `rate_lambda=3` under mixed batches:
+too much rate pressure flattens the neighbourhood the gradient readout needs.
+
+**Longer queues get worse, and through cos_floor, not locality.** The
+per-row push is matched, yet cos_floor rises from 0.04 to 0.07 to 0.11 from
+40k to 100k to 295k. A 295k queue is a full epoch of codes, mostly made by
+older weights, and pushing current codes away from where other envs used to
+be does not decorrelate them from where those envs are now.
+
+Next: bracket the 40k / 1× point (w68: 0.7× and 1.4× at 40k; 25k and 60k at
+1×).
+
+Raw: `results/probe_seb_queue_push/g100`; encoders `sweeps/w67_seb_queue_push`.
+
+### 10.24 The 40k / 1× point is a narrow optimum in strength, a flat ridge in queue size
+
+w68, seeds 42–44, plain (stale) queue, same probe settings.
+
+| arm | rate_lambda | \|err\| | **cont** | dead K=20 | cos_floor (s42) |
+|---|---|---|---|---|---|
+| 40k, 0.7× | 3.63 | 13–15° | **0.46–0.68** | 0.71–0.88 | 0.066 |
+| 40k, 1× (w66, 4 seeds) | 5.19 | 9–11° | **0.84–0.92** | 0.50–0.62 | 0.037 |
+| 40k, 1.4× | 7.26 | 34–41° | **0.51–0.71** | 0.58–0.75 | 0.021 |
+| 25k, 1× | 3.36 | 11° | **0.77–0.89** | 0.50–0.62 | 0.047 |
+| 60k, 1× | 7.63 | 12–15° | **0.71–0.88** | 0.46–0.67 | 0.046 |
+
+Strength has one good value. Below it the codes under-spread (cos_floor
+0.066); above it the direction readout starts to go (|err| 34–41° at 1.4×,
+chance at 2×, §10.23) while cos_floor keeps falling. Queue size between 25k
+and 60k barely matters. Inside these two knobs the ceiling is about 0.87
+median, against att0.5's 0.99.
+
+A structural difference remains. att0.5's rate term sees ~35 codes from each
+of 118 envs per step; a 40k queue of whole batches holds 2500 codes from each
+of 16 envs. w69 tests a balanced queue (a random 340 rows of each batch, so
+40k spans all 118 envs) and a lower lr (1e-4).
+
+Raw: `results/probe_seb_queue_bracket/g100`; encoders `sweeps/w68_seb_queue_bracket`.
+
+### 10.25 Queue age is the constraint, not env coverage
+
+w69, seeds 42–44. `rate_queue_push` puts a random k rows of each batch into
+the queue instead of all 2500, so the same queue size spans more envs. But it
+also holds older codes: a 40k queue at 340 rows per step reaches 118 steps
+back to cover every env once, and 470 steps (4 epochs) to fill.
+
+| arm | oldest code | \|err\| | **cont** | dead K=20 | cos_floor (s42) |
+|---|---|---|---|---|---|
+| plain 40k, lr 3e-4 (w66) | 16 steps | 9–11° | **0.84–0.92** | 0.50–0.62 | 0.037 |
+| plain 40k, lr 1e-4 | 16 steps | 10–11° | **0.83–0.86** | 0.62–0.67 | 0.033 |
+| balanced 10k (85 rows/step) | 118 steps | 26–28° | **0.36–0.54** | 0.88–0.92 | 0.136 |
+| balanced 40k (340 rows/step) | 470 steps | 21–43° | **0.21–0.46** | 0.92–0.96 | 0.221 |
+| balanced 40k, lr 1e-4 | 470 steps | 26–42° | **0.18–0.32** | 0.96 | 0.115 |
+
+Every queue reaching back an epoch or more has failed: these two and the 295k
+queue of §10.23. cos_floor rises with queue age, which is what pushing current
+codes away from out-of-date ones would do. The clumping hypothesis (16 whole
+envs against a mixed batch's 118 thin slices) is not what limits the plain
+40k queue, or spreading the queue over all envs would have helped.
+
+lr 1e-4 tightens the seeds but does not raise the mean: it slows the drift
+that makes codes stale, and the training, by the same factor.
+
+Where the line stands. The best one-env-per-step encoder that stores only
+codes is the plain 40k queue at the matched strength (w66), cont 0.84–0.92.
+The fresh 40k queue (§10.23) reaches 0.90–0.94, but replays past inputs.
+att0.5 is 0.98–0.99. The knobs tested so far trade spread against either
+locality (strength) or freshness (queue size, push rate).
+
+Raw: `results/probe_seb_queue_balance/g100`; encoders `sweeps/w69_seb_queue_balance`.
+
+### 10.26 Age weighting does not beat the plain queue; what the remaining gap is made of
+
+w70, seeds 42–44. `rate_queue_tau` weights each queued row by exp(−age/τ),
+age in steps, normalises the covariance by the total weight W and scales the
+term by W/4096, so `rate_lambda` is att0.5's 0.5. With no decay this equals
+w66's manual rescale exactly (checked numerically).
+
+| arm | **cont** | \|err\| | dead K=20 | cos_floor (s42) |
+|---|---|---|---|---|
+| plain 40k, stale (w66) | **0.84–0.92** | 9–11° | 0.50–0.62 | 0.037 |
+| 100k whole batches, τ = 16 | **0.84–0.93** | 9–11° | 0.58–0.62 | 0.040 |
+| 340 rows/step over 40k, τ = 16 | **0.72–0.82** | 17–19° | 0.67–0.96 | 0.090 |
+| 340 rows/step over 40k, τ = 40 | **0.62–0.68** | 19–20° | 0.83–0.88 | 0.088 |
+| fresh 40k, 16 envs (§10.23, diagnostic) | **0.90–0.94** | 8–10° | 0.42–0.54 | 0.033 |
+| fresh 340 rows/step over 40k, all envs (diagnostic) | **0.93–0.97** | 8° | 0.46–0.54 | 0.036 |
+| att0.5, mixed batches | **0.98–0.99** | 7–9° | 0.04–0.12 | 0.009 |
+
+A soft age cutoff on whole batches is the plain queue again. Subsampling
+340 rows per step to widen coverage leaves the decayed queue with ~5.4k rows
+of weight at τ = 16 against the current env's 2500, so the current env
+dominates the covariance and cos_floor doubles. From stored codes, recent mass
+and wide coverage cannot both be had: mass M from codes younger than A steps
+needs M/A rows per step, and only whole batches supply that, which fixes the
+coverage at about A envs.
+
+The diagnostics split the remaining gap to att0.5 into two parts.
+
+1. **Stale codes and narrow coverage, about 0.05.** A queue re-encoded every
+   step and spread over all envs reaches 0.93–0.97. That needs the past
+   *inputs*, i.e. replay, not stored codes.
+2. **Gradient only on the current env, about 0.03 in reach and most of the
+   K=20 tail.** Even the never-stale all-env queue dies at K=20 half the time
+   (att0.5: 4–12%) and its cos_floor is 0.036 against 0.009. In a mixed batch
+   every env's codes get the rate gradient at every step; here only the
+   current env's do.
+
+So the best one-env-per-step encoder that stores only codes is the plain 40k
+queue at the matched strength (§10.22), cont 0.84–0.92. Replaying 40k past
+positions per step (re-encoded, no gradient) gets 0.93–0.97. What remains past
+that needs the other envs' codes to move too, which one env per step does not
+give.
+
+Raw: `results/probe_seb_queue_decay/g100`; encoders `sweeps/w70_seb_queue_decay`.

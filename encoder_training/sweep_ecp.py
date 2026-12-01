@@ -2283,6 +2283,169 @@ WAVES: dict[str, dict] = {
         },
         "seed": [42, 43],
     },
+    # W64 -- att0.5 with one environment per gradient step.
+    #
+    # att0.5 (w52) withholds cross-env pairs from the loss but still draws each
+    # step from all 118 envs. ur_seb_C found that step composition does not
+    # move r_min, but that base config had no coding-rate term. att0.5 has
+    # rate_lambda 0.5, a batch statistic, so in mixed batches it spreads codes
+    # across envs and in one-env batches only within one env. This wave
+    # changes that one flag. Each env is 50x50 = 2500 points, under
+    # batch_size, so every batch is one whole env. Steps are matched below
+    # (118 steps/epoch, 600 epochs = 70,800 steps against att0.5's 72,000).
+    "w64_seb_att0.5": {
+        "arm": {
+            "seb_att0.5": dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                               lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                               rate_lambda=0.5, rate_eps=1.0, out_dim=1024,
+                               hidden_dim=256, gain_end=100.0,
+                               attract_lambda=0.5, single_env_batch=True),
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W65 -- w64 plus a queue of past codes for the rate term.
+    #
+    # w64 collapsed to participation ratio 8-9 because a one-env batch gives
+    # the rate term one env to spread. rate_queue lets it also see the last
+    # 10k / 40k detached codes (~4 / ~16 envs of 2500), which is the mixed
+    # batch's second-moment statistic delivered across time. Still no
+    # cross-env pair anywhere in the loss.
+    "w65_seb_queue": {
+        "arm": {
+            f"q{q // 1000}k": dict(npos_list=SIZE_MIXES["sm50"],
+                                   batch_size=4096, lr=3e-4,
+                                   per_env_radius_frac=0.0, radius=20.0,
+                                   rate_lambda=0.5, rate_eps=1.0,
+                                   out_dim=1024, hidden_dim=256,
+                                   gain_end=100.0, attract_lambda=0.5,
+                                   single_env_batch=True, rate_queue=q)
+            for q in (10_000, 40_000)
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W66 -- w65 with the rate gradient on the current batch restored.
+    #
+    # coding_rate_loss normalises by the total row count B, so the gradient on
+    # each current row scales as 1/B. att0.5 has B = 4096; w65's queues made it
+    # 12,500 and 42,500, a 3x and 10x weaker per-row push, which may be why
+    # the larger queue did worse (cont 0.14 against 0.19). Scaling rate_lambda
+    # by B/4096 puts the per-row gradient back at att0.5's.
+    "w66_seb_queue_rescaled": {
+        "arm": {
+            f"q{q // 1000}k_r": dict(npos_list=SIZE_MIXES["sm50"],
+                                     batch_size=4096, lr=3e-4,
+                                     per_env_radius_frac=0.0, radius=20.0,
+                                     rate_lambda=round(0.5 * (q + 2500) / 4096, 3),
+                                     rate_eps=1.0, out_dim=1024,
+                                     hidden_dim=256, gain_end=100.0,
+                                     attract_lambda=0.5,
+                                     single_env_batch=True, rate_queue=q)
+            for q in (10_000, 40_000)
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W67 -- push w66's 40k arm (cont 0.84-0.92, cos_floor 0.04 vs att0.5's
+    # 0.009) toward att0.5. Every arm keeps one env per step and no cross-env
+    # pair. rate_lambda = mult * 0.5 * (N + 2500) / 4096 as in w66.
+    #   q100k_r, q295k_r  longer history (295k = every point, ~1 epoch)
+    #   q40k_r2x          twice the matched rate strength
+    #   q40k_fresh        DIAGNOSTIC: the queue's points are re-encoded each
+    #                     step, so it is never stale. Replays past inputs; it
+    #                     sizes the staleness cost, it is not a candidate.
+    "w67_seb_queue_push": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(mult * 0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_fresh=fresh)
+            for name, q, mult, fresh in (
+                ("q100k_r", 100_000, 1.0, False),
+                ("q295k_r", 295_000, 1.0, False),
+                ("q40k_r2x", 40_000, 2.0, False),
+                ("q40k_fresh", 40_000, 1.0, True),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W68 -- bracket w66's 40k / 1x point (cont 0.84-0.92). w67 put cliffs on
+    # both sides of it: 2x strength flattens the neighbourhood (cont 0.07) and
+    # a 100k queue is staler (0.67). Plain stale queue throughout.
+    "w68_seb_queue_bracket": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(mult * 0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q)
+            for name, q, mult in (
+                ("q40k_r0.7", 40_000, 0.7),
+                ("q40k_r1.4", 40_000, 1.4),
+                ("q25k_r", 25_000, 1.0),
+                ("q60k_r", 60_000, 1.0),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W69 -- w68 put the 40k / 1x point at a narrow optimum (cont 0.84-0.92).
+    # Two levers not yet tried:
+    #   bal*   push a random subsample of each batch into the queue, so it
+    #          spans all 118 envs (~340 / ~85 rows each) as a mixed batch does,
+    #          instead of 16 / 4 whole envs.
+    #   *lr1e-4  a third of att0.5's lr at the same step count, so each
+    #          one-env step moves the weights less: less staleness, less
+    #          per-env overshoot.
+    "w69_seb_queue_balance": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=lr, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_push=push)
+            for name, q, push, lr in (
+                ("bal40k", 40_000, 340, 3e-4),
+                ("bal10k", 10_000, 85, 3e-4),
+                ("q40k_lr1e-4", 40_000, 0, 1e-4),
+                ("bal40k_lr1e-4", 40_000, 340, 1e-4),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W70 -- age-weighted queue. w67-w69: every queue reaching back an epoch
+    # failed, so age, not coverage, limits the plain 40k queue (cont
+    # 0.84-0.92). Here queued rows weigh exp(-age/tau) and the term rescales
+    # itself by total weight / 4096, so rate_lambda is att0.5's 0.5.
+    #   t16_p340  340 rows/step over a 40k queue (all 118 envs), mean age 16
+    #             steps, about the plain 40k queue's
+    #   t40_p340  same, mean age 40
+    #   t16_full  whole batches, 100k queue, mean age 16: the plain queue
+    #             with a soft cutoff instead of a hard one
+    #   fresh_bal40k  DIAGNOSTIC: 340 rows/step, re-encoded every step, no
+    #             decay -- a never-stale view of all envs (replays inputs)
+    "w70_seb_queue_decay": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=lam, rate_eps=1.0, out_dim=1024,
+                       hidden_dim=256, gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_push=push, rate_queue_tau=tau,
+                       rate_queue_fresh=fresh)
+            for name, q, push, tau, lam, fresh in (
+                ("t16_p340", 40_000, 340, 16.0, 0.5, False),
+                ("t40_p340", 40_000, 340, 40.0, 0.5, False),
+                ("t16_full", 100_000, 0, 16.0, 0.5, False),
+                ("fresh_bal40k", 40_000, 340, 0.0,
+                 round(0.5 * 42_500 / 4096, 3), True),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
     "w61_cov0.75": {
         "arm": {
             name: {**dict(batch_size=4096, lr=3e-4, per_env_radius_frac=0.0,
@@ -2313,6 +2476,7 @@ def _flatten(cfg: dict) -> dict:
 
 
 _BOOL_FLAGS = {"single_env_batch", "shuffle", "exclude_cross_env_pairs",
+               "rate_queue_fresh",
                "lazy_codes"}
 
 # MEASURED, against the obvious guess. Four runs sharing one A100 each ran
@@ -2391,6 +2555,9 @@ def build_runs(wave: dict) -> list[tuple[str, dict]]:
         # so it never reaches the CLI.
         n_pts = mix_points(cfg["npos_list"])
         steps_per_epoch = max(1, n_pts // cfg["batch_size"])
+        if cfg.get("single_env_batch"):
+            # single_env_batch_iterator yields one batch per env per epoch.
+            steps_per_epoch = len(cfg["npos_list"].split(","))
         target = TARGET_STEPS * float(cfg.pop("_step_scale", 1.0))
         cfg["epochs"] = max(100, round(target / steps_per_epoch / 50) * 50)
         cfg["ur_every"] = max(10, cfg["epochs"] // 10)

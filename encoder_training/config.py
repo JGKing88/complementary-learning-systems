@@ -84,6 +84,32 @@ class LossConfig:
     var_gamma: float = 1.0              # std target, in units of 1/sqrt(out_dim)
     rate_lambda: float = 0.0            # MCR^2 log-det coding rate
     rate_eps: float = 0.5
+    # Codes from earlier steps that the rate term also sees, as a FIFO of up
+    # to this many detached rows. 0 is off. With single_env_batch a step holds
+    # one env, so without this the rate term can only spread codes within that
+    # env (participation ratio 8-9 against mixed batches' 429, probe doc
+    # §10.21). The queue delivers the same second-moment statistic across
+    # time. It holds no labelled pair; gradient flows only through the current
+    # batch.
+    rate_queue: int = 0
+    # DIAGNOSTIC. Store the queue's point indices and re-encode them with the
+    # current weights each step (no gradient), so the queue is never stale.
+    # This replays past inputs, which a one-env-at-a-time learner storing codes
+    # would not have; it measures how much staleness costs the plain queue.
+    rate_queue_fresh: bool = False
+    # Rows of each step's batch pushed into the queue, chosen at random; 0
+    # pushes all of them. With one env per step a full push fills a 40k queue
+    # from only 16 envs; pushing 340 rows spreads the same 40k over all 118,
+    # which is the per-env makeup of a mixed batch.
+    rate_queue_push: int = 0
+    # Weight each queued row by exp(-age / tau), age in optimizer steps, so a
+    # long queue can cover many envs while old codes count less (w67-w69: any
+    # queue reaching back an epoch failed). The weighted covariance is
+    # normalised by the total weight W, and the term is scaled by
+    # W / batch_size, which gives each current row a batch_size mixed batch's
+    # per-row push. With no decay that is exactly w66's manual rescale, so
+    # rate_lambda stays at the mixed-batch value. 0 is off.
+    rate_queue_tau: float = 0.0
 
     # Distance-graded pair target: target = exp(-d^2 / (2 sigma^2)) instead of
     # the binary 1-on-near / 0-on-far. 0 keeps the binary targets.
