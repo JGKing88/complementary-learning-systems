@@ -56,7 +56,9 @@ def main() -> int:
         # A run name may carry the recall's alpha, "q" (raw q once, no
         # multi-step slot) and "p" (distal panorama) after the width: E6a95,
         # Erefa95q, E6f10a95qp. "d0" is d0_base's trained encoder.
-        tag = re.sub(r"(a\d+)?q?p?$", "", m.group(1)) if m else None
+        # A recipe suffix may follow: _gse, _gseh (generated arenas, the
+        # sample-efficient variants).
+        tag = re.sub(r"(a\d+)?q?p?(_g?se?h?)?$", "", m.group(1)) if m else None
         w = D0_W_OVER_E if tag == "d0" else encoder_width(tag) if m else None
         if s is None or w is None:          # no results yet, or a smoke run
             continue

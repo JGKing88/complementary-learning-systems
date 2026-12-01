@@ -42,6 +42,15 @@
 #     ALPHA=0.95 Q_ONLY=1 PANORAMA=1.0 \
 #       WIDTHS="E6:5.0 E4:7.5 E6f10:5.76:1.2816 E4f10:8.64:1.2816" \
 #       SUBMIT=1 bash hopfield_nav/run_embed_width.sh
+#
+# RECIPE picks the run_nav_p2.sh variant (default d0_base; se_b8_lr1 and
+# se_b8_lr1_h100 are the sample-efficient ones) and GEN=1 trains on generated
+# arenas: 20 per update in half the scaffold, with placement, walls and goals
+# redrawn every update and 20% of goal cells held out. Both add to the run
+# name (_gse, _gseh). EVAL_PARTITION places the held-out jobs, NO_HELDOUT=1
+# skips them, and PREFIX renames the series.
+#     RECIPE=se_b8_lr1_h100 GEN=1 UPDATES=1000 Q_ONLY=1 PANORAMA=1.0 \
+#       WIDTHS="E4f10:8.64:1.2816" SUBMIT=1 bash hopfield_nav/run_embed_width.sh
 
 set -euo pipefail
 
@@ -69,11 +78,26 @@ fi
 Q_ONLY=${Q_ONLY:-0}
 Q_ENV=""; Q_TAG=""
 if [ "$Q_ONLY" = "1" ]; then Q_ENV="INPUT_HOPFIELD_MULTISTEP=none "; Q_TAG=q; fi
+RECIPE=${RECIPE:-d0_base}
+GEN=${GEN:-0}
+EVAL_PARTITION=${EVAL_PARTITION:-$PARTITION}
+NO_HELDOUT=${NO_HELDOUT:-0}
+G_ENV=""; R_TAG=""
+if [ "$GEN" = "1" ]; then
+  G_ENV="ENV_GENERATOR=1 PLACE_REGION=rect:0,0,858,1716 PLACE_MARGIN=80 REFRESH_PLACE=1 REFRESH_WALL=1 REFRESH_GOAL=1 WALL_SEEDS=0,10000000 GOAL_VAL_FRAC=0.2 N_TRAIN_DISTRACTORS_MAX=9 "
+  R_TAG=_g
+fi
+case "$RECIPE" in
+  d0_base) ;;
+  se_b8_lr1) R_TAG=${R_TAG:-_}se ;;
+  se_b8_lr1_h100) R_TAG=${R_TAG:-_}seh ;;
+  *) R_TAG=${R_TAG:-_}$RECIPE ;;
+esac
 PANORAMA=${PANORAMA:-}
 P_ENV=""; P_TAG=""
 if [ -n "$PANORAMA" ]; then P_ENV="DISTAL_AMP=$PANORAMA "; P_TAG=p; fi
 D0_ENCODER="$RUNS/sweeps/w52_attract_fwhm/001_att0.5_seed=43/encoder_final.pt"
-PREFIX=embw
+PREFIX=${PREFIX:-embw}
 if [ "$SMOKE" = "1" ]; then
   WIDTHS="E6:5.0"; SEEDS=42; UPDATES=3; PREFIX=embw_smoke
   TRAIN_TIME=00:40:00; EVAL_TIME=00:40:00
@@ -95,23 +119,24 @@ for wr in $WIDTHS; do
   [ -f "$encoder" ] || { echo "ERROR: no encoder at $encoder" >&2; exit 1; }
   prev_eval=""
   for seed in $SEEDS; do
-    name=${PREFIX}_${tag}${ALPHA_TAG}${Q_TAG}${P_TAG}_s${seed}
+    name=${PREFIX}_${tag}${ALPHA_TAG}${Q_TAG}${P_TAG}${R_TAG}_s${seed}
     save=$RUNS/agent_ckpts/navigate_$name
     last=navigate_u$UPDATES.pt
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
-    run "${ALPHA_ENV}${Q_ENV}${P_ENV}VARIANT=d0_base SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
+    run "${ALPHA_ENV}${Q_ENV}${P_ENV}${G_ENV}VARIANT=$RECIPE SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
         "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
         "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \
         "--job-name=$name $REPO/hopfield_nav/run_nav_p2.sh"
     train=$JOB
+    if [ "$NO_HELDOUT" = "1" ]; then continue; fi
     # Held-out jobs of one encoder run one after another: the first builds
     # the 12 GB scaffold cache, which is keyed by the encoder's path.
     dep="afterok:$train"
     if [ -n "$prev_eval" ]; then dep="$dep,afterany:$prev_eval"; fi
     run "CKPT=$save/$last OUT=$RUNS/results/embed_width/$name" \
         "LABEL='$name u$UPDATES' REPO=$REPO SMOKE=$SMOKE" \
-        "sbatch --parsable --partition=$PARTITION --time=$EVAL_TIME" \
+        "sbatch --parsable --partition=$EVAL_PARTITION --time=$EVAL_TIME" \
         "--dependency=$dep --kill-on-invalid-dep=yes" \
         "--job-name=${name}_heldout $REPO/cosyne2027/run_agenthash_heldout.sh"
     prev_eval=$JOB
