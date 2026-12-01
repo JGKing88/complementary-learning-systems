@@ -21,7 +21,7 @@ memory.
 | part | what varies | models | test |
 |---|---|---|---|
 | 1. No memory prior | where a network keeps goals when nothing tells it what to store | in-weights agents with plain or meta-learned pretraining (weights), the in-context agent (activity), Agent-HaSH | the agent, on the continual protocol |
-| 2. Agent-HaSH's memory prior (wave 2) | how the goal is stored, with keys, store moment and neuron count fixed | Hebbian memory, fast-weight memory, activity memory; ξ and view keys | the memory alone, offline |
+| 2. Agent-HaSH's memory prior (parked) | how the goal is stored, with keys, store moment and neuron count fixed | Hebbian memory, fast-weight memory, activity memory; ξ and view keys | the memory alone, offline |
 
 **Two named readouts, in both parts.**
 - Generalisation: to new arenas, to new places on the scaffold, and to more
@@ -52,8 +52,8 @@ names:
 | in-weights agents | the continual-learning controls (`CONTINUAL_CONTROLS_PLAN.md`, Cosyne Fig 3) | a controller that learns each new arena by gradient steps on its weights, with a continual-learning method (naive, EWC, replay, ...) |
 
 **Scope.** Wave 1 (§6) is what the paper needs: part 1, plus the Hebbian
-capacity test for the keys experiment. Part 2 moved to wave 2 on 2026-12-01
-as less central to the story. Later waves run in a stated order or when a
+capacity test for the keys experiment. Part 2 is parked (2026-12-01):
+designed, but not planned to run. Later waves run in a stated order or when a
 stated result triggers them. The main text shows representatives chosen by
 rules fixed now (§1).
 
@@ -559,10 +559,21 @@ whether a failure comes from more arenas or longer stays.
 
 ## 3. Part 2: Agent-HaSH's memory prior, only the storage varied
 
-**Wave 2 (moved 2026-12-01).** Part 2 is less central to the story than
-part 1, so all of it runs in wave 2. Only the Hebbian capacity test stays in
-wave 1, because the keys experiment in the earlier section uses it. The
-design below is kept as specified.
+**Parked (2026-12-01): designed, not planned to run.** Part 2 would mostly
+confirm what is known: with metric keys a fast-weight memory should match the
+Hebbian memory, and holding many goals in activity is known to be hard. Any
+memory that maps positions to a goal would work with the rest of Agent-HaSH;
+what is special is the scaffold keys plus a single write. (Agent-HaSH's memory
+is a one-step linear associative memory, not an attractor that relaxes to the
+goal: `docs/MEMORY_MECHANISM.md`.) The section is part 1. Two pieces live
+elsewhere:
+- Agent-HaSH's own memory capacity and scaffold crowding go to the main
+  Agent-HaSH results (§8), from the Hebbian capacity test that stays in wave
+  1 for the keys experiment;
+- activity against synapses is covered in the agent by part 1's in-context
+  agent with ξ.
+
+The design below is kept for reference.
 
 ### 3.1 Questions
 
@@ -825,7 +836,7 @@ Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
 (where each curve flattens, and at what level) is read across models.
 
-### Figure 7: part 2, the storage (wave 2)
+### Figure 7: part 2, the storage (parked)
 
 Hebbian black, fast weights one hue, activity another. Line style marks
 training length (N_train 6, 12, curriculum). Means over seeds and held-out
@@ -846,7 +857,7 @@ lifetimes, with bands.
 Supplement numbers follow the ground rule: rerun in the paper's setting, or
 left out.
 
-**S1. The learned memories inside the agent (wave 2).** Drop the activity
+**S1. The learned memories inside the agent (parked with part 2).** Drop the activity
 memory (and the fast-weight memory) into Agent-HaSH's controller in place of
 the Hebbian memory, possible because all output a goal pattern. Agent-HaSH's
 controller reads the size of q as its confidence (about 0.30 for the stored
@@ -890,7 +901,7 @@ k = 20 arm if run.
   with the experience since. The 10- and 50-episode runs go to 10 arenas, so
   for those schedules the comparison stays within 10 arenas.
 
-**S6. Room for activity (wave 2).** The activity and fast-weight memories on
+**S6. Room for activity (parked with part 2).** The activity and fast-weight memories on
 the exact-keys task (random keys, identical at write and read), with
 1024-number keys and values, at 1,024 neurons. Run if the activity memory
 fails in part 2: if it holds most goals there, its limit is learning to
@@ -944,7 +955,7 @@ much larger than the old controls' GRU of width 128.
 |---|---|
 | Hebbian on ξ, view and grid keys, capacity regime, N to about 100, held-out region (for the keys experiment in the earlier section) | evaluation, minutes |
 
-The rest of part 2 is in wave 2.
+The rest of part 2 is parked.
 
 **Estimated cost:** about 1,100 to 3,800 GPU-hours, most likely 1,700 to
 2,900, or 1.5 to 2 weeks on 8 GPUs, now that part 2's training (about 100 to
@@ -963,7 +974,7 @@ and leave most of a GPU idle, so pack several per GPU.
 |---|---|
 | **priority 1:** grid-code arm for the best in-weights agent, the meta-learned in-weights agent and the in-context agent (DAgger), with the same runs as their ξ arms | none; runs first after wave 1, to complete the ablation ladder (§2.1) |
 | arena diversity: Agent-HaSH and the in-context agent (DAgger) trained on 20 fixed arenas (shared across both) instead of the stream, same total steps, 2 seeds each, tested on new arenas | none; runs after priority 1. Holds experience fixed and varies only the number of distinct arenas. Expected: Agent-HaSH transfers from 20 arenas (its memory carries what differs between arenas), the in-context agent memorises a small fixed set. Supplement figure, main text if the contrast is large; dropped from the story if they behave alike |
-| **part 2 in full (§3):** fast-weight and activity memories on ξ keys at 1,024 neurons (N_train 6 and 12, curriculum with 2 seeds) and on view keys (curriculum, one seed); the Hebbian memory in the use regime; Figure 7 | none; moved from wave 1 on 2026-12-01 as less central to the story; its order among the wave 2 items is open |
+| **part 2 in full (§3):** fast-weight and activity memories on ξ keys at 1,024 neurons (N_train 6 and 12, curriculum with 2 seeds) and on view keys (curriculum, one seed); the Hebbian memory in the use regime; Figure 7 | parked (2026-12-01): designed, not planned to run |
 | random-projection arm for the best in-weights agent | ξ helps the in-weights agents |
 | two-layer trunk arm of the meta-learned in-weights agents | the fully adapting arm shows promise |
 | in-context agent with k = 20 | it fails on long stays (one-variable condition 2) |
@@ -971,6 +982,10 @@ and leave most of a GPU idle, so pack several per GPU.
 | learned memories on view keys, more arms and seeds | the fast-weight memory looks promising on view keys |
 | exact-keys room control (S6) | the activity memory fails in part 2 |
 | learned memories inside the agent (S1) | the activity memory holds up offline |
+
+Parked with part 2 (not planned to run): the part 2 row above and the four
+items that depend on it, namely the neuron sweep, more view-key arms, the
+exact-keys room control and the learned memories inside the agent (S1).
 
 ### Not run
 
@@ -1010,7 +1025,7 @@ Wave 1, for the keys experiment:
 | part 2 arenas from the shared generator and stream: held-out half at 80-cell spacing for tests | replaces `EnvPool`'s own placement |
 | `eval_many.py`: the Hebbian memory on ξ, view and grid keys in the capacity regime, writes by `motion.py` searches, q error, held-out region | |
 
-Wave 2, for the rest of part 2:
+Parked, for the rest of part 2:
 
 | item | notes |
 |---|---|
@@ -1051,5 +1066,7 @@ Checks a reviewer will ask for, which belong with the main Agent-HaSH results:
 - Retention against time since the arena was last seen.
 - First-find rates: how fast the agent finds a goal it has never stored.
 - Hebbian capacity: the memory alone as N grows, and where the scaffold's
-  room (arenas that fit at a given spacing) limits it.
+  room (arenas that fit at a given spacing) limits it. From the Hebbian
+  capacity test in wave 1, with the closer-spacing crowding curve; these
+  moved here from part 2 when it was parked.
 - Seeds: three or more training seeds for every Agent-HaSH result.
