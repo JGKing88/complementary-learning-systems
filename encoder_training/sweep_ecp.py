@@ -2466,6 +2466,142 @@ WAVES: dict[str, dict] = {
     },
 }
 
+# W64 -- the best encoder with a relu output in place of tanh(gain * z).
+#
+# Built from w52's own att0.5 dict, so only the output nonlinearity, the gain
+# and the seed differ from `w52_attract_fwhm/001_att0.5_seed=43`. Gain is 1
+# throughout: the relu forward ignores it, so training is unchanged, but the
+# checkpoint stores it and encoder_io hands it to the Hopfield as beta. At 1
+# the Hopfield applies no gain.
+#
+# relu changes what the loss can reach. Far pairs are asked for cosine 0; tanh
+# codes get there by sign cancellation, relu codes only with disjoint support.
+# Seed 43 pairs with the best encoder, seed 44 with w52's 002_att0.5_seed=44.
+WAVES["w64_relu_out"] = {
+    "arm": {
+        "att0.5_relu": {**WAVES["w52_attract_fwhm"]["arm"]["att0.5"],
+                        "output_nonlinearity": "relu",
+                        "gain_start": 1.0, "gain_end": 1.0},
+    },
+    "seed": [43, 44],
+}
+
+# W65 -- w64's relu arm with a floor on code density.
+#
+# w64 collapsed: ~5 of 1024 units active per code, r_min 0, far alias ~1.0,
+# while beating tanh on train loss. Both the repel term (far cos -> 0) and the
+# rate term (log-det of the raw gram) reward disjoint support, and with five
+# units there are too few distinct codes for 1716^2 positions. The floor
+# penalises codes below k effective active units (||z||_1^2 for unit norm).
+# It is a floor on the output, not a far-cosine target, because a single
+# always-on unit would satisfy a positive far target and still leave the
+# aliases. k is 3%, 6% and 12.5% of out_dim; a random code of k units has
+# mean raw far cosine k/1024, all below the 0.25 alias screen. Gain stays 1.
+WAVES["w65_relu_density"] = {
+    "arm": {
+        f"relu_k{k}": {**WAVES["w64_relu_out"]["arm"]["att0.5_relu"],
+                       "density_lambda": 1.0, "density_k": float(k)}
+        for k in (32, 64, 128)
+    },
+    "seed": [43, 44],
+}
+
+
+# W66 -- w52's att0.5 encoder, loss and data unchanged, with a sparse non-negative output.
+#
+# The output is relu(standardise(z) - 1.2816), then unit norm: at every input the 1024
+# pre-activations are standardised and only those above the 90th percentile of a standard
+# normal survive, so about 10% of units fire whatever the weights do. That is how the sparse
+# ideal code is built (hopfield_probe ideal_encoder relu_mix=1, active=0.1; it navigates like
+# the ideal with no inhibition), so the question is whether the OLD loss finds it once the
+# output has that form. w64's free relu collapsed to ~5 active units because far cos -> 0
+# needs disjoint support; here the share of active units cannot change. Gain 1 as in w64.
+WAVES["w66_relu_sparse10"] = {
+    "arm": {
+        "att0.5_relu_sparse10": {**WAVES["w52_attract_fwhm"]["arm"]["att0.5"],
+                                 "output_nonlinearity": "relu_sparse", "sparse_active": 0.1,
+                                 "gain_start": 1.0, "gain_end": 1.0},
+    },
+    "seed": [43, 44],
+}
+
+
+# W67 -- w66 with the output's shape fixed up to a permutation of units (relu_rank).
+#
+# w66's relu_sparse collapsed in a few epochs to keff ~8 effective units (the sparse ideal has
+# ~59): standardising and thresholding fixes the share above threshold only while the
+# pre-activations stay Gaussian, and the old loss pushes a few units to huge values. relu_rank
+# gives every code the sparse ideal's sorted profile (102 of 1024 active, graded), assigned to
+# units by rank, with relu_sparse's gradient (straight-through). Loss and data are still w52's.
+WAVES["w67_relu_rank10"] = {
+    "arm": {
+        "att0.5_relu_rank10": {**WAVES["w66_relu_sparse10"]["arm"]["att0.5_relu_sparse10"],
+                               "output_nonlinearity": "relu_rank"},
+    },
+    "seed": [43, 44],
+}
+
+
+# W68 -- w67 with cross-environment pairs back in the repel term (train.py's own default; the
+# w52 ladder masked them with exclude_cross_env_pairs). Same loss formula. w67's codes alias at
+# ~0.96 by epoch 400 although every code has the sparse ideal's shape, which fits the earlier
+# finding that within-patch pairs (<= ~70 cells) never see the far field. Breaks the
+# no-cross-environment rule on purpose: it tests whether the missing far pairs are the cause.
+WAVES["w68_relu_rank10_xenv"] = {
+    "arm": {
+        "att0.5_relu_rank10_xenv": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                    "exclude_cross_env_pairs": False},
+    },
+    "seed": [43, 44],
+}
+
+
+# W69 -- w67 (old loss, within-environment pairs only) with even unit usage.
+#
+# w67's codes have the sparse form but a floor of 0.11-0.13 (the sparse ideal's is 0.058): some
+# units fire at many places, so every code shares a large mean part, and dead goals climb with K.
+# relu_rank_homeo adds a per-unit threshold offset moved by a homeostatic rule (not gradient)
+# toward each unit firing in sparse_active of all codes. 10% as before, and 20%, which should cost
+# floor (0.12 for an even 20% code) and may recover direction. signed10 is the control for
+# sparsity without non-negativity: 10% of units non-zero, signs kept, so the floor is ~0.
+WAVES["w69_rank_homeo"] = {
+    "arm": {
+        **{f"att0.5_rank_homeo{int(100 * a)}": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                                "output_nonlinearity": "relu_rank_homeo",
+                                                "sparse_active": a}
+           for a in (0.1, 0.2)},
+        "att0.5_signed_homeo10": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                  "output_nonlinearity": "signed_rank_homeo", "sparse_active": 0.1},
+    },
+    "seed": [43, 44],
+}
+
+
+# W70 -- w69's three arms with the slow, delayed homeostatic rule (eta 1e-3 after 10,000 training
+# forward passes; models.GridEncoder). w69's fast rule stalled all four 10% runs (loss back up to
+# ~0.30, median radius 0); its 20% runs learned.
+WAVES["w70_rank_homeo_slow"] = {"arm": dict(WAVES["w69_rank_homeo"]["arm"]), "seed": [43, 44]}
+
+
+# W71 -- w70's non-negative arms with the attract radius 24 instead of 20 (same loss, one
+# parameter). w70's sparse peaks are narrower than att0.5's (half-width 16-17.5 against 18.5
+# cells), which accounts for most of the basin gap (20-23 against 27.7).
+WAVES["w71_rank_homeo_r24"] = {
+    "arm": {k: {**v, "radius": 24.0} for k, v in WAVES["w70_rank_homeo_slow"]["arm"].items()
+            if "signed" not in k},
+    "seed": [43, 44],
+}
+
+
+# W72 -- w70's non-negative arms with 2048 output units instead of 1024 (same loss). With the floor
+# removed by inhibition, w70's remaining gap to att0.5 is crowding at large K: the random overlap
+# of sparse codes varies more than that of dense graded ones, and doubling the units should halve it.
+WAVES["w72_rank_homeo_2048"] = {
+    "arm": {k.replace("homeo", "homeo2048_"): {**v, "out_dim": 2048}
+            for k, v in WAVES["w70_rank_homeo_slow"]["arm"].items() if "signed" not in k},
+    "seed": [43, 44],
+}
+
 
 def _flatten(cfg: dict) -> dict:
     """Expand an ``arm`` dict of overrides into the config it stands for."""
@@ -2575,6 +2711,8 @@ def main() -> None:
     p.add_argument("--runs-per-job", type=int, default=RUNS_PER_JOB,
                    help="training runs sharing one GPU (throughput lever: the "
                         "partition is GPU-limited and a run uses ~6%% of one)")
+    p.add_argument("--partition", default=SLURM["partition"],
+                   help="Slurm partition list, e.g. pi_evelina9,ou_bcs_normal")
     p.add_argument("--time", default=SLURM["time"],
                    help="wall clock. The default suits an arm at ~17 "
                         "epochs/min; uniformity runs at ~11 and needs more. A "
@@ -2658,7 +2796,7 @@ def main() -> None:
 #SBATCH --ntasks=1
 #SBATCH --gres={SLURM["gres"]}
 #SBATCH --mem={SLURM["mem"]}
-#SBATCH --partition={SLURM["partition"]}
+#SBATCH --partition={args.partition}
 #SBATCH --output={sweep_dir}/slurm/slurm-%j_g{g:03d}.out
 
 module load miniforge/24.3.0-0

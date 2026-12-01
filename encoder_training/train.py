@@ -38,8 +38,8 @@ from .data import (
     extract_patches, mixed_batch_iterator, single_env_batch_iterator,
 )
 from .losses import (
-    cka_loss, coding_rate_loss, mse_attract_repel, participation_ratio,
-    uniformity_loss, vicreg_terms,
+    cka_loss, coding_rate_loss, density_floor_loss, effective_active_units,
+    mse_attract_repel, participation_ratio, uniformity_loss, vicreg_terms,
 )
 from .models import create_encoder
 from .evaluate import encode_grid, run_nav_eval
@@ -203,6 +203,7 @@ def train(cfg: TrainConfig) -> str:
         running = 0.0
         running_extra = 0.0        # the spread terms alone, to see if they dominate
         epoch_pr = float("nan")
+        epoch_keff = float("nan")
         n_batches = 0
 
         for idx in batch_iter:
@@ -323,10 +324,17 @@ def train(cfg: TrainConfig) -> str:
                     rate_queue = rate_queue[:cfg.loss.rate_queue]
                     rate_queue_born = rate_queue_born[:cfg.loss.rate_queue]
                 rate_step += 1
+            if cfg.loss.density_lambda > 0:
+                # On the batch's own codes, not z_spread: the floor is per
+                # code, and the batch is what the pair terms are pushing on.
+                loss = loss + cfg.loss.density_lambda * density_floor_loss(
+                    zb, cfg.loss.density_k)
             running_extra += extra
             # The quantity that separates the regimes; see losses.
             if n_batches == 0:
                 epoch_pr = float(participation_ratio(zb.detach()).item())
+                epoch_keff = float(
+                    effective_active_units(zb.detach()).mean().item())
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -340,7 +348,8 @@ def train(cfg: TrainConfig) -> str:
         avg_loss = running / max(n_batches, 1)
         avg_extra = running_extra / max(n_batches, 1)
         print(f"Epoch {ep:3d} | loss={avg_loss:.4f} | spread={avg_extra:+.4f} "
-              f"| pr={epoch_pr:6.1f} | gain={gain:.2f} | unif_lam={unif_lam:.4f}")
+              f"| pr={epoch_pr:6.1f} | gain={gain:.2f} | unif_lam={unif_lam:.4f}"
+              f" | keff={epoch_keff:6.1f}")
 
         # --- Nav eval ---
         if cfg.eval_every > 0 and ep % cfg.eval_every == 0:
@@ -470,8 +479,9 @@ def _build_cfg_from_args(args) -> TrainConfig:
         num_hidden_layers=args.num_hidden_layers,
         hidden_channels=args.hidden_channels,
         num_conv_layers=args.num_conv_layers, kernel_size=args.kernel_size,
-        gain=args.gain_end,
+        gain=args.gain_end, output_nonlinearity=args.output_nonlinearity,
         char_p_max=args.char_p_max, char_m_max=args.char_m_max,
+        sparse_active=args.sparse_active,
     )
     loss = LossConfig(
         mode=args.loss_mode,
@@ -491,6 +501,8 @@ def _build_cfg_from_args(args) -> TrainConfig:
         rate_queue_fresh=args.rate_queue_fresh,
         rate_queue_push=args.rate_queue_push,
         rate_queue_tau=args.rate_queue_tau,
+        density_lambda=args.density_lambda,
+        density_k=args.density_k,
         graded_sigma=args.graded_sigma,
         input_far_tau=args.input_far_tau,
     )
@@ -551,6 +563,15 @@ def main():
     p.add_argument("--hidden_channels", type=int, default=128)
     p.add_argument("--num_conv_layers", type=int, default=3)
     p.add_argument("--kernel_size", type=int, default=5)
+    p.add_argument("--output_nonlinearity", default="tanh",
+                   choices=["tanh", "sigmoid", "relu", "relu_sparse", "relu_rank",
+                            "relu_rank_homeo", "signed_rank_homeo", "none"],
+                   help="applied before the L2 norm. relu ignores gain (the "
+                        "norm removes any positive scale); 'none' is linear; "
+                        "relu_sparse standardises each code and keeps the top "
+                        "--sparse_active share of units (relu above the quantile)")
+    p.add_argument("--sparse_active", type=float, default=0.1,
+                   help="relu_sparse: fraction of output units active per input")
     # Patches
     p.add_argument("--nenv", type=int, default=25)
     p.add_argument("--npos", type=int, default=100)
@@ -612,6 +633,11 @@ def main():
                         "and scale the rate term by total weight / "
                         "batch_size; 0 = off (unweighted, rate_lambda as "
                         "given)")
+    p.add_argument("--density_lambda", type=float, default=0.0,
+                   help="weight of the density floor (relu outputs); 0 = off")
+    p.add_argument("--density_k", type=float, default=0.0,
+                   help="floor on effective active units per code, "
+                        "||z||_1^2 for unit-norm z")
     p.add_argument("--graded_sigma", type=float, default=0.0,
                    help="distance-graded pair target exp(-d^2/2s^2); "
                         "0 keeps the binary near=1/far=0 targets")

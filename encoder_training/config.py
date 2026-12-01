@@ -15,8 +15,8 @@ class EncoderModelConfig:
     nonlinearity: str = "gelu"
     output_nonlinearity: str = "tanh"
     gain: float = 5.0
-    # relu_sparse / relu_rank only (branch worktree-relu-sparse-encoder): fraction of output
-    # units active per input. Ported here so the probe can load those encoders.
+    # relu_sparse only: the fraction of output units active at each input. The output is
+    # relu(standardise(z) - Phi^-1(1 - sparse_active)), then unit norm (models.GridEncoder).
     sparse_active: float = 0.1
     # MLP-specific
     hidden_dim: int = 1024
@@ -116,6 +116,12 @@ class LossConfig:
     # per-row push. With no decay that is exactly w66's manual rescale, so
     # rate_lambda stays at the mixed-batch value. 0 is off.
     rate_queue_tau: float = 0.0
+    # Density floor for relu outputs: penalise codes with fewer than
+    # `density_k` effective active units, k_eff = ||z||_1^2 for unit-norm z.
+    # The repel term (far cos -> 0) and the raw-gram rate term both reward
+    # disjoint support, which drove w64_relu_out to ~5 of 1024 units active.
+    density_lambda: float = 0.0
+    density_k: float = 0.0
 
     # Distance-graded pair target: target = exp(-d^2 / (2 sigma^2)) instead of
     # the binary 1-on-near / 0-on-far. 0 keeps the binary targets.
