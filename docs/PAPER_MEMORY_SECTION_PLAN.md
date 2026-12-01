@@ -21,7 +21,7 @@ memory.
 | part | what varies | models | test |
 |---|---|---|---|
 | 1. No memory prior | where a network keeps goals when nothing tells it what to store | in-weights agents with plain or meta-learned pretraining (weights), the in-context agent (activity), Agent-HaSH | the agent, on the continual protocol |
-| 2. Agent-HaSH's memory prior | how the goal is stored, with keys, store moment and neuron count fixed | Hebbian memory, fast-weight memory, activity memory; ξ and view keys | the memory alone, offline |
+| 2. Agent-HaSH's memory prior (wave 2) | how the goal is stored, with keys, store moment and neuron count fixed | Hebbian memory, fast-weight memory, activity memory; ξ and view keys | the memory alone, offline |
 
 **Two named readouts, in both parts.**
 - Generalisation: to new arenas, to new places on the scaffold, and to more
@@ -51,7 +51,9 @@ names:
 | activity memory | idea 4 (`GRID_MLP_NAV_PLAN.md`) | a separate recurrent module (an LSTM) that holds goals in its activity |
 | in-weights agents | the continual-learning controls (`CONTINUAL_CONTROLS_PLAN.md`, Cosyne Fig 3) | a controller that learns each new arena by gradient steps on its weights, with a continual-learning method (naive, EWC, replay, ...) |
 
-**Scope.** Wave 1 (§6) is what the paper needs; later waves run only when a
+**Scope.** Wave 1 (§6) is what the paper needs: part 1, plus the Hebbian
+capacity test for the keys experiment. Part 2 moved to wave 2 on 2026-12-01
+as less central to the story. Later waves run in a stated order or when a
 stated result triggers them. The main text shows representatives chosen by
 rules fixed now (§1).
 
@@ -557,6 +559,11 @@ whether a failure comes from more arenas or longer stays.
 
 ## 3. Part 2: Agent-HaSH's memory prior, only the storage varied
 
+**Wave 2 (moved 2026-12-01).** Part 2 is less central to the story than
+part 1, so all of it runs in wave 2. Only the Hebbian capacity test stays in
+wave 1, because the keys experiment in the earlier section uses it. The
+design below is kept as specified.
+
 ### 3.1 Questions
 
 1. Given scaffold keys, a separate memory, the store at the goal and the
@@ -818,7 +825,7 @@ Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
 (where each curve flattens, and at what level) is read across models.
 
-### Figure 7: part 2, the storage
+### Figure 7: part 2, the storage (wave 2)
 
 Hebbian black, fast weights one hue, activity another. Line style marks
 training length (N_train 6, 12, curriculum). Means over seeds and held-out
@@ -935,13 +942,13 @@ much larger than the old controls' GRU of width 128.
 
 | item | runs |
 |---|---|
-| fast-weight and activity memories on ξ keys, 1,024 neurons: N_train 6 and 12, curriculum with 2 seeds | 8 trainings |
-| fast-weight and activity memories on view keys, curriculum, one seed | 2 trainings |
-| Hebbian on ξ, view and grid keys, N to about 100 | evaluation, minutes |
-| capacity and use regimes, held-out region, for every memory | evaluation |
+| Hebbian on ξ, view and grid keys, capacity regime, N to about 100, held-out region (for the keys experiment in the earlier section) | evaluation, minutes |
 
-**Estimated cost:** about 1,200 to 4,200 GPU-hours, most likely 2,000 to
-3,200, or 1.5 to 2.5 weeks on 8 GPUs. Training with k = 10 trials per new
+The rest of part 2 is in wave 2.
+
+**Estimated cost:** about 1,100 to 3,800 GPU-hours, most likely 1,700 to
+2,900, or 1.5 to 2 weeks on 8 GPUs, now that part 2's training (about 100 to
+450) has moved to wave 2. Training with k = 10 trials per new
 arena adds about 100 to 300 to the in-context and meta-learned agents. The 100-episode schedule adds about 100
 to 370 (its runs cost about half the 200-episode ones), and the 30-arena runs
 with the full per-update record cost about 2 to 7 hours each. Training N = 10 roughly doubles the
@@ -956,6 +963,7 @@ and leave most of a GPU idle, so pack several per GPU.
 |---|---|
 | **priority 1:** grid-code arm for the best in-weights agent, the meta-learned in-weights agent and the in-context agent (DAgger), with the same runs as their ξ arms | none; runs first after wave 1, to complete the ablation ladder (§2.1) |
 | arena diversity: Agent-HaSH and the in-context agent (DAgger) trained on 20 fixed arenas (shared across both) instead of the stream, same total steps, 2 seeds each, tested on new arenas | none; runs after priority 1. Holds experience fixed and varies only the number of distinct arenas. Expected: Agent-HaSH transfers from 20 arenas (its memory carries what differs between arenas), the in-context agent memorises a small fixed set. Supplement figure, main text if the contrast is large; dropped from the story if they behave alike |
+| **part 2 in full (§3):** fast-weight and activity memories on ξ keys at 1,024 neurons (N_train 6 and 12, curriculum with 2 seeds) and on view keys (curriculum, one seed); the Hebbian memory in the use regime; Figure 7 | none; moved from wave 1 on 2026-12-01 as less central to the story; its order among the wave 2 items is open |
 | random-projection arm for the best in-weights agent | ξ helps the in-weights agents |
 | two-layer trunk arm of the meta-learned in-weights agents | the fully adapting arm shows promise |
 | in-context agent with k = 20 | it fails on long stays (one-variable condition 2) |
@@ -980,7 +988,7 @@ lookup-table and plastic-network memory reruns.
 | shared environment spec (§1) and one seeded arena stream read by every model's code: `train_navigate` (Agent-HaSH, the in-context agent's lifetime stage), the in-weights agents' code and the meta-learning loop | check the arenas are identical across codebases (placement differs today) |
 | pre-loaded goals drawn from the training half only | `rollout/distractors.py`; affects Agent-HaSH and any model using pre-loaded goals |
 | check that `--refresh_wall` reseeds the panorama | one test before training |
-| rows per lifetime set to match Agent-HaSH's steps per arena (about 30) | in-context and meta-learned agents |
+| rows per lifetime set to match Agent-HaSH's steps per arena (about 20) | in-context and meta-learned agents |
 | Agent-HaSH retraining with up to 9 pre-loaded goals and arenas redrawn every update | **[recipe]** |
 | in-weights agents rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | the existing continual-learning controls' code lacks both channels and bounds |
 | ξ for the in-weights agents: arenas on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | the full ξ table is about 12 GB; parallel workers cannot each load it |
@@ -995,12 +1003,23 @@ lookup-table and plastic-network memory reruns.
 
 | item | notes |
 |---|---|
+Wave 1, for the keys experiment:
+
+| item | notes |
+|---|---|
+| part 2 arenas from the shared generator and stream: held-out half at 80-cell spacing for tests | replaces `EnvPool`'s own placement |
+| `eval_many.py`: the Hebbian memory on ξ, view and grid keys in the capacity regime, writes by `motion.py` searches, q error, held-out region | |
+
+Wave 2, for the rest of part 2:
+
+| item | notes |
+|---|---|
 | new interface in `train_experience.py`: key input, value ξ(s) at the flag, pattern and confidence outputs, cell-softmax loss with learned temperature, decode gate | |
 | ξ in the part 2 pipeline: the encoder on GPU for all cells of each arena | `train_experience.py` works in 12 grid phases today |
 | `motion.py` movement with non-pursuing revisits, the §3.5 lifetime structure and copy reads, in `train_experience.py` and `eval_many.py` | replaces the one-cell walks |
-| part 2 arenas from the shared generator and stream: training half for training, held-out half at 80-cell spacing for tests | replaces `EnvPool`'s own placement |
+| training arenas from the shared generator's training half | |
 | fast-weight cell ported from `recall_probe.py`, readout from y only, 1024 × 1024 | |
-| `eval_many.py`: the Hebbian and fast-weight memories (both key forms), the capacity and use regimes, q error, confidence AUC, held-out region | |
+| `eval_many.py`: the fast-weight and activity memories, the use regime, confidence AUC | |
 
 ## 7. Open decisions
 

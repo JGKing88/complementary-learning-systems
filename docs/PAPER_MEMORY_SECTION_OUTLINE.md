@@ -141,7 +141,11 @@ standard error.
 
 ---
 
-### 2. With the scaffold and a separate memory, storing in synapses beats storing in activity
+### 2. With the scaffold and a separate memory, storing in synapses beats storing in activity (wave 2)
+
+This part runs in wave 2 (moved 2026-12-01 as less central to the story). If
+it is not run, the section ends after part 1, and the in-context agent with ξ
+stands in, partly, for activity storage given the scaffold.
 
 **Setup**
 - Step 1 says a memory module is needed. Here every model gets one, with
@@ -226,7 +230,7 @@ lifetimes, with bands.
 | in-weights agents | sample efficiency at test, and forgetting |
 | meta-learned in-weights agent | generalisation beyond its training length |
 | in-context agent | generalisation beyond its training length |
-| activity memory | capacity beyond its training length; erosion by reading; training cost that grows with each goal |
+| activity memory (wave 2) | capacity beyond its training length; erosion by reading; training cost that grows with each goal |
 | Agent-HaSH | none of these: one write per goal, no training to N, unchanged by reading, works on new arenas anywhere on the scaffold |
 
 **The design needs two things together:**
@@ -268,7 +272,7 @@ activity does in this task.
 
 - **ξ stops the in-weights agents forgetting.** Then step 1's message becomes
   sample efficiency and generalisation, carried by panels C and D.
-- **The fast-weight memory fails on ξ keys.** Then step 2 becomes designed
-  against learned writes.
+- **The fast-weight memory fails on ξ keys (wave 2).** Then step 2 becomes
+  designed against learned writes.
 - **The in-context agent matches Agent-HaSH at every N and schedule.** That is
   the result that would hurt, and the paper would report it as such.
