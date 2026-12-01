@@ -1,0 +1,26 @@
+{
+ "r": 21.989802925262822,
+ "max_abs_network_minus_closed_form": 1.8598908038680584e-09,
+ "max_abs_network_onehot_minus_closed_form": 1.8598908038680584e-09,
+ "b_longest_wavelength_grid_readout": 13.0,
+ "b_power_at_or_below_13": 0.9999997359923387,
+ "b_ideal_wavelength_quartiles": [
+  122.57142857142857,
+  190.66666666666666,
+  429.0
+ ],
+ "b_ideal_share_longer_than_13": 1.0,
+ "d_grid_input_corr_at_12_13_156": [
+  0.8897973698443571,
+  0.7760314961705993,
+  0.8312132566239824
+ ],
+ "d_proj_half_height_cells": 2.0,
+ "d_net_half_height_cells": 19.0,
+ "d_grid_input_corr_length_cells": 1.7387524041366211,
+ "e_mean_field_diameter_cells_proj": 3.0782062123664153,
+ "e_fields_per_unit_per_100_periods2_proj": 195.116383744856,
+ "e_mean_field_diameter_cells_net": 41.547066916061475,
+ "e_fields_per_unit_per_100_periods2_net": 1.074217158133242,
+ "e_predicted_diameter_cells_net": 41.47265046411135
+}

@@ -85,6 +85,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--n_cont_samples", type=int, default=None)
     g.add_argument("--n_cont_annulus", type=int, default=None)
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--grid_noise", type=float, default=0.0,
+                   help="test-time grid-cell noise sd: a fresh draw on every grid code "
+                        "encoded (stored goals and cues); 0 = clean (default)")
+    g.add_argument("--grid_noise_basis", action="store_true",
+                   help="also add --grid_noise to the direction readout's local basis")
+    g.add_argument("--basis_step", type=int, default=1,
+                   help="direction readout: centred difference of the code over +- this many "
+                        "cells (1 = production's one-cell forward difference)")
+    g.add_argument("--basis_centered", action="store_true",
+                   help="direction readout: centred difference even at --basis_step 1")
     g.add_argument("--device", default="cpu")
 
     d = p.add_argument_group("recall dynamics")
@@ -101,6 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "damping is what lets a cue settle toward a memory "
                         "instead of overshooting past it, and for the L7 "
                         "encoders it is the binding knob, not beta.")
+    d.add_argument("--world_region", type=int, nargs=3, default=None,
+                   metavar=("X0", "Y0", "SIDE"),
+                   help="spread the worlds' envs over [X0, X0+SIDE)^2 of the "
+                        "scaffold instead of all of it -- inside or outside "
+                        "the corner an encoder was trained on (--patch_arena)")
     d.add_argument("--storage_rule", default=None, choices=list(STORAGE_RULES),
                    help="how patterns enter W. 'hebb' is production's one-shot "
                         "outer product; 'proj' is the projection rule, for "
@@ -145,6 +160,8 @@ def config_from_args(args) -> ProbeConfig:
         kw["hopfield_scale"] = args.hopfield_scale
     if args.storage_rule is not None:
         kw["storage_rule"] = args.storage_rule
+    if args.world_region is not None:
+        kw["world_region"] = tuple(args.world_region)
     if args.alpha is not None:
         kw["alpha"] = args.alpha
 
@@ -212,7 +229,14 @@ def main(argv: list[str] | None = None) -> int:
 
         field = Field(encoder=encoder, lambdas=list(mcfg.lambdas),
                       fwhm_ratio=fwhm, gain=gain, Npos=cfg.Npos,
-                      device=cfg.device, chunk=cfg.chunk)
+                      device=cfg.device, chunk=cfg.chunk,
+                      noise=args.grid_noise, noise_basis=args.grid_noise_basis,
+                      noise_seed=args.seed + 7, basis_step=args.basis_step,
+                      basis_centered=args.basis_centered)
+        header["basis_step"] = int(args.basis_step)
+        header["basis_centered"] = bool(args.basis_centered)
+        header["grid_noise"] = float(args.grid_noise)
+        header["grid_noise_basis"] = bool(args.grid_noise_basis)
         prod = int(np.prod(mcfg.lambdas))
         if cfg.Npos > prod:
             raise SystemExit(

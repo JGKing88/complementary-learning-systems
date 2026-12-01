@@ -1,0 +1,5 @@
+# The PDF, the figures and the numbers the text quotes are the deliverable
+# here; the repo-wide ignore drops them.
+!*.pdf
+!*.png
+!*.json

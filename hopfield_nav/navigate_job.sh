@@ -69,6 +69,7 @@ _bool() {
 # --- Encoder / scaffold ----------------------------------------------------
 _arg  encoder_gain                    "${ENCODER_GAIN:-}"
 _arg  hopfield_beta                   "${HOPFIELD_BETA:-}"
+_arg  hopfield_alpha                  "${HOPFIELD_ALPHA:-}"
 _arg  fwhm_ratio                      "${FWHM_RATIO:-}"
 _list lambdas                         "${LAMBDAS:-}"
 _arg  Np                              "${NP:-}"
@@ -77,7 +78,7 @@ _bool static-vectorhash               "${STATIC_VECTORHASH:-}"
 # --- Environment -----------------------------------------------------------
 _arg  size                            "${SIZE:-}"
 _arg  observation_size                "${OBSERVATION_SIZE:-}"
-_arg  movement_mode                   "${MOVEMENT_MODE:-}"
+_arg  movement_mode                  "${MOVEMENT_MODE:-}"
 _arg  goal_reward                     "${GOAL_REWARD:-}"
 _arg  goal_radius                     "${GOAL_RADIUS:-}"
 _arg  time_penalty                    "${TIME_PENALTY:-}"

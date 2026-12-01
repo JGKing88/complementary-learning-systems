@@ -21,13 +21,53 @@ class GridEncoder(nn.Module):
     def __init__(self, lambdas: list[int], hidden_dim: int = 512,
                  num_hidden_layers: int = 2, out_dim: int = 128,
                  nonlinearity: str = "gelu", output_nonlinearity: str = "tanh",
-                 gain: float = 1.0, in_dim: int | None = None):
+                 gain: float = 1.0, in_dim: int | None = None,
+                 sparse_active: float = 0.1):
         super().__init__()
         if in_dim is None:
             in_dim = sum(l * l for l in lambdas)
         self.out_dim = out_dim
         self.output_nonlinearity = output_nonlinearity
         self.gain = gain
+        # relu_sparse: standardise the out_dim pre-activations of each input to mean 0 and
+        # sd 1, subtract the standard-normal quantile that leaves `sparse_active` above it
+        # (1.2816 for 0.1), rectify. A fixed share of units fires at every input whatever
+        # the weights do, as in the sparse ideal code (hopfield_probe ideal_encoder active=).
+        from statistics import NormalDist
+        self.sparse_active = float(sparse_active)
+        self.sparse_thresh = NormalDist().inv_cdf(1.0 - self.sparse_active)
+        # relu_rank: the forward value of each code is fixed up to a permutation of units.
+        # The unit with the k-th largest pre-activation takes the k-th value of the sparse
+        # ideal's profile relu(Phi^-1(1 - (k - 1/2) / out_dim) - thresh), unit norm, so exactly
+        # the top sparse_active share fire with the ideal's graded values and no unit can
+        # dominate. Sorting has no gradient, so the backward pass is relu_sparse's
+        # (straight-through: z = soft + (hard - soft).detach()).
+        nd = NormalDist()
+        prof = [max(nd.inv_cdf(1.0 - (k + 0.5) / out_dim) - self.sparse_thresh, 0.0) for k in range(out_dim)]
+        prof = torch.tensor(prof, dtype=torch.float32)
+        self.register_buffer("rank_profile", prof / prof.norm(), persistent=False)
+        # relu_rank_homeo: relu_rank with a per-unit threshold offset set by a homeostatic rule,
+        # not by gradient. After each training forward pass every unit's offset moves by
+        # homeo_eta * (its share of the batch's codes it is active in - sparse_active), so each
+        # unit fires in about sparse_active of all inputs, not only each input having that
+        # share of active units. Saved with the weights; frozen in eval mode.
+        # signed_rank_homeo: the same with signs kept, the control for sparsity without
+        # non-negativity. The top sparse_active share of units by |pre-activation| are non-zero,
+        # each taking the profile sign(g) relu(|g| - Phi^-1(1 - sparse_active / 2)) by rank of |z|.
+        # w69 used eta 0.01 from the first step and stalled at 10% active: early codes barely
+        # depend on position, so fast thresholds decided the winners and the codes flickered.
+        # Since w70 the rule is slow and starts after homeo_warmup training forward passes.
+        self.homeo_eta = 1e-3
+        self.homeo_warmup = 10000
+        self._homeo_calls = 0
+        if "homeo" in output_nonlinearity:     # registered only here, so older checkpoints load
+            self.register_buffer("homeo_bias", torch.zeros(out_dim))
+        else:
+            self.homeo_bias = None
+        self.signed_thresh = nd.inv_cdf(1.0 - self.sparse_active / 2)
+        sprof = [max(nd.inv_cdf(1.0 - (k + 0.5) / (2 * out_dim)) - self.signed_thresh, 0.0) for k in range(out_dim)]
+        sprof = torch.tensor(sprof, dtype=torch.float32)
+        self.register_buffer("signed_profile", sprof / sprof.norm(), persistent=False)
 
         act = {"relu": nn.ReLU, "gelu": nn.GELU, "tanh": nn.Tanh}.get(
             nonlinearity.lower(), nn.GELU)
@@ -50,6 +90,43 @@ class GridEncoder(nn.Module):
             z = torch.tanh(g * z)
         elif self.output_nonlinearity == "sigmoid":
             z = torch.sigmoid(g * z)
+        elif self.output_nonlinearity == "relu":
+            # No gain: relu commutes with a positive scale and the L2
+            # normalisation below removes it, so gain would do nothing.
+            z = F.relu(z)
+        elif self.output_nonlinearity == "signed_rank_homeo":
+            z = (z - z.mean(-1, keepdim=True)) / z.std(-1, keepdim=True, unbiased=False).clamp_min(1e-6)
+            sgn, mag = torch.sign(z), z.abs() - self.homeo_bias
+            soft = F.normalize(sgn * F.relu(mag - self.signed_thresh), p=2, dim=-1)
+            order = mag.argsort(dim=-1, descending=True)
+            hard = torch.zeros_like(z).scatter_(
+                -1, order, self.signed_profile.to(z.dtype).expand_as(z).contiguous()) * sgn
+            if self.training:
+                self._homeo_calls += 1
+                if self._homeo_calls > self.homeo_warmup:
+                    with torch.no_grad():
+                        rate = (hard != 0).float().mean(0)
+                        self.homeo_bias += self.homeo_eta * (rate - self.sparse_active)
+            z = soft + (hard - soft).detach()
+        elif self.output_nonlinearity in ("relu_sparse", "relu_rank", "relu_rank_homeo"):
+            # No gain either: the standardisation removes any scale.
+            z = (z - z.mean(-1, keepdim=True)) / z.std(-1, keepdim=True, unbiased=False).clamp_min(1e-6)
+            if self.output_nonlinearity == "relu_rank_homeo":
+                z = z - self.homeo_bias
+            soft = F.normalize(F.relu(z - self.sparse_thresh), p=2, dim=-1)
+            if self.output_nonlinearity == "relu_sparse":
+                z = soft
+            else:
+                order = z.argsort(dim=-1, descending=True)
+                hard = torch.zeros_like(z).scatter_(
+                    -1, order, self.rank_profile.to(z.dtype).expand_as(z).contiguous())
+                if self.output_nonlinearity == "relu_rank_homeo" and self.training:
+                    self._homeo_calls += 1
+                    if self._homeo_calls > self.homeo_warmup:
+                        with torch.no_grad():
+                            rate = (hard > 0).float().mean(0)
+                            self.homeo_bias += self.homeo_eta * (rate - self.sparse_active)
+                z = soft + (hard - soft).detach()
         z = F.normalize(z, p=2, dim=-1)
 
         if squeeze_time:
@@ -132,6 +209,10 @@ class GridEncoderCNN(nn.Module):
             z = torch.tanh(g * z)
         elif self.output_nonlinearity == "sigmoid":
             z = torch.sigmoid(g * z)
+        elif self.output_nonlinearity == "relu":
+            # No gain: relu commutes with a positive scale and the L2
+            # normalisation below removes it, so gain would do nothing.
+            z = F.relu(z)
         z = F.normalize(z, p=2, dim=-1)
 
         if squeeze_time:
@@ -146,7 +227,7 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
             lambdas=cfg.lambdas, hidden_dim=cfg.hidden_dim,
             num_hidden_layers=cfg.num_hidden_layers, out_dim=cfg.out_dim,
             nonlinearity=cfg.nonlinearity, output_nonlinearity=cfg.output_nonlinearity,
-            gain=cfg.gain,
+            gain=cfg.gain, sparse_active=getattr(cfg, "sparse_active", 0.1),
         )
     elif cfg.encoder_type == "cnn":
         enc = GridEncoderCNN(
@@ -167,6 +248,22 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
         enc = EquivariantCharacterEncoder(
             lambdas=cfg.lambdas, p_max=cfg.char_p_max, m_max=cfg.char_m_max,
         )
+    elif cfg.encoder_type == "ideal_net":
+        # The ideal encoder as a network with a trainable integer layer
+        # (analysis/hopfield_probe/ideal_net.py). Layers 1-2 are fixed.
+        from analysis.hopfield_probe.ideal_net import IdealNet
+
+        class _IdealNetEncoder(IdealNet):
+            def forward(self, x, gain=None):          # gain does not apply
+                return super().forward(x).float()
+
+        enc = _IdealNetEncoder(r=cfg.ideal_r, n_freq=cfg.ideal_n_freq,
+                               seed=cfg.ideal_seed, lambdas=cfg.lambdas,
+                               trainable_harmonics=True, init=cfg.ideal_init)
+    elif cfg.encoder_type == "ideal_threshold":
+        # The ideal code, a fixed rotation, a threshold, mean rate removed.
+        from analysis.hopfield_probe.ideal_threshold import from_config
+        enc = from_config(cfg)
     else:
         raise ValueError(f"Unknown encoder_type: {cfg.encoder_type}")
     if device is not None:

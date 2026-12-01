@@ -15,6 +15,9 @@ class EncoderModelConfig:
     nonlinearity: str = "gelu"
     output_nonlinearity: str = "tanh"
     gain: float = 5.0
+    # relu_sparse only: the fraction of output units active at each input. The output is
+    # relu(standardise(z) - Phi^-1(1 - sparse_active)), then unit norm (models.GridEncoder).
+    sparse_active: float = 0.1
     # MLP-specific
     hidden_dim: int = 1024
     num_hidden_layers: int = 4
@@ -30,6 +33,19 @@ class EncoderModelConfig:
     # and out_dim is twice that.
     char_p_max: int = 2
     char_m_max: int = 120
+    # ideal_net-specific (docs/EXPERIMENTS_IDEAL_ENCODER.md): fixed phase
+    # readout + atan2, trainable 6 -> ideal_n_freq harmonic layer, cos/sin out.
+    # out_dim is 2 * ideal_n_freq; gain and the output nonlinearity do not apply.
+    ideal_r: float = 16.0
+    ideal_n_freq: int = 512
+    ideal_seed: int = 0
+    ideal_init: str = "random"          # "integer" | "noisy" | "random"
+    # ideal_threshold-specific (analysis/hopfield_probe/ideal_threshold.py):
+    # the ideal code at ideal_r, a Haar rotation drawn from ideal_rot_seed,
+    # then a threshold at ideal_theta standard deviations, mean rate removed.
+    # No trainable parameters.
+    ideal_theta: float = 0.0
+    ideal_rot_seed: int = 0
 
     @property
     def in_dim(self) -> int:
@@ -74,6 +90,38 @@ class LossConfig:
     var_gamma: float = 1.0              # std target, in units of 1/sqrt(out_dim)
     rate_lambda: float = 0.0            # MCR^2 log-det coding rate
     rate_eps: float = 0.5
+    # Codes from earlier steps that the rate term also sees, as a FIFO of up
+    # to this many detached rows. 0 is off. With single_env_batch a step holds
+    # one env, so without this the rate term can only spread codes within that
+    # env (participation ratio 8-9 against mixed batches' 429, probe doc
+    # §10.21). The queue delivers the same second-moment statistic across
+    # time. It holds no labelled pair; gradient flows only through the current
+    # batch.
+    rate_queue: int = 0
+    # DIAGNOSTIC. Store the queue's point indices and re-encode them with the
+    # current weights each step (no gradient), so the queue is never stale.
+    # This replays past inputs, which a one-env-at-a-time learner storing codes
+    # would not have; it measures how much staleness costs the plain queue.
+    rate_queue_fresh: bool = False
+    # Rows of each step's batch pushed into the queue, chosen at random; 0
+    # pushes all of them. With one env per step a full push fills a 40k queue
+    # from only 16 envs; pushing 340 rows spreads the same 40k over all 118,
+    # which is the per-env makeup of a mixed batch.
+    rate_queue_push: int = 0
+    # Weight each queued row by exp(-age / tau), age in optimizer steps, so a
+    # long queue can cover many envs while old codes count less (w67-w69: any
+    # queue reaching back an epoch failed). The weighted covariance is
+    # normalised by the total weight W, and the term is scaled by
+    # W / batch_size, which gives each current row a batch_size mixed batch's
+    # per-row push. With no decay that is exactly w66's manual rescale, so
+    # rate_lambda stays at the mixed-batch value. 0 is off.
+    rate_queue_tau: float = 0.0
+    # Density floor for relu outputs: penalise codes with fewer than
+    # `density_k` effective active units, k_eff = ||z||_1^2 for unit-norm z.
+    # The repel term (far cos -> 0) and the raw-gram rate term both reward
+    # disjoint support, which drove w64_relu_out to ~5 of 1024 units active.
+    density_lambda: float = 0.0
+    density_k: float = 0.0
 
     # Distance-graded pair target: target = exp(-d^2 / (2 sigma^2)) instead of
     # the binary 1-on-near / 0-on-far. 0 keeps the binary targets.
@@ -119,6 +167,16 @@ class PatchConfig:
     # per cell of a coarse grid. Only expected to matter at low coverage, where
     # the holes rejection sampling leaves are large (§5.4 step 3).
     patch_placement: str = "random"
+
+    # Confine the patches to the ``[0, patch_arena)^2`` corner of the scaffold;
+    # 0 places them over the whole ``full_Npos x full_Npos`` arena. The codes
+    # are unchanged (a patch at (y0, x0) is the same patch either way) -- only
+    # where the training set is allowed to sit moves. It exists to ask how an
+    # encoder that never saw a position outside one corner behaves outside it:
+    # 500 holds a hundred 50-cell patches as an exact 10x10 tiling under
+    # ``stratified`` placement, 250k points against production's 295k, so the
+    # comparison is contiguous-versus-scattered at a matched budget.
+    patch_arena: int = 0
 
     # OUT OF BRIEF -- DIAGNOSTIC ONLY, NEVER PART OF A HEADLINE (§5.6k).
     #

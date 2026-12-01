@@ -38,8 +38,8 @@ from .data import (
     extract_patches, mixed_batch_iterator, single_env_batch_iterator,
 )
 from .losses import (
-    cka_loss, coding_rate_loss, mse_attract_repel, participation_ratio,
-    uniformity_loss, vicreg_terms,
+    cka_loss, coding_rate_loss, density_floor_loss, effective_active_units,
+    mse_attract_repel, participation_ratio, uniformity_loss, vicreg_terms,
 )
 from .models import create_encoder
 from .evaluate import encode_grid, run_nav_eval
@@ -115,11 +115,17 @@ def train(cfg: TrainConfig) -> str:
     patch_cfg = cfg.patches
     npos_arg = patch_cfg.npos_list if patch_cfg.npos_list else patch_cfg.npos
     nenv_arg = None if patch_cfg.npos_list else patch_cfg.nenv
+    arena = patch_cfg.patch_arena or full_Npos
+    if not 0 < arena <= full_Npos:
+        raise ValueError(f"patch_arena={patch_cfg.patch_arena} must lie in "
+                         f"(0, {full_Npos}]")
     y0s, x0s, sizes = sample_nonoverlapping_patches(
-        full_Npos, full_Npos, npos_arg, nenv_arg,
+        arena, arena, npos_arg, nenv_arg,
         placement=patch_cfg.patch_placement)
     print(f"Patches: {len(sizes)} envs, sizes {sorted(set(sizes))}"
           + f"  [{patch_cfg.patch_placement} placement]"
+          + (f"  [confined to the {arena}x{arena} corner]"
+             if arena < full_Npos else "")
           + ("  [lazy codes]" if lazy else ""))
 
     if lazy:
@@ -169,6 +175,15 @@ def train(cfg: TrainConfig) -> str:
         env_indices_list = [torch.where(env_ids == e)[0]
                             for e in range(len(sizes))]
 
+    # FIFO for the rate term (LossConfig.rate_queue): detached codes, or point
+    # indices when rate_queue_fresh re-encodes them every step.
+    rate_queue: torch.Tensor | None = None
+    rate_queue_born: torch.Tensor | None = None   # step each row was pushed
+    rate_step = 0
+    if cfg.loss.rate_queue_fresh and patch_cfg.spread_arena_frac > 0:
+        raise ValueError("rate_queue_fresh stores batch indices; the "
+                         "spread_arena_frac rows have none")
+
     best_val_nav = -1.0
     best_r_min = -1.0
     last_ur: dict = {}          # most recent unique-radius summary, for ckpts
@@ -188,6 +203,7 @@ def train(cfg: TrainConfig) -> str:
         running = 0.0
         running_extra = 0.0        # the spread terms alone, to see if they dominate
         epoch_pr = float("nan")
+        epoch_keff = float("nan")
         n_batches = 0
 
         for idx in batch_iter:
@@ -263,13 +279,62 @@ def train(cfg: TrainConfig) -> str:
                 v = cfg.loss.var_lambda * var_l + cfg.loss.cov_lambda * cov_l
                 loss, extra = loss + v, extra + float(v.item())
             if cfg.loss.rate_lambda > 0:
-                r = cfg.loss.rate_lambda * coding_rate_loss(
-                    z_spread, eps=cfg.loss.rate_eps)
+                z_rate = z_spread
+                if rate_queue is not None and len(rate_queue) > 0:
+                    if cfg.loss.rate_queue_fresh:
+                        # Diagnostic: re-encode the stored points with the
+                        # current weights, so the queue is never stale.
+                        with torch.no_grad():
+                            z_q = encoder(Phi_flat[rate_queue], gain)
+                    else:
+                        z_q = rate_queue
+                    if cfg.loss.rate_queue_tau > 0:
+                        w_q = torch.exp(-(rate_step - rate_queue_born).float()
+                                        / cfg.loss.rate_queue_tau)
+                        z_q = z_q * w_q.sqrt().unsqueeze(1)
+                    z_rate = torch.cat([z_spread, z_q], dim=0)
+                if cfg.loss.rate_queue_tau > 0:
+                    # Weighted covariance, normalised by the total weight W,
+                    # and scaled by W / batch_size so each current row gets
+                    # the per-row push of a batch_size mixed batch (the w66
+                    # rescale, done every step).
+                    w_tot = float(len(z_spread))
+                    if z_rate is not z_spread:
+                        w_tot += float(w_q.sum())
+                    r = (cfg.loss.rate_lambda * w_tot / cfg.batch_size
+                         * coding_rate_loss(z_rate, eps=cfg.loss.rate_eps,
+                                            n_eff=w_tot))
+                else:
+                    r = cfg.loss.rate_lambda * coding_rate_loss(
+                        z_rate, eps=cfg.loss.rate_eps)
                 loss, extra = loss + r, extra + float(r.item())
+                if cfg.loss.rate_queue > 0:
+                    new = idx if cfg.loss.rate_queue_fresh \
+                        else z_spread.detach()
+                    k = cfg.loss.rate_queue_push
+                    if 0 < k < len(new):
+                        keep = torch.randperm(len(new), device=new.device)[:k]
+                        new = new[keep]
+                    born = torch.full((len(new),), rate_step,
+                                      dtype=torch.long, device=new.device)
+                    rate_queue = new if rate_queue is None else \
+                        torch.cat([new, rate_queue], dim=0)
+                    rate_queue_born = born if rate_queue_born is None else \
+                        torch.cat([born, rate_queue_born], dim=0)
+                    rate_queue = rate_queue[:cfg.loss.rate_queue]
+                    rate_queue_born = rate_queue_born[:cfg.loss.rate_queue]
+                rate_step += 1
+            if cfg.loss.density_lambda > 0:
+                # On the batch's own codes, not z_spread: the floor is per
+                # code, and the batch is what the pair terms are pushing on.
+                loss = loss + cfg.loss.density_lambda * density_floor_loss(
+                    zb, cfg.loss.density_k)
             running_extra += extra
             # The quantity that separates the regimes; see losses.
             if n_batches == 0:
                 epoch_pr = float(participation_ratio(zb.detach()).item())
+                epoch_keff = float(
+                    effective_active_units(zb.detach()).mean().item())
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -283,7 +348,8 @@ def train(cfg: TrainConfig) -> str:
         avg_loss = running / max(n_batches, 1)
         avg_extra = running_extra / max(n_batches, 1)
         print(f"Epoch {ep:3d} | loss={avg_loss:.4f} | spread={avg_extra:+.4f} "
-              f"| pr={epoch_pr:6.1f} | gain={gain:.2f} | unif_lam={unif_lam:.4f}")
+              f"| pr={epoch_pr:6.1f} | gain={gain:.2f} | unif_lam={unif_lam:.4f}"
+              f" | keff={epoch_keff:6.1f}")
 
         # --- Nav eval ---
         if cfg.eval_every > 0 and ep % cfg.eval_every == 0:
@@ -413,8 +479,9 @@ def _build_cfg_from_args(args) -> TrainConfig:
         num_hidden_layers=args.num_hidden_layers,
         hidden_channels=args.hidden_channels,
         num_conv_layers=args.num_conv_layers, kernel_size=args.kernel_size,
-        gain=args.gain_end,
+        gain=args.gain_end, output_nonlinearity=args.output_nonlinearity,
         char_p_max=args.char_p_max, char_m_max=args.char_m_max,
+        sparse_active=args.sparse_active,
     )
     loss = LossConfig(
         mode=args.loss_mode,
@@ -430,6 +497,12 @@ def _build_cfg_from_args(args) -> TrainConfig:
         var_gamma=args.var_gamma,
         rate_lambda=args.rate_lambda,
         rate_eps=args.rate_eps,
+        rate_queue=args.rate_queue,
+        rate_queue_fresh=args.rate_queue_fresh,
+        rate_queue_push=args.rate_queue_push,
+        rate_queue_tau=args.rate_queue_tau,
+        density_lambda=args.density_lambda,
+        density_k=args.density_k,
         graded_sigma=args.graded_sigma,
         input_far_tau=args.input_far_tau,
     )
@@ -442,6 +515,7 @@ def _build_cfg_from_args(args) -> TrainConfig:
         local_radius=args.radius,
         single_env_batch=args.single_env_batch,
         patch_placement=args.patch_placement,
+        patch_arena=args.patch_arena,
         spread_arena_frac=args.spread_arena_frac,
     )
     nav = NavEvalConfig(
@@ -489,6 +563,15 @@ def main():
     p.add_argument("--hidden_channels", type=int, default=128)
     p.add_argument("--num_conv_layers", type=int, default=3)
     p.add_argument("--kernel_size", type=int, default=5)
+    p.add_argument("--output_nonlinearity", default="tanh",
+                   choices=["tanh", "sigmoid", "relu", "relu_sparse", "relu_rank",
+                            "relu_rank_homeo", "signed_rank_homeo", "none"],
+                   help="applied before the L2 norm. relu ignores gain (the "
+                        "norm removes any positive scale); 'none' is linear; "
+                        "relu_sparse standardises each code and keeps the top "
+                        "--sparse_active share of units (relu above the quantile)")
+    p.add_argument("--sparse_active", type=float, default=0.1,
+                   help="relu_sparse: fraction of output units active per input")
     # Patches
     p.add_argument("--nenv", type=int, default=25)
     p.add_argument("--npos", type=int, default=100)
@@ -500,6 +583,10 @@ def main():
                    choices=["random", "stratified"],
                    help="where patches sit: uniform rejection sampling, or a "
                         "jittered lattice (one per coarse-grid cell)")
+    p.add_argument("--patch_arena", type=int, default=0,
+                   help="confine the patches to the [0, N)^2 corner of the "
+                        "scaffold (0 = the whole arena); the codes are the "
+                        "same, only where the training set may sit moves")
     p.add_argument("--spread_arena_frac", type=float, default=0.0,
                    help="OUT OF BRIEF, DIAGNOSTIC ONLY (§5.6k): extra positions "
                         "from the whole arena, as a fraction of batch_size, fed "
@@ -531,6 +618,26 @@ def main():
                    help="MCR^2 log-det coding rate; rewards an even covariance "
                         "spectrum, which is the deficit the collapsed codes have")
     p.add_argument("--rate_eps", type=float, default=0.5)
+    p.add_argument("--rate_queue", type=int, default=0,
+                   help="rows of detached past codes the rate term also sees "
+                        "(FIFO); 0 = off")
+    p.add_argument("--rate_queue_fresh", action="store_true",
+                   help="DIAGNOSTIC: store the queue's point indices and "
+                        "re-encode them each step (no gradient), so the "
+                        "queue is never stale")
+    p.add_argument("--rate_queue_push", type=int, default=0,
+                   help="rows of each batch pushed into the rate queue, "
+                        "chosen at random; 0 = all")
+    p.add_argument("--rate_queue_tau", type=float, default=0.0,
+                   help="weight queued rows by exp(-age/tau), age in steps, "
+                        "and scale the rate term by total weight / "
+                        "batch_size; 0 = off (unweighted, rate_lambda as "
+                        "given)")
+    p.add_argument("--density_lambda", type=float, default=0.0,
+                   help="weight of the density floor (relu outputs); 0 = off")
+    p.add_argument("--density_k", type=float, default=0.0,
+                   help="floor on effective active units per code, "
+                        "||z||_1^2 for unit-norm z")
     p.add_argument("--graded_sigma", type=float, default=0.0,
                    help="distance-graded pair target exp(-d^2/2s^2); "
                         "0 keeps the binary near=1/far=0 targets")

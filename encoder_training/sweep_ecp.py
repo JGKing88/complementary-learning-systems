@@ -113,6 +113,7 @@ SIZE_MIXES: dict[str, str] = {
     "sm100": _mix((100, 29)),                             #  9.8%,  29 envs
     "sm70":  _mix((70, 60)),                              # 10.0%,  60 envs
     "sm50":  _mix((50, 118)),                             # 10.0%, 118 envs
+    "sm50_100": _mix((50, 100)),                          #  8.5%, 100 envs: a 500^2 corner, tiled
     "sm30":  _mix((30, 327)),                             # 10.0%, 327 envs
     "sm20":  _mix((20, 736)),                             # 10.0%, 736 envs
     "smmix": _mix((100, 15), (70, 15), (50, 20), (30, 25)),   # 10.1%, 75 envs
@@ -2222,6 +2223,229 @@ WAVES: dict[str, dict] = {
     # Sec 6.3 identified -- if sm27_y still wins, patch size matters even less
     # to this objective than Sec 10.15 suggested; if it loses to sm35_y or
     # sm50_y, the crossover reverses and there is a genuine size floor after all.
+    # W62 -- does an encoder trained on one 500x500 corner work anywhere else?
+    #
+    # Production (w53 att16) sees 10% of the arena as 118 scattered 50-cell
+    # patches, and THEORY Sec 3.5 found it generalises to the 90% it never saw:
+    # 94.7% of displacements have cos < 0.1, and its worst alias sits in a hole
+    # of the training distribution rather than being something the encoder
+    # made. Here the hole is the whole arena but one corner. The input at any
+    # position is three module phases, and a 500-cell corner covers every
+    # single-module and every pair-of-modules phase many times over -- only
+    # the joint triple, period 1716, is 8.5% covered -- so the question is
+    # whether what the MLP learned is a function of the phases (transfers) or
+    # of the corner (does not).
+    #
+    #   corner500   100 patches of 50 confined to [0, 500)^2 under stratified
+    #               placement: a 10x10 grid with 50-cell cells and zero jitter,
+    #               i.e. an exact tiling. The encoder sees every cell of the
+    #               corner and nothing else.
+    #   scatter100  the same 100 patches placed at random over the full arena.
+    #               The budget-matched control: 250k points either way, so any
+    #               difference is arrangement, not point count.
+    #
+    # Use encoder_final.pt. encoder_best.pt is picked by the unique-radius eval,
+    # whose references cover the whole arena, which for corner500 would let
+    # the unseen region choose the checkpoint.
+    "w62_corner": {
+        "arm": {
+            name: {**dict(npos_list=SIZE_MIXES["sm50_100"], batch_size=4096,
+                          lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                          rate_lambda=0.5, rate_eps=1.0, out_dim=1024,
+                          hidden_dim=256, gain_end=100.0, attract_lambda=16.0),
+                   **over}
+            for name, over in (
+                ("corner500", dict(patch_arena=500,
+                                   patch_placement="stratified")),
+                ("scatter100", dict()),
+            )
+        },
+        "seed": [42, 43],
+    },
+    # W63 -- w62 at the ladder's attract level. w62 used att16 (w53, "level 7"
+    # by unique radius), and the region probe then showed att16 to be a much
+    # weaker Hopfield encoder than the ladder's att0.5 (exact 0.59 vs 0.98,
+    # reach 0.78 vs 0.99 on the whole arena). The corner conclusion is a
+    # same-recipe comparison and does not depend on that, but the headline
+    # should sit beside the ladder's numbers, so: the same two arms at att0.5.
+    "w63_corner_a0.5": {
+        "arm": {
+            name: {**dict(npos_list=SIZE_MIXES["sm50_100"], batch_size=4096,
+                          lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                          rate_lambda=0.5, rate_eps=1.0, out_dim=1024,
+                          hidden_dim=256, gain_end=100.0, attract_lambda=0.5),
+                   **over}
+            for name, over in (
+                ("corner500", dict(patch_arena=500,
+                                   patch_placement="stratified")),
+                ("scatter100", dict()),
+            )
+        },
+        "seed": [42, 43],
+    },
+    # W64 -- att0.5 with one environment per gradient step.
+    #
+    # att0.5 (w52) withholds cross-env pairs from the loss but still draws each
+    # step from all 118 envs. ur_seb_C found that step composition does not
+    # move r_min, but that base config had no coding-rate term. att0.5 has
+    # rate_lambda 0.5, a batch statistic, so in mixed batches it spreads codes
+    # across envs and in one-env batches only within one env. This wave
+    # changes that one flag. Each env is 50x50 = 2500 points, under
+    # batch_size, so every batch is one whole env. Steps are matched below
+    # (118 steps/epoch, 600 epochs = 70,800 steps against att0.5's 72,000).
+    "w64_seb_att0.5": {
+        "arm": {
+            "seb_att0.5": dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                               lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                               rate_lambda=0.5, rate_eps=1.0, out_dim=1024,
+                               hidden_dim=256, gain_end=100.0,
+                               attract_lambda=0.5, single_env_batch=True),
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W65 -- w64 plus a queue of past codes for the rate term.
+    #
+    # w64 collapsed to participation ratio 8-9 because a one-env batch gives
+    # the rate term one env to spread. rate_queue lets it also see the last
+    # 10k / 40k detached codes (~4 / ~16 envs of 2500), which is the mixed
+    # batch's second-moment statistic delivered across time. Still no
+    # cross-env pair anywhere in the loss.
+    "w65_seb_queue": {
+        "arm": {
+            f"q{q // 1000}k": dict(npos_list=SIZE_MIXES["sm50"],
+                                   batch_size=4096, lr=3e-4,
+                                   per_env_radius_frac=0.0, radius=20.0,
+                                   rate_lambda=0.5, rate_eps=1.0,
+                                   out_dim=1024, hidden_dim=256,
+                                   gain_end=100.0, attract_lambda=0.5,
+                                   single_env_batch=True, rate_queue=q)
+            for q in (10_000, 40_000)
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W66 -- w65 with the rate gradient on the current batch restored.
+    #
+    # coding_rate_loss normalises by the total row count B, so the gradient on
+    # each current row scales as 1/B. att0.5 has B = 4096; w65's queues made it
+    # 12,500 and 42,500, a 3x and 10x weaker per-row push, which may be why
+    # the larger queue did worse (cont 0.14 against 0.19). Scaling rate_lambda
+    # by B/4096 puts the per-row gradient back at att0.5's.
+    "w66_seb_queue_rescaled": {
+        "arm": {
+            f"q{q // 1000}k_r": dict(npos_list=SIZE_MIXES["sm50"],
+                                     batch_size=4096, lr=3e-4,
+                                     per_env_radius_frac=0.0, radius=20.0,
+                                     rate_lambda=round(0.5 * (q + 2500) / 4096, 3),
+                                     rate_eps=1.0, out_dim=1024,
+                                     hidden_dim=256, gain_end=100.0,
+                                     attract_lambda=0.5,
+                                     single_env_batch=True, rate_queue=q)
+            for q in (10_000, 40_000)
+        },
+        "seed": [42, 43, 44, 45],
+    },
+    # W67 -- push w66's 40k arm (cont 0.84-0.92, cos_floor 0.04 vs att0.5's
+    # 0.009) toward att0.5. Every arm keeps one env per step and no cross-env
+    # pair. rate_lambda = mult * 0.5 * (N + 2500) / 4096 as in w66.
+    #   q100k_r, q295k_r  longer history (295k = every point, ~1 epoch)
+    #   q40k_r2x          twice the matched rate strength
+    #   q40k_fresh        DIAGNOSTIC: the queue's points are re-encoded each
+    #                     step, so it is never stale. Replays past inputs; it
+    #                     sizes the staleness cost, it is not a candidate.
+    "w67_seb_queue_push": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(mult * 0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_fresh=fresh)
+            for name, q, mult, fresh in (
+                ("q100k_r", 100_000, 1.0, False),
+                ("q295k_r", 295_000, 1.0, False),
+                ("q40k_r2x", 40_000, 2.0, False),
+                ("q40k_fresh", 40_000, 1.0, True),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W68 -- bracket w66's 40k / 1x point (cont 0.84-0.92). w67 put cliffs on
+    # both sides of it: 2x strength flattens the neighbourhood (cont 0.07) and
+    # a 100k queue is staler (0.67). Plain stale queue throughout.
+    "w68_seb_queue_bracket": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(mult * 0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q)
+            for name, q, mult in (
+                ("q40k_r0.7", 40_000, 0.7),
+                ("q40k_r1.4", 40_000, 1.4),
+                ("q25k_r", 25_000, 1.0),
+                ("q60k_r", 60_000, 1.0),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W69 -- w68 put the 40k / 1x point at a narrow optimum (cont 0.84-0.92).
+    # Two levers not yet tried:
+    #   bal*   push a random subsample of each batch into the queue, so it
+    #          spans all 118 envs (~340 / ~85 rows each) as a mixed batch does,
+    #          instead of 16 / 4 whole envs.
+    #   *lr1e-4  a third of att0.5's lr at the same step count, so each
+    #          one-env step moves the weights less: less staleness, less
+    #          per-env overshoot.
+    "w69_seb_queue_balance": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=lr, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=round(0.5 * (q + 2500) / 4096, 3),
+                       rate_eps=1.0, out_dim=1024, hidden_dim=256,
+                       gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_push=push)
+            for name, q, push, lr in (
+                ("bal40k", 40_000, 340, 3e-4),
+                ("bal10k", 10_000, 85, 3e-4),
+                ("q40k_lr1e-4", 40_000, 0, 1e-4),
+                ("bal40k_lr1e-4", 40_000, 340, 1e-4),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
+    # W70 -- age-weighted queue. w67-w69: every queue reaching back an epoch
+    # failed, so age, not coverage, limits the plain 40k queue (cont
+    # 0.84-0.92). Here queued rows weigh exp(-age/tau) and the term rescales
+    # itself by total weight / 4096, so rate_lambda is att0.5's 0.5.
+    #   t16_p340  340 rows/step over a 40k queue (all 118 envs), mean age 16
+    #             steps, about the plain 40k queue's
+    #   t40_p340  same, mean age 40
+    #   t16_full  whole batches, 100k queue, mean age 16: the plain queue
+    #             with a soft cutoff instead of a hard one
+    #   fresh_bal40k  DIAGNOSTIC: 340 rows/step, re-encoded every step, no
+    #             decay -- a never-stale view of all envs (replays inputs)
+    "w70_seb_queue_decay": {
+        "arm": {
+            name: dict(npos_list=SIZE_MIXES["sm50"], batch_size=4096,
+                       lr=3e-4, per_env_radius_frac=0.0, radius=20.0,
+                       rate_lambda=lam, rate_eps=1.0, out_dim=1024,
+                       hidden_dim=256, gain_end=100.0, attract_lambda=0.5,
+                       single_env_batch=True, rate_queue=q,
+                       rate_queue_push=push, rate_queue_tau=tau,
+                       rate_queue_fresh=fresh)
+            for name, q, push, tau, lam, fresh in (
+                ("t16_p340", 40_000, 340, 16.0, 0.5, False),
+                ("t40_p340", 40_000, 340, 40.0, 0.5, False),
+                ("t16_full", 100_000, 0, 16.0, 0.5, False),
+                ("fresh_bal40k", 40_000, 340, 0.0,
+                 round(0.5 * 42_500 / 4096, 3), True),
+            )
+        },
+        "seed": [42, 43, 44],
+    },
     "w61_cov0.75": {
         "arm": {
             name: {**dict(batch_size=4096, lr=3e-4, per_env_radius_frac=0.0,
@@ -2242,6 +2466,142 @@ WAVES: dict[str, dict] = {
     },
 }
 
+# W64 -- the best encoder with a relu output in place of tanh(gain * z).
+#
+# Built from w52's own att0.5 dict, so only the output nonlinearity, the gain
+# and the seed differ from `w52_attract_fwhm/001_att0.5_seed=43`. Gain is 1
+# throughout: the relu forward ignores it, so training is unchanged, but the
+# checkpoint stores it and encoder_io hands it to the Hopfield as beta. At 1
+# the Hopfield applies no gain.
+#
+# relu changes what the loss can reach. Far pairs are asked for cosine 0; tanh
+# codes get there by sign cancellation, relu codes only with disjoint support.
+# Seed 43 pairs with the best encoder, seed 44 with w52's 002_att0.5_seed=44.
+WAVES["w64_relu_out"] = {
+    "arm": {
+        "att0.5_relu": {**WAVES["w52_attract_fwhm"]["arm"]["att0.5"],
+                        "output_nonlinearity": "relu",
+                        "gain_start": 1.0, "gain_end": 1.0},
+    },
+    "seed": [43, 44],
+}
+
+# W65 -- w64's relu arm with a floor on code density.
+#
+# w64 collapsed: ~5 of 1024 units active per code, r_min 0, far alias ~1.0,
+# while beating tanh on train loss. Both the repel term (far cos -> 0) and the
+# rate term (log-det of the raw gram) reward disjoint support, and with five
+# units there are too few distinct codes for 1716^2 positions. The floor
+# penalises codes below k effective active units (||z||_1^2 for unit norm).
+# It is a floor on the output, not a far-cosine target, because a single
+# always-on unit would satisfy a positive far target and still leave the
+# aliases. k is 3%, 6% and 12.5% of out_dim; a random code of k units has
+# mean raw far cosine k/1024, all below the 0.25 alias screen. Gain stays 1.
+WAVES["w65_relu_density"] = {
+    "arm": {
+        f"relu_k{k}": {**WAVES["w64_relu_out"]["arm"]["att0.5_relu"],
+                       "density_lambda": 1.0, "density_k": float(k)}
+        for k in (32, 64, 128)
+    },
+    "seed": [43, 44],
+}
+
+
+# W66 -- w52's att0.5 encoder, loss and data unchanged, with a sparse non-negative output.
+#
+# The output is relu(standardise(z) - 1.2816), then unit norm: at every input the 1024
+# pre-activations are standardised and only those above the 90th percentile of a standard
+# normal survive, so about 10% of units fire whatever the weights do. That is how the sparse
+# ideal code is built (hopfield_probe ideal_encoder relu_mix=1, active=0.1; it navigates like
+# the ideal with no inhibition), so the question is whether the OLD loss finds it once the
+# output has that form. w64's free relu collapsed to ~5 active units because far cos -> 0
+# needs disjoint support; here the share of active units cannot change. Gain 1 as in w64.
+WAVES["w66_relu_sparse10"] = {
+    "arm": {
+        "att0.5_relu_sparse10": {**WAVES["w52_attract_fwhm"]["arm"]["att0.5"],
+                                 "output_nonlinearity": "relu_sparse", "sparse_active": 0.1,
+                                 "gain_start": 1.0, "gain_end": 1.0},
+    },
+    "seed": [43, 44],
+}
+
+
+# W67 -- w66 with the output's shape fixed up to a permutation of units (relu_rank).
+#
+# w66's relu_sparse collapsed in a few epochs to keff ~8 effective units (the sparse ideal has
+# ~59): standardising and thresholding fixes the share above threshold only while the
+# pre-activations stay Gaussian, and the old loss pushes a few units to huge values. relu_rank
+# gives every code the sparse ideal's sorted profile (102 of 1024 active, graded), assigned to
+# units by rank, with relu_sparse's gradient (straight-through). Loss and data are still w52's.
+WAVES["w67_relu_rank10"] = {
+    "arm": {
+        "att0.5_relu_rank10": {**WAVES["w66_relu_sparse10"]["arm"]["att0.5_relu_sparse10"],
+                               "output_nonlinearity": "relu_rank"},
+    },
+    "seed": [43, 44],
+}
+
+
+# W68 -- w67 with cross-environment pairs back in the repel term (train.py's own default; the
+# w52 ladder masked them with exclude_cross_env_pairs). Same loss formula. w67's codes alias at
+# ~0.96 by epoch 400 although every code has the sparse ideal's shape, which fits the earlier
+# finding that within-patch pairs (<= ~70 cells) never see the far field. Breaks the
+# no-cross-environment rule on purpose: it tests whether the missing far pairs are the cause.
+WAVES["w68_relu_rank10_xenv"] = {
+    "arm": {
+        "att0.5_relu_rank10_xenv": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                    "exclude_cross_env_pairs": False},
+    },
+    "seed": [43, 44],
+}
+
+
+# W69 -- w67 (old loss, within-environment pairs only) with even unit usage.
+#
+# w67's codes have the sparse form but a floor of 0.11-0.13 (the sparse ideal's is 0.058): some
+# units fire at many places, so every code shares a large mean part, and dead goals climb with K.
+# relu_rank_homeo adds a per-unit threshold offset moved by a homeostatic rule (not gradient)
+# toward each unit firing in sparse_active of all codes. 10% as before, and 20%, which should cost
+# floor (0.12 for an even 20% code) and may recover direction. signed10 is the control for
+# sparsity without non-negativity: 10% of units non-zero, signs kept, so the floor is ~0.
+WAVES["w69_rank_homeo"] = {
+    "arm": {
+        **{f"att0.5_rank_homeo{int(100 * a)}": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                                "output_nonlinearity": "relu_rank_homeo",
+                                                "sparse_active": a}
+           for a in (0.1, 0.2)},
+        "att0.5_signed_homeo10": {**WAVES["w67_relu_rank10"]["arm"]["att0.5_relu_rank10"],
+                                  "output_nonlinearity": "signed_rank_homeo", "sparse_active": 0.1},
+    },
+    "seed": [43, 44],
+}
+
+
+# W70 -- w69's three arms with the slow, delayed homeostatic rule (eta 1e-3 after 10,000 training
+# forward passes; models.GridEncoder). w69's fast rule stalled all four 10% runs (loss back up to
+# ~0.30, median radius 0); its 20% runs learned.
+WAVES["w70_rank_homeo_slow"] = {"arm": dict(WAVES["w69_rank_homeo"]["arm"]), "seed": [43, 44]}
+
+
+# W71 -- w70's non-negative arms with the attract radius 24 instead of 20 (same loss, one
+# parameter). w70's sparse peaks are narrower than att0.5's (half-width 16-17.5 against 18.5
+# cells), which accounts for most of the basin gap (20-23 against 27.7).
+WAVES["w71_rank_homeo_r24"] = {
+    "arm": {k: {**v, "radius": 24.0} for k, v in WAVES["w70_rank_homeo_slow"]["arm"].items()
+            if "signed" not in k},
+    "seed": [43, 44],
+}
+
+
+# W72 -- w70's non-negative arms with 2048 output units instead of 1024 (same loss). With the floor
+# removed by inhibition, w70's remaining gap to att0.5 is crowding at large K: the random overlap
+# of sparse codes varies more than that of dense graded ones, and doubling the units should halve it.
+WAVES["w72_rank_homeo_2048"] = {
+    "arm": {k.replace("homeo", "homeo2048_"): {**v, "out_dim": 2048}
+            for k, v in WAVES["w70_rank_homeo_slow"]["arm"].items() if "signed" not in k},
+    "seed": [43, 44],
+}
+
 
 def _flatten(cfg: dict) -> dict:
     """Expand an ``arm`` dict of overrides into the config it stands for."""
@@ -2252,6 +2612,7 @@ def _flatten(cfg: dict) -> dict:
 
 
 _BOOL_FLAGS = {"single_env_batch", "shuffle", "exclude_cross_env_pairs",
+               "rate_queue_fresh",
                "lazy_codes"}
 
 # MEASURED, against the obvious guess. Four runs sharing one A100 each ran
@@ -2330,6 +2691,9 @@ def build_runs(wave: dict) -> list[tuple[str, dict]]:
         # so it never reaches the CLI.
         n_pts = mix_points(cfg["npos_list"])
         steps_per_epoch = max(1, n_pts // cfg["batch_size"])
+        if cfg.get("single_env_batch"):
+            # single_env_batch_iterator yields one batch per env per epoch.
+            steps_per_epoch = len(cfg["npos_list"].split(","))
         target = TARGET_STEPS * float(cfg.pop("_step_scale", 1.0))
         cfg["epochs"] = max(100, round(target / steps_per_epoch / 50) * 50)
         cfg["ur_every"] = max(10, cfg["epochs"] // 10)
@@ -2347,6 +2711,8 @@ def main() -> None:
     p.add_argument("--runs-per-job", type=int, default=RUNS_PER_JOB,
                    help="training runs sharing one GPU (throughput lever: the "
                         "partition is GPU-limited and a run uses ~6%% of one)")
+    p.add_argument("--partition", default=SLURM["partition"],
+                   help="Slurm partition list, e.g. pi_evelina9,ou_bcs_normal")
     p.add_argument("--time", default=SLURM["time"],
                    help="wall clock. The default suits an arm at ~17 "
                         "epochs/min; uniformity runs at ~11 and needs more. A "
@@ -2430,7 +2796,7 @@ def main() -> None:
 #SBATCH --ntasks=1
 #SBATCH --gres={SLURM["gres"]}
 #SBATCH --mem={SLURM["mem"]}
-#SBATCH --partition={SLURM["partition"]}
+#SBATCH --partition={args.partition}
 #SBATCH --output={sweep_dir}/slurm/slurm-%j_g{g:03d}.out
 
 module load miniforge/24.3.0-0

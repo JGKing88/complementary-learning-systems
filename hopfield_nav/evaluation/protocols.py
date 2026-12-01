@@ -59,6 +59,9 @@ class EpisodeRecord:
     # The recurrent state after the episode's last step. Idea 3 (memory
     # backend "none") carries it into the next episode; nobody else reads it.
     h_final: Any = field(default=None, compare=False, repr=False)
+    # Float (x, y) the episode started from, so a caller can compute the
+    # straight-line optimum (evaluation.rnn.optimal_path_to_goal) afterwards.
+    start_xy: tuple[float, float] | None = None
 
 
 def env_xy_float(env: GridEnv) -> np.ndarray:
@@ -136,6 +139,7 @@ def run_mini_episode(
     path_to_goal: float | None = None
     path_acc = 0.0
     prev_xy = env_xy_float(env)
+    start_xy = (float(prev_xy[0]), float(prev_xy[1]))
     stored_at_goal = 0
     stored_off_goal = 0
 
@@ -200,6 +204,7 @@ def run_mini_episode(
         stored_at_goal=stored_at_goal,
         stored_off_goal=stored_off_goal,
         h_final=h_rnn,
+        start_xy=start_xy,
     )
 
 
