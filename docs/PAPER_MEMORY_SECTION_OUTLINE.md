@@ -82,6 +82,10 @@ keeping goals, not recognising arenas.
 
 **Figure 6. Without a memory prior.**
 
+Panels B and C are scored at 10 arenas, the shared training length, so every
+model is inside what it was trained for: they show forgetting and sample
+efficiency only. Panel D alone goes beyond 10.
+
 Colours: Agent-HaSH black; one hue per continual-learning family, the
 meta-learned agent, and the in-context agent. Line style follows the ladder:
 view only solid, grid code dotted, ξ dashed. Means over seeds, with ±1
@@ -95,7 +99,7 @@ standard error.
     synapses (Agent-HaSH's controller reading a Hebbian matrix).
 - **B. Who keeps what they learn.**
   - x: plasticity, success on each arena at the end of its own block.
-    y: final success over all 20 arenas.
+    y: final success over all 10 arenas, the shared training length.
   - The y = x line marks no forgetting; the drop below it is the amount
     forgotten, as in Cosyne Fig 3.
   - One point per model and rung, with error bars both ways: every in-weights
@@ -105,7 +109,7 @@ standard error.
   - What to read: only Agent-HaSH sits on the diagonal near the top-right
     corner.
 - **C. Sample efficiency at test.**
-  - x: episodes allowed per arena (10, 50, 200, log). y: final success at 20
+  - x: episodes allowed per arena (10, 50, 200, log). y: final success at 10
     arenas.
   - What to read: Agent-HaSH flat and high from 10; the in-weights agent
     rising with episodes and staying below; the in-context agent flat at its
@@ -240,6 +244,7 @@ activity does in this task.
 
 - Every continual-learning method in full, including PPO and the pretraining
   started from Agent-HaSH's controller.
+- Panel B's scatter at 20 arenas.
 - The meta-learned agent's training curves.
 - The in-context agent's pilot sizes and its one-variable tests in full.
 - Forgetting across schedules, which separates fading from overwriting.

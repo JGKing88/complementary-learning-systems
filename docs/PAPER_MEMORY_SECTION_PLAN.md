@@ -191,7 +191,7 @@ per element).
 
 **Main text and supplement.** Fixed now, before any results:
 - The best in-weights agent: among the behaviour-cloning methods with native
-  pretraining and no ξ, the one with the best final success at 20 arenas on
+  pretraining and no ξ, the one with the best final success at 10 arenas on
   the 200-episode schedule, under the suite's own configuration rule. It is
   the one in-weights agent carried through Figure 6's panels C to G, without
   and with ξ. Every in-weights method appears in panel B.
@@ -452,7 +452,7 @@ five blocks of the same run.
   since. In one schedule, time and new arenas move together, so this curve
   does not separate fading from overwriting; the comparison across schedules
   that can is in the supplement (S5).
-- Sample efficiency at test: final success against episodes per arena (10,
+- Sample efficiency at test: final success at 10 arenas against episodes per arena (10,
   50, 200), and the per-update learning curve in a new arena (from the
   per-update series, not the final-window a[k, k]).
 - Success against training experience: final success on the continual
@@ -758,11 +758,16 @@ Means over seeds with ±1 standard error.
 | panel | content | readout |
 |---|---|---|
 | A | schematic of how each model takes in a new goal: into the weights (a controller with a gradient arrow), into activity (a recurrent loop), into memory synapses (Agent-HaSH's controller reading a Hebbian matrix over the scaffold); under each, what changes at test | |
-| B | scatter of plasticity P (x) against final success ACC (y) at 20 arenas, with the y = x line (on it, nothing forgotten; the drop below it is the amount forgotten), as in Cosyne Fig 3; every in-weights method, cloning and PPO, without and with ξ; the meta-learned in-weights agent; the in-context agent; Agent-HaSH; error bars on both axes; the best in-weights agent highlighted; 5 arenas as an inset | which model keeps what it learns |
-| C | final success against episodes per arena (10, 50, 200, log x): best in-weights agent without and with ξ, meta-learned in-weights agent, in-context agent, Agent-HaSH | sample efficiency at test |
+| B | scatter of plasticity P (x) against final success ACC (y) at 10 arenas, the shared training length, with the y = x line (on it, nothing forgotten; the drop below it is the amount forgotten), as in Cosyne Fig 3; every in-weights method, cloning and PPO, without and with ξ; the meta-learned in-weights agent; the in-context agent; Agent-HaSH; error bars on both axes; the best in-weights agent highlighted; the same scatter at 20 arenas in the supplement | which model keeps what it learns |
+| C | final success at 10 arenas against episodes per arena (10, 50, 200, log x): best in-weights agent without and with ξ, meta-learned in-weights agent, in-context agent, Agent-HaSH | sample efficiency at test |
 | D | success against N (1 to 20; to 50 for Agent-HaSH and the in-context agent), same models; one tick at the shared training N of 10 (or the N the curriculum reached, if lower) | generalisation in N |
 | E | forgetting curve: success on an arena against arenas learned since; inset, the in-context agent's two one-variable conditions as two bars | where goals are lost |
 | F | final success at 5 arenas against environment steps of training (log x), one curve per model, checkpoints as dots, the matched budget as a vertical line | sample efficiency in training; whether more training would help |
+
+Panels B and C are scored at 10 arenas, the shared training length, so every
+model is inside what it was trained for and they show only forgetting and
+sample efficiency. Panel D alone goes beyond 10. The 10-arena results are the
+first 10 blocks of the 20-arena runs, so they cost nothing extra.
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
