@@ -1,0 +1,125 @@
+{
+ "dorsal": {
+  "published": {
+   "length_m": 0.98,
+   "fields_among_active": 1.5
+  },
+  "widest_field": {
+   "r_m": 0.7613235632900202,
+   "theta": 1.4339501219599213,
+   "active_share": 0.0757932485230968,
+   "residual": [
+    -1.0960405535015552e-05,
+    7.16050267034721e-05
+   ],
+   "model": {
+    "share_with_field": 0.7758333333333334,
+    "mean_widest": 0.9799892588614394,
+    "mean_all": 0.8429471573822139,
+    "mean_count": 1.5001074113856068
+   }
+  },
+  "all_fields": {
+   "r_m": 0.8613204890602033,
+   "theta": 1.3426519921273943,
+   "active_share": 0.08969234331923459,
+   "residual": [
+    1.4375985204987895e-06,
+    0.0
+   ],
+   "model": {
+    "share_with_field": 0.7886666666666666,
+    "mean_widest": 1.1451923076923076,
+    "mean_all": 0.9800014088475628,
+    "mean_count": 1.5
+   }
+  },
+  "analytic_inversion": {
+   "r_m": 0.8096999157527485,
+   "theta": 1.6545077792072254,
+   "active_share": 0.04901219201846355
+  }
+ },
+ "intermediate": {
+  "published": {
+   "length_m": 3.73,
+   "fields_among_active": 1.7
+  },
+  "widest_field": {
+   "r_m": 1.768440172141152,
+   "theta": 0.3445560212127104,
+   "active_share": 0.36521408661346855,
+   "residual": [
+    7.904305824217129e-06,
+    -2.0403791025072383e-05
+   ],
+   "model": {
+    "share_with_field": 0.961,
+    "mean_widest": 3.730029483177246,
+    "mean_all": 2.8584880636604777,
+    "mean_count": 1.6999653139091224
+   }
+  },
+  "all_fields": {
+   "r_m": 2.069181885124979,
+   "theta": 0.06062351302029814,
+   "active_share": 0.4758295236398082,
+   "residual": [
+    -1.3485749271166302e-06,
+    1.0060412778908624e-05
+   ],
+   "model": {
+    "share_with_field": 0.9745,
+    "mean_widest": 4.994424491192064,
+    "mean_all": 3.7299949698189137,
+    "mean_count": 1.7000171027877544
+   }
+  },
+  "analytic_inversion": {
+   "r_m": 2.0158162287413703,
+   "theta": 0.783560322991896,
+   "active_share": 0.216649072411366
+  }
+ },
+ "ventral": {
+  "published": {
+   "length_m": 5.52,
+   "fields_among_active": 1.6
+  },
+  "widest_field": {
+   "r_m": 2.328469676363884,
+   "theta": 0.0030861233001488286,
+   "active_share": 0.4987688168873692,
+   "residual": [
+    -8.086412654024083e-05,
+    0.0
+   ],
+   "model": {
+    "share_with_field": 0.9708333333333333,
+    "mean_widest": 5.51955364806867,
+    "mean_all": 4.222784334763949,
+    "mean_count": 1.6
+   }
+  },
+  "all_fields": {
+   "r_m": 2.6177988120997098,
+   "theta": -0.3807877232849095,
+   "active_share": 0.6483196151936064,
+   "residual": [
+    -1.600664046925039e-05,
+    -2.103690925814581e-05
+   ],
+   "model": {
+    "share_with_field": 0.9903333333333333,
+    "mean_widest": 7.385770784247728,
+    "mean_all": 5.519911644051752,
+    "mean_count": 1.5999663412992258
+   }
+  },
+  "analytic_inversion": {
+   "r_m": 2.760200882950502,
+   "theta": 0.6510960778729246,
+   "active_share": 0.2574922340945455
+  }
+ }
+}

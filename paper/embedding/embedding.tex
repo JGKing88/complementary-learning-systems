@@ -1,0 +1,1447 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{array,booktabs,graphicx,microtype,caption}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage[round]{natbib}
+\usepackage[colorlinks,allcolors=black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}}
+\emergencystretch=2em
+% Let large figures sit at the top of a text page instead of drifting to the end.
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.05}
+\renewcommand{\floatpagefraction}{0.8}
+\setcounter{topnumber}{2}
+\setcounter{totalnumber}{3}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\sinc}{\operatorname{sinc}}
+\newcommand{\Qt}{\bar\Phi}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\pos}[1]{[#1]_+}
+
+% Derivations are set apart so they can be moved to a supplement.
+\newenvironment{derivation}[1][Derivation]
+  {\begingroup\small\begin{proof}[#1]}
+  {\end{proof}\endgroup}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+
+\title{A place code in which similarity measures distance}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent A memory that compares two population vectors by their dot product can
+only use what that dot product tells it. For navigation the useful statement is
+how far apart two places are. We therefore ask for a code whose similarity falls
+smoothly with the distance between two positions, and stays above every chance
+similarity out to a radius $R$. Inside $R$ a place is more similar to a stored
+place than any far place is, so $R$ is the reach of the comparison. This section
+builds such a code (Section~\ref{sec:ideal}), shows that a random rotation and a
+threshold turn its units into place cells with several large fields while the
+similarity stays a function of distance (Section~\ref{sec:fields}), compares
+those fields with recordings (Section~\ref{sec:data}), and shows how a small
+network computes the code from grid cells (Section~\ref{sec:grid}).
+
+\section{An ideal code}\label{sec:ideal}
+
+\subsection{The requirement, and why the existing populations do not meet it}
+
+Let $c(x)\in\R^N$ be the activity of a population at position $x$. Its
+similarity between two positions is
+$S(x,x') = c(x)\cdot c(x')\,/\,|c(x)|\,|c(x')|$. We ask that
+\begin{equation}
+  S(x,x') = k(|x-x'|),
+  \label{eq:req}
+\end{equation}
+with $k$ falling smoothly and monotonically from $k(0)=1$. Two lengths describe
+such a code. The first is the half-height distance $w$, where $k(w) = 1/2$. It
+measures the width of the kernel. The second is the radius $R$, the largest
+distance at which a place is still more similar to $x$ than any far place is.
+It measures how far the comparison can be trusted, and it is what a memory can
+use. A finite code has chance similarities between unrelated places, and $R$ is
+where the kernel comes down to the largest of them. Section~\ref{sec:finite}
+makes this exact. We keep $R$ free, to be set by the distances over which
+places have to be compared.
+
+Neither population of the grid and place circuit of \citet{chandra2025} has a
+radius of more than about a cell (Fig.~\ref{fig:ideal}a). The grid code here
+has three modules with periods
+$\lambda_\ell = 11, 12, 13$ cells, so positions live on a torus of side
+$L = 11\cdot12\cdot13 = 1716$ cells. Its dot product is a sum over modules of a
+function of the displacement modulo $\lambda_\ell$. It falls to one half within
+2 cells, which is 0.17 of a period, and it comes back at each period. Along an
+axis, with the mean rate removed, the correlation of the grid code with itself
+is 0.89 at a displacement of 12 cells, so a place one period away is more
+similar than a place two cells away. Fig.~\ref{fig:ideal}a averages over
+directions, which lowers these returns. The circuit's hippocampal layer, a
+thresholded sparse random projection of the one-hot grid code, separates
+neighbouring positions. Its similarity falls to one half
+within one cell and is flat beyond. So the grid code reports that two places are
+close when they are a period apart, and the hippocampal layer reports that they are
+far unless they are the same place.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig1_ideal_code.pdf}
+  \caption{\textbf{The ideal code and its radius.}
+  \textbf{a}, Similarity against distance for the grid code (bumps of full
+  width 0.25 of a period), the hippocampal layer of the grid and place circuit (400
+  units), and the ideal code ($r = 16$ cells, $M = 512$). One grid period is 12
+  cells.
+  \textbf{b}, Dot product of the ideal code at three values of $r$, averaged
+  over directions, with the Gaussian of equation~\eqref{eq:k} (dashed). Circles
+  mark the half-height distance $w$ and diamonds the radius $R$, where the
+  kernel meets the far maximum $A$ (lower grey line, drawn for $r = 16$).
+  \textbf{c}, Standard deviation of the frozen error over 300 draws of the
+  frequencies (dots) and equation~\eqref{eq:var} (lines).
+  \textbf{d}, Largest frozen error on the whole torus, mean and s.d.\
+  over 6 draws (dots), the estimate of equation~\eqref{eq:alias} (lines) and
+  the bound of equation~\eqref{eq:hoeffding} with $\delta = 1/2$ (dashed).
+  \textbf{e}, Radius over $r$ from the measured far maximum (dots) and from
+  equation~\eqref{eq:R} (lines). The black line is $w/r$.
+  \textbf{f}, Share of the places at each distance that are more similar to the
+  origin than every far place, for $r = 16$. Dashed lines are $R$ from
+  equation~\eqref{eq:R}.
+  \textbf{g}, Radius over $r$ under unit noise, from the measured far maximum
+  (dots, 150 noise draws) and equation~\eqref{eq:Rnoise} (lines), $M = 512$.
+  \textbf{h}, Radius over $r$ against the number of units at four levels of
+  read noise $\eta$, equation~\eqref{eq:Rnoise}, with the measurements of panel
+  e (dots). With the read noise held fixed, many units leave it to set the
+  radius.
+  \textbf{i}, Radius of the thresholded code under unit noise, for
+  $N = 1024$, from whole-torus simulation (dots) and
+  Section~\ref{sec:thrradius} (lines).}
+  \label{fig:ideal}
+\end{figure}
+
+\subsection{Construction}
+
+Take the Gaussian kernel
+\begin{equation}
+  k(\Delta) = e^{-|\Delta|^2/2r^2}.
+  \label{eq:k}
+\end{equation}
+By Bochner's theorem a continuous kernel that depends only on $x - x'$ is
+positive definite exactly when it is the Fourier transform of a nonnegative
+density, and a sample from that density gives a finite code whose dot product
+approximates the kernel \citep{rahimi2007}. For \eqref{eq:k} the density is
+Gaussian. Draw $M$ frequency vectors $\omega_k \sim \mathcal{N}(0, r^{-2}I_2)$
+independently and set
+\begin{equation}
+  z(x) = \frac{1}{\sqrt M}\Bigl(\cos\omega_k\!\cdot\!x,\ \sin\omega_k\!\cdot\!x\Bigr)_{k=1}^{M}
+  \in \R^{N}, \qquad N = 2M.
+  \label{eq:z}
+\end{equation}
+Each of the $N$ units is a plane wave. The code has unit length at every
+position, and its dot product depends on the displacement alone:
+\begin{equation}
+  K_M(\Delta) \equiv z(x)\cdot z(x+\Delta) = \frac1M\sum_{k=1}^{M}\cos(\omega_k\!\cdot\!\Delta),
+  \qquad \E\,K_M(\Delta) = k(\Delta).
+  \label{eq:KM}
+\end{equation}
+\begin{derivation}
+Write $a_k = \omega_k\cdot x$ and $b_k = \omega_k\cdot(x+\Delta)$. Then
+$z(x)\cdot z(x+\Delta) = \frac1M\sum_k(\cos a_k\cos b_k + \sin a_k\sin b_k)
+= \frac1M\sum_k\cos(b_k - a_k) = \frac1M\sum_k\cos(\omega_k\cdot\Delta)$, and
+$\Delta = 0$ gives $|z(x)|^2 = 1$. For the mean, $\omega\cdot\Delta$ is Gaussian
+with mean zero and variance $|\Delta|^2/r^2$. A Gaussian $X$ with variance $s^2$
+has $\E\cos X = \operatorname{Re}\E\,e^{iX} = e^{-s^2/2}$, so
+$\E\cos(\omega\cdot\Delta) = e^{-|\Delta|^2/2r^2}$.
+\end{derivation}
+
+Setting $k(w) = 1/2$ gives the half-height distance
+\begin{equation}
+  w = r\sqrt{2\ln 2} \approx 1.18\,r .
+  \label{eq:wr}
+\end{equation}
+The width of the kernel is proportional to $r$, and the number of waves $M$
+does not move it. $M$ controls how closely $K_M$ follows $k$, and through that
+the radius $R$ (Fig.~\ref{fig:ideal}b).
+
+On the torus the frequencies must be integer multiples of $2\pi/L$. We use
+$\omega_k = 2\pi n_k/L$ with each component of $n_k$ a Gaussian of standard
+deviation $L/2\pi r$ rounded to the nearest integer. Rounding multiplies the
+expected kernel by $\sinc(\Delta_1/L)\,\sinc(\Delta_2/L)$, with
+$\sinc t = \sin(\pi t)/\pi t$, which is within 0.2\% of 1 for
+$|\Delta| \le 3r$ at $r = 16$. Simulations use $M = 512$, so $N = 1024$ units,
+and $r = 16$ cells unless stated.
+
+\subsection{Accuracy with a finite number of waves, and the radius}\label{sec:finite}
+
+The error $\varepsilon(\Delta) = K_M(\Delta) - k(\Delta)$ is fixed once the
+frequencies are drawn. We call it the frozen error. It has mean zero and
+\begin{align}
+  \Var\varepsilon(\Delta) &= \frac{\bigl(1 - k(\Delta)^2\bigr)^2}{2M},
+  \label{eq:var}\\
+  \Cov\bigl(\varepsilon(\Delta),\varepsilon(\Delta')\bigr) &=
+  \frac{k(\Delta-\Delta') + k(\Delta+\Delta')}{2M} - \frac{k(\Delta)\,k(\Delta')}{M}.
+  \label{eq:cov}
+\end{align}
+\begin{derivation}
+Let $c = \cos(\omega\cdot\Delta)$ and $c' = \cos(\omega\cdot\Delta')$ for one
+frequency. The product formula gives
+$\E[c\,c'] = \tfrac12\E[\cos(\omega\cdot(\Delta-\Delta')) + \cos(\omega\cdot(\Delta+\Delta'))]
+= \tfrac12[k(\Delta-\Delta') + k(\Delta+\Delta')]$, so
+$\Cov(c,c') = \tfrac12[k(\Delta-\Delta') + k(\Delta+\Delta')] - k(\Delta)k(\Delta')$.
+$K_M$ is the mean of $M$ independent copies, which divides the covariance by
+$M$ and gives \eqref{eq:cov}. With $\Delta' = \Delta$, and using
+$k(0) = 1$ and $k(2\Delta) = e^{-4|\Delta|^2/2r^2} = k(\Delta)^4$,
+the variance of one term is $\tfrac12(1 + k^4) - k^2 = \tfrac12(1-k^2)^2$.
+\end{derivation}
+
+The error is zero at the origin, where $K_M(0) = 1$ exactly, and rises to
+$1/\sqrt{2M}$ beyond about $2r$ (Fig.~\ref{fig:ideal}c). When $|\Delta|$ and
+$|\Delta'|$ both exceed about $3r$ the covariance \eqref{eq:cov} reduces to
+$k(\Delta-\Delta')/2M$, apart from the reflection $\Delta' \to -\Delta'$. Far
+from the origin the error is therefore a stationary random field with standard
+deviation $1/\sqrt{2M}$ and the same correlation function as the kernel, and it
+is Gaussian for large $M$ by the central limit theorem.
+
+What matters for comparing places is the largest error anywhere, since a far
+position with high similarity is a false match. A bound follows from
+Hoeffding's inequality. With probability at least $1-\delta$ over the draw of
+the frequencies,
+\begin{equation}
+  \max_{\Delta\ne0}\ \varepsilon(\Delta) \;\le\; \sqrt{\frac{2}{M}\,\ln\frac{L^2}{2\delta}}\,.
+  \label{eq:hoeffding}
+\end{equation}
+\begin{derivation}
+For a fixed $\Delta$, $\varepsilon(\Delta)$ is the mean of $M$ independent
+terms $\cos(\omega_k\cdot\Delta) - k(\Delta)$, each confined to an interval of
+length 2. Hoeffding's inequality \citep{hoeffding1963} gives
+$P(\varepsilon(\Delta)\ge a) \le \exp(-2M^2a^2/(M\cdot 2^2)) = e^{-Ma^2/2}$.
+The torus has $L^2 - 1$ nonzero displacements, and
+$K_M(\Delta) = K_M(-\Delta)$ leaves at most $L^2/2$ distinct values. The union
+bound gives $P(\max_{\Delta\ne0}\varepsilon(\Delta)\ge a) \le \tfrac12L^2e^{-Ma^2/2}$.
+Setting the right side to $\delta$ and solving for $a$ gives \eqref{eq:hoeffding}.
+\end{derivation}
+
+So the number of waves needed for a given worst error grows with the logarithm
+of the number of positions. A sharper estimate uses the structure of the far
+error. Lemma~\ref{lem:ec} in Section~\ref{sec:fieldstats} counts the regions
+where a smooth Gaussian field with the kernel's correlation function exceeds a
+level $u$. Applied to $\varepsilon\sqrt{2M}$ on the half torus, the level with
+one expected region solves
+\begin{equation}
+  \frac{L^2}{2r^2}\,\frac{u^*e^{-u^{*2}/2}}{(2\pi)^{3/2}} = 1,
+  \qquad
+  A \equiv \E\max_{\Delta}\,\varepsilon(\Delta) \approx \frac{u^*}{\sqrt{2M}} .
+  \label{eq:alias}
+\end{equation}
+We call $A$ the far maximum. It is the largest similarity that the code gives
+to an unrelated place anywhere on the torus. For $L = 1716$, $u^* = 4.18, 3.80,
+3.39$ at $r = 8, 16, 32$, and $A = 0.130, 0.119, 0.106$ at $M = 512$. The
+measured values are $0.135, 0.122, 0.106$ (Fig.~\ref{fig:ideal}d). The
+Hoeffding bound is about twice as large. Its exponent is $Ma^2/2$ where
+the Gaussian tail has $Ma^2$, and the union bound counts every displacement as
+independent.
+
+\paragraph{The radius.} A place at distance $d$ from a stored place can be
+told from every far place only while the kernel is above the far maximum. We
+define the radius by the two expectations,
+\begin{equation}
+  k(R) = A, \qquad\text{so}\qquad
+  R = r\sqrt{2\ln(1/A)} = r\sqrt{\ln(2M) - 2\ln u^*}\,.
+  \label{eq:R}
+\end{equation}
+Like $w$, the radius is proportional to $r$. Unlike $w$, it depends on the
+number of waves, as the square root of its logarithm, and on the size of the
+space through $u^*$. For $L = 1716$ and $r = 16$, $R = 1.22\,r$ at $M = 32$,
+$2.06\,r$ at $M = 512$ and $2.52\,r$ at $M = 4096$. At $M = 512$ this is
+$R = 1.75\,w$. Radii computed from the measured far maximum are within 5\% of
+\eqref{eq:R} for $M$ from 32 to 4096 and $r$ from 8 to 32
+(Fig.~\ref{fig:ideal}e).
+
+The definition uses expectations, and one draw of the code scatters around
+it. At distance $R$ the kernel of a draw is $A$ plus a frozen error of standard
+deviation $1/\sqrt{2M}$, so half of the places at that distance beat every far
+place. Nearly all do a little inside $R$ and nearly none a little outside,
+because the kernel changes by one standard deviation of the error over a
+distance $r/(u^*\sqrt{2\ln(1/A)})$, which is $0.13\,r$ at $M = 512$. In
+simulation the share of places that beat every far place falls through one
+half at $1.28\,r$, $2.05\,r$ and $2.51\,r$ for $M = 32$, 512 and 4096
+(Fig.~\ref{fig:ideal}f).
+
+\subsection{Noise}\label{sec:noise}
+
+Let every unit carry independent Gaussian noise, $\tilde z = z + \xi$ with
+$\xi\sim\mathcal{N}(0,\eta^2I_N)$. A unit's signal has mean square $1/N$, so
+the signal-to-noise ratio of one unit is $s = 1/N\eta^2$, and
+$\eta = 1/\sqrt{Ns}$. Two results follow.
+
+\paragraph{One similarity read.} The similarity of a noisy code to a stored
+clean one is $\tilde z(x)\cdot z(x') = K_M(x-x') + \xi\cdot z(x')$. Since
+$|z(x')| = 1$, the added term is $\mathcal{N}(0,\eta^2)$ at every displacement.
+Unit noise $\eta$ and the frozen error $1/\sqrt{2M}$ add in quadrature in a far
+read.
+
+\paragraph{The radius under noise.} Compare a noisy code with a clean one
+at every position $x$. The similarity is $K_M + \eta F(x)$, where
+$F(x) = \xi\cdot z(x)/\eta$ is linear in the noise. It is therefore a Gaussian
+field with unit variance and the kernel as its correlation function, since
+$\E[F(x)F(x')] = z(x)\cdot z(x') = K_M(x-x')$. A far place then has similarity
+$\varepsilon + \eta F$, with standard deviation $\sqrt{1/2M + \eta^2}$ and the
+same correlation function as before, so the far maximum and the radius of
+equation~\eqref{eq:R} become
+\begin{equation}
+  A_\eta = u^*\sqrt{\frac{1}{2M} + \eta^2}, \qquad
+  R_\eta = r\sqrt{2\ln(1/A_\eta)} .
+  \label{eq:Rnoise}
+\end{equation}
+The noise is not even in the displacement, so the count of
+equation~\eqref{eq:alias} runs over the whole torus and $u^*$ rises from $3.80$
+to $3.99$. At $M = 512$ and $r = 16$ the radius falls from $2.06\,r$
+without noise to $1.70\,r$ at $\eta = 0.05$, $1.32\,r$ at $0.1$ and $0.65\,r$
+at $0.2$, and it reaches zero at $\eta = 0.25$. Radii from the measured far
+maximum are within 3\% of \eqref{eq:Rnoise} for $\eta\le0.15$ and within 10\%
+at $\eta = 0.2$ (Fig.~\ref{fig:ideal}g).
+
+A finite number of units and noise add in the far similarity. What that
+means for a large population depends on where the noise comes from. If each
+unit has its own noise at a fixed signal-to-noise ratio $s$, then
+$\eta^2 = 1/Ns$ and $A_\eta = u^*\sqrt{(1 + 1/s)/N}$. The noise then acts as a
+smaller number of units, $Ns/(1+s)$, and the radius keeps growing with $N$. If
+instead the noise of a similarity read is fixed, as it is for noise shared
+across units or added downstream of them, then with many units the noise alone
+sets the radius, at $r\sqrt{2\ln(1/u^*\eta)}$ (Fig.~\ref{fig:ideal}h). At
+$\eta = 0.1$ this ceiling is $1.35\,r$, and $1024$ units already give
+$1.32\,r$.
+
+\paragraph{Summary.} The parameter $r$ is a pure length scale. The
+half-height distance is $w = 1.18\,r$ and the radius is
+$R_\eta = r\sqrt{2\ln(1/A_\eta)}$, where the far maximum $A_\eta$ is set by the
+number of units and the noise together. The size of
+the space enters through a logarithm. Appendix~\ref{sec:supp} gives two
+further accuracy results, the resolution of a position decoder, $\eta r$, and
+the error of the direction to a stored goal.
+
+\section{Rotation and a threshold give place fields}\label{sec:fields}
+
+\subsection{A rotation keeps every dot product}
+
+Let $Q$ be an orthogonal $N\times N$ matrix and $y(x) = Qz(x)$. Then
+\begin{equation}
+  y(x)\cdot y(x') = z(x)^\top Q^\top Q\,z(x') = z(x)\cdot z(x').
+  \label{eq:rot}
+\end{equation}
+The rotated code has the same kernel, the same frozen error and, since
+$Q\xi$ has the same distribution as $\xi$, the same behaviour under noise.
+Everything in Section~\ref{sec:ideal} holds for it unchanged. What changes is
+the tuning of single units.
+
+\subsection{Each rotated unit is a Gaussian random function with the kernel as its covariance}\label{sec:gp}
+
+Scale unit $i$ to unit variance, $u_i(x) = \sqrt N\,y_i(x)$, and write row $i$
+of $Q$ as $q_i = (\alpha_i, \beta_i)$ with $\alpha_i, \beta_i\in\R^M$. Then
+\begin{equation}
+  u_i(x) = \sqrt2\sum_{k=1}^{M}\bigl(\alpha_{ik}\cos\omega_k\!\cdot\!x + \beta_{ik}\sin\omega_k\!\cdot\!x\bigr).
+  \label{eq:unit}
+\end{equation}
+Every rotated unit is a sum of the same $M$ waves with its own amplitudes and
+phases. If $Q$ is drawn uniformly from the orthogonal group, then for fixed
+frequencies
+\begin{equation}
+  u_i(x) = \gamma_i\,h_i(x), \qquad h_i\sim\mathcal{GP}\bigl(0, K_M\bigr),
+  \qquad \gamma_i = 1 + O(N^{-1/2}),
+  \label{eq:gp}
+\end{equation}
+where $\mathcal{GP}(0,K_M)$ is the Gaussian process with mean zero and
+covariance $K_M(x-x')$, and $\gamma_i$ is one number per unit.
+\begin{derivation}
+A row of a uniformly random orthogonal matrix is uniform on the unit sphere,
+and such a vector can be written $q_i = g/|g|$ with $g\sim\mathcal{N}(0,I_N)$.
+Then $u_i(x) = (\sqrt N/|g|)\,g\cdot z(x)$. Define $h_i(x) = g\cdot z(x)$. For
+fixed frequencies $h_i$ is a linear function of the Gaussian vector $g$, so its
+values at any set of positions are jointly Gaussian with mean zero and
+$\E[h_i(x)h_i(x')] = z(x)^\top\E[gg^\top]z(x') = z(x)\cdot z(x') = K_M(x-x')$.
+The factor $\gamma_i = \sqrt N/|g|$ does not depend on $x$. Since $|g|^2$ has
+mean $N$ and variance $2N$, $\gamma_i = 1 + O(N^{-1/2})$, with standard
+deviation $1/\sqrt{2N} = 2\%$ at $N = 1024$.
+\end{derivation}
+
+Three remarks make the statement precise.
+
+First, the covariance of a single unit's tuning equals the similarity of the
+population. A unit's tuning curve is correlated with itself over the distance
+over which the population vector is correlated with itself. The covariance is
+$K_M = k + \varepsilon$, so it equals the Gaussian kernel up to the frozen error
+of order $1/\sqrt{2M}$.
+
+Second, equation~\eqref{eq:unit} is the standard spectral construction of a
+stationary Gaussian process, a sum of plane waves with frequencies drawn from
+the spectral density and Gaussian coefficients. Seen over space for one fixed
+unit, the values of $u_i$ are close to Gaussian already at moderate $M$. Their
+excess kurtosis is $-3/(M+1)$.
+\begin{derivation}
+Write \eqref{eq:unit} as $u = \sqrt2\sum_k\rho_k\cos(\omega_k\cdot x - \varphi_k)$
+with $\rho_k^2 = \alpha_k^2 + \beta_k^2$ and $\sum_k\rho_k^2 = 1$. For distinct
+frequencies and $x$ uniform on the torus the $M$ phases are uncorrelated and
+uniform, and treating them as independent the fourth cumulant of $u$ is the
+sum of the terms' fourth cumulants. One term $X = \sqrt2\rho\cos U$ has
+$\E X^2 = \rho^2$ and $\E X^4 = 4\rho^4\cdot\tfrac38$, so its fourth cumulant
+is $\tfrac32\rho^4 - 3\rho^4 = -\tfrac32\rho^4$. For $q$ uniform on the sphere
+in $\R^N$, $\E\alpha^4 = 3/N(N+2)$ and $\E\alpha^2\beta^2 = 1/N(N+2)$, so
+$\E\rho^4 = 8/N(N+2)$ and $\sum_k\E\rho_k^4 = 4/(N+2) = 2/(M+1)$. The excess
+kurtosis is $-\tfrac32\cdot2/(M+1)$.
+\end{derivation}
+\noindent This is $-0.006$ at $M = 512$ and $-0.09$ at $M = 32$. We measure
+$-0.004$ and $-0.11$. The argument for \eqref{eq:gp} uses only that the rows
+are isotropic, $\E[q_iq_i^\top] = I_N/N$, and spread over many waves, so a
+structured rotation that is cheaper to apply should serve as well. We did not
+test one.
+
+Third, the units are not independent draws. The rows of $Q$ are orthogonal, and
+by \eqref{eq:rot}
+\begin{equation}
+  \frac1N\sum_{i=1}^{N}u_i(x)\,u_i(x') = K_M(x-x') \quad\text{exactly.}
+  \label{eq:popexact}
+\end{equation}
+If the $N$ units were independent draws from the same process, this average
+would equal the kernel only up to a sampling error of standard deviation
+$\sqrt{(1+K_M^2)/N}$, including at zero displacement, where the squared length
+of the code would vary from place to place by $\sqrt{2/N}$.
+
+\paragraph{Relation to the model of Mainali et al.} \citet{mainali2025} model
+the input to a CA1 cell as a draw $h(x)$ from a stationary Gaussian process
+with covariance $\rho(x-x')$, and its firing rate as
+$\max\bigl(h(x) - \theta\sqrt{\rho(0)},\,0\bigr)$. They show that field
+statistics depend on two numbers, the normalised threshold $\theta$ and the
+correlation length $\sqrt{-\rho(0)/\rho''(0)}$, and they simulate with a
+Gaussian $\rho$. For the kernel \eqref{eq:k}, $k''(0) = -1/r^2$, so the
+correlation length is $r$. With the threshold of the next subsection, each unit
+of the rotated code therefore follows their model with correlation length $r$
+and the same $\theta$, exactly in the limit of many waves and up to the gain
+$\gamma_i$ and the frozen error otherwise. Their results for the distributions
+of field sizes, gaps and counts apply to these units. The code differs from
+their model in two ways. Its units are tied together by \eqref{eq:popexact}, so
+the population carries the kernel without sampling error. And the correlation
+structure, which their model takes as given, is here fixed by what the
+population is for, and is computed from grid cells
+(Section~\ref{sec:grid}).
+
+\subsection{A threshold keeps similarity a function of distance and narrows it}\label{sec:threshold}
+
+Let each unit fire above a threshold,
+\begin{equation}
+  a_i(x) = \pos{u_i(x) - \theta}, \qquad f = \Qt(\theta),
+  \label{eq:rate}
+\end{equation}
+where $\Qt$ is the upper tail of the standard normal distribution and $f$ is
+the share of units active at a place, which is also the share of space in
+which one unit is active. For two positions whose inputs have correlation
+$\rho = K_M(x-x')$, the average over units converges to an expectation over a
+standard bivariate normal pair $(u,v)$ with correlation $\rho$:
+\begin{equation}
+  \frac1N\sum_ia_i(x)\,a_i(x') \;\to\; G_\theta(\rho) \equiv \E\bigl[\pos{u-\theta}\pos{v-\theta}\bigr].
+  \label{eq:G}
+\end{equation}
+The function $G_\theta$ has the form
+\begin{equation}
+  G_\theta(\rho) = m_\theta^2 + \int_0^\rho\!\Lambda_\theta(s)\,ds,
+  \qquad
+  \Lambda_\theta(s) = \Qt(\theta)^2 + \int_0^s\frac{e^{-\theta^2/(1+t)}}{2\pi\sqrt{1-t^2}}\,dt,
+  \label{eq:Gform}
+\end{equation}
+with $m_\theta = \phi(\theta) - \theta\,\Qt(\theta)$ the mean rate, $\phi$ the
+standard normal density, and
+$G_\theta(1) = (1+\theta^2)\,\Qt(\theta) - \theta\,\phi(\theta)$.
+\begin{derivation}
+Let $p_\rho(u,v)$ be the bivariate normal density, with Fourier
+representation
+\[
+  p_\rho(u,v) = \frac{1}{(2\pi)^2}\iint e^{-i(su+tv)}\,e^{-(s^2+2\rho st+t^2)/2}\,ds\,dt .
+\]
+A derivative in $\rho$ multiplies the integrand by $-st$, and so does
+$\partial^2/\partial u\,\partial v$. Hence
+$\partial_\rho p_\rho = \partial_u\partial_vp_\rho$ \citep{price1958}. For any
+functions $A, B$ of moderate growth, two integrations by parts give
+$\frac{d}{d\rho}\E[A(u)B(v)] = \iint A(u)B(v)\,\partial_u\partial_vp_\rho
+= \E[A'(u)B'(v)]$. With $A(u) = \pos{u-\theta}$, $A'(u) = \mathbf{1}[u>\theta]$,
+so $G_\theta'(\rho) = P(u>\theta, v>\theta) \equiv \Lambda_\theta(\rho)$.
+Applying the same rule to the indicators, whose derivatives are point masses at
+$\theta$, gives
+$\Lambda_\theta'(\rho) = p_\rho(\theta,\theta)
+= (2\pi\sqrt{1-\rho^2})^{-1}\exp\bigl(-(2\theta^2 - 2\rho\theta^2)/2(1-\rho^2)\bigr)
+= (2\pi\sqrt{1-\rho^2})^{-1}e^{-\theta^2/(1+\rho)}$.
+At $\rho = 0$ the pair is independent, so $\Lambda_\theta(0) = \Qt(\theta)^2$
+and $G_\theta(0) = m_\theta^2$. Integrating twice gives \eqref{eq:Gform}. The
+two moments follow from $\int_\theta^\infty u\,\phi = \phi(\theta)$ and
+$\int_\theta^\infty u^2\phi = \theta\phi(\theta) + \Qt(\theta)$:
+$m_\theta = \int_\theta^\infty(u-\theta)\phi = \phi(\theta) - \theta\Qt(\theta)$
+and
+$G_\theta(1) = \int_\theta^\infty(u-\theta)^2\phi
+= \theta\phi + \Qt - 2\theta\phi + \theta^2\Qt$.
+\end{derivation}
+\noindent As a check, at $\theta = 0$ the inner integral is
+$\arcsin(s)/2\pi$ and \eqref{eq:Gform} integrates to
+$G_0(\rho) = \bigl[\sqrt{1-\rho^2} + \rho\,(\pi - \arccos\rho)\bigr]/2\pi$, the
+known kernel of rectified Gaussian units \citep{cho2009}.
+
+Three consequences follow, and together they are the sense in which the
+threshold keeps the similarity property.
+
+\emph{Similarity is still a decreasing function of distance alone.} Since
+$\Lambda_\theta > 0$, $G_\theta$ is increasing, and $\rho = K_M(x-x')$ depends
+only on the displacement.
+
+\emph{It sits on a floor, which uniform inhibition removes.} Rates are
+nonnegative, so two unrelated places still have dot product
+$G_\theta(0) = m_\theta^2$. As a share of the peak this floor is
+$m_\theta^2/G_\theta(1)$, which is $1/\pi = 0.32$ at $\theta = 0$ and $0.057$
+at $f = 10\%$. Subtracting the mean rate from every unit, which is what one
+uniform inhibitory input does, leaves
+\begin{equation}
+  \kappa_\theta(\rho) = \frac{G_\theta(\rho) - m_\theta^2}{G_\theta(1) - m_\theta^2},
+  \label{eq:kappa}
+\end{equation}
+which runs from 0 to 1. We use $\kappa_\theta$ as the similarity of the
+thresholded code.
+
+\emph{It is narrower.} $\Lambda_\theta$ is increasing, so $\kappa_\theta$ is
+convex, and with $\kappa_\theta(0) = 0$ and $\kappa_\theta(1) = 1$ this gives
+$\kappa_\theta(\rho)\le\rho$. Let $\rho_{1/2}(\theta)$ solve
+$\kappa_\theta(\rho_{1/2}) = \tfrac12$. With the Gaussian kernel the
+half-height distance of the thresholded code is
+\begin{equation}
+  w = c(\theta)\,r, \qquad c(\theta) = \sqrt{2\ln\bigl(1/\rho_{1/2}(\theta)\bigr)}.
+  \label{eq:c}
+\end{equation}
+The factor $c$ falls
+from $1.18$ without a threshold to $1.05$ at $50\%$ active, $0.82$ at $10\%$
+and $0.67$ at $2\%$ (Table~\ref{tab:family}, Fig.~\ref{fig:fields}b,c). $M$
+does not enter. It only adds the frozen error. Measured in units of the
+draw's own kernel scale ($16.4$ cells from its half-height distance, for a
+nominal $r = 16$), half-height distances are 1 to 4\% below \eqref{eq:c}, and
+within 0.5\% of the prediction when $\kappa_\theta$ is applied to the draw's
+own $K_M$ instead of to $k$. The
+radius of the thresholded code depends on its far similarities as well, and
+Section~\ref{sec:thrradius} derives it.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig2_place_fields.pdf}
+  \caption{\textbf{Rotation and threshold give place fields.}
+  \textbf{a}, One unit before the rotation, after it, and at four active
+  shares, on a patch of 40 by 40 grid periods, for $N = 1024$ units. Each row
+  holds the radius $R$ fixed by choosing $r$ from equation~\eqref{eq:Rthr},
+  and the same random numbers are used throughout, so rows differ only in
+  scale. Along a row the fields keep about the same size and the gaps grow.
+  \textbf{b}, Similarity against distance at fixed $r = 16$. The rotated code
+  (open dots) has the dot product of the ideal code (black). Thresholded codes
+  (dots, mean rate removed) follow $\kappa_\theta$ of
+  equation~\eqref{eq:kappa} applied to the measured kernel (lines).
+  \textbf{c}, Half-height distance $w$ (orange) and radius $R$ (black), each
+  over $r$, against the active share. Lines are equations~\eqref{eq:c} and
+  \eqref{eq:Rthr}, the latter for $N = 1024$ (solid) and $N = 4096$ (dashed).
+  Dots are measurements, with $R$ measured on the whole torus for $N = 1024$
+  (filled) and $N = 4096$ (open).
+  \textbf{d}, Field diameter, field length on a track and field spacing, each
+  over the radius $R$, for $N = 1024$. Dots use 16 units measured over the
+  whole torus and the measured radius. Lines are
+  equations~\eqref{eq:fieldstats}, \eqref{eq:track} and \eqref{eq:Rthr}.
+  \textbf{e}, Distribution of field areas over the predicted mean, against the
+  exponential law.}
+  \label{fig:fields}
+\end{figure}
+
+\subsection{Field size, number and spacing}\label{sec:fieldstats}
+
+A field of unit $i$ is a connected region where $u_i > \theta$. Counting such
+regions rests on one result for smooth Gaussian fields
+\citep{adler2007}, which we derive in two dimensions.
+
+\begin{lemma}\label{lem:ec}
+Let $h$ be a stationary Gaussian field on the plane with mean zero, unit
+variance and covariance $\rho(\Delta)$ that is smooth, even in each coordinate
+and has $-\partial_a\partial_b\rho(0) = \lambda_2\delta_{ab}$. The expected
+Euler characteristic of the set $\{h\ge u\}$ per unit area is
+\begin{equation}
+  \nu(u) = \frac{\lambda_2}{(2\pi)^{3/2}}\,u\,e^{-u^2/2},
+  \qquad\text{and for the kernel \eqref{eq:k}}\qquad
+  \nu(u) = \frac{u\,e^{-u^2/2}}{(2\pi)^{3/2}\,r^2}.
+  \label{eq:ec}
+\end{equation}
+\end{lemma}
+\begin{derivation}[Proof]
+\emph{Step 1.} By Morse theory the Euler characteristic of $\{h\ge u\}$ is the
+number of maxima minus the number of saddles plus the number of minima of $h$
+inside the set. With $H$ the Hessian of $h$, the determinant of $H$ is positive
+at maxima and minima and negative at saddles, so the Euler characteristic is
+$\sum\operatorname{sign}\det H$ over critical points with $h\ge u$.
+
+\emph{Step 2.} A sum over the zeros of $\nabla h$ can be written as an
+integral, $\sum_{x_c}F(x_c) = \int\delta(\nabla h(x))\,|\det H(x)|\,F(x)\,dx$.
+With $F = \operatorname{sign}(\det H)\,\mathbf{1}[h\ge u]$ and stationarity,
+the expected Euler characteristic per unit area is
+$\nu(u) = \E\bigl[\delta(\nabla h)\,\det H\;\mathbf{1}[h\ge u]\bigr]$ at one
+point.
+
+\emph{Step 3.} Covariances of derivatives of $h$ are derivatives of $\rho$:
+$\E[\partial_ah\,\partial_bh] = -\partial_a\partial_b\rho(0) = \lambda_2\delta_{ab}$,
+$\E[h\,\partial_ah] = \partial_a\rho(0) = 0$ and
+$\E[\partial_ah\,H_{bc}] = \partial_a\partial_b\partial_c\rho(0) = 0$, the last
+two because odd derivatives of an even function vanish at zero. So $\nabla h$
+is independent of $(h, H)$ and has density $1/2\pi\lambda_2$ at zero. Hence
+$\nu(u) = (2\pi\lambda_2)^{-1}\,\E\bigl[\det H\;\mathbf{1}[h\ge u]\bigr]$.
+
+\emph{Step 4.} $\E[h\,H_{ab}] = \partial_a\partial_b\rho(0) = -\lambda_2\delta_{ab}$,
+so given $h = v$ the Hessian is $H = -\lambda_2vI + \tilde H$ with $\tilde H$
+Gaussian, mean zero and independent of $h$. Then
+$\E[\det H\mid h=v] = \lambda_2^2v^2 + \Cov(\tilde H_{11},\tilde H_{22}) - \Var(\tilde H_{12})$.
+With $\rho_{abcd} = \partial_a\partial_b\partial_c\partial_d\rho(0)$,
+$\E[H_{ab}H_{cd}] = \rho_{abcd}$, so
+$\Cov(\tilde H_{11},\tilde H_{22}) = \rho_{1122} - \lambda_2^2$ and
+$\Var(\tilde H_{12}) = \rho_{1212} = \rho_{1122}$. The fourth derivatives
+cancel and $\E[\det H\mid h=v] = \lambda_2^2(v^2-1)$.
+
+\emph{Step 5.} Since $\frac{d}{dv}[-v\phi(v)] = (v^2-1)\phi(v)$,
+$\nu(u) = \frac{\lambda_2}{2\pi}\int_u^\infty(v^2-1)\phi(v)\,dv
+= \frac{\lambda_2}{2\pi}\,u\,\phi(u)$, which is \eqref{eq:ec}. For
+\eqref{eq:k}, $\partial_a\partial_bk(0) = -\delta_{ab}/r^2$, so
+$\lambda_2 = 1/r^2$.
+\end{derivation}
+
+A region without holes contributes one to the Euler characteristic. At
+thresholds high enough that fields have no holes and the background is
+connected, $\nu(\theta)$ is therefore the number of fields per unit area.
+Since a unit is active on a share $\Qt(\theta)$ of space, the mean field area
+$\bar a$, the diameter $D$ of a disc of that area, and the spacing
+$\ell_s$ between fields are
+\begin{equation}
+  \bar a = \frac{\Qt(\theta)}{\nu(\theta)} = (2\pi)^{3/2}r^2\,\frac{\Qt(\theta)\,e^{\theta^2/2}}{\theta},
+  \qquad D = 2\sqrt{\bar a/\pi},
+  \qquad \ell_s = \nu(\theta)^{-1/2}.
+  \label{eq:fieldstats}
+\end{equation}
+For large $\theta$, $\Qt(\theta)\approx\phi(\theta)/\theta$, so
+$\bar a\to2\pi r^2/\theta^2$ and $D\to2\sqrt2\,r/\theta$, while the spacing
+grows as $e^{\theta^2/4}$. Raising the threshold shrinks fields in proportion
+to $1/\theta$ and spreads them apart much faster.
+
+Recordings on tracks see a one-dimensional slice of a unit's tuning. Along a
+line, the mean length of a field is
+\begin{equation}
+  \bar\ell = 2\pi r\,\Qt(\theta)\,e^{\theta^2/2} \;\to\; \sqrt{2\pi}\,r/\theta .
+  \label{eq:track}
+\end{equation}
+\begin{derivation}
+Along a line $h$ is a stationary Gaussian process with $\E[h'^2] = \lambda_2$,
+and $h'$ is independent of $h$ at the same point. The rate of upward crossings
+of the level $\theta$ is
+$\E\bigl[\delta(h-\theta)\,\pos{h'}\bigr] = \phi(\theta)\,\E\pos{h'}
+= \phi(\theta)\sqrt{\lambda_2/2\pi} = e^{-\theta^2/2}/2\pi r$
+\citep{rice1945}. Each field starts at one upward crossing, and fields cover a
+share $\Qt(\theta)$ of the line, so the mean length is $\Qt(\theta)$ over the
+crossing rate.
+\end{derivation}
+
+Units of the code follow these formulas (Fig.~\ref{fig:fields}d). Over 16
+units measured on the whole torus at active shares from 2 to 20\%, the number
+of fields is within 7\% of \eqref{eq:ec} and the three sizes are within 4\% of
+\eqref{eq:fieldstats} and \eqref{eq:track}, again in units of the draw's own
+kernel scale. With the nominal $r$ the sizes agree within about 1\%. At 50\% active the active region
+of a unit is one connected web and the formulas do not apply.
+
+The shape of a field follows from the same quantities. Near a maximum of
+height $u_{\max}$ well above $\theta$, Step 4 gives a Hessian close to
+$-u_{\max}I/r^2$, so the unit is a paraboloid and its field is a disc of
+radius $\varrho$ with $\varrho^2 = 2r^2(u_{\max}-\theta)/u_{\max}$. The excess
+$u_{\max}-\theta$ of a high maximum is close to exponential with mean
+$1/\theta$, so field areas $\pi\varrho^2$ are exponential with mean
+$2\pi r^2/\theta^2$, in agreement with the limit of \eqref{eq:fieldstats}.
+This is the area distribution of \citet{mainali2025} in two dimensions, and
+the code's units have it (Fig.~\ref{fig:fields}e).
+
+\subsection{The radius after a threshold}\label{sec:thrradius}
+
+The radius of the thresholded code is where its mean similarity,
+$\kappa_\theta(k(d))$, comes down to its far maximum. Fix a stored place $g$
+and write $b_i = a_i(g)$ for its rates. The similarity of a place $x$ to it,
+with the mean rate removed, is
+\begin{equation}
+  S(x) = \frac{1}{NV}\sum_{i=1}^{N}\bigl(a_i(x) - m_\theta\bigr)\bigl(b_i - m_\theta\bigr),
+  \qquad V = G_\theta(1) - m_\theta^2 ,
+  \label{eq:S}
+\end{equation}
+so that $S(g)\approx1$. For $x$ far from $g$ it has three properties.
+
+\emph{Its standard deviation is $1/\sqrt N$, as without a threshold.} Far from
+the goal $u_i(x)$ is independent of $u_i(g)$, so each term of \eqref{eq:S} is
+a product of two independent centred rates and has variance $V^2$. Treating
+the $N$ units as independent, $\Var S = NV^2/(NV)^2 = 1/N$.
+
+\emph{Its correlation function is the thresholded kernel.} For two far places,
+\[
+  \E[S(x)S(x')] = \frac{1}{(NV)^2}\sum_i\E\bigl[(a_i(x)-m_\theta)(a_i(x')-m_\theta)\bigr]\,
+  \E\bigl[(b_i-m_\theta)^2\bigr] = \frac{\kappa_\theta\bigl(K_M(x-x')\bigr)}{N} .
+\]
+Near zero displacement
+$\kappa_\theta(k(d)) \approx 1 - (f/V)\,d^2/2r^2$, because
+$\kappa_\theta'(1) = \Lambda_\theta(1)/V = f/V$. The far similarity is therefore
+a random field with second spectral moment $\lambda_2 = f/Vr^2$.
+
+\emph{Its upper tail is heavier than a Gaussian's when few units are active at
+both places.} The expected number of units active at both is $f^2N$, which is
+10 at 10\% active and $N = 1024$. A far place can then share a few strongly
+active units with the goal, and such places set the maximum.
+
+The lemma applies to the far similarity only approximately, because
+$\kappa_\theta(k(d))$ has a term in $|d|^3$ at zero and $S$ has kinks at the
+edges of fields. We use its count as an estimate and check the result by
+simulation. When $f^2N$ is large the far similarity is Gaussian and
+Lemma~\ref{lem:ec} gives its maximum directly. The field is not even about the
+goal, so the count runs over the whole torus:
+\begin{equation}
+  \frac{L^2f}{Vr^2}\,\frac{u\,e^{-u^2/2}}{(2\pi)^{3/2}} = 1, \qquad
+  A_\theta = \frac{u}{\sqrt N} \qquad (f^2N\ \text{large}).
+  \label{eq:Agauss}
+\end{equation}
+For any $f^2N$ we keep the same count of independent places and replace the
+Gaussian tail by the tail of the sum \eqref{eq:S} itself. For large $u$ the
+density of Lemma~\ref{lem:ec} is the number of patches per unit area,
+$\lambda_2u^2/2\pi$, times the Gaussian tail probability $\Qt(u)\approx\phi(u)/u$.
+With $P_\theta$ the tail of $S$,
+\begin{equation}
+  \frac{L^2f}{Vr^2}\,\frac{u^2}{2\pi}\,P_\theta\!\Bigl(S > \frac{u}{\sqrt N}\Bigr) = 1,
+  \qquad A_\theta = \frac{u}{\sqrt N},
+  \label{eq:Athr}
+\end{equation}
+and the radius follows as in equation~\eqref{eq:R},
+\begin{equation}
+  \kappa_\theta\bigl(e^{-R^2/2r^2}\bigr) = A_\theta .
+  \label{eq:Rthr}
+\end{equation}
+The tail comes from a saddle point. Given the goal, the terms of \eqref{eq:S}
+are independent over units, and the cumulant generating function of $NV\,S$ is
+\begin{equation}
+  K(t) = \sum_{i=1}^{N}\Bigl[\ln M_\theta(tc_i) - tc_im_\theta\Bigr], \qquad
+  c_i = b_i - m_\theta, \qquad
+  M_\theta(s) = \Phi(\theta) + e^{s^2/2 - s\theta}\,\Qt(\theta - s),
+  \label{eq:cgf}
+\end{equation}
+with $\Phi = 1 - \Qt$. Then
+$P_\theta(NV\,S > y) \approx \exp\bigl(K(\hat t) - \hat ty\bigr)\big/\hat t\sqrt{2\pi K''(\hat t)}$
+with $K'(\hat t) = y$. For a typical goal we place its inputs $u_i(g)$ at the
+$N$ quantiles of a standard normal.
+\begin{derivation}
+$M_\theta(s) = \E\,e^{s\pos{u-\theta}}$ for a standard normal $u$. Below the
+threshold the exponent is zero, which contributes $\Phi(\theta)$. Above it,
+$\int_\theta^\infty e^{s(u-\theta)}\phi(u)\,du
+= e^{-s\theta}e^{s^2/2}\int_\theta^\infty\phi(u-s)\,du
+= e^{s^2/2-s\theta}\,\Qt(\theta-s)$ by completing the square. A unit with goal
+weight $c_i$ contributes $c_i(a_i(x) - m_\theta)$ to $NV\,S$, whose cumulant
+generating function is $\ln M_\theta(tc_i) - tc_im_\theta$, and independent
+terms add. The tail formula is the standard saddle-point approximation for a
+sum of independent terms. When every $tc_i$ is small,
+$\ln M_\theta(s) - sm_\theta \approx Vs^2/2$ and $\sum_ic_i^2 = NV$, so
+$K(t) = N V^2t^2/2$, the tail is Gaussian with standard deviation $V\sqrt N$,
+and \eqref{eq:Athr} reduces to \eqref{eq:Agauss}.
+\end{derivation}
+
+We checked these on the whole torus for $N = 1024$ and $N = 4096$ units at
+$r = 16$, with the similarity of every position to each of several goals
+(Fig.~\ref{fig:fields}c). The far standard deviation is within 8\% of
+$1/\sqrt N$ at every active share. For $N = 1024$ the far maximum is $0.14$,
+$0.17$, $0.23$ and $0.32$ at 50, 20, 10 and 5\% active, where
+\eqref{eq:Athr} gives $0.14$, $0.17$, $0.23$ and $0.37$ and the Gaussian limit
+\eqref{eq:Agauss} gives $0.13$ throughout. The radius is $1.87$, $1.59$,
+$1.27$ and $1.00$ times $r$, against $1.87$, $1.54$, $1.25$ and $0.92$ from
+\eqref{eq:Rthr}. For $N = 4096$ the radius is $2.18$, $1.93$, $1.68$, $1.44$ and $1.06$
+times $r$ at 50, 20, 10, 5 and 2\% active, against $2.21$, $1.94$, $1.69$,
+$1.41$ and $1.00$. The estimate is within 3\% wherever at least 100 units are
+active at a place and within 9\% for 50 to 100. At 2\% active and $N = 1024$ only 20 units are active at a place.
+The measured radius is $0.63\,r$, the estimate $0.41\,r$ is too low, and
+the code is close to having no radius at all. These measurements use one draw
+of the code and 8 goals (6 at $N = 4096$). The radius varies between goals
+with a standard deviation of $0.04$ to $0.17\,r$, largest for sparse codes, so
+its mean is known to within 3 to 6\%, which is the size of the agreement
+quoted.
+
+Unit noise enters as it does without a threshold. Noise $\eta$ on the stored
+pattern, in units where the mean-removed code has unit length, adds a Gaussian
+term of variance $\eta^2$ with the kernel's correlation function to the far
+similarity, which adds $\eta^2(NV)^2t^2/2$ to $K(t)$. On the whole torus at
+$N = 1024$ the resulting radius is within 6\% of the simulation for 5 to 50\%
+active at $\eta = 0.05$ and $0.1$ (Fig.~\ref{fig:ideal}i). As without a
+threshold, a fixed read noise sets the radius once units are many, and noise
+at a fixed signal-to-noise ratio per unit shrinks as units are added.
+
+Two consequences follow. In a small population a sparse code has a short
+radius for its kernel. At $N = 1024$ the ratio $R/w$ is $1.75$ without a
+threshold and $1.77$, $1.70$, $1.52$ and $1.23$ at 50, 20, 10 and 5\% active.
+And a sparse code recovers its radius with more units, because the number of
+units active at both places grows. At 10\% active $R/w$ is $1.5$ for
+$N = 1024$, $2.4$ for $10^4$ and $3.0$ for $10^5$. For $N = 10^5$ it is
+between $2.7$ and $3.0$ at every active share from 1 to 50\%, above the $2.5$
+of the code without a threshold (Table~\ref{tab:family}).
+
+\begin{table}[tbp]
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{rrccccccccccc}
+\toprule
+ & & & & \multicolumn{3}{c}{over $r$} & \multicolumn{3}{c}{over $2w$} & \multicolumn{3}{c}{$R/r$ for $N$ of}\\
+\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}
+active $f$ & $\theta$ & $w/r$ & floor & $D$ & $\bar\ell$ & $\ell_s$ & $D$ & $\bar\ell$ & $\ell_s$ & $10^3$ & $10^4$ & $10^5$\\
+\midrule
+no threshold & & 1.18 & 0 & & & & & & & 2.06 & 2.56 & 2.97\\
+50\% & 0.00 & 1.05 & 0.318 &      & 3.14 &       &      & 1.49 &     & 1.87 & 2.40 & 2.84\\
+20\% & 0.84 & 0.91 & 0.118 & 2.61 & 1.79 & 5.16  & 1.44 & 0.99 & 2.8 & 1.54 & 2.16 & 2.64\\
+10\% & 1.28 & 0.82 & 0.057 & 1.89 & 1.43 & 5.29  & 1.15 & 0.87 & 3.2 & 1.25 & 1.93 & 2.45\\
+5\%  & 1.64 & 0.75 & 0.028 & 1.54 & 1.22 & 6.09  & 1.03 & 0.81 & 4.1 & 0.92 & 1.67 & 2.24\\
+2\%  & 2.05 & 0.67 & 0.011 & 1.27 & 1.04 & 7.95  & 0.95 & 0.77 & 5.9 & 0.63$^*$ & 1.29 & 1.92\\
+1\%  & 2.33 & 0.62 & 0.005 & 1.14 & 0.94 & 10.07 & 0.91 & 0.75 & 8.1 &      & 0.99 & 1.66\\
+\bottomrule
+\end{tabular}
+\caption{\textbf{The family of codes.} For each active share, the threshold,
+the half-height distance from equation~\eqref{eq:c}, the floor
+$m_\theta^2/G_\theta(1)$ of the similarity before the mean rate is removed, and
+the field diameter $D$, track length $\bar\ell$ and spacing $\ell_s$ of
+equations~\eqref{eq:fieldstats} and \eqref{eq:track}, over $r$ and over the
+kernel's full width $2w$. The last three columns give the radius from
+equations~\eqref{eq:R} and \eqref{eq:Rthr} for $N = 1024$, $10^4$ and $10^5$
+units on the torus of side 1716 at $r = 16$. In two dimensions the field count
+is not defined at 50\% active. $^*$Measured; with 20 units active at a place
+the estimate does not apply, and at 1\% the code has no radius.}
+\label{tab:family}
+\end{table}
+
+\subsection{For a given radius, a range of field sizes and gaps}\label{sec:lock}
+
+Sections~\ref{sec:threshold} to \ref{sec:thrradius} give every quantity as a
+function of $r$ and $\theta$. The memory, however, fixes the radius $R$. With
+$R$ fixed, a code is still free in its length scale $r$ and its threshold, and
+equation~\eqref{eq:Rthr} says how clean the comparison has to be, that is how
+many units or how little noise, for that pair to have radius $R$. The result
+is a family of codes with the same radius and different place tuning
+(Table~\ref{tab:fixedR}, Fig.~\ref{fig:fields}a,d).
+
+\begin{table}[tbp]
+\centering\small
+\begin{tabular}{rccccccccc}
+\toprule
+ & \multicolumn{3}{c}{field diameter $/\,R$} & \multicolumn{3}{c}{track length $/\,R$} & \multicolumn{3}{c}{field spacing $/\,R$}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+active $f$ & $10^3$ & $10^4$ & $10^5$ & $10^3$ & $10^4$ & $10^5$ & $10^3$ & $10^4$ & $10^5$\\
+\midrule
+20\% & 1.69 & 1.21 & 0.99 & 1.16 & 0.83 & 0.68 & 3.3 & 2.4 & 2.0\\
+10\% & 1.51 & 0.98 & 0.77 & 1.14 & 0.74 & 0.58 & 4.2 & 2.7 & 2.2\\
+5\%  & 1.68 & 0.92 & 0.69 & 1.33 & 0.73 & 0.54 & 6.6 & 3.6 & 2.7\\
+2\%  & 2.0$^*$ & 0.99 & 0.66 & 1.6$^*$ & 0.80 & 0.54 & 12$^*$ & 6.2 & 4.1\\
+1\%  &      & 1.14 & 0.68 &      & 0.95 & 0.57 &     & 10.1 & 6.1\\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Place tuning at a fixed radius.} Field diameter, field length
+on a track and field spacing, each over the radius $R$, for $N = 1024$, $10^4$
+and $10^5$ units and five active shares, from
+equations~\eqref{eq:fieldstats}, \eqref{eq:track} and \eqref{eq:Rthr},
+computed at $r = 16$ on the torus of side 1716. The ratio of radius to $r$
+depends weakly on the size of the space in units of $r$, so at a different
+radius the entries change by a few percent ($1.56$, $1.50$ and $1.43$ for the
+diameter at 10\% and $N = 1024$ when $R$ is 12, 24 and 48 cells). $^*$From the
+measured field sizes and radius; at 1\% and 1024 units the code has no
+radius.}
+\label{tab:fixedR}
+\end{table}
+
+Across the family the field diameter runs from $0.66$ to $2.0$ times $R$ and
+the spacing from $2.0$ to $12$ times $R$. Every length in a unit's tuning is a
+multiple of $r$, so the family is easiest to read through $r$ and the
+threshold. The threshold sets the shape of the tuning. Raising it shrinks the
+fields and widens the gaps, both relative to $r$ (Table~\ref{tab:family}). The
+radius then fixes $r$ through equation~\eqref{eq:Rthr}, and that is where the
+number of units enters. More units give a longer radius for the same $r$, so a
+larger population reaches the given radius with a smaller $r$, and its fields
+and its gaps are both smaller. At 10\% active, from $10^3$ to $10^5$ units the
+field diameter falls from $1.5$ to $0.77$ times $R$ and the spacing from
+$4.2$ to $2.2$ times $R$.
+
+The two settings interact. A sparser code has a shorter radius for the same
+$r$, so it needs a larger $r$ to hold $R$, by an amount that depends on the
+number of units. At a fixed radius and number of units, lowering the active
+share from 20\% to 2\% widens the gaps two to four times. It changes the field
+diameter by less, and in a direction that depends on the population. Fields
+grow from $1.7$ to $2.0$ times $R$ at $10^3$ units, where sparse codes lose
+their radius quickly, and shrink from $0.99$ to $0.66$ of $R$ at $10^5$ units.
+
+Field size moves less than the gaps because fields are about as wide as the
+kernel whatever the threshold.
+In units of the kernel's full width at half
+height, $2w$, with $r = w/c(\theta)$,
+\begin{equation}
+  \frac{D}{2w} = \frac{D(\theta)/r}{2c(\theta)}, \qquad
+  \frac{\bar\ell}{2w} = \frac{\pi\,\Qt(\theta)\,e^{\theta^2/2}}{c(\theta)}, \qquad
+  \frac{\ell_s}{2w} = \frac{\ell_s(\theta)/r}{2c(\theta)} ,
+  \label{eq:family}
+\end{equation}
+and as the active share falls from 20\% to 1\% the spacing rises from $2.8$ to
+$8.1$ kernel widths, while field diameter moves only from $1.44$ to $0.91$
+kernel widths and field length on a track from $0.99$ to $0.75$
+(Table~\ref{tab:family}). A higher threshold makes fields smaller relative to
+$r$, but it narrows the kernel almost as much.
+
+The reason is clearest in the sparse limit. There each unit's fields are
+isolated discs of radius about $r/\theta$, and the similarity of two places is
+the overlap of the same discs seen from two positions, which falls to one half
+at a displacement that is a fixed fraction of the disc. Both lengths scale as
+$r/\theta$, so their ratio tends to a constant, slowly, as the threshold
+rises. The argument
+needs only that a unit's tuning has one spatial scale. A frequency density
+with a second, shorter scale would add small fields under the same long-range
+similarity. We keep to one scale here.
+
+So for a radius $R$ fixed by what the animal needs to navigate, the code
+offers a range of field sizes and gaps, driven by $r$ and the threshold.
+For
+$R = 2$ grid periods at 10\% active and $N = 1024$, $r = 19$ cells, the
+half-height distance is $1.3$ periods, fields are $3.0$ periods across and
+$8.4$ periods apart, and a unit has $1.4$ fields per 100 square periods.
+
+\section{Comparison with recordings}\label{sec:data}
+
+A recording of place fields reports how large the fields are and how far
+apart. In this code those two numbers fix the length scale $r$ and the
+threshold, with no reference to the radius. We use them in two ways. We place
+recordings against the family of codes whose radius is half the environment,
+and we ask what radius the code would have with each recording's own length
+scale and threshold.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig3_recordings.pdf}
+  \caption{\textbf{Field sizes and gaps against the family of codes.}
+  \textbf{a}, Tracks. Field length as a share of the environment size $E$,
+  against the number of fields a cell has in the environment, counting cells
+  without fields. The shaded region is every code with radius $R = E/2$,
+  equation~\eqref{eq:rule}, for $10^3$ to $10^6$ units (lines) and 2 to 50\%
+  active (5\% and above at $10^3$ units). Dots are recordings: bat CA1 in
+  tunnels and rat CA1 on a 48 m track (blue), and rat CA3 at three
+  dorsoventral levels on an 18 m track (black).
+  \textbf{b}, The same for rat CA1 in square arenas, with field diameter and 2
+  to 20\% active.
+  \textbf{c}, The radius the code would have with each recording's length
+  scale and threshold, as a share of $E$, for $10^3$ to $10^6$ noiseless
+  units. An arrow marks a code too sparse to have a radius at $10^3$ units.
+  The line is $R = E/2$.}
+  \label{fig:data}
+\end{figure}
+
+\subsection{Field size and gaps fix the length scale and the threshold}
+
+On a track the mean field length is
+$\bar\ell = 2\pi r\,\Qt(\theta)\,e^{\theta^2/2}$ and fields start at a rate
+$e^{-\theta^2/2}/2\pi r$ per unit length (Section~\ref{sec:fieldstats}). Their
+product is the active share $f = \Qt(\theta)$, the share of the track on which
+a cell fires. So the field length times the rate gives the threshold, and the
+field length then gives $r$. A track of length $E$ shows the fields that start
+on it and, with probability $f$, one already under way at its start, so a cell
+has $E\,e^{-\theta^2/2}/2\pi r + f$ fields on it. In an arena the field
+diameter and the number of fields per unit area do the same through
+equation~\eqref{eq:fieldstats}, and a square of side $s$ shows
+$\nu(\theta)s^2 + 2(s/r)\,e^{-\theta^2/2}/2\pi + f$ fields per cell, the second
+term counting fields cut by its edges.
+
+This is the fit that \citet{mainali2025} made to dorsal CA1. Their correlation
+length is $r$ and their normalised threshold is $\theta$
+(Section~\ref{sec:gp}), so we take their fitted values for bats in tunnels of
+6, 130 and 200 m \citep{eliav2021} and for rats in arenas of 0.5 to
+18.6 m$^2$ \citep{harland2021}, with their correlation lengths in metres. We
+add two recordings ourselves. On a 48 m track, rat CA1 fields were $0.65$ m
+long on average with $0.074$ fields per metre per cell \citep{rich2014}. On an
+18 m track, of which 16.5 m was analysed, CA3 fields were $0.98$, $3.73$ and
+$5.52$ m long at dorsal, intermediate and ventral sites, with $1.5$, $1.7$
+and $1.6$ fields per running direction among cells that had fields
+\citep{kjelstrup2008}. We convert those counts to a number of fields per cell
+with a zero-truncated Poisson distribution, and to a rate with the count
+above. Table~\ref{tab:pops} lists the resulting $r$ and $\theta$.
+
+\subsection{Recordings against the family with radius half the environment}\label{sec:rule}
+
+The theory leaves $R$ free. To compare with recordings we set it from the
+environment. Let $E$ be the longest distance between two places in the
+environment, and take
+\begin{equation}
+  R = E/2 .
+  \label{eq:rule}
+\end{equation}
+A place in the middle of the environment then has every other place inside
+its radius. Measured in grid periods, the rule also says when grid cells
+suffice. A readout of the grid code can meet \eqref{eq:rule} only in a space
+smaller than its largest period, and the cross-module code of
+Section~\ref{sec:grid} is needed beyond that.
+
+With the radius fixed, the family of Section~\ref{sec:lock} has few, large
+fields (Fig.~\ref{fig:data}a,b). On a track, for $10^3$ to $10^6$ units and 2
+to 50\% active, fields are $0.21$ to $0.84$ of $E$ long and a cell has between
+$0.07$ and $1.5$ fields in the environment. In an arena, for 2 to 20\% active,
+fields are $0.26$ to $0.84$ of $E$ across and a cell has $0.14$ to $1.9$
+fields. A cell that fires in the environment has one or two fields, and a
+field covers a fifth of the environment or more.
+
+Ventral CA3 is inside that family, at its clean end. Its fields are $0.33$ of
+$E$ long and a cell has about $1.0$ of them on the track, which the family
+gives at 26\% active with about $10^6$ units. Intermediate CA3 is just
+outside, with $1.2$ fields of $0.23$ of $E$. Every dorsal recording has
+smaller fields than any member of the family, and in all but the smallest
+spaces it has more of them. Bat CA1 has $7.4$ fields of $0.019$ of $E$ in a
+200 m tunnel, rat CA1 has $3.6$ fields of $0.014$ of $E$ on a 48 m track and
+$6.1$ fields of $0.13$ of $E$ in an 18.6 m$^2$ arena, and dorsal CA3 has
+$0.9$ fields of $0.06$ of $E$ on the 18 m track. In the smallest spaces cells
+have few fields, as the family does, but the fields are still smaller: $0.12$
+of $E$ in a 0.5 m$^2$ arena and $0.15$ of $E$ in a 6 m tunnel.
+
+\subsection{The radius each recording implies}
+
+The same comparison can be read as a radius (Fig.~\ref{fig:data}c,
+Table~\ref{tab:pops}). With a recording's $r$ and $\theta$, the code's radius
+is $r$ times the ratio of equation~\eqref{eq:Rthr}, which depends on how many
+units there are. For $10^3$ to $10^6$ noiseless units the radius of ventral
+CA3 is $0.28$ to $0.52$ of $E$, and that of intermediate CA3 $0.19$ to
+$0.37$. Ventral CA3 reaches half the environment at about $10^6$ units, and
+no other recording does. Dorsal CA1 has a radius of at most about a quarter of
+the environment in arenas of every size, at most $0.36$ of it in a 6 m tunnel,
+and $0.01$ to $0.05$ of it on tracks of 48 to 200 m. In metres the radius of
+dorsal CA1 grows with the environment, from about $0.2$ m in the smallest
+arena to about $1$ m in the largest and $3$ to $7$ m in the long bat tunnels,
+but more slowly than the environment does. This is the trend of
+\citet{mainali2025}, whose correlation length grows less than in proportion to
+the size of the space.
+
+So with the radius set to half the environment, the code gives what is
+recorded at the ventral end of the hippocampus on a long track, provided the
+comparison is very clean, and it has larger fields than dorsal populations do
+anywhere. If dorsal populations carry this code, they carry it with a radius
+that is a small share of a large environment.
+
+\begin{table}[tbp]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}L{3.3cm}L{1.0cm}L{1.6cm}L{1.3cm}L{1.0cm}L{1.6cm}L{2.0cm}L{2.5cm}@{}}
+\toprule
+recording & $E$ (m) & field size / $E$ & fields per cell & $r$ (m) & $\theta$ (active) & radius / $E$ & source\\
+\midrule
+bat CA1, tunnel & 6 & 0.15 & 0.06 & 1.0 & 2.4 (0.8\%) & up to 0.36 & \citealt{eliav2021,mainali2025}\\
+bat CA1, tunnel & 130 & 0.025 & 4.7 & 2.2 & 1.2 (12\%) & 0.02 to 0.05 & as above\\
+bat CA1, tunnel & 200 & 0.019 & 7.4 & 2.4 & 1.1 (14\%) & 0.02 to 0.04 & as above\\
+rat CA1, track & 48 & 0.014 & 3.6 & 0.54 & 1.66 (4.8\%) & 0.01 to 0.03 & \citealt{rich2014}\\
+rat CA1, arena & 1.0 & 0.12 & 0.8 & 0.1 & 2.2 (1.4\%) & up to 0.23 & \citealt{harland2021,mainali2025}\\
+rat CA1, arena & 2.1 & 0.15 & 2.3 & 0.2 & 1.6 (5.5\%) & 0.09 to 0.26 & as above\\
+rat CA1, arena & 4.1 & 0.15 & 5.0 & 0.3 & 1.2 (12\%) & 0.10 to 0.22 & as above\\
+rat CA1, arena & 6.1 & 0.13 & 6.1 & 0.4 & 1.2 (12\%) & 0.09 to 0.19 & as above\\
+rat CA3 dorsal, track & 16.5 & 0.06 & 0.9 & 0.81 & 1.66 (4.9\%) & 0.04 to 0.13 & \citealt{kjelstrup2008}\\
+rat CA3 intermediate & 16.5 & 0.23 & 1.2 & 2.0 & 0.78 (22\%) & 0.19 to 0.37 & as above\\
+rat CA3 ventral & 16.5 & 0.33 & 1.0 & 2.8 & 0.65 (26\%) & 0.28 to 0.52 & as above\\
+\midrule
+family with $R = E/2$, track & any & 0.21 to 0.84 & 0.07 to 1.5 & & & 0.5 & equation~\eqref{eq:rule}\\
+family with $R = E/2$, arena & any & 0.26 to 0.84 & 0.14 to 1.9 & & & 0.5 & \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Field sizes, gaps and the radius they imply.} $E$ is the
+longest distance in the environment: the length of a track or the diagonal of
+a square arena. Field size is the mean field length on a track and the mean
+field diameter in an arena. Fields per cell counts cells without fields and
+fields cut by the ends of a track or the edges of an arena. $r$ and $\theta$
+follow from those two columns, or are the fitted values of
+\citet{mainali2025}. The radius is $r$ times the ratio of
+equation~\eqref{eq:Rthr} for $10^3$ to $10^6$ noiseless units, with far places
+taken from a torus $107\,r$ on a side. The two sparsest codes have no radius
+at $10^3$ units.}
+\label{tab:pops}
+\end{table}
+
+Five things limit these comparisons. The CA3 values come from one study that
+pooled cells across rats and has not been repeated. Its field counts are
+described as overestimates, its field length may be each cell's largest
+field, and the track ends cut the longest fields. The number of units behind a
+population's similarity is unknown, which is why each radius is a range. The
+radii take their far places from the model's torus, which is $107\,r$ on a
+side. A smaller space has fewer far places and a longer radius, by about 10\%
+for a space $10\,r$ on a side. And the radii are for noiseless codes. The
+clean end of the family, where ventral CA3 sits, is the most sensitive to
+noise. A read noise of $\eta = 0.02$ lowers the ventral radius at $10^6$ units
+from $0.52$ to $0.33$ of $E$, and $\eta = 0.05$ lowers it to $0.25$.
+
+\subsection{The measured kernel}
+
+Where the population-vector correlation has been measured it gives three
+further checks, all on the kernel's half-height distance. First, in the six
+recordings that report it together with a field size on a track, the mean
+field is $0.83$ to $1.5$ times the kernel's full width at half height
+(Fig.~\ref{fig:supp}c). The code gives $0.75$ to $1.49$ for 1 to 50\% active
+(Table~\ref{tab:family}), as does any population of fields of one width.
+Second, each CA3 recording's own $r$ and $\theta$ predict a kernel width of
+$2c(\theta)r$, which is $1.2$, $3.7$ and $5.2$ m at dorsal, intermediate and
+ventral sites, against $0.8$, $3.7$ and $6.7$ m measured \citep{kjelstrup2008}.
+The intermediate kernel matches, the ventral one is wider than predicted and
+the dorsal one narrower, so the ratio of field to kernel falls from dorsal to
+ventral in the recording where the code predicts a rise. Third, the
+intermediate and ventral kernels are $1.2$ to $1.8$ and $1.8$ to $2.5$ grid
+spacings wide at the matching level of the medial entorhinal cortex
+\citep{brun2008}. Both exceed half the largest grid spacing on that track,
+which is $1.35$ to $1.85$ m and is the limit for a readout of grid cells
+(Section~\ref{sec:grid}). Every dorsal kernel is inside it.
+
+\subsection{Data and analyses that would test the model}
+
+The most direct test is the population-vector correlation against distance in
+a large space, together with field sizes and gaps from the same cells. The
+recordings of \citet{rich2014} on a 48 m track, of \citet{harland2021} in an
+18.6 m$^2$ arena, of \citet{tanni2022} in arenas up to 3.5 by 2.5 m and of
+\citet{eliav2021} in a 200 m tunnel would each give it for dorsal CA1. Three
+measurements matter. The first is the radius itself, the distance at which
+the correlation comes down to the largest correlation between far places,
+which needs the far correlations to be reported. The second is the kernel's
+width in units of the largest grid period. The third is the kernel's shape,
+which the model predicts to be $\kappa_\theta$ of equation~\eqref{eq:kappa}
+applied to a Gaussian, with the threshold fixed by the field sizes and gaps. A
+repeat of the ventral CA3 recording with simultaneously recorded cells, in
+environments of several sizes, with fields counted in every cell, would test
+the candidate population and the rule \eqref{eq:rule} directly.
+
+\section{From the grid code to the ideal code}\label{sec:grid}
+
+\subsection{A readout of the grid code has no long wavelengths}
+
+The waves of the ideal code are long. At $r = 22$ cells their wavelengths
+along one axis have quartiles of 10, 16 and 36 grid periods. The grid code
+cannot supply them through any linear readout.
+
+\begin{proposition}\label{prop:readout}
+Let the grid code be $g(x) = (g_1(x),\dots,g_m(x))$ with module $\ell$ periodic
+with period $\lambda_\ell$ in each coordinate. Every linear readout
+$v\cdot g(x)$ has, apart from a constant, Fourier components only at
+wavelengths $\lambda_\ell/j$ for integers $j\ge1$ along each axis. Its longest wavelength is the largest grid
+period.
+\end{proposition}
+\begin{derivation}[Proof]
+A linear readout is a sum $\sum_\ell f_\ell(x)$ with $f_\ell = v_\ell\cdot g_\ell$
+periodic with period $\lambda_\ell$ in each coordinate. On the torus of side
+$L$ its Fourier coefficients are
+$\hat f_\ell(n) = \sum_xf_\ell(x)\,e^{-2\pi i\,n\cdot x/L}$. Shifting the sum
+by $\lambda_\ell$ along the first axis leaves $f_\ell$ unchanged and multiplies
+the exponential by $e^{-2\pi i\,n_1\lambda_\ell/L}$, so
+$\hat f_\ell(n) = e^{-2\pi i\,n_1\lambda_\ell/L}\hat f_\ell(n)$. Hence
+$\hat f_\ell(n) = 0$ unless $n_1\lambda_\ell/L$ is an integer $j$, that is
+unless the wavelength $L/|n_1|$ equals $\lambda_\ell/|j|$ or $n_1 = 0$. The
+same holds along the second axis.
+\end{derivation}
+
+The proposition limits the kernel that a readout of the grid code can have. A
+random projection of the grid code followed by a threshold (here of the
+smoothed grid code, with dense Gaussian weights) is the model of
+\citet{mainali2025} with the grid code as the input population, and it is the
+classical route from grid cells to place cells \citep{solstad2006}. Its input
+has the grid code's own correlation function, a sum over modules of functions
+that repeat at each module's period. A function with period $\lambda$ that is
+even in the displacement is also symmetric about $\lambda/2$, so it cannot
+fall monotonically over more than half a period. For one module of the model
+with bumps 0.25 to 0.35 of a period wide, the kernel with the mean rate
+removed falls to one half at 0.16 to 0.20 of the period. Wider bumps raise the
+floor and leave the half-height distance below a quarter of the period. A
+readout of the grid code therefore gives a kernel whose full width at half
+height, $2w$, is at most half the largest grid period. Its radius is smaller
+still. Because the kernel repeats, a place one period away is as similar as
+the place itself, so on any space larger than one period the radius is zero.
+Inside a single period it is at most half the period.
+
+Figure~\ref{fig:grid} asks for more than that, $w = 1.5$ periods with three
+periods of 11 to 13 cells, and the limit shows. The correlation of the projection's
+input is $0.89$ at 12 cells and $0.83$ at 156 cells, and its correlation length
+is $1.7$ cells. At 10\% active its fields are $3.1$ cells across, a quarter of
+a period, and they repeat (Fig.~\ref{fig:grid}b,d,e). The input varies on the
+scale of a grid field everywhere, so moving the threshold changes how many of
+its peaks cross and never gives a field that is smooth over several periods. A
+threshold does mix the modules, and the mixing shows as a slow envelope over
+the fields in Fig.~\ref{fig:grid}e, but the fields under the envelope still
+repeat at the grid period.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig4_grid_to_code.pdf}
+  \caption{\textbf{From the grid code to the ideal code.}
+  \textbf{a}, The network. A fixed linear readout and an arctangent give each
+  module's phase along each axis. Integer combinations of the six phases give
+  the angles of the $M$ waves, and their cosines and sines are the ideal code.
+  \textbf{b}, Power against wavelength along one axis for random linear
+  readouts of the grid code (blue) and for the waves of the ideal code at
+  $r = 22$ cells (orange, octave bins). The dashed line is the largest grid
+  period.
+  \textbf{c}, The phases of two modules and the cosine of their difference,
+  whose wavelength is 13 grid periods.
+  \textbf{d}, Similarity along one axis, mean rate removed, at 10\% active, for
+  a thresholded random projection of the grid code and for the network's code
+  after rotation and threshold. The dashed line is equation~\eqref{eq:kappa}.
+  \textbf{e}, Two units of each on a patch of 18 by 18 grid periods.}
+  \label{fig:grid}
+\end{figure}
+
+\subsection{Long waves are products across modules}
+
+Long wavelengths appear when modules are combined multiplicatively. The
+cosine of the difference of two module phases with periods 12 and 13 has
+wavelength $12\cdot13 = 156$ cells (Fig.~\ref{fig:grid}c). In general, since
+the periods are pairwise coprime, every integer frequency $n$ on the torus is
+a combination of one harmonic per module
+\citep{fiete2008}:
+\begin{equation}
+  \frac nL \equiv \sum_\ell\frac{j_\ell}{\lambda_\ell} \pmod 1,
+  \qquad j_\ell = n\,\bigl(L/\lambda_\ell\bigr)^{-1} \bmod \lambda_\ell ,
+  \label{eq:crt}
+\end{equation}
+where the inverse is taken modulo $\lambda_\ell$. For periods 11, 12, 13 this
+is $j = (6n, -n, 7n)$.
+\begin{derivation}
+Multiply \eqref{eq:crt} by $L$. We need
+$\sum_\ell j_\ell L/\lambda_\ell \equiv n \pmod L$. Modulo $\lambda_m$, every
+term with $\ell\ne m$ vanishes because $\lambda_m$ divides $L/\lambda_\ell$,
+and the remaining term is $j_m(L/\lambda_m)\equiv n$ by the choice of $j_m$.
+The two sides agree modulo each $\lambda_m$, and the $\lambda_m$ are pairwise
+coprime with product $L$, so by the Chinese remainder theorem they agree
+modulo $L$.
+\end{derivation}
+\noindent With $\psi_\ell(x) = 2\pi x/\lambda_\ell$ the phase of module $\ell$
+along an axis, \eqref{eq:crt} gives for integer positions
+\begin{equation}
+  e^{2\pi i\,nx/L} = \prod_\ell e^{\,i j_\ell\psi_\ell(x)},
+  \qquad\text{equivalently}\qquad
+  \frac{2\pi nx}{L} \equiv \sum_\ell j_\ell\,\psi_\ell(x) \pmod{2\pi}.
+  \label{eq:product}
+\end{equation}
+A wave of any wavelength on the torus is a product of one periodic factor per
+module, or the cosine of an integer combination of the module phases. In two
+dimensions the angle of wave $k$ is the sum of \eqref{eq:product} over the two
+axes, with harmonics from the two components of $n_k$.
+
+\subsection{A network that computes the code}
+
+Equation~\eqref{eq:product} is a three-stage network
+(Fig.~\ref{fig:grid}a). The first stage reads each module's phase along each
+axis. Module $\ell$ is a sheet of $\lambda_\ell^2$ cells with a bump of
+activity. A fixed linear readout with weights $\cos(2\pi i/\lambda_\ell)$ and
+$\sin(2\pi i/\lambda_\ell)$ on the cells of row $i$ gives the first Fourier
+component of the bump, and its angle is $\psi_\ell$. This takes 12 linear
+units and 6 arctangents for three modules. The second stage forms the angle of
+each wave, $\vartheta_k = \sum_\ell j_{k\ell}\cdot\psi_\ell$, with the integer
+weights of \eqref{eq:crt}, where $j_{k\ell}$ and $\psi_\ell$ each have one
+component per axis. The third stage outputs $\cos\vartheta_k$ and
+$\sin\vartheta_k$ over $\sqrt M$. The weights must be integers. Each phase
+jumps by $2\pi$ once per period, and an integer weight turns that into a jump
+of a multiple of $2\pi$ in $\vartheta_k$, which the cosine and sine do not
+see.
+
+Run on the grid code, this network reproduces the code of
+equation~\eqref{eq:z}. Over 2000 random positions the largest difference in
+any unit is $2\times10^{-9}$, for the smoothed grid code and for the one-hot
+code. After the rotation and a threshold at 10\% active, with $r = 22$ cells
+so that $w = 1.5$ periods and $R = 2.3$ periods, its units have fields $41.5$ cells across against
+$41.5$ predicted by \eqref{eq:fieldstats}, which is $3.5$ grid periods, and
+$1.07$ fields per 100 square periods against $1.07$ predicted. The similarity
+of the population falls smoothly to one half at $1.5$ periods and follows
+$\kappa_\theta$, where the projected grid code returns to $0.75$ after one
+period (Fig.~\ref{fig:grid}d,e).
+
+In the terms of \citet{mainali2025}, the three stages build the input
+population that their model assumes. The grid code has the wrong correlation
+structure, with a correlation length of a fraction of a period and a
+correlation that returns at each period. The three stages convert it into a
+population of plane waves with correlation length $r$ of several periods and
+no return. The rotation and the threshold are then their random projection and
+their threshold.
+
+\section{Summary of the argument}
+
+A memory that compares places by a dot product needs a code whose
+similarity is a smooth function of distance and exceeds every chance
+similarity out to a radius $R$ set by the distances it has to compare. Random
+Fourier features give such a code. Its kernel has half-height distance
+$1.18\,r$, its radius is $r\sqrt{2\ln(1/A)}$ with $A$ the largest similarity
+between unrelated places, which falls as $1/\sqrt{2M}$ and rises with noise. A rotation leaves all
+of that unchanged and makes every unit a Gaussian random function whose
+covariance is the population kernel. A threshold then gives multi-field place
+cells that follow the model of \citet{mainali2025} cell by cell. The
+population similarity remains a decreasing function of distance, with
+half-height distance $c(\theta)\,r$ and a radius that needs enough units
+active at a place.
+
+The argument for the code runs as follows. Large place fields exist, and
+their statistics are those of a thresholded Gaussian process
+\citep{mainali2025}. Units of this code are generated in the same way, by a
+random projection of a population followed by a threshold. If place fields
+arise like that, and if grid cells drive place coding, then something must map
+the grid code onto a population whose correlations are much slower than its
+own, because a projection of the grid code itself has a kernel no wider than
+half the largest grid period (Section~\ref{sec:grid}). Their model
+leaves this open. They write that the Gaussian process \textquotedbl invokes
+minimal assumptions other than a specification of a place cell's underlying
+input correlation structure\textquotedbl. Products of module phases are such a
+map, and a three-stage network computes them. The structure the map should
+produce is set by function. It is the kernel whose radius covers the distances
+the memory has to compare, and equations~\eqref{eq:c} and \eqref{eq:Rthr} tie
+its correlation length to that radius. The two premises come from different
+populations. The statistics of a thresholded Gaussian process have been tested
+in dorsal CA1, whose fields are small enough for a readout of the largest grid
+modules, and kernels too wide for such a readout have been recorded only in
+intermediate and ventral CA3, in one study. The argument applies in full to a
+population in which both hold, and that has not been tested.
+
+For a radius set that way the code offers a range of field sizes and gaps,
+driven by $r$ and the threshold (Section~\ref{sec:lock}). With the radius at
+half the size of the environment, equation~\eqref{eq:rule}, the code has one
+or two fields per active cell, each a fifth of the environment or more
+across. Ventral CA3 on an 18 m track is inside that family at its clean end,
+and its own field sizes and gaps imply a radius of a quarter to half of the
+track. Dorsal populations have smaller fields than any such code, and the
+radii they imply are a third of the environment at most and a few hundredths
+of it in the largest spaces. Intermediate and ventral CA3 also have kernels
+wider than half the largest grid period, which a readout of grid cells cannot
+give. We predict that the ventral finding will hold when repeated, with a
+population-vector correlation of the shape $\kappa_\theta$.
+
+\appendix
+\renewcommand{\thefigure}{S\arabic{figure}}
+\setcounter{figure}{0}
+\section{Position and direction under noise}\label{sec:supp}
+
+These results use the noise model of Section~\ref{sec:noise} and the field
+$F(x) = \xi\cdot z(x)/\eta$ defined there. The main argument does not depend on
+them.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figS1_supplement.pdf}
+  \caption{\textbf{Position, direction and the measured kernel.}
+  \textbf{a}, Root mean square error per axis of the maximum-similarity decoder
+  against unit noise (dots, 150 trials) and $\eta r$ (lines). Inset, share of
+  trials with an error beyond $3r$ and equation~\eqref{eq:far}.
+  \textbf{b}, Mean absolute error of the direction to a goal against distance
+  (dots, 200 positions in each of 8 frequency draws) and the prediction from
+  equation~\eqref{eq:dir} (lines).
+  \textbf{c}, Field size against the full width at half height, $2w$, of the
+  population-vector correlation, for recordings that report both on a track.
+  CA3 at three dorsoventral levels \citep{kjelstrup2008}, dorsal CA1
+  \citep{resnik2012,mao2017} and mouse retrosplenial cortex \citep{mao2017}.
+  Bars are s.e.m. The orange band is the code's field length on a track for 1
+  to 50\% active and the line is 10\%. The grey band is half the largest grid
+  spacing on the 18 m track \citep{brun2008}.}
+  \label{fig:supp}
+\end{figure}
+
+\paragraph{Position resolution.} Decode a noisy code $\tilde z(x_0)$ by the
+position whose clean code is most similar,
+$\hat x = \arg\max_x z(x)\cdot\tilde z(x_0)$. For small $\eta$,
+\begin{equation}
+  \Cov(\hat x - x_0) = \eta^2C^{-1}, \qquad
+  C = \frac1M\sum_k\omega_k\omega_k^\top \approx \frac{I_2}{r^2},
+  \qquad\text{so}\qquad \sigma_x = \eta\,r = \frac{r}{\sqrt{Ns}}
+  \label{eq:res}
+\end{equation}
+per axis. This equals the Cram\'er-Rao bound, so no decoder does better.
+\begin{derivation}
+Write $\delta = x - x_0$ and $S(x) = z(x)\cdot\tilde z(x_0) = K_M(\delta) + \xi\cdot z(x_0+\delta)$.
+Expanding the cosines in \eqref{eq:KM} to second order,
+$K_M(\delta) = 1 - \tfrac12\delta^\top C\delta + O(|\delta|^4)$, and
+$\E\,C = \E[\omega\omega^\top] = I_2/r^2$. To first order
+$\xi\cdot z(x_0+\delta) = \xi\cdot z(x_0) + \delta^\top b$ with
+$b_a = \xi\cdot\partial_az(x_0)$. The vector $b$ is Gaussian with mean zero and
+$\Cov(b_a,b_c) = \eta^2\,\partial_az\cdot\partial_cz
+= \eta^2\frac1M\sum_k\omega_{ka}\omega_{kc}(\sin^2\omega_k\!\cdot\!x_0 + \cos^2\omega_k\!\cdot\!x_0)
+= \eta^2C_{ac}$. Setting the gradient of
+$-\tfrac12\delta^\top C\delta + \delta^\top b$ to zero gives
+$\hat\delta = C^{-1}b$, hence
+$\Cov\hat\delta = C^{-1}(\eta^2C)C^{-1} = \eta^2C^{-1}$.
+For the bound, the log likelihood of $x$ given $\tilde z$ is
+$-|\tilde z - z(x)|^2/2\eta^2$, whose Fisher information is
+$J_{ac} = \partial_az\cdot\partial_cz/\eta^2 = C_{ac}/\eta^2$, and
+$J^{-1} = \eta^2C^{-1}$.
+\end{derivation}
+The same steps hold for any kernel with $C$ replaced by minus the Hessian of
+$k$ at the origin. The resolution is the noise times the kernel's correlation
+length $\ell_c = \sqrt{-k(0)/k''(0)}$, which is $r$ for the Gaussian. Measured
+errors are between 0.97 and 1.10 of $\eta r$ for $\eta\le0.25$
+(Fig.~\ref{fig:supp}a). The spread reflects each draw's own $C$, which differs
+from $I_2/r^2$ by a relative $\sqrt{2/M} = 6\%$.
+
+\paragraph{Far errors.} At larger noise the decoder sometimes picks a position
+far from the true one. With $\nu(u)$ the density of
+Lemma~\ref{lem:ec},
+\begin{equation}
+  P(\text{far error}) \approx \E_g\Bigl[1 - \exp\bigl(-L^2\,\nu(1/\eta + g)\bigr)\Bigr],
+  \qquad g\sim\mathcal{N}(0,1).
+  \label{eq:far}
+\end{equation}
+\begin{derivation}
+Write $S(x) = K_M(x - x_0) + \eta F(x)$ with $F(x) = \xi\cdot z(x)/\eta$. $F$ is
+linear in $\xi$, so it is a Gaussian field with mean zero and
+$\E[F(x)F(x')] = z(x)\cdot z(x') = K_M(x-x')$. A position $x'$ far from $x_0$
+beats the true position when $S(x') > S(x_0)$, that is when
+$\varepsilon(x'-x_0) + \eta F(x') > 1 + \eta F(x_0)$. Neglecting the frozen
+error, which is at most the value in \eqref{eq:alias}, the condition is
+$F(x') > 1/\eta + F(x_0)$. For $|x'-x_0| > 3r$, $F(x')$ is independent of
+$g = F(x_0)$. The number of regions where $F$ exceeds a high level $v$ is close
+to Poisson with mean $L^2\nu(v)$ by Lemma~\ref{lem:ec}, so the chance of at
+least one is $1 - \exp(-L^2\nu(v))$. Averaging over $g$ gives \eqref{eq:far}.
+\end{derivation}
+Let $u_L$ be the level with one expected region on the torus,
+$L^2\nu(u_L) = 1$. About half of the reads fail when $1/\eta = u_L$. For
+$L = 1716$ and $r = 16$, $u_L = 4.0$, which is $\eta = 0.25$, where
+\eqref{eq:far} gives 55\%. In simulation the far error rate is below 1\% at
+$\eta = 0.15$, 12\% at $0.2$ and 43\% at $0.25$, against 20\% and 55\% from
+\eqref{eq:far}
+(Fig.~\ref{fig:supp}a, inset).
+
+\paragraph{Direction to a stored goal.} An agent at $x$ holds a noisy copy of
+the code of a goal at $x_g$, $\hat z = z(x_g) + \xi$, and reads its direction
+as $v_a = \hat z\cdot\partial_az(x)$ for the two axes $a$. With
+$d = |x - x_g|$, the angular error of $v$ has standard deviation
+\begin{equation}
+  \sigma_{\text{dir}} \approx
+  \frac{\sqrt{\eta^2 + \bigl(1 - k(d)^4\bigr)/2M}}{(d/r)\,e^{-d^2/2r^2}}
+  \label{eq:dir}
+\end{equation}
+when this is small.
+\begin{derivation}
+Let $\Delta = x - x_g$. Without noise,
+$z(x_g)\cdot\partial_az(x) = \partial_a[z(x_g)\cdot z(x)] = \partial_aK_M(\Delta)
+= \partial_ak(\Delta) + \partial_a\varepsilon(\Delta)$, and
+$\partial_ak(\Delta) = -(\Delta_a/r^2)\,e^{-d^2/2r^2}$. The first part points
+from $x$ to the goal and has length $(d/r^2)e^{-d^2/2r^2}$. The noise adds
+$\xi\cdot\partial_az(x)$, which is $\mathcal{N}(0,\eta^2C_{aa})\approx\mathcal{N}(0,\eta^2/r^2)$
+by the calculation under \eqref{eq:res}. For the frozen part take the
+component across the line to the goal. Split each frequency into
+$\omega_\parallel$ along $\Delta$ and $\omega_\perp$ across it, which are
+independent with variance $1/r^2$. Then
+$\partial_\perp\varepsilon = -\frac1M\sum_k\omega_{k\perp}\sin(\omega_{k\parallel}d)$,
+with mean zero and variance
+$\frac1M\E[\omega_\perp^2]\,\E[\sin^2(\omega_\parallel d)]
+= \frac{1}{Mr^2}\cdot\tfrac12\bigl(1 - \E\cos(2\omega_\parallel d)\bigr)
+= (1 - k(d)^4)/2Mr^2$. A small angular error is the transverse error over the
+length of the signal, which gives \eqref{eq:dir}.
+\end{derivation}
+With noise the error is smallest near $d = r$. It grows near the goal, where
+the kernel is flat and its slope is small against the noise, and far from the
+goal, where the slope falls below the noise again. Without noise the error is
+small all the way in to the goal, and grows only far from it (Fig.~\ref{fig:supp}b). The mean error passes $45^\circ$ at
+$3.0\,r$ without noise and at $2.5\,r$ for $\eta = 0.1$. Because the signal
+falls as $e^{-d^2/2r^2}$, this distance grows only as the square root of the
+logarithm of $M$ and of $1/\eta$, as the radius does. At $M = 512$ the
+direction signal reaches about $1.5R$ without noise and $1.9R_\eta$ at
+$\eta = 0.1$. The slope of the kernel stays informative somewhat beyond the
+distance at which its value stops being distinctive.
+
+
+\bibliographystyle{abbrvnat}
+\bibliography{refs}
+
+\end{document}

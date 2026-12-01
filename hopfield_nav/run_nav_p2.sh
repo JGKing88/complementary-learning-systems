@@ -119,6 +119,9 @@ INPUT_ENCODED_STATE=${INPUT_ENCODED_STATE:-0}
 # run up to and including P35 trained with "1 2 3"; a P2 number is therefore
 # not comparable to a post-2026-09-06 one on this axis.
 INPUT_HOPFIELD_MULTISTEP=${INPUT_HOPFIELD_MULTISTEP:-"1"}
+# "none" turns the slot off: q then reaches the policy once, through the signal
+# slot. An empty value cannot say that, because the line above reads it as unset.
+if [ "$INPUT_HOPFIELD_MULTISTEP" = "none" ]; then INPUT_HOPFIELD_MULTISTEP=""; fi
 
 # --- optimization (v35's) --------------------------------------------------
 LR=${LR:-3e-4}
@@ -1643,7 +1646,10 @@ case "$VARIANT" in
   #   VARIANT=se_b8_e10 REPO=<worktree> sbatch --partition=ou_bcs_normal \
   #       --time=24:00:00 hopfield_nav/run_nav_p2.sh
   d0_base|d1_kanneal|d1_persr|d1_ms3|ood_place|ood_place_rp|ood_place_rp10|ood_corner|ood_corner_rp|se_*|one_*|fix3_*|fix1_*|task*|xf_*)
-    ENCODER=/orcd/pool/003/jackking/cls_runs/sweeps/w52_attract_fwhm/001_att0.5_seed=43/encoder_final.pt
+    # ENCODER_OVERRIDE swaps the embedding and nothing else (the embedding
+    # width runs, hopfield_nav/run_embed_width.sh). A separate name because
+    # ENCODER is already assigned by the time a variant block runs.
+    ENCODER=${ENCODER_OVERRIDE:-/orcd/pool/003/jackking/cls_runs/sweeps/w52_attract_fwhm/001_att0.5_seed=43/encoder_final.pt}
     ENCODER_GAIN=100
     HOPFIELD_BETA=100
     # empty_frac=0.5 is phase 1's measured optimum (tri finding 13: 0.5->0.7
