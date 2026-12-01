@@ -132,8 +132,8 @@ updates, every model sees identical walls, panoramas, goals and placements.
 
 Experience per arena is matched as well. Agent-HaSH spends about 12,800 steps
 per arena per update (64 episodes of 200 steps); the lifetime models come
-close by the number of parallel rows sharing each lifetime (about 30 rows at
-about 400 steps per arena per row, at k = 4). Steps will not match exactly,
+close by the number of parallel rows sharing each lifetime (about 20 rows at
+about 600 steps per arena per row, at k = 10). Steps will not match exactly,
 since Agent-HaSH's episodes run to the 200-step cap while lifetime trials end
 at the goal, so each model's actual steps are reported.
 
@@ -341,8 +341,8 @@ in-weights agents.
   meta-learned and frozen, top layer and head learning at test) is wave 2,
   run if the first arm shows promise.
 - Inner loop: the in-context agent's training lifetimes exactly (up to 10
-  arenas, a curriculum from 2 to 10, 4 consecutive trials in each new arena
-  then a pass over the earlier ones, 85 trials at 10), with one difference:
+  arenas, a curriculum from 2 to 10, 10 consecutive trials in each new arena
+  then a pass over the earlier ones, 145 trials at 10), with one difference:
   it resets its state every episode and learns by a cloning step after each
   trial, where the in-context agent carries its state. If it carried its
   state it would be the in-context agent. Optionally a learning rate per
@@ -366,11 +366,13 @@ agent trains on short lifetimes, and the test measures generalisation.
   student drives from the start and the teacher only labels.
 - Training lifetimes: up to 10 arenas, a curriculum from 2 to 10. Block i is
   k consecutive trials in the new arena, then one pass over the earlier
-  arenas: 85 trials at 10 arenas with k = 4 (39 at 6). The gradient runs
-  through each
+  arenas: 145 trials at 10 arenas with k = 10. The gradient runs through each
   whole lifetime. Consecutive trials make a store pay off on the next trial;
-  returns to earlier arenas train holding several goals. A k = 20 arm is wave
-  2, run if the agent fails on long stays (§2.6).
+  returns to earlier arenas train holding several goals. k = 10 (rather than
+  4) brings training closer to the test's stays of 10 to 200 episodes per
+  arena, and to Agent-HaSH's own training, which touches the goal many times
+  per rollout; it costs about 1.3 to 1.7 times the time per update. A k = 20
+  arm is wave 2, run if the agent fails on long stays (§2.6).
 - No auxiliary goal-vector loss (it imposes goal storage, the prior this
   baseline must lack).
 - An LSTM (it held more goals than a GRU in the exact-keys test). A pilot at
@@ -464,12 +466,19 @@ held-out region (§1).
 
 **The in-context agent's two one-variable tests.** Its long test changes two
 things at once: more arenas (30 against its training 10) and much longer
-stays (100 or 200 trials per arena against about 4). Each test changes one:
+stays (100 or 200 trials per arena against 10). Each test changes one:
 1. long stays at its training length: its 10-arena results, the first 10
    blocks of its 30-arena runs;
-2. more arenas with training-like stays: its training lifetime structure (4
+2. more arenas with training-like stays: its training lifetime structure (10
    consecutive trials per new arena, then a pass over the earlier ones) run
    out to 30 arenas, one cheap evaluation since its weights do not change.
+
+**Long stays are a generalisation test for every model.** Stays of 100 to 200
+episodes per arena lie outside every model's training, Agent-HaSH's
+included, and part of the test is whether each memory generalises to them.
+Every model therefore runs the same schedule in panels B, D, E and F; panel
+C shows how each depends on stay length, and the one-variable tests say
+whether a failure comes from more arenas or longer stays.
 
 ### 2.7 Readouts
 
@@ -926,8 +935,9 @@ much larger than the old controls' GRU of width 128.
 | Hebbian on ξ, view and grid keys, N to about 100 | evaluation, minutes |
 | capacity and use regimes, held-out region, for every memory | evaluation |
 
-**Estimated cost:** about 1,100 to 3,900 GPU-hours, most likely 1,850 to
-2,900, or 1.5 to 2 weeks on 8 GPUs. The 100-episode schedule adds about 100
+**Estimated cost:** about 1,200 to 4,200 GPU-hours, most likely 2,000 to
+3,200, or 1.5 to 2.5 weeks on 8 GPUs. Training with k = 10 trials per new
+arena adds about 100 to 300 to the in-context and meta-learned agents. The 100-episode schedule adds about 100
 to 370 (its runs cost about half the 200-episode ones), and the 30-arena runs
 with the full per-update record cost about 2 to 7 hours each. Training N = 10 roughly doubles the
 in-context and meta-learned agents' cost per update against N = 6; the
