@@ -193,7 +193,7 @@ per element).
 - The best in-weights agent: among the behaviour-cloning methods with native
   pretraining and no ξ, the one with the best final success at 10 arenas on
   the default schedule (§2.6), under the suite's own configuration rule. It is
-  the one in-weights agent carried through Figure 6's panels C to G, without
+  the one in-weights agent carried through Figure 6's panels C to F, without
   and with ξ. Every in-weights method appears in panel B.
 - The in-context agent at its best size (from the pilot, §2.5) by the same
   measure, trained by DAgger; its PPO-trained version appears in panel B.
@@ -354,12 +354,15 @@ in-weights agents.
   method. The full sweep of continual-learning methods is run once, from the
   plain start (the in-weights agents); any other start is tested with plain
   steps and that winner, a rule fixed now.
-- Trained short, tested long: meta-training uses a few steps per arena, so
-  the 10-episode schedule is the closest test and its main readout.
+- Trained short, tested long: meta-training takes 10 cloning steps per new
+  arena, far fewer than the 100 to 200 of the default schedule. Like every
+  model it runs the default schedule in panels B, D, E and F; its 10-episode
+  result, the closest to its training, appears in panel C.
 
 **In-context agent: train short, test long.** No network can be trained on a
-whole test lifetime: at 20 arenas Fig 3's schedule has about 4,000
-store-allowed episodes and about 42,000 held-out ones. So the in-context
+whole test lifetime: a 30-arena test has 3,000 to 6,000 store-allowed
+episodes (at 100 or 200 per arena) and about 47,000 to 93,000 per-update
+evaluation episodes. So the in-context
 agent trains on short lifetimes, and the test measures generalisation.
 - Supervised DAgger: the teacher searches (toward the nearest unvisited cell)
   before the arena's goal is found and goes straight to it after; the
@@ -808,8 +811,8 @@ Means over seeds with ±1 standard error.
 
 Panels B and C are scored at 10 arenas, the shared training length, so every
 model is inside what it was trained for and they show only forgetting and
-sample efficiency. Panel D alone goes beyond 10. For the models in D, the
-10-arena results are the first 10 blocks of their 30-arena runs.
+sample efficiency. Panels D and E go beyond 10. For the models in D and E,
+the 10-arena results are the first 10 blocks of their 30-arena runs.
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
@@ -873,11 +876,12 @@ k = 20 arm if run.
   controller).
 - The meta-learned in-weights agents' meta-training curves.
 - Fading against overwriting: success on an arena against the number of
-  arenas learned since, one curve per schedule (10, 50, 200). Learning 5 more
-  arenas takes 50 updates at 10 per arena and 1,000 at 200. If the curves lie
-  on top of each other, each new arena costs the same however long it took;
-  if the 200 curve falls faster, forgetting also grows with the experience
-  since.
+  arenas learned since, one curve per schedule (10, 50, 100, 200). Learning 5
+  more arenas takes 50 updates at 10 per arena and 1,000 at 200. If the curves
+  lie on top of each other, each new arena costs the same however long it
+  took; if the longer schedules' curves fall faster, forgetting also grows
+  with the experience since. The 10- and 50-episode runs go to 10 arenas, so
+  for those schedules the comparison stays within 10 arenas.
 
 **S6. Room for activity (wave 2).** The activity and fast-weight memories on
 the exact-keys task (random keys, identical at write and read), with
@@ -924,6 +928,7 @@ much larger than the old controls' GRU of width 128.
 | in-context agent: pilot (LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
 | in-context agent by PPO: the chosen size, without and with ξ, 2 seeds, to the matched budget | 4 trainings |
 | in-context agent on the protocol: 30 arenas at 100 and 200; 10 arenas at 10 and 50; its training structure to 30 arenas | evaluation |
+| in-context agent by PPO on the protocol: 10 arenas at 100 and 200 episodes per arena (panel B) | evaluation |
 | training-curve evaluations: 3+ log-spaced checkpoints per model and seed, 10 arenas, 100 and 200 episodes per arena | evaluation |
 
 **Part 2**

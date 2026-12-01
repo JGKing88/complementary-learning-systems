@@ -84,7 +84,7 @@ keeping goals, not recognising arenas.
 
 Panels B and C are scored at 10 arenas, the shared training length, so every
 model is inside what it was trained for: they show forgetting and sample
-efficiency only. Panel D alone goes beyond 10.
+efficiency only. Panels D and E go beyond 10.
 
 The protocol runs 100 or 200 episodes per arena (a pilot picks the default,
 the shortest at which the in-weights agents still learn each arena), with
