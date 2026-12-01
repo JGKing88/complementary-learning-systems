@@ -89,7 +89,7 @@ paper moves to the same model, so the paper has one Agent-HaSH. Its
 controller trains with up to 9 other arenas' goals pre-loaded in memory, so
 at most 10 goals stored (d0_base used up to 11). Its training N is then 10, the
 same as the in-context agent's and the meta-learned in-weights agents', and
-the tests at 20 and 50 arenas show it using a fuller memory than it trained
+the tests at up to 30 arenas show it using a fuller memory than it trained
 with. The memory itself has no N in training.
 
 **Shared training environments.** Every part 1 model trains on exactly the
@@ -177,7 +177,7 @@ without the held-out region a new arena's positions would usually have been
 visited inside other arenas, and a model that sees the scaffold's position
 code (ξ or the grid code) could lean on that familiarity. At the 80-cell
 spacing, the held-out half holds about 119 arenas (measured for this split,
-2026-09-11): enough for part 1's N of up to 50 and for part 2's main capacity
+2026-09-11): enough for part 1's N of up to 30 and for part 2's main capacity
 curve to about 100 (§3.7). Testing in the trained region as well is a
 supplement diagnostic (S5, S7): does familiarity with positions help a
 model?
@@ -192,7 +192,7 @@ per element).
 **Main text and supplement.** Fixed now, before any results:
 - The best in-weights agent: among the behaviour-cloning methods with native
   pretraining and no ξ, the one with the best final success at 10 arenas on
-  the 200-episode schedule, under the suite's own configuration rule. It is
+  the default schedule (§2.6), under the suite's own configuration rule. It is
   the one in-weights agent carried through Figure 6's panels C to G, without
   and with ξ. Every in-weights method appears in panel B.
 - The in-context agent at its best size (from the pilot, §2.5) by the same
@@ -340,10 +340,13 @@ in-weights agents.
   sequential learning interfere less. The two-layer trunk split (bottom
   meta-learned and frozen, top layer and head learning at test) is wave 2,
   run if the first arm shows promise.
-- Inner loop: one lifetime of 10 arenas learned in sequence, a few cloning
-  steps per arena, in the trial structure of the in-context agent's
-  lifetimes. Optionally a learning rate per weight (the plastic-network
-  memory's α).
+- Inner loop: the in-context agent's training lifetimes exactly (up to 10
+  arenas, a curriculum from 2 to 10, 4 consecutive trials in each new arena
+  then a pass over the earlier ones, 85 trials at 10), with one difference:
+  it resets its state every episode and learns by a cloning step after each
+  trial, where the in-context agent carries its state. If it carried its
+  state it would be the in-context agent. Optionally a learning rate per
+  weight (the plastic-network memory's α).
 - Outer loss: the cloning loss on every arena of the lifetime, measured at
   its end, so forgetting is in the loss.
 - At test: plain gradient steps on each new arena (the point of meta-learning
@@ -414,31 +417,59 @@ updates of 1,280 episodes, 928k episodes and about 186M environment steps.
 
 ### 2.6 Protocol
 
-Fig 3's schedule at 20 arenas: per update, one store-allowed episode in the
-current arena (200-step cap), then one held-out episode from a random start
-in every arena seen so far (100-step cap). Results at 5 arenas are the first
-five blocks of the same run.
-- Schedules of 10, 50 and 200 store-allowed episodes per arena. The short
-  ones measure sample efficiency at test. Cloning updates once per episode,
-  as in Fig 3; PPO groups episodes into its own updates, and the schedule
-  counts episodes, so every model gets the same experience.
-- Scoring at every schedule: after each arena's block, a fixed number of
-  held-out episodes (20) in every arena seen (Fig 3's final-20% window is 2
-  updates at 10 per arena, too few).
-- N = 50: for Agent-HaSH and the in-context agent only (no weight updates at
-  test), on the 10-episode schedule and the training-structure condition
-  below; at 200 episodes per arena it costs about six times N = 20.
-- The in-context agent changes no weights in an update. Its state carries
-  through the store-allowed episodes, and each held-out episode runs from a
-  copy of the state, so evaluation does not change its memory, as
-  Agent-HaSH's held-out episodes do not store.
-- The in-context agent's long test changes two things at once: more arenas
-  (20 against 10) and much longer stays (200 trials per arena against about
-  4). Two extra test conditions change one at a time, both cheap since its
-  weights do not change:
-  1. the training lifetime structure at N = 20 and 50 (only N changes);
-  2. Fig 3's 200 episodes per arena at N = 10 (only the stay changes).
-- Every test arena is a fully new environment in the held-out region (§1).
+The continual protocol of Fig 3, with these settings.
+
+**Per update.** One store-allowed episode in the current arena (200-step cap),
+then one evaluation episode from a random start in every arena seen so far
+(100-step cap). The evaluation episodes are the full record of success
+throughout the protocol, kept for every run though no main figure needs it
+(it feeds the supplement: per-update learning curves, fading against
+overwriting).
+
+**Block-end scores, for the figures.** After each arena's block, 20
+evaluation episodes in every arena seen, each from a random start, with
+sampled actions and the 100-step cap. One episode per update is too noisy at
+a single point, and a window of recent updates would be only 10 updates long
+at the 10-episode schedule. During them nothing learns or stores:
+- in-weights and meta-learned agents: weights frozen, state reset each
+  episode, as always;
+- in-context agent: every episode starts from a copy of its state at the end
+  of the block, and the copy is discarded afterwards, so all 20 probe the
+  same memory content;
+- Agent-HaSH: no storing, so its memory is unchanged.
+
+The protocol then continues from the true end-of-block state. The per-update
+evaluation episodes work the same way (the in-context agent runs them from a
+copy of its current state).
+
+**Schedules.** 10, 50, 100 or 200 store-allowed episodes per arena. The
+default schedule, used by panels B, D, E and F, is set by a pilot: the best
+in-weights agent at 100 and at 200 episodes per arena, 10 arenas. If its
+plasticity at 100 is close to that at 200, the default is 100; otherwise
+200. The default must be long enough for the in-weights agents to learn each
+arena, or panel B would mix not learning with forgetting. Both 100 and 200
+are run for B, D, E and F; the non-default one goes to the supplement.
+
+**Runs.** Three sets:
+
+| runs | models | used for |
+|---|---|---|
+| 100 and 200 episodes per arena, 10 arenas | every in-weights method (cloning and PPO), without and with ξ | B |
+| 100 and 200 episodes per arena, 30 arenas | the best in-weights agent, the meta-learned agent and the in-context agent, each without and with ξ, and Agent-HaSH | D and E; their first 10 blocks are their points in B and C |
+| 10 and 50 episodes per arena, 10 arenas | the models in C | C |
+
+The 30-arena runs fit in the held-out half, which holds about 119 arenas at
+the 80-cell spacing. Every test arena is a fully new environment in the
+held-out region (§1).
+
+**The in-context agent's two one-variable tests.** Its long test changes two
+things at once: more arenas (30 against its training 10) and much longer
+stays (100 or 200 trials per arena against about 4). Each test changes one:
+1. long stays at its training length: its 10-arena results, the first 10
+   blocks of its 30-arena runs;
+2. more arenas with training-like stays: its training lifetime structure (4
+   consecutive trials per new arena, then a pass over the earlier ones) run
+   out to 30 arenas, one cheap evaluation since its weights do not change.
 
 ### 2.7 Readouts
 
@@ -449,12 +480,13 @@ five blocks of the same run.
   trials, which rewards a model for succeeding only on easy trials.
 - Success on each arena by the order it arrived.
 - Forgetting curve: success on arena j against the number of arenas learned
-  since. In one schedule, time and new arenas move together, so this curve
+  since, from the 30-arena runs (and from the 10-arena runs for every method,
+  in the supplement). In one schedule, time and new arenas move together, so this curve
   does not separate fading from overwriting; the comparison across schedules
   that can is in the supplement (S5).
-- Sample efficiency at test: final success at 10 arenas against episodes per arena (10,
-  50, 200), and the per-update learning curve in a new arena (from the
-  per-update series, not the final-window a[k, k]).
+- Sample efficiency at test: final success at 10 arenas against episodes per
+  arena (10, 50, 100, 200), and the per-update learning curve in a new arena
+  (from the per-update record).
 - Success against training experience: final success on the continual
   protocol at checkpoints along each model's training, against environment
   steps (log axis). It shows whether each curve has flattened within the
@@ -467,9 +499,10 @@ five blocks of the same run.
   - Agent-HaSH and the in-context agent: score their own training
     checkpoints directly (evaluation only).
   - The best in-weights agent and the meta-learned in-weights agents: each
-    point is a full test-time run from that pretraining checkpoint, at 5
-    arenas.
-- Success against N. A 20-arena run gives N = 1 to 20. The curve means
+    point is a full test-time run from that pretraining checkpoint, at 10
+    arenas on the default schedule (the other schedule in the supplement).
+- Success against N, from 1 to 30, every model on the default schedule. A
+  30-arena run gives every N from its block-end scores. The curve means
   different things:
   - the in-context agent, the meta-learned in-weights agents and Agent-HaSH:
     generalisation beyond a shared training N of 10 (marked);
@@ -486,8 +519,8 @@ five blocks of the same run.
   high from 10 episodes per arena: it stores the goal on the first episode
   that finds it. The best in-weights agent rises with episodes: it learns the
   goal from gradient steps, so at 10 it has not learned the arena. The
-  in-context agent is flat at its own level, or declines at 200 if long stays
-  let its activity drift.
+  in-context agent is flat at its own level, or declines at 100 and 200 if
+  long stays let its activity drift.
 - **The in-weights agents with ξ forget much less.** Nearly orthogonal inputs
   send each arena's gradient into weight directions the others do not use,
   the reason a Hebbian memory on these keys does not interfere. Then the
@@ -758,16 +791,16 @@ Means over seeds with ±1 standard error.
 | panel | content | readout |
 |---|---|---|
 | A | schematic of how each model takes in a new goal: into the weights (a controller with a gradient arrow), into activity (a recurrent loop), into memory synapses (Agent-HaSH's controller reading a Hebbian matrix over the scaffold); under each, what changes at test | |
-| B | scatter of plasticity P (x) against final success ACC (y) at 10 arenas, the shared training length, with the y = x line (on it, nothing forgotten; the drop below it is the amount forgotten), as in Cosyne Fig 3; every in-weights method, cloning and PPO, without and with ξ; the meta-learned in-weights agent; the in-context agent; Agent-HaSH; error bars on both axes; the best in-weights agent highlighted; the same scatter at 20 arenas in the supplement | which model keeps what it learns |
-| C | final success at 10 arenas against episodes per arena (10, 50, 200, log x): best in-weights agent without and with ξ, meta-learned in-weights agent, in-context agent, Agent-HaSH | sample efficiency at test |
-| D | success against N (1 to 20; to 50 for Agent-HaSH and the in-context agent), same models; one tick at the shared training N of 10 (or the N the curriculum reached, if lower) | generalisation in N |
-| E | forgetting curve: success on an arena against arenas learned since; inset, the in-context agent's two one-variable conditions as two bars | where goals are lost |
-| F | final success at 5 arenas against environment steps of training (log x), one curve per model, checkpoints as dots, the matched budget as a vertical line | sample efficiency in training; whether more training would help |
+| B | scatter of plasticity P (x) against final success ACC (y) at 10 arenas, the shared training length, on the default schedule, with the y = x line (on it, nothing forgotten; the drop below it is the amount forgotten), as in Cosyne Fig 3; every in-weights method, cloning and PPO, without and with ξ; the meta-learned in-weights agent; the in-context agent; Agent-HaSH; error bars on both axes; the best in-weights agent highlighted; the same scatter at 30 arenas and on the other schedule in the supplement | which model keeps what it learns |
+| C | final success at 10 arenas against episodes per arena (10, 50, 100, 200, log x): best in-weights agent without and with ξ, meta-learned in-weights agent, in-context agent, Agent-HaSH | sample efficiency at test |
+| D | success against N (1 to 30), same models, default schedule; one tick at the shared training N of 10 (or the N the curriculum reached, if lower) | generalisation in N |
+| E | forgetting curve from the 30-arena runs: success on an arena against arenas learned since; inset, the in-context agent's two one-variable tests as two bars | where goals are lost |
+| F | final success at 10 arenas, default schedule, against environment steps of training (log x), one curve per model, checkpoints as dots, the matched budget as a vertical line | sample efficiency in training; whether more training would help |
 
 Panels B and C are scored at 10 arenas, the shared training length, so every
 model is inside what it was trained for and they show only forgetting and
-sample efficiency. Panel D alone goes beyond 10. The 10-arena results are the
-first 10 blocks of the 20-arena runs, so they cost nothing extra.
+sample efficiency. Panel D alone goes beyond 10. For the models in D, the
+10-arena results are the first 10 blocks of their 30-arena runs.
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
 total costs: the models' training does different jobs, so only the shape
@@ -871,17 +904,18 @@ much larger than the old controls' GRU of width 128.
 | item | runs |
 |---|---|
 | Agent-HaSH retrained with the panorama in the shared environments, up to 10 goals stored, 3 seeds, checkpoints saved | 3 trainings |
-| Agent-HaSH on the protocol: 3 schedules at N = 20; N = 50 on the 10-episode schedule; held-out region | evaluation |
+| pilot for the default schedule: the best in-weights agent at 100 and 200 episodes per arena, 10 arenas (§2.6) | a handful |
+| Agent-HaSH on the protocol: 30 arenas at 100 and 200 episodes per arena; 10 arenas at 10 and 50 | evaluation |
 | in-weights agents, native pretraining: without and with ξ | 2 pretrainings |
-| every cloning method, without and with ξ, 200-episode schedule, 8 seeds (panel B; selects the best in-weights agent) | about 140 |
-| best in-weights agent, without and with ξ, 10- and 50-episode schedules, 8 seeds | 32 |
-| best in-weights agent from Agent-HaSH's controller, without and with ξ, 200-episode schedule, 8 seeds | 16 |
-| PPO, naive and EWC, without and with ξ, 200-episode schedule, 8 seeds | 32 |
-| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ, 2 seeds each; tests with plain steps and the best in-weights method, on the 10- and 200-episode schedules, 8 seeds | 4 trainings, 64 tests |
+| every cloning method, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds (panel B; selects the best in-weights agent) | about 280 |
+| best in-weights agent, without and with ξ: 30 arenas at 100 and 200; 10 arenas at 10 and 50; 8 seeds | 64 |
+| best in-weights agent from Agent-HaSH's controller, without and with ξ, 10 arenas, default schedule, 8 seeds | 16 |
+| PPO, naive and EWC, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds | 64 |
+| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ, 2 seeds each; tests with plain steps and the best in-weights method, 30 arenas at 100 and 200, 10 arenas at 10 and 50, 8 seeds | 4 trainings, 128 tests |
 | in-context agent: pilot (LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
 | in-context agent by PPO: the chosen size, without and with ξ, 2 seeds, to the matched budget | 4 trainings |
-| in-context agent on the protocol: 3 schedules, N = 50 on the 10-episode schedule, the two one-variable conditions, held-out region | evaluation |
-| training-curve evaluations: 3+ log-spaced checkpoints per model and seed | evaluation |
+| in-context agent on the protocol: 30 arenas at 100 and 200; 10 arenas at 10 and 50; its training structure to 30 arenas | evaluation |
+| training-curve evaluations: 3+ log-spaced checkpoints per model and seed, 10 arenas, 100 and 200 episodes per arena | evaluation |
 
 **Part 2**
 
@@ -892,8 +926,10 @@ much larger than the old controls' GRU of width 128.
 | Hebbian on ξ, view and grid keys, N to about 100 | evaluation, minutes |
 | capacity and use regimes, held-out region, for every memory | evaluation |
 
-**Estimated cost:** about 1,000 to 3,500 GPU-hours, most likely 1,700 to
-2,600, or 1.5 to 2 weeks on 8 GPUs. Training N = 10 roughly doubles the
+**Estimated cost:** about 1,100 to 3,900 GPU-hours, most likely 1,850 to
+2,900, or 1.5 to 2 weeks on 8 GPUs. The 100-episode schedule adds about 100
+to 370 (its runs cost about half the 200-episode ones), and the 30-arena runs
+with the full per-update record cost about 2 to 7 hours each. Training N = 10 roughly doubles the
 in-context and meta-learned agents' cost per update against N = 6; the
 in-context agent's PPO arm (about 200 to 350) and the meta-learned agent's
 second seeds (about 100 to 300) are included. The in-weights runs step one episode at a time
@@ -916,8 +952,8 @@ and leave most of a GPU idle, so pack several per GPU.
 ### Not run
 
 PPO for CLEAR and XdG + SI (they need V-trace and a value head per method);
-the in-context agent as a GRU, at three layers or at other sizes; N = 50 on
-the 200-episode schedule; learned memories on grid keys; N_train = 3; the
+the in-context agent as a GRU, at three layers or at other sizes; 50-arena
+runs; learned memories on grid keys; N_train = 3; the
 lookup-table and plastic-network memory reruns.
 
 ### Build, for wave 1

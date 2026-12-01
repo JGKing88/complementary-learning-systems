@@ -62,10 +62,10 @@ keeping goals, not recognising arenas.
 - **In-context agent:** one recurrent network trained across many lifetimes
   of arenas, then frozen, so goals can live only in its activity.
 - **Training length:** the in-context agent, the meta-learned agent and
-  Agent-HaSH share a training length of 10 arenas. Testing goes to 20 and 50.
+  Agent-HaSH share a training length of 10 arenas. Testing goes to 30.
 
 **Results (expected)**
-- **Agent-HaSH:** keeps every goal at 20 arenas, and at 50, with final
+- **Agent-HaSH:** keeps every goal at 10 arenas and at 30, with final
   success near [1.0]. It learns each new arena from 10 episodes as well as
   from 200.
 - **In-weights agents:** learn each new arena, then lose earlier ones. The
@@ -85,6 +85,12 @@ keeping goals, not recognising arenas.
 Panels B and C are scored at 10 arenas, the shared training length, so every
 model is inside what it was trained for: they show forgetting and sample
 efficiency only. Panel D alone goes beyond 10.
+
+The protocol runs 100 or 200 episodes per arena (a pilot picks the default,
+the shortest at which the in-weights agents still learn each arena), with
+10 and 50 added for panel C. Scores come from 20 evaluation episodes per
+seen arena at the end of each block; success after every update is recorded
+too.
 
 Colours: Agent-HaSH black; one hue per continual-learning family, the
 meta-learned agent, and the in-context agent. Line style follows the ladder:
@@ -109,13 +115,13 @@ standard error.
   - What to read: only Agent-HaSH sits on the diagonal near the top-right
     corner.
 - **C. Sample efficiency at test.**
-  - x: episodes allowed per arena (10, 50, 200, log). y: final success at 10
-    arenas.
+  - x: episodes allowed per arena (10, 50, 100, 200, log). y: final success
+    at 10 arenas.
   - What to read: Agent-HaSH flat and high from 10; the in-weights agent
     rising with episodes and staying below; the in-context agent flat at its
-    own level, or falling at 200 if long stays erode its activity.
+    own level, or falling at 100 and 200 if long stays erode its activity.
 - **D. Generalisation in the number of arenas.**
-  - x: arenas learned (1 to 20, and to 50 for the frozen models). y: success
+  - x: arenas learned (1 to 30), every model on the same schedule. y: success
     over all arenas seen.
   - A shared tick at the training length of 10.
   - What to read: Agent-HaSH flat past the tick; the in-context and
@@ -128,7 +134,7 @@ standard error.
   - Inset: the in-context agent's two one-variable tests as two bars, more
     arenas against longer stays.
 - **F. Is it training?**
-  - x: environment steps of training (log). y: final success at 5 arenas,
+  - x: environment steps of training (log). y: final success at 10 arenas,
     one curve per model, checkpoints as dots.
   - The shared budget as a vertical line.
   - What to read: every curve flattens before the line.
@@ -244,7 +250,8 @@ activity does in this task.
 
 - Every continual-learning method in full, including PPO and the pretraining
   started from Agent-HaSH's controller.
-- Panel B's scatter at 20 arenas.
+- Panel B's scatter at 30 arenas, and B, D, E and F on the non-default
+  schedule.
 - The meta-learned agent's training curves.
 - The in-context agent's pilot sizes and its one-variable tests in full.
 - Forgetting across schedules, which separates fading from overwriting.
