@@ -59,6 +59,7 @@ from .training.prior import ExplorerPrior
 from .rollout import task_stats
 from .rollout import lifetime
 from .training.refresh import Cadence, Refresher
+from .training.refresh import ARENA_HASHES_NAME, StreamRefresher, stream_from_config
 from .training import resume as resume_io
 from .memory import backend as memory_backend
 from .training.stages import (
@@ -922,6 +923,7 @@ def train_navigate(
     # without --env_generator has nowhere to draw from, and finding that out
     # twenty minutes in is not the same as finding it out now.
     cadence = Cadence.from_config(cfg)
+    stream = stream_from_config(cfg)            # --arena_stream; None when off
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -958,7 +960,7 @@ def train_navigate(
     rw = setup_run_world(cfg, encoder, embed_dim, rng, field,
                          cadence=cadence, n_updates=total_updates(stages),
                          encoder_ident=encoder_ident, where="train_navigate",
-                         parent_ckpt=parent_ckpt)
+                         parent_ckpt=parent_ckpt, stream=stream)
     worlds, eval_world, split = rw.worlds, rw.eval_world, rw.split
 
     # The worlds above are the run's envs as of update 1. Walk the refresher's
@@ -1058,6 +1060,11 @@ def train_navigate(
     # Written on both paths: a run has to be able to say which envs it used,
     # and the historical path could not (see docs/EVAL_SPLITS_DESIGN.md 1.4).
     refresher = rw.refresher
+    if isinstance(refresher, StreamRefresher):
+        # Each update's arena hash, checked against the stream, goes beside the
+        # run's checkpoints (paper memory runbook §3.1).
+        os.makedirs(cfg.save_dir, exist_ok=True)
+        refresher.hash_log = os.path.join(cfg.save_dir, ARENA_HASHES_NAME)
     record_world = rw.record
     ckpt_world = record_world()
 
@@ -1261,6 +1268,7 @@ CFG_FIELDS: dict[str, tuple[str, ...]] = {
     "refresh_wall": ("refresh_wall",),
     "refresh_goal": ("refresh_goal",),
     "refresh_size": ("refresh_size",),
+    "arena_stream": ("arena_stream",),          # B2, paper memory wave 1
     # schedule
     "schedule": ("schedule",),
     "regime_assignment": ("regime_assignment",),
@@ -1727,6 +1735,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Re-draw the train env size every N updates. Needs "
                         "more than one declared size, which nothing produces "
                         "yet (Phase 6), so this currently errors at startup.")
+    # B2, paper memory wave 1 (docs/PAPER_MEMORY_SECTION_RUNBOOK.md §3.1).
+    p.add_argument("--arena_stream", default=None,
+                   help="A stream file from `pm stream export`. Update u trains "
+                        "on line ((u-1) mod n)+1 of it instead of drawn arenas; "
+                        "the arenas still go into world.json's used union, and "
+                        "each update's hash, checked against the file, goes to "
+                        "<save_dir>/arena_hashes.jsonl. Needs --env_generator "
+                        "and the stream's own --seed. Off by default.")
     p.add_argument("--freeze_store", action=argparse.BooleanOptionalAction,
                    default=True,
                    help="Pin the store head. True (default) also drops its "

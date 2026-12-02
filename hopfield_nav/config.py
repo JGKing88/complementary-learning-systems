@@ -575,6 +575,11 @@ class TrainConfig:
     refresh_wall: int | None = None
     refresh_goal: int | None = None
     refresh_size: int | None = None
+    # --- B2, paper memory wave 1: the shared arena stream -------------------
+    # A file from `pm stream export` (hopfield_nav/world/arena_stream.py).
+    # When set, update u trains on the file's line ((u-1) mod n)+1 instead of
+    # drawn arenas (training/refresh.py StreamRefresher). None draws as before.
+    arena_stream: str | None = None
     schedule: str | None = None
     # Which envs take the exploit regime on an update, given how many do.
     # "index" (default, and what every run before 2026-08-14 did) takes the

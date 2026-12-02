@@ -306,13 +306,17 @@ class RunWorld:
 def setup_run_world(
     cfg: TrainConfig, encoder, embed_dim, rng, field: VectorHash, *,
     cadence, n_updates: int, encoder_ident: dict, where: str,
-    parent_ckpt: str | None = None,
+    parent_ckpt: str | None = None, stream=None,
 ) -> RunWorld:
     """Draw a run's worlds, either way, plus everything that hangs off them.
 
     A falsy ``cadence`` means no refresher and no preflight: a run whose envs
     never move needs neither and pays for neither, and its startup record
     describes it for the whole run.
+
+    ``stream`` (an ``ArenaStream``, from ``--arena_stream``) replaces the
+    cadence: every update's train arenas come from the stream, through a
+    ``StreamRefresher`` that records them into ``split.used`` as a draw would.
 
     Raises when the cadence would kill the run partway through. A *shrinking
     eval ceiling* is recorded and the run proceeds -- a run that only ever
@@ -321,7 +325,8 @@ def setup_run_world(
     run raises hours in, at a tick fixed before it started, so the choice is
     between failing now and throwing away the training in between.
     """
-    from .refresh import Refresher, format_preflight, preflight as run_preflight
+    from .refresh import (Refresher, StreamRefresher, format_preflight,
+                          preflight as run_preflight)
 
     # Read before the draw, not after: a continuation has to place clear of what
     # its parent trained on, and `RunWorld.record` fires far too late for that.
@@ -347,12 +352,22 @@ def setup_run_world(
         kind = "legacy"
 
     refresher = pre = None
-    if cadence:
+    if stream is not None:
+        if kind != "declared":
+            raise ValueError("--arena_stream needs --env_generator")
+        refresher = StreamRefresher(stream, split, worlds, cfg.env,
+                                    cfg.agent.movement_mode, int(cfg.seed))
+        cadence = refresher.cadence
+        print(f"Arena stream: {stream.path} (seed {stream.seed}, "
+              f"{len(stream)} updates, cycled past the last): every update's "
+              "train arenas come from the file", flush=True)
+    elif cadence:
         refresher = Refresher(cadence, split, worlds, cfg.env,
                               cfg.agent.movement_mode, int(cfg.seed))
+    if refresher is not None:
         pre = run_preflight(split, cadence, int(n_updates), cfg.env,
                             cfg.agent.movement_mode, int(cfg.seed),
-                            n_val_envs=int(cfg.num_val_envs))
+                            n_val_envs=int(cfg.num_val_envs), stream=stream)
         if pre["refresh_dies_at_update"] is not None:
             raise SystemExit(f"  ERROR [{where}]: {format_preflight(pre)}")
         print(format_preflight(pre), flush=True)
