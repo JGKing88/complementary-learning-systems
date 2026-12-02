@@ -119,10 +119,27 @@ run() {
   if [ "$SUBMIT" = "1" ]; then JOB=$(eval "$*"); echo "  submitted $JOB"; echo; fi
 }
 
+# learn-E4 (docs/EXPERIMENTS_LEARN_E4.md on worktree-learn-e4-embedding): a WIDTHS entry
+# "tag=PATH" trains on the encoder checkpoint at PATH. FWHM sets the agent's input bump
+# (--fwhm_ratio); it must match the encoder's training bump. The held-out scorer reads it
+# from the agent checkpoint.
+#     REPO=<snapshot> PREFIX=le4 FWHM=0.10 RECIPE=se_b8_lr1_h100 GEN=1 UPDATES=1000 \
+#       ALPHA=0.95 MULTISTEP=2 PANORAMA=1.0 WIDTHS="spc5=/path/encoder_final.pt" \
+#       SUBMIT=1 bash hopfield_nav/run_embed_width.sh
+FWHM=${FWHM:-}
+F_ENV=""
+# node3804 fails CUDA init while its jobs exit 0 (2026-12-02).
+EXCLUDE=${EXCLUDE:-node3804}
+if [ -n "$FWHM" ]; then F_ENV="FWHM_RATIO=$FWHM "; fi
+
 for wr in $WIDTHS; do
-  IFS=: read -r tag r theta <<< "$wr"
-  theta=${theta:-0.64}
-  encoder=$ENC/${tag}_r${r}_t${theta}_n1024/encoder_final.pt
+  if [[ "$wr" == *=* ]]; then
+    tag=${wr%%=*}; encoder=${wr#*=}
+  else
+    IFS=: read -r tag r theta <<< "$wr"
+    theta=${theta:-0.64}
+    encoder=$ENC/${tag}_r${r}_t${theta}_n1024/encoder_final.pt
+  fi
   if [ "$tag" = "d0" ]; then encoder=$D0_ENCODER; fi
   [ -f "$encoder" ] || { echo "ERROR: no encoder at $encoder" >&2; exit 1; }
   prev_eval=""
@@ -131,10 +148,10 @@ for wr in $WIDTHS; do
     save=$RUNS/agent_ckpts/navigate_$name
     last=navigate_u$UPDATES.pt
     if [ "$SMOKE" = "1" ]; then last=navigate_final.pt; fi
-    run "${ALPHA_ENV}${Q_ENV}${P_ENV}${G_ENV}VARIANT=$RECIPE SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
+    run "${ALPHA_ENV}${Q_ENV}${P_ENV}${G_ENV}${F_ENV}VARIANT=$RECIPE SEED=$seed REPO=$REPO ENCODER_OVERRIDE='$encoder'" \
         "SCHEDULE='interleave:$UPDATES,empty_frac=0.5'" \
         "WANDB_NAME=$name WANDB_MODE=$WANDB_MODE SAVE_DIR=$save" \
-        "sbatch --parsable --partition=$PARTITION --time=$TRAIN_TIME" \
+        "sbatch --parsable --partition=$PARTITION --exclude=$EXCLUDE --time=$TRAIN_TIME" \
         "--job-name=$name $REPO/hopfield_nav/run_nav_p2.sh"
     train=$JOB
     if [ "$NO_HELDOUT" = "1" ]; then continue; fi
@@ -144,7 +161,7 @@ for wr in $WIDTHS; do
     if [ -n "$prev_eval" ]; then dep="$dep,afterany:$prev_eval"; fi
     run "CKPT=$save/$last OUT=$RUNS/results/embed_width/$name" \
         "LABEL='$name u$UPDATES' REPO=$REPO SMOKE=$SMOKE" \
-        "sbatch --parsable --partition=$EVAL_PARTITION --time=$EVAL_TIME" \
+        "sbatch --parsable --partition=$EVAL_PARTITION --exclude=$EXCLUDE --time=$EVAL_TIME" \
         "--dependency=$dep --kill-on-invalid-dep=yes" \
         "--job-name=${name}_heldout $REPO/cosyne2027/run_agenthash_heldout.sh"
     prev_eval=$JOB

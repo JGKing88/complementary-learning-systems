@@ -15,7 +15,13 @@ class EncoderModelConfig:
     nonlinearity: str = "gelu"
     output_nonlinearity: str = "tanh"
     gain: float = 5.0
-    # MLP-specific
+    # relu_sparse only: the fraction of output units active at each input. The output is
+    # relu(standardise(z) - Phi^-1(1 - sparse_active)), then unit norm (models.GridEncoder).
+    sparse_active: float = 0.1
+    # relu_sparse / relu_rank / relu_rank_homeo: subtract each code's mean across units before
+    # the unit norm (uniform inhibition; ideal_threshold's "- m_theta"). models.GridEncoder.
+    output_center: bool = False
+    # MLP-specific (also sigma_pi: hidden_dim = number of product units)
     hidden_dim: int = 1024
     num_hidden_layers: int = 4
     # CNN-specific
@@ -87,6 +93,38 @@ class LossConfig:
     var_gamma: float = 1.0              # std target, in units of 1/sqrt(out_dim)
     rate_lambda: float = 0.0            # MCR^2 log-det coding rate
     rate_eps: float = 0.5
+    # Codes from earlier steps that the rate term also sees, as a FIFO of up
+    # to this many detached rows. 0 is off. With single_env_batch a step holds
+    # one env, so without this the rate term can only spread codes within that
+    # env (participation ratio 8-9 against mixed batches' 429, probe doc
+    # §10.21). The queue delivers the same second-moment statistic across
+    # time. It holds no labelled pair; gradient flows only through the current
+    # batch.
+    rate_queue: int = 0
+    # DIAGNOSTIC. Store the queue's point indices and re-encode them with the
+    # current weights each step (no gradient), so the queue is never stale.
+    # This replays past inputs, which a one-env-at-a-time learner storing codes
+    # would not have; it measures how much staleness costs the plain queue.
+    rate_queue_fresh: bool = False
+    # Rows of each step's batch pushed into the queue, chosen at random; 0
+    # pushes all of them. With one env per step a full push fills a 40k queue
+    # from only 16 envs; pushing 340 rows spreads the same 40k over all 118,
+    # which is the per-env makeup of a mixed batch.
+    rate_queue_push: int = 0
+    # Weight each queued row by exp(-age / tau), age in optimizer steps, so a
+    # long queue can cover many envs while old codes count less (w67-w69: any
+    # queue reaching back an epoch failed). The weighted covariance is
+    # normalised by the total weight W, and the term is scaled by
+    # W / batch_size, which gives each current row a batch_size mixed batch's
+    # per-row push. With no decay that is exactly w66's manual rescale, so
+    # rate_lambda stays at the mixed-batch value. 0 is off.
+    rate_queue_tau: float = 0.0
+    # Density floor for relu outputs: penalise codes with fewer than
+    # `density_k` effective active units, k_eff = ||z||_1^2 for unit-norm z.
+    # The repel term (far cos -> 0) and the raw-gram rate term both reward
+    # disjoint support, which drove w64_relu_out to ~5 of 1024 units active.
+    density_lambda: float = 0.0
+    density_k: float = 0.0
 
     # Distance-graded pair target: target = exp(-d^2 / (2 sigma^2)) instead of
     # the binary 1-on-near / 0-on-far. 0 keeps the binary targets.
@@ -101,6 +139,12 @@ class LossConfig:
     # exclusion has to be written down next to the knob rather than only in the
     # log.
     graded_sigma: float = 0.0
+    # The same, with the target taken from a named kernel instead of a Gaussian:
+    # "threshold:r=7.5,theta=0.64" is the thresholded ideal code E4's expected similarity
+    # (threshold_kernel.KernelTable), "gauss:r=.." the plain Gaussian. Distances are wrapped
+    # on the 1716 torus. Like graded_sigma it hands the network a target kernel, so it is the
+    # upper-bound arm of the learn-E4 line, never its claim (docs/EXPERIMENTS_LEARN_E4.md).
+    graded_kernel: str = ""
 
     # LOOPHOLE, label it as one. Repel pairs whose *input* grid codes are
     # dissimilar, regardless of environment. Env-blind and available to an agent
