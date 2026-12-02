@@ -488,7 +488,9 @@ runs).
   found goals reaches 0.9 over the last 200 lifetimes (`lifetime.summarise`
   already returns `known_reached`).
 - Supervised stages without the auxiliary loss and without the grid code
-  (relax the check; `sup.py` already handles weight 0).
+  (relax the check; `sup.py` already handles weight 0). The teacher's
+  visited set resets at the start of every trial (`collector.py:330-334`),
+  so its search in a new trial does not remember cells from earlier trials.
 - One optimizer batch per update (`--n_minibatches 1`; past runs used 8),
   `--sup_epochs 2`, trials capped at 200 steps.
 - ξ at unit variance (shared with B9); checkpoints at the step targets
