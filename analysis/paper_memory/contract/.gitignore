@@ -1,0 +1,3 @@
+# contract_v1.json and the test-set registry are tracked on purpose; the root
+# .gitignore ignores *.json.
+!*.json

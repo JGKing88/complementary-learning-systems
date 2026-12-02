@@ -1,0 +1,146 @@
+"""B5: ``train_navigate --pm_run_dir``, end to end on a tiny CPU run.
+
+The run is golden_task_run's toy recipe (a 4 x 4 arena, hidden 16, 3
+updates), so nothing loads the real scaffold; each run takes about 10 s.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from analysis.paper_memory import contract, paths, store
+from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401
+from hopfield_nav.config import TrainConfig
+from hopfield_nav.tests.golden_task_run import REPO_ROOT, TASK_ARGS
+
+pytestmark = [pytest.mark.usefixtures("repo_contract"), pytest.mark.slow]
+
+
+@pytest.fixture(autouse=True)
+def _writable_tmp():
+    yield
+    for dirpath, _dirs, _files in os.walk(paths.root()):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
+
+
+@pytest.fixture
+def env(tmp_path, pm_root):
+    e = dict(os.environ, CLS_RUNS=str(tmp_path / "cls_runs"), PM_ROOT=str(pm_root),
+             WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+             SLURM_JOB_ID="777",
+             PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = tmp_path / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], e)
+    e["_ENC"] = str(enc)
+    return e
+
+
+def _run(args, env, check=True):
+    proc = subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT,
+                          env={k: v for k, v in env.items() if not k.startswith("_")},
+                          capture_output=True, text=True, timeout=600)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"exit {proc.returncode}\n{proc.stdout[-2000:]}\n{proc.stderr[-3000:]}")
+    return proc
+
+
+def _train(env, run_dir: Path | None, save_dir: Path, *extra, check=True):
+    pm = ["--pm_run_dir", str(run_dir)] if run_dir is not None else []
+    return _run(["hopfield_nav.train_navigate", "--encoder_checkpoint", env["_ENC"],
+                 *TASK_ARGS, "--save_dir", str(save_dir), *pm, *extra], env, check=check)
+
+
+def test_the_flag_is_off_by_default():
+    import hopfield_nav.train_navigate as tn
+
+    assert TrainConfig().pm_run_dir is None
+    assert tn.CFG_FIELDS["pm_run_dir"] == ("pm_run_dir",)
+    assert tn.build_parser().parse_args([]).pm_run_dir is None
+    assert tn._pm_run(TrainConfig()) is None
+
+
+def test_a_run_moves_its_manifest_and_writes_heartbeats(env):
+    contract.install()
+    rid = "T0-smoke-noxi-s7"
+    store.plan_run(rid, "training", {"config": {"recipe": "golden_task_run"}})
+    d = store.run_path(rid)
+    _train(env, d, d / "ckpts")
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert m["status"] == "complete"
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
+    assert m["slurm_jobs"] == ["777"] and m["host"]
+    assert m["env_steps"] == hb["env_steps"] > 0
+    assert hb["update"] == 3 and hb["job"] == "777"
+    run_json = json.loads((d / "ckpts" / "run.json").read_text())
+    assert run_json["config"]["pm_run_dir"] == str(d)
+    # A continuation takes its config from the resume point, so a chain's next
+    # link writes to the same run directory without being told.
+    resume = torch.load(d / "ckpts" / "resume" / "latest.pt", map_location="cpu",
+                        weights_only=False)
+    assert resume["config"]["pm_run_dir"] == str(d)
+    assert store.writable_paths(d) == []
+    assert store.validate(rid).valid
+
+
+def test_a_fork_does_not_inherit_the_parents_run_dir(env, tmp_path):
+    contract.install()
+    rid = "T0-smoke-noxi-s7"
+    store.plan_run(rid, "training", {"config": {}})
+    d = store.run_path(rid)
+    _train(env, d, d / "ckpts")
+    before = store.read_manifest(rid)
+    # Had the fork inherited --pm_run_dir it would try to restart a complete
+    # run, which the store refuses.
+    _run(["hopfield_nav.train_navigate", "--load_checkpoint",
+          str(d / "ckpts" / "navigate_final.pt"), "--save_dir", str(tmp_path / "fork")], env)
+    assert store.read_manifest(rid) == before
+    fork = torch.load(tmp_path / "fork" / "navigate_final.pt", map_location="cpu",
+                      weights_only=False)
+    assert fork["config"]["pm_run_dir"] is None
+
+
+def test_an_unplanned_run_dir_stops_the_run_at_once(env, tmp_path):
+    proc = _train(env, tmp_path / "not_planned", tmp_path / "save", check=False)
+    assert proc.returncode != 0
+    assert "plan the run first" in proc.stderr
+    assert not (tmp_path / "save").exists()
+
+
+def test_a_crash_marks_the_run_failed_with_its_reason(env, tmp_path):
+    contract.install()
+    rid = "T0-smoke-noxi-s8"
+    store.plan_run(rid, "training", {"config": {}})
+    d = store.run_path(rid)
+    env = dict(env, _ENC=str(tmp_path / "missing_encoder.pt"))
+    proc = _train(env, d, d / "ckpts", check=False)
+    assert proc.returncode != 0
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed"
+    assert "missing_encoder.pt" in m["reason"]
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "failed"]
+
+
+def test_a_contract_run_is_checked_before_it_starts(env):
+    """A manifest under a contract kind makes the trainer check its config; the
+    toy recipe is nothing like the contract, so the run fails before training."""
+    contract.install()
+    rid = "T2-iw-pre-noxi-s42"
+    from analysis.paper_memory.tests.fixtures_b4b5 import iw_config
+
+    store.plan_run(rid, "training", {"config": iw_config(), "contract_kind": "iw-pretrain"})
+    d = store.run_path(rid)
+    proc = _train(env, d, d / "ckpts", check=False)
+    assert proc.returncode != 0 and "ContractError" in proc.stderr
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and "env.size" in m["reason"]
+    assert not (d / "ckpts").exists()

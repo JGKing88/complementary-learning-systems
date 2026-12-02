@@ -547,6 +547,13 @@ class TrainConfig:
     ckpt_every: int | None = None
     save_every: int = 100
     save_dir: str | None = None  # default resolved in train() from wandb name or timestamp
+    # --- B5, the paper memory results store (analysis/paper_memory/store.py) --
+    # A run directory of the store, runs/<run_id>/, whose manifest the launcher
+    # has already written. With it, train_navigate writes heartbeat.json there
+    # at most every 2 minutes and moves manifest.json to running, then complete
+    # or failed, with environment steps. None (default) touches nothing. Like
+    # save_dir, a --load_checkpoint fork never inherits it.
+    pm_run_dir: str | None = None
     seed: int = 0
     device: str = "cuda"
     recompute_interval: int = 1
