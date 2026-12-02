@@ -250,13 +250,16 @@ The complex rows are arms 5-8 of `run_distill.sh` (screens in `screen_b.json`, `
 
 #### 5.1.1 Coverage
 
-Arms 9-12 of `run_distill.sh` (job 31361962), screens in `screen_distill_cov.json`. Held out is
+Arms 9-14 of `run_distill.sh` (jobs 31361962, 31369487), screens in `screen_distill_cov.json`
+and `screen_w78.json`. Held out is
 still positions in no patch (53% of the scaffold at 47% coverage, 30% at 70%).
 
 | Network | Mix (patches) | Coverage | R^2 held out | Code cosine held out | Half-width | RMS to E4 | Far > 0.25 | Max revival |
 |---|---|---|---|---|---|---|---|---|
 | Complex products 2048, bump 0.10 | sm50 (118 x 50) | 10% | -0.65 | 0.11 | 9.13 | 0.111 | 0.0011 | 0.49 |
 | same | mix2 (9 x 200, 24 x 100) | 20% | -0.20 | 0.27 | 8.73 | 0.107 | 0.0006 | 0.32 |
+| same | sm50x236 (236 x 50) | 20% | 0.09 | 0.40 | 7.72 | 0.042 | 0.0003 | 0.29 |
+| same | sm50x470 (470 x 50) | 40% | 0.93 | 0.94 | 6.99 | 0.008 | 0 | 0.04 |
 | same | mixsmall (12 x 200, 40 x 100, 200 x 50) | 47% | 0.996 | 0.993 | 7.16 | 0.005 | 0 | 0.02 |
 | same | mixtop_xxl (73 patches, 100-200) | 70% | 1.000 | 0.997 | 7.17 | 0.006 | 0 | 0.02 |
 | MLP 4 x 1024, bump 0.25 | mixsmall | 47% | -0.67 | 0.11 | 10.26 | 0.149 | 0.0002 | 0.19 |
@@ -268,13 +271,14 @@ still positions in no patch (53% of the scaffold at 47% coverage, 30% at 70%).
   network in the project to learn an ideal code exactly, far field included.
 - The MLP does not, at the same coverage. It fits a wider code (half-width 10.3) whose units are
   unrelated to E4's off the patches. The product form is necessary.
-- Between 20% and 47% coverage the product network goes from not identifying E4 to identifying
-  it. mix2 and mixsmall also differ in patch count (33 against 252), so arms 13-14 (50-cell
-  patches only: 236 at 20%, 470 at 40%) separate coverage from patch count.
+- Coverage decides it, between 20% and 40%. Arms 13-14 use 50-cell patches only: 470 of them
+  (40%) give code cosine 0.94 off the patches and revivals 0.03-0.04; 236 (20%) give 0.40. At
+  20%, many small patches beat a few large ones (0.40 against mix2's 0.27), so patch count
+  helps, but no 20% layout identifies E4.
 - So the obstacle for the claim is neither representation nor bump: products at bump 0.10 can
-  hold E4 and find it from half the scaffold. It is the training signal. Stage 1's target is
-  E4's units at every position; the claim loss sees only pairs inside a patch. Wave
-  `w78_e4_products_cov` asks whether a pair loss reaches E4 with this network and coverage.
+  hold E4 and find it from 40-47% of the scaffold. Stage 1's target is E4's units at every
+  position; the claim loss sees only pairs inside a patch. Section 5.4 gives pair losses the
+  same network and coverage.
 
 ### 5.2 Stage 2: the contrastive loss at E4's output form
 
@@ -438,3 +442,36 @@ Wave `w76_e4_sigma_pi`, seed 43, screens in `screen_w76_a.json` and `screen_w76_
   0.25 to within 0.01 everywhere. The MLP does not use the high harmonics the wider bump hides.
 - The plan's Stage 3 premise was that products would remove the aliases because one complex unit
   is one E4 wave. Under within-patch pairs they are free not to be, and they are not.
+
+### 5.4 Pair losses with the network and coverage that carry E4
+
+Wave `w78_e4_products_cov`: 2048 complex products at bump 0.10 (the network of section 5.1.1),
+E4's output form, seed 43, screens in `screen_w78.json`. mixsmall is the 47% mix on which
+distillation recovers E4; sm50x470 is 40% in 50-cell patches.
+
+| Arm | Loss | Mix | Half-width | RMS to E4 | k(14.5) | Far > 0.25 | Far p99 | Revival 792 / 143 |
+|---|---|---|---|---|---|---|---|---|
+| claim_mixsmall | claim (binary, radius 5, cross-env withheld) | mixsmall | 10.55 | 0.199 | 0.40 | 0.023 | 0.336 | 0.75 / 0.79 |
+| claim_sm50x470 | claim | sm50x470 | 6.03 | 0.064 | 0.12 | 0.072 | 0.596 | 0.65 / 0.96 |
+| xenv_mixsmall | binary, radius 5, cross-env negatives allowed | mixsmall | 12.42 | 0.224 | 0.42 | 0.019 | 0.324 | 0.73 / 0.69 |
+| kernel_mixsmall | E4's kernel on every pair | mixsmall | 7.33 | 0.148 | 0.32 | 0.012 | 0.263 | 0.59 / 0.56 |
+| kernel_sm50 | E4's kernel on every pair | sm50 (10%) | 8.31 | 0.118 | 0.28 | 0.0048 | 0.188 | 0.69 / 0.60 |
+| Distilled (section 5.1.1) | E4's units | mixsmall | 7.16 | 0.005 | 0.09 | 0 | 0.080 | 0.02 / 0.02 |
+| E4 | | | 7.19 | 0.006 | 0.10 | 0 | 0.080 | 0.02 / 0.02 |
+
+- No pair loss reaches E4 with the network and coverage that distillation needs. Every arm keeps
+  revivals of 0.56-0.96 and 1-7% of far pairs above 0.25, worse than the MLP with the claim loss
+  (0.3%).
+- Far negatives do not fix it. Allowing cross-environment pairs puts negatives at every
+  displacement, revivals included, and the revivals stay at 0.69-0.73.
+- E4's own kernel on every pair does not fix it either (0.56-0.59), and it leaves a long tail
+  (similarity 0.32 at 14.5 cells against E4's 0.10). Pairs near a revival displacement are about
+  1% of random pairs, so their share of a pair loss is diluted about a hundredfold. Regressing
+  E4's units constrains every position directly, and that converges.
+- With 200-cell patches in the mix (mixsmall) the claim code no longer drops a module outright
+  (revival at 143 falls from 0.96 to 0.79), since those patches contain the 132-156 cell shifts,
+  but it widens to 10.6 cells and its far field gets worse.
+- The claim's limit is therefore the pair signal itself, not the network, the bump, the coverage
+  or the production constraint. A pair loss that reached E4 would need pairs aimed at the alias
+  family (the one-module shifts), which uses knowledge of the modules that E4 builds in and the
+  pair losses here do not have.
