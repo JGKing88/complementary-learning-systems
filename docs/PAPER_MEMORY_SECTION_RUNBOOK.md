@@ -1,0 +1,936 @@
+# Paper memory section: runbook for wave 1
+
+Revision 1, 2026-12-02. How to build, run, check and store wave 1 of
+`PAPER_MEMORY_SECTION_PLAN.md`. The plan says what to run and why; this
+document says how. Where the two disagree, the plan holds until Jack approves
+a change (§12 lists the changes this document proposes).
+
+Facts about the code and the cluster come from three read-only surveys on
+2026-12-02 (the in-weights controls code, the in-context agent's code, and
+Slurm, launching and storage). File references are to commit 78cb61b unless
+another branch is named.
+
+## Contents
+
+0. Decisions and details for Jack
+1. Threads and order
+2. Code base
+3. Foundation (thread 0) and the build list
+4. Thread specs
+5. Progress checks and gates
+6. Results storage
+7. Subagents
+8. GPUs, partitions and launching
+9. Stalls, waits and the watchdog
+10. Run list, budget and calendar
+11. Commands
+12. Plan changes proposed here
+
+---
+
+## 0. Decisions and details for Jack
+
+### 0.1 Decisions needed before building
+
+Each has a recommendation. The builds of §3 wait on D1, D2 and D5; the rest
+can be settled while T0 is built.
+
+| | decision | recommendation | why |
+|---|---|---|---|
+| D1 | where the code lives | a new branch `worktree-paper-memory`, cut from 78cb61b, with `worktree-sensory-key-retrieval` merged in | the in-context agent's lifetime trainer, the state-carrying `agenthash.py`, `scripts/snapshot_code.sh` and the `run_manifest` sha fallback exist only on `worktree-sensory-key-retrieval`. The merge conflicts in three files (§2). `worktree-embedding-paper-section` stays the record of Agent-HaSH's training and is not built on |
+| D2 | what the in-weights agents are built on | Agent-HaSH's own controller code (`NavAgent` with the memory channels off), with the continual-learning methods ported onto it | the old controls' `RNNAgent` stack lacks the current-reward and previous-displacement channels, wall resolution, the panorama, the generator, the polar step bounds, PPO, and any way to start from Agent-HaSH's weights. `NavAgent` has all of these. The methods are written as six hooks that take the agent as an argument (`hopfield_nav/continual/base.py`), so porting them means adapting the rollout format |
+| D3 | methods given the arena's identity | run XdG + SI and multi-head, show them in panel B marked "given arena ID", and leave them out of the choice of best in-weights agent (multi-head settled by Jack, 2026-12-02). Optional wave 2 arm: XdG + SI with the arena inferred from a stored panorama per arena, labelled as carrying an explicit arena index | XdG does give each arena a random set of active units (`isolate.py:225-228`), but `forward` applies `masks[self.task]`, so evaluating an old arena needs that arena's mask and therefore its identity; `set_task` raises rather than guess. No version in the code infers it. Inferring it means storing a signature per arena, written once and looked up by nearest match: a separate memory, which is the prior this part asks about. XdG + SI was the best old method (0.739 retained), so the choice matters |
+| D4 | HNET at width 1024 | not run, and said so in the methods | its hypernetwork would have to output the controller's ~1M weights for each arena; it has never been sized at this width |
+| D5 | the in-context agent's cell | a three-layer GRU; build an LSTM only if the pilot at width 2048 points to it | the code has no LSTM: the state is a single tensor in the collector, the protocols and the synthetic pretraining. The LSTM's edge in the exact-keys test held only at width 2048 (17.5 goals against 15.2); at 1024 the GRU held more (14.1 against 13.7). Every earlier in-context run used a GRU |
+| D6 | the aided arm's input | build decode pretraining on ξ; if it fails, fall back to the grid code, labelled | decode pretraining fills only the grid-code input (views zeroed) and has never run on ξ; with ξ its input layout is wrong today (`synth_decode.py` builds it with embed_dim 1) |
+| D7 | the known exploit in the PPO reward | keep Agent-HaSH's reward exactly, and report a wall-pinning measure for every PPO run | the run scores persistence on the commanded action (`--no-persistence_realized`), so pushing into a wall nets about +0.196 − 0.093 per step (`EXPERIMENTS_NAV_P2.md` §18.8). Any change would give the alternatives a different reward from Agent-HaSH's |
+| D8 | the speed in cloning labels | 0.9 of the step range (lo + 0.9 (hi − lo)), for every cloned model | unit-length labels drive the polar head's speed to the edge of its range, where its likelihood is clamped (`polar_head.py:204-208`). The in-context teacher already uses 0.9 of the range |
+| D9 | the tuning stream | tuning arenas from the held-out half, with protocol seeds 9001 and up and wall seeds disjoint from every test set | the old suite chose configurations on the same seeds it reported; no tuning stream was ever built. Tuning in the held-out half keeps tuning arenas like test arenas without reusing any |
+| D10 | where the orchestrating session runs | settled (Jack, 2026-12-02): a new session of at least 4 days, 7 if possible, plus the watchdog job of §9. Its end must fall before 2026-12-15 00:00 or the job will not start, so a 7-day job has to start by 12-08 | this session runs in interactive job 30950193, which ends 2026-12-03 09:01, and `scrontab` is disabled on the cluster |
+| D11 | disk | keep at least 80 GB free on the pool through wave 1; keep only step-target checkpoints and the latest resume file; Jack reviews `scripts/gc_runs.py`'s list before anything is deleted. On home, keep at least 50k files of headroom | the pool has 165 GB free (84% full). Wave 1 writes about 50 GB if the in-context agent is width 2048 and about 15 GB at width 512 (§6); 80 GB leaves margin for reruns. Home is at 956k of 1,000k files; wave 1 adds about 10 to 15k there (builder worktrees, about 1,000 files each), and no run output goes there |
+| D12 | seed 44's provenance | launch it from a detached worktree at 78cb61b, as seeds 42 and 43 were launched from a live worktree | a snapshot of 78cb61b would record an empty `git` field in `run.json`, because the sha fallback is not in 78cb61b |
+
+### 0.2 Details that change numbers in the plan
+
+- The in-context agent's trials average about 100 steps per row (measured on
+  the last lifetime run), not 41. An update is then about 230k steps, not
+  96k: 16M steps come at about update 70 and the 160M cap at about update 700.
+- At the measured 900 to 1,400 environment steps per second (three-layer GRU
+  of width 512), the 160M cap takes 32 to 50 hours per run; width 2048 will
+  be slower. Backpropagation through whole lifetimes at width 2048, three
+  layers and 16 sequences may need 35 to 70 GB of GPU memory (an estimate,
+  not a measurement); the pilot measures it.
+- Agent-HaSH's arena stream is not saved: `world.json` holds only the last
+  update's 20 arenas. The stream has to be replayed from the seed and the
+  generator flags (§3.1). After update 1,000 the refresher draws new arenas
+  instead of cycling; a build fixes that.
+- The lifetime trainer draws arenas in random order, and two lifetimes can
+  share arenas. Stream order and disjoint lifetimes are builds.
+- The in-context trainer refuses supervised stages without the auxiliary
+  displacement loss and the grid-code input (`train_navigate.py:2069-2088` on
+  `worktree-sensory-key-retrieval`). The main arm needs neither, so a build
+  relaxes the check.
+- In the plan's lifetimes, arena 0 gets 19 trials and arena 9 gets 10. Recall
+  fell with arrival order before, so success by arrival order (plan §2.7)
+  matters.
+- There is more capacity than the plan's "8 GPUs": up to 16 GPUs on
+  `ou_bcs_normal`, 2 on `pi_fiete`, and up to 64 preemptible GPUs on
+  `ou_bcs_low` for short, restartable work (§8).
+- The monthly maintenance runs 2026-12-15 00:00 to 21:00 on every node. No
+  job may cross it.
+- W&B runs offline (the key was rejected on 2026-11-24). Every record this
+  runbook needs is on disk.
+
+### 0.3 Corrections to the plan's recipe lessons
+
+Listed in §12, to apply on Jack's OK.
+
+---
+
+## 1. Threads and order
+
+Seven threads. T0 blocks the rest; T1, T2, T4 and T5 then run in parallel;
+T3 needs code from T2 and T4; T6 reads everything.
+
+| thread | what | depends on | output |
+|---|---|---|---|
+| T0 foundation | code branch, stream files, test and tuning sets, contract, protocol driver, results store, launcher, watchdog | D1, D2, D9 | the shared machinery every run uses |
+| T1 Agent-HaSH | seed 44; protocol runs; training-curve points | T0 | Agent-HaSH's points in every panel |
+| T2 in-weights agents | rebuild on `NavAgent`; two pretrainings; tuning; the panel B set; PPO; the choice of best agent and default schedule; its 30-arena and short-schedule runs; the arm started from Agent-HaSH; training-curve points | T0 | panel B; the best agent in panels C to F |
+| T3 meta-learned in-weights agents | the meta-learning loop; 4 meta-trainings; tests | T0; T2's agent and learner; T4's lifetime builder | its points in panels B to F |
+| T4 in-context agent | trainer builds; pilot; main, aided and PPO arms; protocol runs; one-variable tests; identity probe | T0 | its points in panels B to F, and S4 |
+| T5 Hebbian capacity test | the keys experiment's capacity curve | T0's test sets | the keys experiment, earlier in the paper |
+| T6 analysis | scorer, loader, figures | T0's store, then every thread | Figure 6 and the supplement |
+
+```
+T0 foundation
+ |-- T1 Agent-HaSH: seed 44, protocol runs ---------------------+
+ |-- T5 Hebbian capacity (keys experiment)                      |
+ |-- T2 in-weights: build, pretrain, tune, panel B set          |
+ |       |-- best agent and default schedule (review R3) -------+-- 30-arena,
+ |-- T4 in-context: build, pilot (R2), trainings ---------------+   short-schedule
+ |-- T3 meta-learned: needs T2's learner and T4's lifetimes ----+   and curve runs
+                                                                       |
+                                                                  T6 figures
+```
+
+The order of work. Each step starts when the one before passes its gate (§5).
+
+1. T0 builds. Seed 44's training (T1) starts at once, since it needs none of
+   them. T5 runs as soon as the test sets exist.
+2. Timing runs for every run type (gate G2), then the pilots: T2's
+   pretrainings, T4's pilot, and a T3 smoke run.
+3. T2's tuning and panel B set (the plan's run set 1). It picks the best
+   in-weights agent and the default schedule.
+4. T4's main, aided and PPO trainings. They are the longest, so they start
+   as soon as the pilot passes and run alongside step 3.
+5. T3's meta-trainings, once the best in-weights method is known.
+6. The 30-arena and short-schedule runs for every model, then the
+   training-curve points.
+7. T6's figures.
+
+If GPUs run short, the priority is T0, then T1 (cheap, and it checks the
+protocol driver), then T4's trainings (longest), then T2, then T3.
+
+---
+
+## 2. Code base
+
+**The branch.** `worktree-paper-memory`, cut from 78cb61b.
+1. `git worktree add .claude/worktrees/paper-memory -b worktree-paper-memory
+   78cb61b`, then `git reset --hard 78cb61b` if the worktree tool cut it from
+   somewhere else (the worktree base is often stale).
+2. Merge `worktree-sensory-key-retrieval`. Three files conflict, each where
+   both sides added code next to each other (merge base b8670f0):
+   - `hopfield_nav/evaluation/protocols.py`: keep both sides. 78cb61b adds
+     `EpisodeRecord.start_xy`; the other side adds `h_init`, `h_final`,
+     `fresh_prev_displacement`, `memory_store_flag` and guards for a missing
+     Hopfield memory.
+   - `hopfield_nav/train_navigate.py`: take the other side's flag block.
+     78cb61b's side of the conflict is empty, and `--distal_amp` is identical
+     on both.
+   - `analysis/continual/agenthash.py`: keep both argument blocks. 78cb61b's
+     `run_sequential_heldout` ignores the state carry; the protocol driver
+     (§3.3) replaces it, so nothing more is needed here.
+3. Run the tests (`pytest hopfield_nav/tests`, including the golden
+   observation tensors and `test_continue.py`) on a GPU node, not on a login
+   node or the orchestrator's job.
+4. Check that the merge leaves Agent-HaSH's training unchanged: its command,
+   run for 5 updates on the merged branch, gives the same weights as on
+   78cb61b, bit for bit.
+
+**Every build** goes on its own branch off `worktree-paper-memory` and merges
+back after review (§7). Seed 44 is the exception (D12).
+
+**Every launch** runs from a snapshot (`scripts/snapshot_code.sh`, which
+arrives with the merge), never from a live worktree. The snapshot's sha goes
+into every manifest. Before merging anything back to `main`, every `M` line in
+`git diff --name-status main HEAD` must be an intended change.
+
+---
+
+## 3. Foundation (thread 0) and the build list
+
+Each build has acceptance tests and merges only when they pass.
+
+### 3.1 Stream files
+
+`pm stream export --seed s` replays Agent-HaSH's refresher with the run's
+generator flags and seed, and writes `streams/stream_s.jsonl.gz`: one line per
+update, holding that update's 20 arena specs (placement offset, wall seed,
+goal cell, regime). Every model reads its arenas from this file and nothing
+else.
+- Update u of 1,000 or more reads line u mod 1,000, the cycling rule of the
+  plan's §2.5.
+- Lifetimes take the update's 20 arenas in file order: two disjoint
+  lifetimes of 10.
+- Acceptance: line 1,000 equals the last update's specs in the `world.json`
+  of seeds 42 and 43; each model's loader rebuilds identical arenas (walls,
+  panorama, goal) from the specs, checked by a hash per update that every
+  training run writes to its manifest.
+
+Seed 44's stream is exported once its run exists. If the replay cannot
+reproduce `world.json` exactly, stop and report, since everything else
+depends on it.
+
+### 3.2 Test sets, tuning sets and start cells
+
+`pm testset mint --stream s --protocol-seeds 0-7 --n 30` writes one file per
+stream and protocol seed: 30 arenas in the held-out half at the 80-cell
+spacing, walls from wall seeds the stream never used, and goals in the
+stream's reserved cells (`--split place=ood,wall=held_out,goal=held_out`,
+with `--val_seed` set to the protocol seed). Runs with 10 arenas use the
+first 10.
+
+Tuning sets (D9) are minted the same way, with protocol seeds 9001 and 9002,
+10 arenas, and wall seeds disjoint from every test set of that stream.
+
+Every episode's start cell comes from one function,
+`start_cell(stream, protocol_seed, phase, update, arena, episode)`. It is a
+counter-based random generator keyed on those values, where `phase` is the
+store-allowed episode, the per-update evaluation or the block-end
+evaluation. Every model in a comparison then starts each episode at the same
+cell.
+
+Acceptance:
+- no test or tuning arena lies in the training half;
+- no test or tuning wall seed appears in the stream;
+- every goal is in a reserved cell;
+- arenas are at least 80 cells apart;
+- no tuning wall seed appears in a test set;
+- every file has a sha256 hash, which the contract records.
+
+### 3.3 The protocol driver
+
+One implementation of the plan's §2.6, `analysis/paper_memory/protocol.py`,
+with one adapter per model. The driver owns arena order, start cells, step
+caps, scoring and the records. An adapter only acts.
+
+| adapter method | Agent-HaSH | in-weights and meta-learned agents | in-context agent |
+|---|---|---|---|
+| `begin_episode(arena, start, mode)` | reset the controller's state; the memory is kept | reset the state | carry the state (store-allowed episodes) or take a copy (evaluation episodes) |
+| `act(obs)` | sampled action | sampled action | sampled action |
+| `end_episode(mode)` | store-allowed: the oracle stores at the first arrival, then locks | store-allowed: one learning update (cloning or PPO, with the method's hooks) | store-allowed: keep the final state; evaluation: discard the copy |
+| `block_boundary(k)` | nothing | the method's block hooks | nothing |
+| `fingerprint()` | hash of the memory matrix | hash of the weights | hash of the state |
+
+The driver runs:
+- per update, one store-allowed episode (cap 200), then one evaluation
+  episode in every arena seen so far (cap 100), batched across the arenas in
+  one forward pass;
+- after each block, 20 evaluation episodes in every seen arena, batched;
+- every evaluation episode with learning and storing off, checked by
+  `fingerprint()` before and after: if they differ, the run fails.
+
+Batching matters for cost. The old held-out evaluation took 7 to 9 minutes
+per protocol seed at 5 arenas, stepping one episode at a time; a 30-arena run
+at 200 per arena has about 31 times as many evaluation episodes.
+
+Acceptance:
+1. Regression: the Agent-HaSH adapter at Cosyne Fig 3's settings (5 arenas,
+   200 per arena, goal radius 0.5, the `--env_seed` arenas) agrees with
+   `cosyne_hash_31281724`'s scores for seed 42 within one standard error over
+   8 protocol seeds. Exact equality is not expected, because the start cells
+   come from a different generator.
+2. The fingerprint check fails a deliberately broken adapter that learns
+   during evaluation.
+3. Two adapters given the same test set get identical arenas and start cells,
+   logged per episode.
+4. Batched and unbatched evaluation give the same success on a 3-arena run
+   with fixed seeds.
+
+### 3.4 The contract
+
+`analysis/paper_memory/contract.py` freezes every setting the comparison
+depends on, in one file with a hash (`contract/contract_v1.json`). Every
+training and protocol entry point calls `contract.check(kind, arm, config)`
+at start, refuses to run on a mismatch, and writes the contract's hash into
+its manifest. Changing the contract is Jack's decision and makes a new
+version.
+
+| group | frozen values |
+|---|---|
+| environment | Agent-HaSH's generator flags (plan §1): size 20, 60 rays, wall resolution 4, panorama amplitude 1, goal radius 1, polar steps of 0.5 to 1 cell |
+| reward inputs | the current- and previous-reward inputs carry goal 2.0 and time −0.05 only |
+| PPO returns | Agent-HaSH's shaped reward exactly: novelty 0.3 scaled by cells remaining and capped at 10, wall 0.1, persistence 0.2 scored on the commanded action; the discount and GAE λ of its run |
+| inputs, per model and arm | the view, current and previous reward, previous action and previous displacement; the ξ arms add ξ at unit variance. Forbidden: goal-in-memory, visited, absolute position, chart fraction, the grid code (wave 2), any memory readout outside Agent-HaSH |
+| labels | in-weights and meta-learned agents: straight to the goal from the first step at 0.9 of the step range (D8), none on the goal. In-context agent: toward the nearest unvisited cell until the goal is found, then straight to it |
+| evaluation | sampled actions; store-allowed cap 200, evaluation cap 100; 20 block-end episodes; trials end on arrival; starts from `start_cell` |
+| test data | the hashes of every test and tuning set; test sets are readable only by protocol runs registered as final (§6) |
+| budget | at most 160M environment steps for every alternative's training; checkpoints at 1, 2, 4, 8, 16, 32, 64, 128 and 160M |
+
+### 3.5 Build list
+
+Every build in wave 1, with its thread, what it needs first, and a rough size
+(S under a day of builder work, M one to two days, L more).
+
+| id | build | thread | needs | size |
+|---|---|---|---|---|
+| B1 | the branch and merge (§2) | T0 | D1 | S |
+| B2 | stream export and a stream-order reader (§3.1) | T0 | B1 | M |
+| B3 | test sets, tuning sets and `start_cell` (§3.2) | T0 | B2 | M |
+| B4 | the contract and its checks (§3.4) | T0 | B1 | S |
+| B5 | the results store: run ids, manifests, heartbeats, validator, scorer, loader, index (§6) | T0 | B4 | M |
+| B6 | the protocol driver, the Agent-HaSH adapter and the regression test (§3.3) | T0 | B3, B5 | L |
+| B7 | the launcher: profiles, chains, the run queue and workers (§8.3) | T0 | B5 | M |
+| B8 | the watchdog (§9) | T0 | B7 | M |
+| B9 | the in-weights agent on `NavAgent`: memory channels off, the goal-directed teacher, ξ at unit variance, the pretraining stage, step-target checkpoints (§4.2) | T2 | B2 | M |
+| B10 | the continual-learning methods ported, each with a gradient test and a seeding test | T2 | B9 | L |
+| B11 | the in-weights adapter, with cloning and PPO learners | T2 | B6, B10 | M |
+| B12 | starting from Agent-HaSH's controller, its memory-readout columns zeroed | T2 | B9 | S |
+| B13 | lifetimes: stream order, k consecutive trials then a pass, the curriculum gate, the relaxed check, one optimizer batch, step-target checkpoints (§4.4) | T4 | B2 | M |
+| B14 | the in-context adapter with state copies, and the arena-identity probe | T4 | B6, B13 | M |
+| B15 | decode pretraining on ξ (D6) | T4 | B13 | M |
+| B16 | the lifetime PPO arm on the stream | T4 | B13 | S |
+| B17 | the meta-learning loop (§4.3) | T3 | B11, B13 | L |
+| B18 | per-arena ξ tables for the protocol, so workers do not each load the 12 GB scaffold | T2, T3, T4 | B3 | S |
+| B19 | the Hebbian capacity test on the shared test sets | T5 | B3 | S |
+| B20 | the nightly copy of small results to a git branch (§6) | T0 | B5 | S |
+
+---
+
+## 4. Thread specs
+
+### 4.1 T1, Agent-HaSH
+
+**Seed 44** (D12). `git worktree add --detach
+.claude/worktrees/agenthash-78cb61b 78cb61b`, then launch seed 42's exact
+`argv` from its `run.json` with `--seed 44` and its own `--save_dir`, on
+`--partition=ou_bcs_normal,pi_fiete` with 6 hours (A100s took 4.4 to 5.9
+hours, H100s 3.0 to 3.3). Acceptance: its `run.json` differs from seed 42's
+only in seed, save directory, times, host and job ids. Nobody edits that
+worktree; it is removed after the run.
+
+**Protocol runs.** The final checkpoint of each seed; the oracle store at the
+first arrival, locked after (`--oracle_store_at_goal
+--lock_store_after_goal`); sampled actions. Per training seed: 30 arenas at
+100 and 200 per arena, and 10 arenas at 10 and 50, each with 8 protocol
+seeds, so 32 runs per seed and 96 in all.
+
+**Training-curve points.** Agent-HaSH saves every 25 updates (400k steps).
+The 1M target falls between u50 and u75, so both are scored; then u125 (2M),
+u250 (4M), u500 (8M) and u1000 (16M). Each at 10 arenas, 100 and 200 per
+arena, 8 protocol seeds: 288 short runs.
+
+**Gates.** The regression test (§3.3) passes before any Agent-HaSH protocol
+run. Seed 44's in-training success at update 1,000 lies within the range of
+seeds 42 and 43.
+
+### 4.2 T2, in-weights agents
+
+**Build** (D2), on `worktree-paper-memory`.
+- The agent: `NavAgent` with `--memory_backend none`, no Hopfield signal and
+  no multi-step readout, and the run's other inputs (`--input_sensory
+  --input_prev_reward --input_prev_action --input_prev_displacement`). The
+  same network as Agent-HaSH's controller: ReLU RNN of width 1024,
+  state-dependent standard deviation, the polar head with its bounds. The ξ
+  arm adds `--input_encoded_state`, scaled to unit variance (no scaling
+  exists today).
+- Native pretraining: `train_navigate`'s supervised stages with
+  single-arena episodes, the state reset every episode, labels straight to
+  the goal from the first step (a new teacher mode), the student driving, 20
+  arenas per update from the stream and 8 rows per arena as in Agent-HaSH's
+  run, checkpoints at the step targets, until flat or 160M. The supervised
+  update also trains the value head; check that its targets are returns
+  under Agent-HaSH's reward, so PPO at test starts from a usable critic.
+- The second pretraining: load Agent-HaSH's controller, zero the input
+  columns of its four memory-readout numbers, and in the ξ arm add ξ's input
+  columns at zero. No path exists today (`warm_start` loads strictly).
+- The test-time learner, as the adapter of §3.3. After each store-allowed
+  episode, one learning update. Cloning: the method's loss on the episode's
+  labelled steps, with its hooks (`extra_batches`, `penalty`, `aux_loss`,
+  `after_update` and the block hooks). PPO, for naive and EWC: Agent-HaSH's
+  PPO update on the episode, with EWC's penalty from `penalty()`.
+- The methods ported: none (naive), ER, CLEAR, DER++, online EWC, SI, LwF,
+  multi-head, XdG, XdG + SI. Each gets a test that its extra loss has a
+  nonzero gradient on the agent's weights (DER++ once trained nothing
+  because its loss was detached), and a test that a seeded run repeats
+  exactly (EWC's sampler was once unseeded). The old pitfall where
+  `restore_arch_from_ckpt` silently overrode command-line architecture flags
+  gets a test too.
+
+**Runs, in order.**
+1. Pretraining without and with ξ, seed 42, until flat: 2 trainings.
+2. Tuning: each method's old grid (58 configurations,
+   `analysis/continual/run_wave_prev.sh` lines 101-185), at 10 arenas, 100
+   and 200 per arena, without and with ξ, 2 tuning seeds, on the tuning sets:
+   about 464 runs. The grids are committed before any tuning result exists
+   (§7.4). Selection by the suite's own rule: among configurations whose
+   success on the current arena is at least 0.5, the best mean retention on
+   the earlier arenas (`cosyne2027/cl_results.py:152-169`).
+3. PPO tuning, naive and EWC: a pre-registered grid of about 12
+   configurations over the knobs §7.4 allows, without and with ξ, both
+   schedules, 2 tuning seeds: about 190 runs.
+4. The panel B set: every method at its selected configuration, without and
+   with ξ, 100 and 200 per arena, 8 protocol seeds, on the test sets: about
+   320 cloning runs and 64 PPO runs.
+5. The choice of best in-weights agent (D3's methods excluded) and of the
+   default schedule, by the plan's rule (§2.6). Review R3 with Jack.
+6. The best agent: 30 arenas at 100 and 200 and 10 arenas at 10 and 50,
+   without and with ξ, 8 protocol seeds (64 runs); started from Agent-HaSH's
+   controller, 10 arenas, default schedule (16 runs); training-curve points
+   from its pretraining checkpoints at 1, 4, 16, 64 and 160M, both arms, both
+   schedules, 8 protocol seeds (160 runs).
+
+**Gates.**
+- G2: the time of one 10-arena run at 200 per arena on one GPU slot, and how
+  many fit on one GPU, before step 2.
+- G3 for the pretraining: after a 100-episode stay in one new held-out
+  arena, success there is at least 0.5 (the suite's threshold for a usable
+  current arena). A pretraining that cannot learn one arena makes everything
+  after it meaningless.
+
+### 4.3 T3, meta-learned in-weights agents
+
+**Build:** `analysis/paper_memory/meta.py`.
+- Inner loop: T4's lifetime builder (stream order, up to 10 arenas, a
+  curriculum from 2 to 10, k = 10, 8 rows per lifetime). Each row has its own
+  copy of the weights, held as one stacked tensor and run with
+  `torch.func.functional_call`, so the 16 rows of an update run in parallel.
+  After each trial in a new arena, one cloning step on that trial's labels
+  (D8). The pass over earlier arenas takes no step.
+- Outer loss: the cloning loss on every arena of the lifetime, measured at
+  its end with the adapted weights. First-order: the gradient of the outer
+  loss at the adapted weights updates the starting weights.
+- Optional per-weight inner learning rates (the plastic-network memory's
+  α): one flag, off in the first run.
+- Checkpoints at the step targets; until flat or 160M.
+
+**Runs.** Meta-training without and with ξ, seeds 42 and 43 (4 trainings).
+Tests with plain steps and with the best in-weights method: 30 arenas at 100
+and 200, 10 arenas at 10 and 50, 4 protocol seeds per training seed (128
+runs).
+
+**Gates.**
+- G1: a 2-arena lifetime of the inner loop gives the same adapted weights as
+  the same steps run through T2's learner. The two must agree, or the test
+  measures a different learner from the one meta-trained.
+- G3: after 10 inner steps, success on a held-out arena beats the plain
+  pretraining's after the same 10 steps. If it does not by a quarter of the
+  budget, report before spending the rest.
+
+### 4.4 T4, in-context agent
+
+**Build**, on `worktree-paper-memory`.
+- Lifetimes in stream order from the stream file, two disjoint lifetimes of
+  10 per update. Block i is k consecutive trials in the new arena, then one
+  pass over the earlier ones. This is new: `rollout/lifetime.py`'s
+  `protocol_order` gives `iters` passes over arenas 0 to i.
+- The curriculum gate: move from n to n + 1 arenas when revisit success on
+  found goals reaches 0.9 over the last 200 lifetimes (`lifetime.summarise`
+  already returns `known_reached`).
+- Supervised stages without the auxiliary loss and without the grid code
+  (relax the check; `sup.py` already handles weight 0).
+- One optimizer batch per update (`--n_minibatches 1`; past runs used 8),
+  `--sup_epochs 2`, trials capped at 200 steps.
+- ξ at unit variance (shared with B9); checkpoints at the step targets
+  (`cum_env_steps` is already in every checkpoint).
+- The cell (D5). The aided arm's decode pretraining on ξ (D6).
+- The PPO arm: lifetime PPO (`lifetime.py` packs a lifetime into one episode
+  with returns across trials; built for this agent, never launched for it),
+  Agent-HaSH's reward and PPO code.
+- The protocol adapter with state copies (§3.3), and the arena-identity
+  probe: a linear classifier on block-end states, trained on held-out
+  lifetimes and scored on others.
+
+**Runs.**
+1. Pilot: hidden 512 and 2048, with ξ, seed 42, until the curriculum reaches
+   10 arenas or 48 hours pass. It measures GPU memory and throughput, runs
+   the one-goal pass check (revisit success at N = 1 at least 0.9, path ratio
+   under 1.5), and picks the size by final success at 10 arenas averaged over
+   100 and 200 per arena, on the tuning sets. Review R2 with Jack.
+2. Main arms: the chosen size, without and with ξ, seeds 42 and 43, until
+   flat (4 trainings).
+3. Aided arm: decode pretraining, then the lifetimes with the auxiliary
+   goal-vector loss, with ξ, seeds 42 and 43 (1 pretraining, 2 trainings).
+4. PPO arm: after a short PPO tuning run on the tuning sets (§7.4), the
+   chosen size, without and with ξ, seeds 42 and 43, to the cap (4
+   trainings).
+5. Protocol runs, 8 protocol seeds each:
+   - main arms, per training seed and arm: 30 arenas at 100 and 200, 10
+     arenas at 10 and 50 (2 arms × 2 seeds × 4 × 8 = 128 runs);
+   - the training structure run out to 30 arenas (32 runs);
+   - the aided arm at 10 arenas, both schedules (32 runs);
+   - the PPO arm at 10 arenas, both schedules (64 runs);
+   - training-curve points at all 9 targets, 10 arenas, both schedules (576
+     short runs; if cost requires, 4 protocol seeds at the cheap targets,
+     said so in the caption).
+
+**Gates.**
+- G2: a 2-hour timing run at each size. If an update at 2048 does not fit in
+  GPU memory, split the 16 sequences into two passes of 8 with gradient
+  accumulation (the same batch), and record that.
+- The one-goal pass check before any multi-arena failure is read as a memory
+  failure (the plan's pre-registered rule, §2.5).
+- Flat or capped, by the plan's rule. A curve still rising at the cap is
+  reported as such.
+
+### 4.5 T5, Hebbian capacity test
+
+`eval_many.py` with the Hebbian memory on ξ, view and grid keys: writes by
+`motion.py` searches, reads at random cells and headings from copies of the
+state, N from 1 to about 100 in the held-out half, from T0's test sets. A few
+GPU-minutes. Its results go to the keys experiment and the main Agent-HaSH
+section (plan §8), not to Figure 6.
+
+---
+
+## 5. Progress checks and gates
+
+Three things keep GPU time from being wasted: gates before spending, checks
+while running, and a ledger of hours against allocations.
+
+### 5.1 Gates before spending
+
+Every run type passes G0 to G2 before its batch. Each thread's science gate
+G3 comes before its large runs, and batches go out in tranches (G4).
+
+| gate | what | cost | checked by |
+|---|---|---|---|
+| G0 | unit tests and contract checks pass | minutes, CPU | builder, then reviewer |
+| G1 | a smoke run through the real launcher (a 2-arena protocol run or a 5-update training) writes a manifest and records that the validator accepts and the loader reads | 15 minutes on 1 GPU | orchestrator |
+| G2 | a timing run at full size for 1 to 2 hours measures steps per second, GPU memory, CPU and RAM, and disk per run. The cost table (§10) is updated from it; if the projected cost is more than 1.5 times this runbook's estimate, stop and report | 1 to 2 GPU-hours per run type | orchestrator |
+| G3 | the thread's science gate (§4): the pretraining learns one arena; the in-context agent passes the one-goal check; the meta-learned start beats the plain start after 10 steps; the protocol regression test passes | per thread | orchestrator, reviewed by Jack at R2 |
+| G4 | the first tranche of a batch (10%, every arm represented) passes the validator, and its summaries are in range (no NaN, success between 0 and 1, plasticity at least the single-arena level) before the rest goes out | 10% of the batch | orchestrator |
+
+### 5.2 Checks while running
+
+- Training curves. At each step target the trainer runs a short protocol
+  evaluation (10 arenas, 100 per arena, 2 protocol seeds, on the tuning sets)
+  and writes it into its manifest. The plan's flattening rule (a change under
+  0.02 across the last three targets) stops a run. A run still rising at the
+  cap is marked so.
+- Kill rules, applied by the watchdog (§9): a NaN or infinite loss; a
+  heartbeat older than 20 minutes; throughput under half the run type's
+  measured rate for 30 minutes.
+- An early warning rather than a kill: a training whose curve has not risen
+  across its first three targets is reported to Jack before the fourth.
+
+### 5.3 The ledger
+
+`status/ledger.csv` has one row per finished job, from `sacct`: job, thread,
+partition, GPU type, elapsed time, GPU-hours, end state. Each thread has an
+allocation (§10). A thread that reaches 60% of its allocation without
+passing its gate stops, and the orchestrator reports.
+
+### 5.4 Review points with Jack
+
+| point | when | what Jack sees |
+|---|---|---|
+| R0 | now | decisions D1 to D12 (D10 settled, D3 and D11 answered in part) and the corrections of §12 |
+| R1 | T0 done | the stream reproduced, the protocol regression test, the contract, one G1 record end to end |
+| R2 | timings and pilots done | the measured cost table; the in-context agent's size and one-goal check; the pretraining gate; the meta-learning smoke run |
+| R3 | panel B set done | the best in-weights agent, the default schedule, the selection tables |
+| R4 | before the 30-arena batch | cost and calendar to the end |
+| R5 | trainings flat or capped | the panel F curves, before the curve evaluations |
+
+A one-page daily note (`status/daily/YYYY-MM-DD.md`) lists runs finished,
+failed and pending, GPU-hours by thread against allocation, gates passed, and
+anything waiting on Jack.
+
+---
+
+## 6. Results storage
+
+**Root.** `$CLS_RUNS/paper_memory/`, that is
+`/orcd/pool/003/jackking/cls_runs/paper_memory/`. Nothing goes to home.
+
+```
+paper_memory/
+  README.md              this section, as the store's schema
+  contract/              contract_v1.json and its hash
+  streams/               stream_42.jsonl.gz, stream_43..., stream_44...
+  testsets/s42/          test_p0..p7_n30.json, tune_p9001..p9002_n10.json, sha256 list
+  grids/                 pre-registered tuning grids and selection rules
+  queue/                 todo/, claimed/, done/: one file per protocol or tuning run
+  runs/<run_id>/         one directory per run, training or protocol
+    manifest.json        identity, config, code, contract hash, status
+    heartbeat.json       liveness, while running
+    ckpts/               trainings: step-target checkpoints, resume/latest.pt
+    blockend.npz         protocol runs: 20 episodes per seen arena per block
+    per_update.npz       protocol runs: the full per-update record
+    summary.json         protocol runs: scores from the one scorer
+    log                  symlink to the Slurm log
+  index/runs.parquet     rebuilt from the manifests by `pm index`
+  figures/               each figure, with a sidecar of the index hash and run ids
+  status/                watchdog status, events log, ledger, daily notes
+```
+
+**Run ids.** They are deterministic and readable, so the same run cannot go
+out twice under different names.
+- Trainings: `{thread}-{model}-{arm}-s{seed}`, for example
+  `T4-ictx-gru2048-xi-s42`.
+- Protocol runs: `{training id}@{checkpoint}--{n}x{episodes}--p{protocol
+  seed}`, for example `T2-iw-ewc-noxi-s42@final--10x200--p3`.
+
+The launcher refuses an id that already exists as complete, and refuses an
+existing id whose config hash differs. A rerun after an infrastructure failure
+reuses the id.
+
+**Manifest fields.** Run id; kind (training, protocol, probe); thread, model,
+arm, method; training seed, stream, protocol seed, schedule, arena count; the
+config and its hash; the contract hash; code sha and snapshot path; the
+parent checkpoint (protocol runs); Slurm job ids, one per segment; host and
+GPU; start, end and environment steps; status (planned, running, complete,
+failed, killed) with a reason; the hash of the test or tuning set used; the
+validator's verdict.
+
+**Record schemas.**
+- `blockend.npz`: `reached[k, j, e]` for block k, arena j up to k and episode
+  e of 20, with `steps`, `path_len`, `optimal_len` (for SPL), `start_cell`
+  and the arena ids.
+- `per_update.npz`: per update t, the block, the store-allowed episode
+  (reached, steps, stored), and the evaluation episode in each seen arena
+  (reached, steps, path length, optimal length).
+- `summary.json`: P, ACC, forgetting, SPL, success by arrival order, success
+  against N. Only `pm score` writes it.
+
+**Integrity.**
+- Every file is written under a temporary name and renamed, so a killed job
+  never leaves a half-written record.
+- A complete run's directory is made read-only.
+- `pm validate` checks a run against its manifest, the contract and the
+  schemas. Only validated runs enter the index as valid.
+- Failed and killed runs stay in the index with their reasons. Nothing is
+  deleted to make a table look cleaner.
+
+**Durability.** The pool is not under git. Each night the orchestrator copies
+the small files (manifests, summaries, the index, grids, the contract, the
+test-set hashes) to `results/paper_memory/` on a `paper-memory-results`
+branch and pushes it, so the record of what ran and what it scored is
+versioned. Large arrays and checkpoints stay on the pool.
+
+**Size.** About 50 GB in all if the in-context agent runs at width 2048,
+about 15 GB at width 512. Keep at least 80 GB free on the pool through wave 1.
+- In-context checkpoints dominate: a three-layer GRU of width 2048 has about
+  77M parameters, about 310 MB per checkpoint. Ten trainings at the chosen
+  size, 9 step targets each, come to about 28 GB, plus about 0.9 GB of resume
+  file (weights and Adam's two moments) per training. At width 512 all of it
+  is about 16 times smaller.
+- The in-weights and meta-learned controllers are about 3.4M parameters,
+  14 MB per checkpoint: under 2 GB in all.
+- Protocol records: about 2,600 runs at under 1 MB each, about 2.6 GB.
+- Per-arena ξ tables: 1.6 MB per arena, about 1.5 GB for every test and
+  tuning arena of three streams.
+
+Only the step-target checkpoints and the latest resume file are kept.
+
+**Access.** One loader, `analysis/paper_memory/results.py`:
+- `runs(**filters)` returns the index as a table;
+- `blockend(run_id)`, `per_update(run_id)` and `summary(run_id)` read one
+  run;
+- `table(model=..., arm=..., schedule=..., n=...)` returns tidy rows for a
+  figure.
+
+Figures read only through the loader, and each figure's sidecar records the
+index hash and run ids it used.
+
+---
+
+## 7. Subagents
+
+Use subagents for builds and reviews, and keep orchestration in one main
+session. The builds are many, mostly independent and specified with
+acceptance tests (§3.5), which suits isolated builders. Launching, killing,
+choosing, and anything that touches the contract stay with the orchestrator
+and Jack.
+
+### 7.1 Roles
+
+| role | does | does not |
+|---|---|---|
+| orchestrator (the main session, with Jack) | owns the plan, this runbook, the contract, merges, launches, gates, the ledger and the daily note; asks Jack at review points | write the large builds itself |
+| builder (one per build item, in its own worktree) | implements one item of §3.5 with its acceptance tests; may run a smoke job of 15 minutes or less through the launcher's smoke mode | launch batches; change the contract, grids or test sets; merge |
+| reviewer (a fresh agent per build) | reads the diff, the contract and the acceptance list, not the builder's summary; runs the tests; checks the forbidden list below; reports blocking issues | fix things itself |
+| tuner (T2's methods and the PPO arms) | runs a pre-registered grid on the tuning sets; proposes an extension only under the edge rule (§7.4) | read test sets; change grids after seeing results |
+| analyst (T6) | builds figures from the index | rescore raw records outside `pm score` |
+
+At most four builders run at once, so reviews keep up. Each builder's
+worktree costs about 1,000 files of home's file quota and is removed after
+its merge.
+
+### 7.2 Briefs and reports
+
+Every brief names the goal; the files to read first (the plan section, this
+runbook's section, the code); the acceptance tests; what is already ruled
+out; and the forbidden list. A builder's report lists what it changed, the
+tests it ran with their output, and anything it could not do. A builder that
+hits an obstacle reports it instead of working around it.
+
+### 7.3 Forbidden for every agent
+
+- Changing the reward, the shaping, the discount, the inputs, the labels, the
+  evaluation settings, the test or tuning sets, or the start cells.
+- Reading test sets during tuning or selection; stopping a run early because
+  of its test performance.
+- Dropping seeds or runs, or rerunning a seed because its result was bad. A
+  rerun is allowed only after an infrastructure failure (node, out of memory,
+  timeout, preemption), with the same config and seed, and it is logged.
+- Silencing errors, skipping tests, `--no-verify`, or loosening a test to
+  make it pass.
+- Any number in a report without the run id and file it came from.
+
+The contract (§3.4) enforces the first item in code; the reviewer checks the
+rest.
+
+### 7.4 Strong alternatives without cheating
+
+Each alternative gets real tuning, with equal effort across methods, and
+nothing that the comparison depends on changes.
+
+- The same implementation as Agent-HaSH's where one exists: the PPO arms use
+  Agent-HaSH's PPO code.
+- Equal tuning effort: every method has a pre-registered grid with 2 tuning
+  seeds per configuration. The grids are committed, which timestamps them,
+  before any tuning result exists.
+- The edge rule: if a method's selected value sits at the edge of its grid on
+  one axis, that axis is extended by one step, once. The rule applies to every
+  method it happens to.
+- PPO's tunable knobs: learning rate, epochs per update, clip, entropy
+  coefficient, minibatches, value coefficient, gradient clip, the initial log
+  standard deviation and whether it learns, ε and its anneal. Starting points
+  come from Agent-HaSH's run and earlier PPO work: learning rate 1e-4, clip
+  0.15, 10 epochs, 8 minibatches, target KL 0.1 (`run_nav_p2.sh`), and the
+  earlier finding that one Adam step at 3e-4 already spans the clip region.
+- PPO's frozen settings: the reward and shaping (the contract), the discount
+  and GAE λ (Agent-HaSH's), the inputs.
+- Recorded for every PPO run: KL, clip fraction, entropy, value loss,
+  success, and the fraction of steps spent pinned against a wall (D7). A PPO
+  arm that falls into the wall-pinning basin is reported as such; the tuner
+  may move it out only with the tunable knobs.
+
+---
+
+## 8. GPUs, partitions and launching
+
+### 8.1 What is available
+
+Waits are the last 30 days of Jack's jobs, measured from when a job became
+eligible to start.
+
+| partition | GPUs | time limit | Jack's cap | wait for jobs of 6 h or less | used for |
+|---|---|---|---|---|---|
+| `ou_bcs_normal` | 94 A100, 20 H100 | 24 h | 16 GPUs (8 A100, 8 H100) | median 3 min, 90% within 37 min | trainings, timing runs |
+| `pi_fiete` | 8 A100 on node3807 | 7 days | 2 A100 and 48 CPUs, shared by the group | median 1 min | trainings; the orchestrator's and watchdog's jobs |
+| `ou_bcs_low` | 132 A100, 36 H100 | 24 h | 64 GPUs; preemptible, requeued | not measured | packed protocol and tuning workers |
+| `mit_normal_gpu` | L40S, H200, B200 | 6 h | 2 GPUs | median 4 min | overflow |
+| `mit_preemptable` | about 1,100 mixed | 48 h | 4 GPUs; preemptible | not measured | overflow for workers |
+| `pi_evelina9` | 8 A100 on node3905 | 7 days | none, but most of its CPUs are taken | median 3 min | only when CPUs are free |
+
+On `ou_bcs_normal`, jobs asking for 6 to 12 hours had a 90th-percentile wait
+of 4.3 hours, against 0.6 hours for 6 hours or less, and the worst wait in the
+last week was 8.5 hours. Every job asks for 6 hours or less.
+
+### 8.2 Routing
+
+- Trainings (seed 44, the pretrainings, meta-trainings and in-context arms)
+  run as chains of 5.5-hour links. Each link resumes with `--continue_from
+  <run>/ckpts/resume/latest.pt`, which restores Adam, the counters and every
+  random stream exactly (`test_continue.py` checks bit-identical weights).
+  They go to `--partition=ou_bcs_normal,pi_fiete`, so whichever starts first
+  takes the link. Both are non-preemptible, so a link runs to its end.
+- Protocol, tuning and curve runs go to packed workers. A worker job holds
+  one GPU and 8 to 16 CPUs for up to 4 hours, takes run specs from the queue
+  (§8.3) and runs K at once, with K from G2. Each run is short and
+  restartable, so workers go to `ou_bcs_low` first, with `mit_preemptable` and
+  `mit_normal_gpu` as overflow. A preempted run goes back to the queue.
+- Concurrency: up to 12 trainings at once on the non-preemptible partitions,
+  which leaves room for timing and smoke runs; workers scale on the
+  preemptible partitions.
+- Maintenance: the launcher shortens or holds any job whose time limit would
+  cross 2026-12-15 00:00, and resumes the chains after 21:00 that day.
+
+### 8.3 The launcher
+
+`pm` (§11) owns submission. It:
+- snapshots the code once per launch batch and records the sha;
+- writes each run's manifest, as planned, before submitting;
+- builds the sbatch call from the run type's profile (partition list, time,
+  GPUs, CPUs, memory, all from G2);
+- names every job `pm-<run_id>`, so the watchdog and the ledger see only this
+  work and never touch other jobs;
+- for a training link, passes `--continue_from` when a resume file exists,
+  and refuses to start a fresh run in a directory that already has
+  checkpoints (today a requeued job would overwrite its own directory);
+- submits workers with `--requeue` on preemptible partitions;
+- keeps one file per protocol or tuning run under `queue/todo/`. A worker
+  claims a run by an atomic rename into `queue/claimed/<job>/`, so two workers
+  never take the same run; claims of a dead or requeued worker go back to
+  `todo`.
+
+Profiles start from measured numbers. Agent-HaSH's training took 16.3 s per
+update on an A100 (10.6 to 11.6 on an H100), 28 GB of RAM and one busy CPU.
+The old held-out evaluation took 7 to 9 minutes per protocol seed at 5
+arenas, before batching.
+
+### 8.4 Memory on the nodes
+
+The scaffold's encoded table is about 12 GB. Packed workers read it through
+the shared cache with memory mapping (`--scaffold_cache --mmap`), so each node
+holds one copy, or read the per-arena ξ tables (B18). Nothing that loads the
+scaffold runs on a login node or in the orchestrator's job (2 CPUs, 16 GB).
+
+---
+
+## 9. Stalls, waits and the watchdog
+
+`scripts/pm_watchdog.py` runs as a 1-CPU, 2 GB job on `pi_fiete`, with a time
+limit that ends before the maintenance window; it is resubmitted after the
+window. Every 10 minutes it does four things.
+
+1. **Pending jobs.**
+   - A `pm-` job pending more than 1 hour for Priority or Resources gets more
+     partitions added: any non-preemptible partition for a training, any
+     partition for a worker.
+   - `ReqNodeNotAvail` or `Reserved` means the time limit crosses the
+     maintenance window, so the job is shortened to fit.
+   - `QOSMaxGRESPerUser` is the cap and needs nothing.
+   - A job whose dependency can no longer be met is cancelled and reported.
+2. **Running jobs.** A job is marked stalled if its heartbeat is older than
+   20 minutes, its throughput stays under half its type's rate for 30
+   minutes, or its GPU utilisation stays under 10% for 15 minutes. The
+   watchdog cancels a stalled job and resubmits it: a training resumes, and a
+   worker's claims return to the queue. A node with two stalls goes on an
+   exclude list.
+3. **Ended jobs.** It reads the log's tail.
+   - An infrastructure failure (node failure, preemption, a link's timeout,
+     out of memory on a config that ran before) is resubmitted
+     automatically, at most twice per run.
+   - A code error marks the run failed and is reported, not resubmitted.
+4. **Records.** It writes `status/status.json` (every `pm-` job with its
+   state, age, heartbeat and throughput), appends to `status/events.log`, and
+   updates the ledger.
+
+The watchdog never changes a run's config, never resubmits a run more than
+twice, and never acts on a job whose name lacks the `pm-` prefix.
+
+**Heartbeats.** Every trainer and worker writes `heartbeat.json` at least
+every 2 minutes: the time, update or episode, environment steps, steps per
+second, GPU memory and utilisation. Today the only signs of life are log and
+checkpoint times, so heartbeats are part of B5.
+
+**The orchestrator** watches `status/events.log` while a session is alive,
+filtered to stalls, failures and gate lines, not per-update progress. A new
+session starts by reading `status/status.json` and the latest daily note. The
+orchestrator reports every finished or failed job; Jack should not have to
+find them.
+
+---
+
+## 10. Run list, budget and calendar
+
+Estimates in GPU-hours, from the measured rates of §0.2 and §8.3. G2 replaces
+them with measurements. A packed run counts its share of a GPU.
+
+| thread | runs | GPU-hours | allocation |
+|---|---|---|---|
+| T0 | smoke and timing runs | 20 to 40 | 60 |
+| T1 Agent-HaSH | seed 44; 96 protocol runs; 288 curve runs | 25 to 80 | 100 |
+| T2 in-weights | 2 pretrainings to at most 160M; about 650 tuning runs; 384 panel B runs; 80 best-agent runs; 160 curve runs | 150 to 450 | 500 |
+| T3 meta-learned | 4 meta-trainings to at most 160M; 128 tests | 200 to 500 | 550 |
+| T4 in-context | 2 pilots; 4 main, 2 aided (plus a pretraining) and 4 PPO trainings to at most 160M; about 830 protocol and curve runs | 600 to 1,300 | 1,400 |
+| T5 Hebbian | capacity curves | under 5 | 10 |
+| total | | about 1,000 to 2,400 | |
+
+A thread that reaches 60% of its allocation without passing its gate stops
+(§5.3). The total sits inside the plan's estimate (1,250 to 4,150). The
+in-context agent's trainings dominate: 12 trainings of 32 to 50 hours each at
+width 512, more at 2048, if they run to the cap.
+
+**Calendar** from 2026-12-02, assuming the decisions come back within a day:
+
+| dates | work |
+|---|---|
+| 12-02 to 12-03 | decisions (R0); branch and merge; seed 44 starts |
+| 12-03 to 12-07 | T0 builds and R1; T2 and T4 builds; T5 runs |
+| 12-06 to 12-09 | timing runs (G2); pretrainings; the in-context pilot; R2 |
+| 12-08 to 12-14 | in-context trainings, chained; T2's tuning and panel B set; R3; meta-training starts |
+| 12-15 | maintenance; nothing runs |
+| 12-15 to 12-20 | trainings continue to flat or cap; 30-arena and short-schedule runs; R4 and R5 |
+| 12-20 to 12-23 | training-curve evaluations; figures |
+
+---
+
+## 11. Commands
+
+The `pm` tool, `analysis/paper_memory/cli.py`, is built in T0 (B5, B7). Every
+subcommand is safe to run twice.
+
+```
+pm stream export --seed 42                         # §3.1
+pm testset mint --stream 42 --protocol-seeds 0-7 --n 30
+pm testset mint --stream 42 --tuning --protocol-seeds 9001-9002 --n 10
+pm contract check                                  # verify contract_v1.json and its hash
+pm plan <tranche.yaml>                             # write planned manifests and queue entries
+pm launch <tranche> [--smoke]                      # submit a tranche's trainings or workers
+pm status                                          # summary of status/status.json
+pm validate <run_id> | --all
+pm score <run_id> | --all                          # summary.json from blockend.npz
+pm index                                           # rebuild index/runs.parquet
+pm ledger                                          # GPU-hours by thread against allocation
+```
+
+A tranche file lists its runs and the profile they use:
+
+```yaml
+tranche: T2-panelB-first
+profile: worker-10arena
+runs:
+  - model: iw
+    method: ewc
+    arm: noxi
+    pretraining: T2-iw-pre-noxi-s42@final
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: [0]
+```
+
+---
+
+## 12. Plan changes proposed here
+
+To apply to `PAPER_MEMORY_SECTION_PLAN.md` on Jack's OK.
+
+1. §1, code: builds go on `worktree-paper-memory` (D1), not on
+   `worktree-embedding-paper-section`.
+2. §1 (experience per arena) and §2.5 (batch): trials average about 100
+   steps per row, so an update is about 230k steps; 16M steps come at about
+   update 70 and the cap at about update 700.
+3. §2.5, the in-context agent: a three-layer GRU (D5). The LSTM's edge held
+   only at width 2048 (17.5 goals against 15.2); at 1024 the GRU held more.
+4. §2.5, lesson 2: random starts and moves after a goal touch are untested as
+   the fix. The tested fix was a synthetic walker that does not pursue found
+   goals, and real-task training still wore that memory down.
+5. §2.5, lesson 5: balanced pretraining halved the later positions' error; a
+   7 to 25° position effect remained. "Fixed" overstates it.
+6. §2.5, lesson 6: the evidence comes from the activity memory's offline
+   tests, where each further goal cost 2 to 3 times the training.
+7. §2.5, lesson 8: the earlier "two seeds" were protocol seeds; several
+   training seeds were never run.
+8. §1 and §2.2: XdG + SI and multi-head are "given arena ID" and cannot be
+   the best in-weights agent (D3); HNET is not run (D4).
+9. §2.5: the in-weights agents' labels and the meta-learned inner loop use a
+   speed of 0.9 of the step range (D8).
+10. §2.5 and §2.6: the tuning stream (D9).
+11. §6: capacity is 16 non-preemptible GPUs plus preemptible workers, not 8;
+    the cost range becomes §10's.
