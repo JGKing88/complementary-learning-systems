@@ -8,6 +8,10 @@
 ``per_update`` and ``summary`` read one run; ``table`` gives tidy rows of the
 scores of every complete, validated, scored protocol run that matches. A
 figure's sidecar records ``index_sha256()`` and the run ids it used.
+
+Smoke and regression runs are never paper results: ``runs`` and ``table``
+drop them unless called with ``nonpaper=True`` (and the index holds them only
+if ``pm index --nonpaper`` wrote it).
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from . import store
 
 INT_COLUMNS = store.INDEX_INT_COLUMNS
 BOOL_COLUMNS = store.INDEX_BOOL_COLUMNS
-SCALARS = ("P", "ACC", "forgetting", "SPL")
+SCALARS = ("P", "ACC", "forgetting", "spl_own", "spl_final")
 VECTORS = ("success_by_arrival", "success_vs_n")
 ID_COLUMNS = ("run_id", "thread", "model", "method", "arm", "seed", "stream",
               "protocol_seed", "schedule", "n_arenas", "checkpoint", "training_id",
@@ -31,12 +35,13 @@ def index_sha256() -> str:
     return hashlib.sha256(store.index_path().read_bytes()).hexdigest()
 
 
-def runs(**filters):
+def runs(nonpaper: bool = False, **filters):
     """The index as a DataFrame, filtered by column: a value, or a list of values.
 
     ``runs(model="iw", arm=["noxi", "xi"], valid=True)``. Integer columns
     are nullable integers, flags nullable booleans, the rest strings (the
-    schedule too, since it may be "k10pass").
+    schedule too, since it may be "k10pass"). Smoke and regression runs are
+    dropped unless ``nonpaper``.
     """
     import pandas as pd
 
@@ -47,6 +52,8 @@ def runs(**filters):
     dtypes.update({c: "Int64" for c in INT_COLUMNS})
     dtypes.update({c: "boolean" for c in BOOL_COLUMNS})
     df = pd.read_csv(path, dtype=dtypes, keep_default_na=True)
+    if not nonpaper:
+        df = df[~df["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)]
     unknown = set(filters) - set(df.columns)
     if unknown:
         raise KeyError(f"no index columns {sorted(unknown)}")
@@ -75,23 +82,26 @@ def summary(run_id: str) -> dict:
     return json.loads((store.run_path(run_id) / store.SUMMARY).read_text())
 
 
-def table(model=None, arm=None, schedule=None, n=None, **filters):
+def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
+          **filters):
     """Tidy rows for a figure: one row per run, metric and position.
 
-    Only complete, validated protocol runs with a summary. Scalars (P, ACC,
-    forgetting, SPL) have position NA; ``success_by_arrival`` has position j
-    = 1..K (arrival order) and ``success_vs_n`` position N = 1..K. ``n`` is
+    Only complete, validated protocol runs with a summary; with ``nonpaper``,
+    smoke and regression runs of that shape too. Scalars (P, ACC, forgetting,
+    spl_own, spl_final) have position NA; ``success_by_arrival`` has position
+    j = 1..K (arrival order) and ``success_vs_n`` position N = 1..K. ``n`` is
     the arena count. Other keyword filters go to ``runs``.
     """
     import pandas as pd
 
-    sel = {"kind": "protocol", "status": "complete", "valid": True,
+    kinds = ["protocol", *store.NONPAPER_KINDS] if nonpaper else "protocol"
+    sel = {"kind": kinds, "status": "complete", "valid": True,
            "has_summary": True, **filters}
     for col, v in (("model", model), ("arm", arm), ("schedule", schedule),
                    ("n_arenas", n)):
         if v is not None:
             sel[col] = v
-    idx = runs(**sel)
+    idx = runs(nonpaper=nonpaper, **sel)
     rows = []
     for rec in idx.to_dict("records"):
         s = summary(rec["run_id"])

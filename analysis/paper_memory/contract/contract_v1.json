@@ -10,13 +10,13 @@
     "config_sha256": "b311ae025f73b51e7d09f02a2068c7c4ec4766d9282de1865cc35f2cd0c6fd25",
     "config_sha256_is_of": "run.json's config, as JSON with sorted keys and separators (',', ':')",
     "docs": [
-      "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 3.4, 3.2, 4.1, D7, D8, D9",
+      "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 3.4, 3.2, 4.1, 4.4, 7.4, D5, D6, D7, D8, D9",
       "docs/PAPER_MEMORY_SECTION_PLAN.md 1, 2.4, 2.5, 2.6, 2.7"
     ]
   },
-  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does. Entries under evaluation.protocol and evaluation.agenthash are keys of a protocol run's config.",
+  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config.",
   "environment": {
-    "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell, the polar action head. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
+    "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
     "config": {
       "size": 20,
       "observation_size": 60,
@@ -29,11 +29,11 @@
       "continuous_scale": 1.0,
       "min_action_norm": 0.5,
       "max_action_norm": 1.0,
-      "action_polar": true,
       "action_squash": false
     },
     "arenas": {
-      "about": "Recorded, not checked by check(). Every model reads its arenas from its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Update u of 1000 or more reads line u mod 1000. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
+      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must name a stream file, and the generator flags must hold these values. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
+      "stream_key": "arena_stream",
       "stream_file": "streams/stream_{seed}.jsonl.gz",
       "arenas_per_update": 20,
       "cycle_updates": 1000,
@@ -78,23 +78,65 @@
       "gae_lambda": 0.95
     }
   },
+  "policy_head": {
+    "about": "Agent-HaSH's action head, for every model: the polar head (heading and speed as separate distributions), a state-dependent spread, and the heading concentration capped at log kappa 2.5 for the whole run (no ramp of the cap). The step bounds are in the environment group.",
+    "config": {
+      "action_polar": true,
+      "state_dependent_std": true,
+      "log_kappa_max": 2.5,
+      "log_kappa_max_end": null
+    }
+  },
+  "policy_init": {
+    "about": "The head's initial spread and whether it learns. Tunable for the PPO arms (runbook 7.4), so not checked where the learner is ppo; frozen at Agent-HaSH's values for the cloning and DAgger arms.",
+    "config": {
+      "init_log_kappa": 1.85,
+      "init_log_std": -1.8,
+      "freeze_log_std": false
+    }
+  },
+  "networks": {
+    "about": "The recurrent trunk. The in-weights and meta-learned agents use Agent-HaSH's controller network, a vanilla ReLU RNN of one layer and width 1024 (plan 2.5). The in-context agent uses a three-layer GRU (D5) at width 512 or 2048; its pilot picks one (runbook 4.4).",
+    "controller": {
+      "rnn_cell": "rnn",
+      "rnn_nonlinearity": "relu",
+      "num_rnn_layers": 1,
+      "hidden_size": 1024
+    },
+    "gru3": {
+      "rnn_cell": "gru",
+      "num_rnn_layers": 3,
+      "hidden_size": {"one_of": [512, 2048]}
+    }
+  },
+  "input_dropouts": {
+    "about": "Training-time input dropouts at Agent-HaSH's values, which are TrainConfig's defaults, for every model.",
+    "config": {
+      "obs_dropout": 0.0,
+      "place_dropout": 0.0,
+      "heading_dropout": 0.0,
+      "exploit_obs_dropout": null,
+      "exploit_heading_dropout": null
+    }
+  },
+  "aux_losses": {
+    "about": "Auxiliary losses that impose a memory (goal vector, displacement, visited cells) are off for every arm except where the arm's 'allows' lists them: the aided arms may use the goal-vector loss and the displacement head (plan 2.5, D6).",
+    "config": {
+      "aux_goal_weight": 0.0,
+      "aux_disp_weight": 0.0,
+      "aux_visited_weight": 0.0
+    }
+  },
   "inputs": {
-    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element. Forbidden for every model: goal-in-memory, visited, absolute position, chart fraction and the grid code (wave 2). Forbidden outside Agent-HaSH: any memory readout.",
+    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout.",
     "all_models": {
       "input_sensory": true,
       "input_prev_reward": true,
       "input_prev_action": true,
       "input_prev_displacement": true
     },
-    "arms": {
-      "noxi": {
-        "input_encoded_state": false
-      },
-      "xi": {
-        "input_encoded_state": true,
-        "encoded_state_unit_var": true
-      }
-    },
+    "xi_key": "input_encoded_state",
+    "xi_unit_var_key": "encoded_state_unit_var",
     "forbidden": {
       "input_goal_in_memory": false,
       "input_visited": false,
@@ -119,31 +161,51 @@
       }
     }
   },
+  "arms": {
+    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6), the only arm that may feed the grid code; whether it also feeds xi is not fixed here.",
+    "noxi": {
+      "config": {"input_encoded_state": false},
+      "allows": []
+    },
+    "xi": {
+      "config": {"input_encoded_state": true, "encoded_state_unit_var": true},
+      "allows": []
+    },
+    "xi-aided": {
+      "config": {"input_encoded_state": true, "encoded_state_unit_var": true},
+      "allows": ["aux_goal_weight", "aux_disp_weight"]
+    },
+    "grid-aided": {
+      "config": {},
+      "allows": ["aux_goal_weight", "aux_disp_weight", "input_grid_code"]
+    }
+  },
   "labels": {
-    "about": "Cloning labels (D8). No TrainConfig field carries them today, so check() records them and does not test them.",
+    "about": "Cloning labels (D8). The speed is recorded here; TrainConfig has no field for it yet. check() tests config_key against speed_frac for the cloning and DAgger learners once a config or TrainConfig has that field (B9 adds it), and skips it before.",
     "speed_frac": 0.9,
+    "config_key": "label_speed_frac",
     "speed_rule": "lo + 0.9 (hi - lo) of the step range, 0.95 cells",
     "goal": "straight to the goal from the first step; no label on the goal",
     "search_then_goal": "toward the nearest unvisited cell until the arena's goal is found, then straight to it"
   },
   "models": {
-    "agenthash": {"arms": ["noxi"], "memory": "agenthash", "labels": null},
-    "iw": {"arms": ["noxi", "xi"], "memory": "none", "labels": "goal"},
-    "meta": {"arms": ["noxi", "xi"], "memory": "none", "labels": "goal"},
-    "ictx": {"arms": ["noxi", "xi"], "memory": "none", "labels": "search_then_goal"}
+    "agenthash": {"arms": ["noxi"], "memory": "agenthash", "network": "controller", "labels": null, "trained_by": "ppo"},
+    "iw": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
+    "meta": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
+    "ictx": {"arms": ["noxi", "xi", "xi-aided", "grid-aided"], "memory": "none", "network": "gru3", "labels": "search_then_goal"}
   },
   "kinds": {
-    "agenthash-protocol": {"model": "agenthash", "stage": "protocol"},
-    "iw-pretrain": {"model": "iw", "stage": "train", "returns": true},
-    "iw-protocol": {"model": "iw", "stage": "protocol"},
-    "meta-train": {"model": "meta", "stage": "train", "returns": false},
-    "meta-protocol": {"model": "meta", "stage": "protocol"},
-    "ictx-train": {"model": "ictx", "stage": "train", "returns": false},
-    "ictx-ppo-train": {"model": "ictx", "stage": "train", "returns": true},
-    "ictx-protocol": {"model": "ictx", "stage": "protocol"}
+    "agenthash-protocol": {"model": "agenthash", "stage": "protocol", "train_kinds": []},
+    "iw-pretrain": {"model": "iw", "stage": "train", "learner": "cloning", "returns": true},
+    "iw-protocol": {"model": "iw", "stage": "protocol", "train_kinds": ["iw-pretrain"]},
+    "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
+    "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
+    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false},
+    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true},
+    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train"]}
   },
   "evaluation": {
-    "about": "Sampled actions; one store-allowed episode per update with a 200-step cap, then one evaluation episode per seen arena with a 100-step cap; 20 block-end episodes per seen arena; trials end on arrival; every start cell from testsets.start_cell. Schedules are store-allowed episodes per arena. k10pass is the in-context agent's training structure (10 consecutive trials in each new arena, then one pass over the earlier ones), run out to 30 arenas (plan 2.6, one-variable test 2).",
+    "about": "Sampled actions; one store-allowed episode per update with a 200-step cap, then one evaluation episode per seen arena with a 100-step cap; 20 block-end episodes per seen arena; trials end on arrival; every start cell from testsets.start_cell. Schedules are store-allowed episodes per arena. A protocol run of iw, meta or ictx names its model's training kind as train_kind, and its train_config passes that kind's training check.",
     "protocol": {
       "goal_radius": 1.0,
       "sampled": true,
@@ -159,6 +221,13 @@
     },
     "schedules": [10, 50, 100, 200],
     "ictx_schedules": ["k10pass"],
+    "k10pass": {
+      "about": "The in-context agent's training structure run out to 30 arenas (plan 2.6, one-variable test 2): in each new arena 10 consecutive trials, then one pass over the earlier arenas. Every trial is capped at store_cap (200) and the state carries through all of them, as in training. There is no per-update evaluation. After each block come the protocol's block-end evaluations (blockend_episodes per seen arena, capped at eval_cap), each from a copy of the state.",
+      "trials_per_new_arena": 10,
+      "pass_over_earlier": true,
+      "carry_state": true,
+      "blockend_from_state_copies": true
+    },
     "arena_counts": [10, 30]
   },
   "test_data": {
@@ -174,9 +243,12 @@
     "tune_n": 10
   },
   "budget": {
-    "about": "At most 160M environment steps for every alternative's training, with checkpoints at the step targets. check() compares the config's ckpt_step_targets (B13) with these, as environment steps.",
+    "about": "At most 160M environment steps for every alternative's training, with checkpoints at all nine step targets, and the run ends at the last. check() compares the config's ckpt_step_targets (B13) with these, as environment steps, and requires stop_at_last_step_target (B13).",
     "cap_env_steps": 160000000,
     "step_targets": [1000000, 2000000, 4000000, 8000000, 16000000, 32000000, 64000000, 128000000, 160000000],
-    "config_key": "ckpt_step_targets"
+    "config_key": "ckpt_step_targets",
+    "config": {
+      "stop_at_last_step_target": true
+    }
   }
 }

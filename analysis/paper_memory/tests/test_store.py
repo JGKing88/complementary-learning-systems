@@ -68,6 +68,37 @@ def test_an_id_must_match_its_kind():
         store.validate_run_id("T2-iw-noxi-s42", "protocol")
 
 
+def test_the_aided_arms_in_ids():
+    r = store.parse_run_id("T4-ictx-gru512-xi-aided-s42")
+    assert (r.model, r.arm, r.training_id) == ("ictx-gru512", "xi-aided",
+                                               "T4-ictx-gru512-xi-aided-s42")
+    r = store.parse_run_id("T4-ictx-gru2048-grid-aided-s43@64M--10x200--p3")
+    assert (r.model, r.arm, r.checkpoint, r.n_arenas) == ("ictx-gru2048", "grid-aided",
+                                                          "64M", 10)
+    assert store.parse_run_id("T4-ictx-gru512-xi-s42").arm == "xi"
+    for bad in ("T4-ictx-aided-xi-s42", "T4-ictx-grid-xi-s42", "T4-ictx-aided-s42",
+                "T4-ictx-gru512-noxi-aided-s42"):
+        with pytest.raises(store.StoreError):
+            store.parse_run_id(bad)
+
+
+def test_smoke_and_regression_ids_wrap_a_paper_id():
+    r = store.parse_run_id("smoke--T2-iw-noxi-s42@final--2x10--p9001")
+    assert (r.kind, r.shape, r.training_id, r.n_arenas, r.schedule) == (
+        "smoke", "protocol", "T2-iw-noxi-s42", 2, 10)
+    r = store.parse_run_id("smoke--T4-ictx-gru512-xi-s42")
+    assert (r.kind, r.shape) == ("smoke", "training")
+    r = store.parse_run_id("regression--T1-agenthash-noxi-s42@final--5x200--p0")
+    assert (r.kind, r.shape, r.protocol_seed) == ("regression", "protocol", 0)
+    assert store.parse_run_id("T2-iw-noxi-s42").shape == "training"
+    for bad in ("smoke-T2-iw-noxi-s42", "smoke--", "probe--T2-iw-noxi-s42",
+                "smoke--smoke--T2-iw-noxi-s42", "regression--T2 iw"):
+        with pytest.raises(store.StoreError):
+            store.parse_run_id(bad)
+    with pytest.raises(store.StoreError, match="smoke id, not a training id"):
+        store.plan_run("smoke--T2-iw-noxi-s42", "training", {"config": {}})
+
+
 # ---------------------------------------------------------------------------
 # Planning and status
 # ---------------------------------------------------------------------------
@@ -416,9 +447,35 @@ def test_loader_reads_one_run_and_tidy_table():
     assert results.per_update(rid)["block"].tolist() == [0, 0, 1, 1, 2, 2]
     assert results.summary(rid)["ACC"] == pytest.approx(0.5)
     t = results.table(model="iw", n=3, schedule=2)
-    assert len(t) == 4 + 3 + 3
+    assert len(t) == 5 + 3 + 3
     acc = t[(t.metric == "ACC")]
     assert acc["value"].tolist() == [pytest.approx(0.5)]
+    assert t[t.metric == "spl_final"]["value"].tolist() == [pytest.approx(7 / 24)]
     by_n = t[t.metric == "success_vs_n"].sort_values("position")
     assert by_n["position"].tolist() == [1, 2, 3]
     assert results.table(model="ictx").empty
+
+
+def test_smoke_and_regression_runs_stay_out_of_the_index_and_loader(capsys):
+    paper = complete_protocol_run()
+    smoke = complete_protocol_run("smoke--T2-iw-ewc-noxi-s42@final--3x2--p0")
+    regr = complete_protocol_run("regression--T1-agenthash-noxi-s42@final--3x2--p0")
+    store.plan_run("smoke--T2-iw-pre-noxi-s42", "smoke", {"config": {}})
+    for rid in (paper, smoke, regr):
+        score.score(rid)
+        assert store.validate(rid).valid, rid
+    assert store.read_manifest(smoke)["kind"] == "smoke"
+
+    assert cli.main(["index"]) == 0
+    assert "smoke and regression runs left out" in capsys.readouterr().out
+    assert results.runs()["run_id"].tolist() == [paper]
+    assert results.runs(nonpaper=True)["run_id"].tolist() == [paper]   # not in the file
+    assert results.table(model="iw")["run_id"].unique().tolist() == [paper]
+
+    assert cli.main(["index", "--nonpaper"]) == 0
+    assert results.runs()["run_id"].tolist() == [paper]                 # loader drops them
+    every = results.runs(nonpaper=True)
+    assert set(every["run_id"]) == {paper, smoke, regr, "smoke--T2-iw-pre-noxi-s42"}
+    assert set(every["kind"]) == {"protocol", "smoke", "regression"}
+    assert results.table(model="iw")["run_id"].unique().tolist() == [paper]
+    assert set(results.table(nonpaper=True)["run_id"]) == {paper, smoke, regr}
