@@ -391,7 +391,10 @@ test this and has not been done.
 
 - Seed 43 of the preferred configuration.
 - Preferred configuration with two q channels, one after one recall step and
-  one after two (`MULTISTEP=2`). Prepared, not run.
+  one after two (`MULTISTEP=2`), with and without the panorama. Submitted
+  2026-12-01 about 21:10: `embw_E4a95m2p_gseh_s42/43` (training jobs 31281722,
+  31281725) and `embw_E4a95m2_gseh_s42/43` (31281727, 31281729), 6-hour limit,
+  either partition.
 - Rescore key agents at goal radius 1.0.
 - The original sample-efficient checkpoints (on d0_base's encoder) have not
   been scored on the held-out protocol. On their own probe they are within a
