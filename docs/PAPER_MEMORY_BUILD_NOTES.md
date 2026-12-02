@@ -98,7 +98,10 @@ block in `config.py` with a comment naming the build, and keep edits to
   `train_navigate.py`, `config.py`, the collector, the refresher, the world
   code or the agent, run `hopfield_nav/tests/test_golden_agenthash_run.py`
   and `hopfield_nav/tests/test_continue.py` in a GPU job, and report the
-  output.
+  output. Request an A100 for that job (`--gres=gpu:a100:1`): the golden
+  values were recorded on an A100, and on an H100 even the arrays that never
+  run training differ at about 1e-7 (B5's job 31387690 failed all three
+  golden tests on node2702; job 31390593 on an A100 passed them).
 
 ## Forbidden for every agent (runbook §7.3)
 
