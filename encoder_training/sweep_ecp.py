@@ -125,6 +125,10 @@ SIZE_MIXES: dict[str, str] = {
     "mix2_hi": _mix((200, 15), (100, 40)),      # 1.00M, 34.0%, 55 envs
     "mix3_45": _mix((200, 20), (150, 20), (100, 30)),   # 1.55M, 52.6%, 70 envs
     "mixsmall": _mix((200, 12), (100, 40), (50, 200)),  # 1.38M, 46.9%, 252 envs
+    # learn-E4 coverage controls: 50-cell patches only, so no pair reaches a one-module shift
+    # (132-156 cells), at mix2's 20% and near mixsmall's 47%.
+    "sm50x236": _mix((50, 236)),                  # 20.0%, 236 envs
+    "sm50x470": _mix((50, 470)),                  # 39.9%, 470 envs
     # --- 5% and 2.5%, for w57/w58. All placement-checked at seeds 42-45.
     # Two ways to halve coverage and they are not equivalent under the Sec 10.11
     # account: fewer patches gives the env-blind spread term less of the arena,
@@ -2661,6 +2665,33 @@ WAVES["w76_e4_sigma_pi"] = {
 WAVES["w77_e4_rate"] = {
     "arm": {f"e4form_r{r:g}_rate{lam:g}": {**_ATT05, **E4_FORM, "radius": float(r), "rate_lambda": lam}
             for lam in (1.0, 2.0, 4.0) for r in (4.5, 6)},
+    "seed": [43],
+}
+# W78 -- network and coverage fixed at what carries E4. Distilled onto E4's units, 2048 complex
+# products at bump 0.10 reproduce E4 off the patches at 47% coverage (mixsmall, held-out code
+# cosine 0.993, revivals 0.02) and fail at 10-20%. Can a PAIR loss get there with that network?
+#   claim      the claim loss as is (cross-env pairs withheld), radius 5 (= 4.5's pair set).
+#              mixsmall has 200-cell patches, which reach the one-module shifts (132-156 cells);
+#              sm50x470 (40%, 50-cell patches only) does not
+#   xenv       the binary loss with cross-env pairs allowed: far negatives at every displacement,
+#              revivals included. Breaks the production constraint; diagnostic only.
+#   kernel     E4's kernel on every pair (the w75 bound) at 47%, and at sm50's 10%
+_SPC = dict(encoder_type="sigma_pi_complex", hidden_dim=2048, fwhm_ratio=0.10)
+_MIXSMALL = dict(npos_list=SIZE_MIXES["mixsmall"])
+WAVES["w78_e4_products_cov"] = {
+    "arm": {
+        "claim_mixsmall": {**_ATT05, **E4_FORM, **_SPC, **_MIXSMALL, "radius": 5.0},
+        "claim_sm50x470": {**_ATT05, **E4_FORM, **_SPC, "npos_list": SIZE_MIXES["sm50x470"],
+                           "radius": 5.0},
+        "xenv_mixsmall": {**_ATT05, **E4_FORM, **_SPC, **_MIXSMALL, "radius": 5.0,
+                          "exclude_cross_env_pairs": False},
+        "kernel_mixsmall": {**_ATT05, **E4_FORM, **_SPC, **_MIXSMALL, "radius": 8.0,
+                            "graded_kernel": "threshold:r=7.5,theta=0.64",
+                            "exclude_cross_env_pairs": False},
+        "kernel_sm50": {**_ATT05, **E4_FORM, **_SPC, "radius": 8.0,
+                        "graded_kernel": "threshold:r=7.5,theta=0.64",
+                        "exclude_cross_env_pairs": False},
+    },
     "seed": [43],
 }
 

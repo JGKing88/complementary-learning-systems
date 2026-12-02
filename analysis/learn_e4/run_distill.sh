@@ -15,6 +15,8 @@
 #   9-12 coverage   is 10% coverage the limit? spc2048_f10 trained on 20%, 47% (252 small
 #                   patches) and 70% of the scaffold, and the 4 x 1024 MLP on 47%; all scored
 #                   on positions in no patch
+#   13-14           coverage or patch count? spc2048_f10 on 50-cell patches only: 236 (20%, against
+#                   mix2's 33 larger patches) and 470 (40%)
 set -euo pipefail
 
 PY=/home/jackking/.conda/envs/cls/bin/python
@@ -36,6 +38,8 @@ ARMS=(
     "spc2048_f10_mixsmall|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list mixsmall"
     "spc2048_f10_mixtop_xxl|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list mixtop_xxl"
     "mlp1024_f25_mixsmall|--encoder_type mlp --hidden_dim 1024 --num_hidden_layers 4 --fwhm_ratio 0.25 --npos_list mixsmall"
+    "spc2048_f10_sm50x236|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list sm50x236"
+    "spc2048_f10_sm50x470|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list sm50x470"
 )
 
 if [[ -z "${SLURM_ARRAY_TASK_ID:-}" ]]; then
