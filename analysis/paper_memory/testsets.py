@@ -178,6 +178,7 @@ class StreamRecord:
     seed: int
     path: str
     file_sha256: str
+    arenas_digest: str           # see stream_arenas_digest
     n_updates: int
     meta: dict
     walls: frozenset
@@ -191,6 +192,20 @@ class StreamRecord:
     region: dom.PlaceDomain
     margin: int
     period: int
+
+
+def stream_arenas_digest(s, initial) -> str:
+    """sha256 of every update's ``specs_hash`` and the initial draw's.
+
+    A set file records this rather than the stream file's sha256, so a stream
+    written again in another file format with the same arenas leaves every set
+    file, and its hash, unchanged.
+    """
+    from hopfield_nav.world.arena_stream import specs_hash
+
+    blob = json.dumps({"updates": [s.update_hash(u) for u in range(1, len(s) + 1)],
+                       "initial": specs_hash(initial)}, sort_keys=True)
+    return _sha256_bytes(blob.encode("utf-8"))
 
 
 def stream_record(stream: int) -> StreamRecord:
@@ -231,7 +246,9 @@ def _stream_record_cached(seed: int, path: str, sha: str) -> StreamRecord:
     gen = meta["generator"]
     lambdas = [int(v) for v in gen["vectorhash.lambdas"]]
     rec = StreamRecord(
-        seed=seed, path=path, file_sha256=sha, n_updates=len(s), meta=meta,
+        seed=seed, path=path, file_sha256=sha,
+        arenas_digest=stream_arenas_digest(s, initial), n_updates=len(s),
+        meta=meta,
         walls=frozenset(walls), boxes=tuple(sorted(boxes)),
         goals=frozenset(goals),
         base_val_walls=frozenset(int(d["wall_seed"]) for d in meta["base_val"]),
@@ -469,7 +486,7 @@ def _record(stream, protocol_seed, kind, arenas, rec, info, excluded, report):
         },
         "source": {
             "stream_file": os.path.basename(rec.path),
-            "stream_sha256": rec.file_sha256,
+            "stream_arenas_digest": rec.arenas_digest,
             "source_run": rec.meta.get("source_run"),
             "world_spec_hash": info["world_spec_hash"],
             "world_ticks": info["world_ticks"],
@@ -809,10 +826,10 @@ def verify(stream: int, *, remint: bool = True,
         add("run_json", False, f"cannot read the run's env config: {exc}")
 
     stale = [f for f, r in records.items()
-             if r["source"]["stream_sha256"] != rec.file_sha256]
+             if r["source"]["stream_arenas_digest"] != rec.arenas_digest]
     add("stream_unchanged", not stale,
-        f"stream file sha256 {rec.file_sha256[:12]}; sets minted from another "
-        f"stream file: {stale}")
+        f"stream arenas digest {rec.arenas_digest[:12]}; sets minted from a "
+        f"stream with other arenas: {stale}")
 
     split = info = None
     if remint:
@@ -987,4 +1004,4 @@ __all__ = ["FORMAT_VERSION", "KIND_N", "PHASES", "SPLIT", "TEST_SEEDS",
            "TUNE_SEEDS", "TestsetError", "file_name", "kind_of",
            "legal_start_cells", "load", "measure", "mint", "read", "register",
            "run_split", "set_sha256", "sha256_list", "start_cell", "start_draw",
-           "stream_record", "testset_path", "verify"]
+           "stream_arenas_digest", "stream_record", "testset_path", "verify"]
