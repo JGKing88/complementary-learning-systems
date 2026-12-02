@@ -2603,6 +2603,36 @@ WAVES["w72_rank_homeo_2048"] = {
 }
 
 
+# W73-W75 -- learn Agent-HaSH's embedding E4 (ideal_threshold r 7.5, 26% active, half-width 7.18
+# cells) with the contrastive loss. docs/EXPERIMENTS_LEARN_E4.md.
+#
+# The claim arm (Jack, 2026-12-02): att0.5's recipe and loss, unchanged except for E4's output
+# form (the 26% rank profile with homeostasis, each code's mean removed = uniform inhibition, as
+# E4 subtracts m_theta) and the near radius, which is the only width knob of the binary loss.
+# Production constraint kept: mixed batches, cross-environment pairs withheld.
+E4_FORM = dict(output_nonlinearity="relu_rank_homeo", sparse_active=0.262, output_center=True,
+               gain_start=1.0, gain_end=1.0)
+_ATT05 = WAVES["w52_attract_fwhm"]["arm"]["att0.5"]
+WAVES["w73_e4_radius"] = {
+    "arm": {f"e4form_r{r:g}": {**_ATT05, **E4_FORM, "radius": float(r)} for r in (4, 6, 8, 10, 12)},
+    "seed": [43, 44],
+}
+# W74 -- the same radii with att0.5's own tanh output: does the output form or the width set
+# what changes against att0.5?
+WAVES["w74_tanh_radius"] = {
+    "arm": {f"tanh_r{r:g}": {**_ATT05, "radius": float(r)} for r in (6, 8, 10)},
+    "seed": [43],
+}
+# W75 -- UPPER BOUND, not the claim: every pair (cross-environment ones included) targets E4's
+# own expected similarity (threshold_kernel.KernelTable), near pairs weighted by attract.
+WAVES["w75_e4_kernel"] = {
+    "arm": {"e4form_kernel": {**_ATT05, **E4_FORM, "radius": 8.0,
+                              "graded_kernel": "threshold:r=7.5,theta=0.64",
+                              "exclude_cross_env_pairs": False}},
+    "seed": [43, 44],
+}
+
+
 def _flatten(cfg: dict) -> dict:
     """Expand an ``arm`` dict of overrides into the config it stands for."""
     arm = cfg.pop("arm", None)
@@ -2612,7 +2642,7 @@ def _flatten(cfg: dict) -> dict:
 
 
 _BOOL_FLAGS = {"single_env_batch", "shuffle", "exclude_cross_env_pairs",
-               "rate_queue_fresh",
+               "rate_queue_fresh", "output_center",
                "lazy_codes"}
 
 # MEASURED, against the obvious guess. Four runs sharing one A100 each ran

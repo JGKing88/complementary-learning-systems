@@ -42,6 +42,7 @@ from .losses import (
     mse_attract_repel, participation_ratio, uniformity_loss, vicreg_terms,
 )
 from .models import create_encoder
+from .threshold_kernel import KernelTable, wrapped_dist
 from .evaluate import encode_grid, run_nav_eval
 from .eval_unique_radius import grid_code_batch
 
@@ -154,6 +155,14 @@ def train(cfg: TrainConfig) -> str:
     else:
         print(f"Fixed local_radius={patch_cfg.local_radius}")
 
+    # --- Target kernel (LossConfig.graded_kernel) ---
+    kernel_table = None
+    if cfg.loss.graded_kernel:
+        if cfg.loss.graded_sigma > 0:
+            raise ValueError("graded_kernel and graded_sigma are alternatives; set one")
+        kernel_table = KernelTable(cfg.loss.graded_kernel)
+        print(f"Target kernel {cfg.loss.graded_kernel}: half-width {kernel_table.half_width():.2f}")
+
     # --- Encoder & optimizer ---
     encoder = create_encoder(cfg.model, str(device))
     optimizer = torch.optim.AdamW(encoder.parameters(),
@@ -232,6 +241,8 @@ def train(cfg: TrainConfig) -> str:
                 if cfg.loss.graded_sigma > 0 and dist is not None:
                     s = cfg.loss.graded_sigma
                     target = torch.exp(-dist.square() / (2.0 * s * s))
+                if kernel_table is not None:
+                    target = kernel_table(wrapped_dist(coords[idx], float(full_Npos)))
                 loss = mse_attract_repel(
                     K_pred, near,
                     attract_lambda=cfg.loss.attract_lambda,
@@ -481,7 +492,7 @@ def _build_cfg_from_args(args) -> TrainConfig:
         num_conv_layers=args.num_conv_layers, kernel_size=args.kernel_size,
         gain=args.gain_end, output_nonlinearity=args.output_nonlinearity,
         char_p_max=args.char_p_max, char_m_max=args.char_m_max,
-        sparse_active=args.sparse_active,
+        sparse_active=args.sparse_active, output_center=args.output_center,
     )
     loss = LossConfig(
         mode=args.loss_mode,
@@ -504,6 +515,7 @@ def _build_cfg_from_args(args) -> TrainConfig:
         density_lambda=args.density_lambda,
         density_k=args.density_k,
         graded_sigma=args.graded_sigma,
+        graded_kernel=args.graded_kernel,
         input_far_tau=args.input_far_tau,
     )
     npos_list = None
@@ -550,7 +562,7 @@ def main():
     p = argparse.ArgumentParser(description="Binary-method encoder training")
     # Model
     p.add_argument("--encoder_type", default="mlp",
-                   choices=["mlp", "cnn", "equivariant"])
+                   choices=["mlp", "cnn", "equivariant", "sigma_pi"])
     p.add_argument("--char_p_max", type=int, default=2,
                    help="equivariant: per-module integer frequency bound")
     p.add_argument("--char_m_max", type=int, default=120,
@@ -572,6 +584,9 @@ def main():
                         "--sparse_active share of units (relu above the quantile)")
     p.add_argument("--sparse_active", type=float, default=0.1,
                    help="relu_sparse: fraction of output units active per input")
+    p.add_argument("--output_center", action="store_true",
+                   help="relu_sparse/relu_rank(_homeo): subtract each code's mean across "
+                        "units before the unit norm (uniform inhibition)")
     # Patches
     p.add_argument("--nenv", type=int, default=25)
     p.add_argument("--npos", type=int, default=100)
@@ -641,6 +656,10 @@ def main():
     p.add_argument("--graded_sigma", type=float, default=0.0,
                    help="distance-graded pair target exp(-d^2/2s^2); "
                         "0 keeps the binary near=1/far=0 targets")
+    p.add_argument("--graded_kernel", default="",
+                   help="distance-graded pair target from a named kernel, e.g. "
+                        "threshold:r=7.5,theta=0.64 (threshold_kernel.KernelTable); "
+                        "an upper-bound arm, it hands the network the target kernel")
     p.add_argument("--input_far_tau", type=float, default=-1.0,
                    help="LOOPHOLE: repel pairs whose input grid codes have "
                         "cosine below this, ignoring env labels")

@@ -18,7 +18,10 @@ class EncoderModelConfig:
     # relu_sparse only: the fraction of output units active at each input. The output is
     # relu(standardise(z) - Phi^-1(1 - sparse_active)), then unit norm (models.GridEncoder).
     sparse_active: float = 0.1
-    # MLP-specific
+    # relu_sparse / relu_rank / relu_rank_homeo: subtract each code's mean across units before
+    # the unit norm (uniform inhibition; ideal_threshold's "- m_theta"). models.GridEncoder.
+    output_center: bool = False
+    # MLP-specific (also sigma_pi: hidden_dim = number of product units)
     hidden_dim: int = 1024
     num_hidden_layers: int = 4
     # CNN-specific
@@ -136,6 +139,12 @@ class LossConfig:
     # exclusion has to be written down next to the knob rather than only in the
     # log.
     graded_sigma: float = 0.0
+    # The same, with the target taken from a named kernel instead of a Gaussian:
+    # "threshold:r=7.5,theta=0.64" is the thresholded ideal code E4's expected similarity
+    # (threshold_kernel.KernelTable), "gauss:r=.." the plain Gaussian. Distances are wrapped
+    # on the 1716 torus. Like graded_sigma it hands the network a target kernel, so it is the
+    # upper-bound arm of the learn-E4 line, never its claim (docs/EXPERIMENTS_LEARN_E4.md).
+    graded_kernel: str = ""
 
     # LOOPHOLE, label it as one. Repel pairs whose *input* grid codes are
     # dissimilar, regardless of environment. Env-blind and available to an agent

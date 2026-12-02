@@ -22,7 +22,7 @@ class GridEncoder(nn.Module):
                  num_hidden_layers: int = 2, out_dim: int = 128,
                  nonlinearity: str = "gelu", output_nonlinearity: str = "tanh",
                  gain: float = 1.0, in_dim: int | None = None,
-                 sparse_active: float = 0.1):
+                 sparse_active: float = 0.1, output_center: bool = False):
         super().__init__()
         if in_dim is None:
             in_dim = sum(l * l for l in lambdas)
@@ -46,6 +46,14 @@ class GridEncoder(nn.Module):
         prof = [max(nd.inv_cdf(1.0 - (k + 0.5) / out_dim) - self.sparse_thresh, 0.0) for k in range(out_dim)]
         prof = torch.tensor(prof, dtype=torch.float32)
         self.register_buffer("rank_profile", prof / prof.norm(), persistent=False)
+        # output_center (relu_sparse / relu_rank / relu_rank_homeo): subtract each code's mean
+        # across units before the final unit norm. For the rank forms that mean is one constant,
+        # the profile's, so this is the uniform inhibition of ideal_threshold
+        # (y = (u - theta)_+ - m_theta): the cosine of two codes becomes their Pearson
+        # correlation and its far value is ~0 without disjoint supports.
+        self.output_center = bool(output_center)
+        prof_c = prof - prof.mean()
+        self.register_buffer("rank_profile_c", prof_c / prof_c.norm(), persistent=False)
         # relu_rank_homeo: relu_rank with a per-unit threshold offset set by a homeostatic rule,
         # not by gradient. After each training forward pass every unit's offset moves by
         # homeo_eta * (its share of the batch's codes it is active in - sparse_active), so each
@@ -113,18 +121,23 @@ class GridEncoder(nn.Module):
             z = (z - z.mean(-1, keepdim=True)) / z.std(-1, keepdim=True, unbiased=False).clamp_min(1e-6)
             if self.output_nonlinearity == "relu_rank_homeo":
                 z = z - self.homeo_bias
-            soft = F.normalize(F.relu(z - self.sparse_thresh), p=2, dim=-1)
+            soft = F.relu(z - self.sparse_thresh)
+            if self.output_center:
+                soft = soft - soft.mean(-1, keepdim=True)
+            soft = F.normalize(soft, p=2, dim=-1)
             if self.output_nonlinearity == "relu_sparse":
                 z = soft
             else:
                 order = z.argsort(dim=-1, descending=True)
+                prof = self.rank_profile_c if self.output_center else self.rank_profile
                 hard = torch.zeros_like(z).scatter_(
-                    -1, order, self.rank_profile.to(z.dtype).expand_as(z).contiguous())
+                    -1, order, prof.to(z.dtype).expand_as(z).contiguous())
                 if self.output_nonlinearity == "relu_rank_homeo" and self.training:
                     self._homeo_calls += 1
                     if self._homeo_calls > self.homeo_warmup:
                         with torch.no_grad():
-                            rate = (hard > 0).float().mean(0)
+                            floor = prof.min().to(hard.dtype)
+                            rate = (hard > floor).float().mean(0)
                             self.homeo_bias += self.homeo_eta * (rate - self.sparse_active)
                 z = soft + (hard - soft).detach()
         z = F.normalize(z, p=2, dim=-1)
@@ -220,6 +233,41 @@ class GridEncoderCNN(nn.Module):
         return z
 
 
+class SigmaPiNet(nn.Module):
+    """Grid code to ``out_dim`` pre-activations through products across modules.
+
+    Hidden unit k is ``prod_m (a_km . g_m + b_km)``, where ``g_m`` is module m's block of the
+    grid code (lambda_m^2 numbers). Each factor is an arbitrary function of that module's phase
+    (any harmonic costs the same), and a product of one harmonic per module is one plane wave of
+    the arena, so the ideal code's waves are in reach: this is the grid wave network's L1 x L2
+    with learnable weights (docs/EXPERIMENTS_IDEAL_ENCODER.md section 20, section 27 option a).
+    Every function it makes repeats with the grid code (period 1716), so non-integer
+    frequencies, which seamed IdealNet (section 13), cannot arise. A linear layer mixes the
+    ``hidden`` products into ``out_dim`` units.
+
+    Init: each factor has unit variance over positions (weights scaled by the module block's
+    norm), with a bias of 1 so that early products are not vanishingly small.
+    """
+
+    def __init__(self, lambdas: list[int], hidden: int, out_dim: int):
+        super().__init__()
+        self.sizes = [int(l) * int(l) for l in lambdas]
+        self.factors = nn.ModuleList(nn.Linear(n, hidden) for n in self.sizes)
+        for lin in self.factors:
+            nn.init.normal_(lin.weight, std=1.0)
+            nn.init.ones_(lin.bias)
+        self.mix = nn.Linear(hidden, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = None
+        for k, (lin, g) in enumerate(zip(self.factors, torch.split(x, self.sizes, dim=-1))):
+            # Each module block is scaled to unit norm, so a_km . g_m has the init's unit
+            # variance whatever the bump width.
+            f = lin(g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8))
+            h = f if h is None else h * f
+        return self.mix(h)
+
+
 def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEncoder | GridEncoderCNN:
     """Factory: build encoder from config."""
     if cfg.encoder_type == "mlp":
@@ -228,7 +276,19 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
             num_hidden_layers=cfg.num_hidden_layers, out_dim=cfg.out_dim,
             nonlinearity=cfg.nonlinearity, output_nonlinearity=cfg.output_nonlinearity,
             gain=cfg.gain, sparse_active=getattr(cfg, "sparse_active", 0.1),
+            output_center=getattr(cfg, "output_center", False),
         )
+    elif cfg.encoder_type == "sigma_pi":
+        # Per-module linear readouts multiplied across modules, then a linear mix to out_dim
+        # (SigmaPiNet). Output forms as for "mlp".
+        enc = GridEncoder(
+            lambdas=cfg.lambdas, hidden_dim=cfg.hidden_dim, num_hidden_layers=1,
+            out_dim=cfg.out_dim, nonlinearity=cfg.nonlinearity,
+            output_nonlinearity=cfg.output_nonlinearity, gain=cfg.gain,
+            sparse_active=getattr(cfg, "sparse_active", 0.1),
+            output_center=getattr(cfg, "output_center", False),
+        )
+        enc.net = SigmaPiNet(cfg.lambdas, cfg.hidden_dim, cfg.out_dim)
     elif cfg.encoder_type == "cnn":
         enc = GridEncoderCNN(
             lambdas=cfg.lambdas, hidden_channels=cfg.hidden_channels,
