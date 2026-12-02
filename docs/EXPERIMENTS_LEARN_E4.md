@@ -231,3 +231,56 @@ The complex rows are arms 5-8 of `run_distill.sh` (screens in `screen_b.json`, `
   the units change nothing. The function class contains E4 and the fit on 10% of positions does
   not pick it out, so the limit is what 118 patches determine, not what the network can
   represent. Arms 9-12 test this with 20%, 47% and 70% coverage (section 5.1.1).
+
+#### 5.1.1 Coverage
+
+Arms 9-12 of `run_distill.sh` (job 31361962): pending.
+
+### 5.2 Stage 2: the contrastive loss at E4's output form
+
+Waves `w73_e4_radius`, `w73b_e4_radius` and `w74_tanh_radius`, scored with
+`analysis.learn_e4.screen` and merged with `analysis.learn_e4.screen_table` (seed mean, range in
+brackets). "RMS to E4" is over E4's curve out to 28 cells. "Max revival" is the largest
+similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e4/screen_*.json`.
+
+| Encoder | Seeds | Half-width | RMS to E4 | k(7.2) | Far > 0.25 | Far p99 | Max revival |
+|---|---|---|---|---|---|---|---|
+| E4 | | 7.19 | 0.006 | 0.50 | 0 | 0.080 | 0.02 |
+| E4 form, radius 4 | 2 | 6.41 [6.39, 6.43] | 0.040 | 0.43 | 0.0029 | 0.115 | 0.71 |
+| E4 form, radius 4.5 (= 5) | 2 | 7.48 [7.48, 7.48] | 0.017 [0.016, 0.018] | 0.53 | 0.0033 | 0.122 | 0.66 |
+| E4 form, radius 6 | 2 | 8.88 [8.83, 8.93] | 0.082 | 0.63 | 0.0040 | 0.136 | 0.69 |
+| E4 form, radius 8 | 2 | 10.71 [10.67, 10.75] | 0.161 | 0.72 | 0.0051 | 0.161 | 0.75 |
+| E4 form, radius 10 | 2 | 12.18 [11.94, 12.43] | 0.221 | 0.78 | 0.0065 | 0.199 | 0.60 |
+| E4 form, radius 12 | 2 | 13.82 [13.74, 13.90] | 0.280 | 0.82 | 0.0060 | 0.185 | 0.72 |
+| tanh (att0.5's output), radius 6 | 1 | 8.34 | 0.059 | 0.58 | 0.0042 | 0.140 | 0.64 |
+| tanh, radius 8 | 1 | 10.45 | 0.150 | 0.69 | 0.0051 | 0.156 | 0.69 |
+| tanh, radius 10 | 1 | 12.12 | 0.217 | 0.75 | 0.0052 | 0.167 | 0.70 |
+| att0.5 (tanh, radius 20) | 1 | 18.52 | 0.407 | | 0.0073 | 0.211 | 0.65 |
+
+- The claim loss matches E4's near curve. At radius 4.5 the similarity at 2.7 / 7.2 / 10.6 /
+  14.5 cells is 0.90 / 0.53 / 0.26 / 0.09 against E4's 0.90 / 0.50 / 0.25 / 0.10, the half-width
+  is 7.48 cells (the criterion is 7.2 +- 0.7) and the two seeds agree to 0.002 in RMS. That is
+  level 1 of section 1 for the near field.
+- The radius sets the width and the output form does not: half-width rises about 1.1 cells per
+  unit of radius, and tanh gives the same curve as E4's form at matched radius (within 0.5 cells).
+- The far field does not match. Every trained code keeps one-module revival aliases (0.60-0.75,
+  E4 0.02) and about 0.3% of far pairs above 0.25 (E4 none), at every radius and with either
+  output. Within-patch pairs never contain these displacements, so nothing in the claim loss
+  acts on them; only the rate term reaches across patches.
+- Radius 4.5 and 5 are the same arm. The near mask is `dist < radius` on integer offsets, and no
+  offset has a squared length between 20 and 25, so both radii select the same pairs and each
+  seed trained identically (identical logs). Radii only differ where a sum of two squares falls
+  between them.
+
+#### 5.2.1 Hopfield probe
+
+The standard probe (section 2.3), whole scaffold and the 0-500 corner, scaffold seeds 0 1 2.
+Results in `$CLS_RUNS/results/learn_e4/probe_w73` and `probe_w73b`.
+
+Radius 4 (both encoder seeds, alpha 1): direction accuracy 0.70-0.72 against E4's 0.80, exact
+retrieval 0.75-0.78 against 0.90, basin 10.4-11.0 against 13.6, and dead goals 0.08-0.21 from
+one to twenty stored goals, where E4 has 0.00-0.06. At alpha 0.95 the first encoder seed scores
+0.77 (corner) and 0.83 (whole) against E4's 0.90 and 0.91, with dead goals up to 0.21 in the
+corner. The trained code navigates worse than E4 on the probe despite a near curve within
+0.04 of E4's: the far aliases make dead goals (a goal dies when one co-stored competitor
+crosses cosine 0.25, EXPERIMENTS_HOPFIELD_PROBE section 10.3). Radius 4.5: pending.
