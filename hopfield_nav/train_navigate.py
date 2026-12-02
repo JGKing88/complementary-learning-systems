@@ -1302,6 +1302,11 @@ def train_navigate(
                                 fresh=resume_ck is None)
     record_world = rw.record
     ckpt_world = record_world()
+    if pm is not None:
+        # The startup fills (encoder gain, beta, xi width, save_dir) are in cfg
+        # now, as in the checkpoints' config: the first link records them and a
+        # later link must match.
+        pm.record_derived(cfg)
 
     outcome = run_navigate(
         cfg, stages, worlds, agent, embed_dim, device,
@@ -2514,14 +2519,19 @@ def main(argv: list[str] | None = None):
     try:
         train_navigate(cfg, stages, load_checkpoint=args.load_checkpoint,
                        resume_ck=resume_ck)
-    except (Exception, KeyboardInterrupt) as exc:
+    except BaseException as exc:
         # --pm_run_dir: the store's manifest says why the run stopped. A Slurm
         # time limit (SIGTERM) raises nothing and leaves it running, which is
-        # right for a chain link the next link resumes.
+        # right for a chain link the next link resumes. SystemExit with code 0
+        # or None is a normal exit and, like a return, ends a link; any other
+        # code (a preflight's SystemExit carries its message) fails the run.
         pm = _pm_run(cfg)
         if pm is not None:
-            pm.fail(f"{type(exc).__name__}: {exc}",
-                    status="killed" if isinstance(exc, KeyboardInterrupt) else "failed")
+            if isinstance(exc, SystemExit) and exc.code in (0, None):
+                _pm_link_done(cfg)
+            else:
+                pm.fail(f"{type(exc).__name__}: {exc}",
+                        status="killed" if isinstance(exc, KeyboardInterrupt) else "failed")
         raise
     _pm_link_done(cfg)
 

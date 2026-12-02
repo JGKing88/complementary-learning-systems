@@ -14,7 +14,7 @@
       "docs/PAPER_MEMORY_SECTION_PLAN.md 1, 2.4, 2.5, 2.6, 2.7"
     ]
   },
-  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
+  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A dotted name (hopfield.alpha) names one block's field only. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
   "environment": {
     "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
     "config": {
@@ -32,7 +32,7 @@
       "action_squash": false
     },
     "arenas": {
-      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must name a stream file, and the generator flags must hold these values. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
+      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must name its own seed's stream file (the file name in stream_file, with the config's seed), and the generator flags must hold these values. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
       "stream_key": "arena_stream",
       "stream_file": "streams/stream_{seed}.jsonl.gz",
       "arenas_per_update": 20,
@@ -156,7 +156,7 @@
     }
   },
   "inputs": {
-    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout. Agent-HaSH's input_q_magnitude is false: the field did not exist at 78cb61b, so seed 42's run.json lacks it and ran without that channel, which is TrainConfig's default.",
+    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout. Agent-HaSH's input_q_magnitude is false: the field did not exist at 78cb61b, so seed 42's run.json lacks it and ran without that channel, which is TrainConfig's default. Agent-HaSH's recall is seed 42's: continuous Hopfield mode, alpha 0.95, one recall step from an empty memory, beta 100 (null takes the encoder gain, 100 for E4), and the readout after 2 steps.",
     "all_models": {
       "input_sensory": true,
       "input_prev_reward": true,
@@ -186,7 +186,12 @@
         "input_hopfield_signal": true,
         "input_hopfield_raw": true,
         "input_hopfield_multistep": [2],
-        "input_q_magnitude": false
+        "input_q_magnitude": false,
+        "hopfield_mode": "continuous",
+        "hopfield.alpha": 0.95,
+        "hopfield.beta": {"one_of": [null, 100.0]},
+        "hopfield.steps": 1,
+        "hopfield.init_mode": "empty"
       }
     }
   },
