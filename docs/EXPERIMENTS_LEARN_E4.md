@@ -13,19 +13,24 @@ Where things stand on 2026-12-02 (evening). Runs still going are named in each s
 
 - The claim loss learns E4's near curve and not its far field. At radius 4.5, att0.5's recipe
   with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.04 of E4's out to
-  28 cells, on both seeds (section 5.2). It keeps one-module revival aliases (0.66 against
-  0.02) and twice E4's share of power on each module's lowest harmonics (5.2.2). No radius,
-  output form, bump, rate term (up to 8x, 5.2.3) or E4-kernel target removes the aliases with the
-  MLP.
+  28 cells, on both seeds (section 5.2). On the Hopfield probe its direction accuracy is within
+  E4's seed spread; exact retrieval (0.79-0.84 against 0.90) and dead goals at high load fall
+  short (5.2.1). It keeps one-module revival aliases (0.66 against 0.02) and twice E4's share of
+  power on each module's lowest harmonics (5.2.2). No radius, output form, bump or rate term (up
+  to 8x, 5.2.3) removes the aliases.
 - Multiplicative networks under the claim loss drop a module outright (revival 0.98 at 143
   cells), because two modules already tell apart every position in a 50-cell patch (5.3).
-- Fitted directly to E4's units, complex products learn E4 exactly from 47% of the scaffold:
-  code cosine 0.993 on positions never trained on, every screen number equal to E4's (5.1.1).
-  They fail at 10-20%, and the MLP fails at 47%. A network can learn E4; within-patch pairs do
-  not give it the signal.
-- Running: rate wave `w77`, pair losses with products at 47% (`w78`), coverage controls
-  (distill arms 13-14), probes, and agent runs (att0.5, the radius-4.5 claim encoder, and the
-  distilled E4) in the paper run's configuration.
+- Fitted directly to E4's units, complex products learn E4 exactly from 40-47% of the scaffold:
+  code cosine 0.993 on positions never trained on, every screen number and the probe row equal
+  to E4's (5.1.1, 5.2.1). They fail at 20% or less, and the MLP fails at 47%.
+- With that network and coverage, no pair loss reaches E4: not the claim, not binary pairs with
+  cross-environment negatives, not E4's own kernel on every pair (revivals 0.56-0.96, 5.4). The
+  alias displacements are about 1% of pairs, too few for a pair loss to remove them.
+- Answer so far: E4 is learnable by a network, but not with the contrastive loss. The contrastive
+  loss gives E4's near field and probe-level direction; the far field needs a target on the
+  units (or pairs aimed at the one-module shifts).
+- Still running: agent runs (att0.5, the radius-4.5 claim encoder, the distilled E4) in the
+  paper run's configuration (section 4.3).
 
 ## 1. What counts
 
