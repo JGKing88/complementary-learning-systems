@@ -323,7 +323,8 @@ similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e
 #### 5.2.1 Hopfield probe
 
 The standard probe (section 2.3), whole scaffold and the 0-500 corner, scaffold seeds 0 1 2.
-Results in `$CLS_RUNS/results/learn_e4/probe_w73` and `probe_w73b`.
+Results in `$CLS_RUNS/results/learn_e4/probe_w73`, `probe_w73b` (scaffold seed 0) and
+`probe_w73b_s12` (seeds 1 and 2).
 
 Means over scaffold seeds, whole scaffold / corner. Dead goals at 1 and 20 stored goals.
 
@@ -332,16 +333,27 @@ Means over scaffold seeds, whole scaffold / corner. Dead goals at 1 and 20 store
 | E4 | 1 | 0.81 / 0.80 | 0.90 / 0.90 | 13.6 / 13.7 | 0.00 / 0.00 | 0.06 / 0.06 |
 | Radius 4, seed 43 | 1 | 0.71 / 0.70 | 0.78 / 0.75 | 11.0 / 10.4 | 0.21 / 0.17 | 0.15 / 0.19 |
 | Radius 4, seed 44 | 1 | 0.72 / 0.72 | 0.76 / 0.77 | 10.9 / 10.7 | 0.21 / 0.12 | 0.21 / 0.18 |
+| Radius 4.5, seed 43 | 1 | 0.81 / 0.80 | 0.83 / 0.79 | 12.8 / 11.2 | 0.04 / 0.04 | 0.12 / 0.12 |
+| Radius 4.5, seed 44 | 1 | 0.82 / 0.82 | 0.84 / 0.83 | 12.5 / 12.2 | 0.04 / 0.00 | 0.11 / 0.07 |
 | E4 | 0.95 | 0.91 / 0.90 | | | 0.00 / 0.00 | 0.00 / 0.00 |
 | Radius 4, seed 43 | 0.95 | 0.83 / 0.81 | | | 0.00 / 0.04 | 0.10 / 0.12 |
 | Radius 4, seed 44 | 0.95 | 0.83 / 0.83 | | | 0.00 / 0.00 | 0.07 / 0.10 |
+| Radius 4.5, seed 43 | 0.95 | 0.90 / 0.88 | | | 0.04 / 0.04 | 0.08 / 0.07 |
+| Radius 4.5, seed 44 | 0.95 | 0.90 / 0.89 | | | 0.04 / 0.00 | 0.06 / 0.03 |
 | att0.5 | 1 | 0.99 / 1.00 | 0.95 / 0.94 | 25.6 / 21.8 | 0.00 / 0.00 | 0.04 / 0.04 |
 
 The radius-4 code probes worse than E4 at both alphas, with dead goals where E4 has none at
 alpha 0.95. Two differences could cause it: the far aliases (a goal dies when one co-stored
 competitor crosses cosine 0.25, EXPERIMENTS_HOPFIELD_PROBE section 10.3) and the narrower
-half-width (6.4 against 7.2; att0.5, at 18.5, probes better than E4). Radius 4.5 matches E4's
-width and separates the two: pending.
+half-width (6.4 against 7.2; att0.5, at 18.5, probes better than E4).
+
+Radius 4.5 matches E4's width and separates the two. Its direction accuracy is within E4's seed
+spread at both alphas (0.88-0.90 against E4's 0.88-0.93 at alpha 0.95; 0.80-0.82 against
+0.76-0.84 at alpha 1). So most of the radius-4 deficit was width. What remains is smaller and
+consistent with the far aliases: exact retrieval 0.79-0.84 against 0.90, basin 11.2-12.8 against
+13.6, and dead goals of 0.03-0.08 at twenty stored goals where E4 has none at alpha 0.95. By
+section 1's level 2 the claim encoder passes on direction and falls short on exact retrieval and
+dead goals.
 
 #### 5.2.2 Spectrum
 
