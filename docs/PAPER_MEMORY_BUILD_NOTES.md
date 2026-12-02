@@ -38,6 +38,8 @@ temporary directory so no test touches the real store.
 | `protocol.py` | B6 | the driver and the adapter interface (runbook §3.3); the Agent-HaSH adapter |
 | `launcher.py` | B7 | profiles, chains, the run queue and workers |
 | `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
+| `xi_tables.py` | B18 | `pm xi`: per-arena ξ tables for the test and tuning sets, and the lookup that gives a worker the env's ξ without the scaffold |
+| `capacity/` (a subpackage) | B19 | the Hebbian capacity test; results go to the store, not to Figure 6 |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
