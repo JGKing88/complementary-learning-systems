@@ -336,11 +336,13 @@ Means over scaffold seeds, whole scaffold / corner. Dead goals at 1 and 20 store
 | Radius 4, seed 44 | 1 | 0.72 / 0.72 | 0.76 / 0.77 | 10.9 / 10.7 | 0.21 / 0.12 | 0.21 / 0.18 |
 | Radius 4.5, seed 43 | 1 | 0.81 / 0.80 | 0.83 / 0.79 | 12.8 / 11.2 | 0.04 / 0.04 | 0.12 / 0.12 |
 | Radius 4.5, seed 44 | 1 | 0.82 / 0.82 | 0.84 / 0.83 | 12.5 / 12.2 | 0.04 / 0.00 | 0.11 / 0.07 |
+| Distilled E4 (products, 47%) | 1 | 0.79 / 0.78 | 0.90 / 0.90 | 13.7 / 13.6 | 0.00 / 0.04 | 0.06 / 0.04 |
 | E4 | 0.95 | 0.91 / 0.90 | | | 0.00 / 0.00 | 0.00 / 0.00 |
 | Radius 4, seed 43 | 0.95 | 0.83 / 0.81 | | | 0.00 / 0.04 | 0.10 / 0.12 |
 | Radius 4, seed 44 | 0.95 | 0.83 / 0.83 | | | 0.00 / 0.00 | 0.07 / 0.10 |
 | Radius 4.5, seed 43 | 0.95 | 0.90 / 0.88 | | | 0.04 / 0.04 | 0.08 / 0.07 |
 | Radius 4.5, seed 44 | 0.95 | 0.90 / 0.89 | | | 0.04 / 0.00 | 0.06 / 0.03 |
+| Distilled E4 (products, 47%) | 0.95 | 0.91 / 0.90 | | | 0.00 / 0.00 | 0.00 / 0.00 |
 | att0.5 | 1 | 0.99 / 1.00 | 0.95 / 0.94 | 25.6 / 21.8 | 0.00 / 0.00 | 0.04 / 0.04 |
 
 The radius-4 code probes worse than E4 at both alphas, with dead goals where E4 has none at
@@ -355,6 +357,10 @@ consistent with the far aliases: exact retrieval 0.79-0.84 against 0.90, basin 1
 13.6, and dead goals of 0.03-0.08 at twenty stored goals where E4 has none at alpha 0.95. By
 section 1's level 2 the claim encoder passes on direction and falls short on exact retrieval and
 dead goals.
+
+The distilled E4 of section 5.1.1 (`probe_distill_cov`) is the positive control: its row is
+E4's to within seed spread on every column, dead goals included. The probe tells the two
+codes apart only where they differ, in the far field.
 
 #### 5.2.2 Spectrum
 
