@@ -9,13 +9,18 @@ arena j in arrival order with j <= k, block-end episode e):
     P                    mean over j of a[j, j]          plasticity
     ACC                  mean over j of a[K-1, j]        final success
     forgetting           P - ACC
-    SPL                  mean over every block-end episode (k, j <= k, e) of
-                         reached * optimal_len / max(path_len, optimal_len)
+    s[k, j]              mean over e of reached * optimal_len / max(path_len, optimal_len)
+    spl_by_block         s[k, j] for j <= k, None above the diagonal
+    spl_own              mean over j of s[j, j]          pairs with P
+    spl_final            mean over j of s[K-1, j]        pairs with ACC
     success_by_arrival   a[K-1, j] for each j
     success_vs_n         for N = k + 1, mean over j <= k of a[k, j]
 
 An episode that reached the goal with optimal and path length both 0 (a start
 inside the goal radius) counts 1 in SPL.
+
+Every protocol-shaped run is scored, smoke and regression runs too: the
+regression test compares scores.
 """
 from __future__ import annotations
 
@@ -26,7 +31,12 @@ import numpy as np
 
 from . import store
 
-SCORER_VERSION = 1
+SCORER_VERSION = 2          # 2: spl_final, spl_own and spl_by_block replace one SPL
+
+
+def _lower(x: np.ndarray) -> list[list[float | None]]:
+    K = x.shape[0]
+    return [[float(x[k, j]) if j <= k else None for j in range(K)] for k in range(K)]
 
 
 def scores(reached: np.ndarray, path_len: np.ndarray, optimal_len: np.ndarray) -> dict:
@@ -38,24 +48,27 @@ def scores(reached: np.ndarray, path_len: np.ndarray, optimal_len: np.ndarray) -
     a[arrived] = reached.mean(axis=-1, dtype=np.float64)[arrived]
     P = float(np.mean(np.diag(a)))
     ACC = float(np.mean(a[K - 1]))
-    path = np.asarray(path_len, dtype=np.float64)
-    opt = np.asarray(optimal_len, dtype=np.float64)
+    # Entries above the diagonal are fill values; mask them before dividing.
     m = np.broadcast_to(arrived[:, :, None], reached.shape)
-    r, p, o = reached[m], path[m], opt[m]
-    denom = np.maximum(p, o)
-    ratio = np.ones_like(o)
-    np.divide(o, denom, out=ratio, where=denom > 0)
-    spl = float(np.mean(np.where(r, ratio, 0.0)))
+    path = np.where(m, np.asarray(path_len, dtype=np.float64), 0.0)
+    opt = np.where(m, np.asarray(optimal_len, dtype=np.float64), 0.0)
+    denom = np.maximum(path, opt)
+    ratio = np.ones_like(opt)
+    np.divide(opt, denom, out=ratio, where=denom > 0)
+    s = np.full((K, K), np.nan)
+    s[arrived] = np.where(reached, ratio, 0.0).mean(axis=-1)[arrived]
     return {
         "n_arenas": int(K),
         "episodes": int(reached.shape[-1]),
         "P": P,
         "ACC": ACC,
         "forgetting": P - ACC,
-        "SPL": spl,
+        "spl_own": float(np.mean(np.diag(s))),
+        "spl_final": float(np.mean(s[K - 1])),
         "success_by_arrival": [float(x) for x in a[K - 1]],
         "success_vs_n": [float(np.mean(a[k, :k + 1])) for k in range(K)],
-        "a": [[float(a[k, j]) if j <= k else None for j in range(K)] for k in range(K)],
+        "a": _lower(a),
+        "spl_by_block": _lower(s),
     }
 
 
@@ -70,11 +83,12 @@ def summarise(run_dir) -> dict:
 
 
 def score(run_id: str) -> dict:
-    """Score a complete protocol run and write its summary.json; return it."""
+    """Score a complete protocol-shaped run and write its summary.json; return it."""
     d = store.run_path(run_id)
     m = store.read_manifest(d)
-    if m["kind"] != "protocol":
-        raise store.StoreError(f"{m['run_id']} is a {m['kind']} run; only protocol runs are scored")
+    if store.shape_of(m) != "protocol":
+        raise store.StoreError(f"{m['run_id']} is a {store.shape_of(m)} run; only "
+                               "protocol runs are scored")
     if m["status"] != "complete":
         raise store.StoreError(f"{m['run_id']} is {m['status']}; only complete runs are scored")
     problems = store.record_problems(store.BLOCKEND, store.load_record(d, store.BLOCKEND),
@@ -119,9 +133,10 @@ def _cmd_score(args) -> int:
         for d in store.all_runs():
             try:
                 m = store.read_manifest(d)
-            except store.StoreError:
-                continue
-            if m.get("kind") == "protocol" and m.get("status") == "complete":
+                shape = store.shape_of(m)
+            except (store.StoreError, ValueError, KeyError):
+                continue            # pm validate reports an unreadable manifest
+            if shape == "protocol" and m.get("status") == "complete":
                 todo.append(d.name)
     else:
         todo = [args.run_id]
@@ -134,7 +149,8 @@ def _cmd_score(args) -> int:
             print(f"FAILED   {rid}: {exc}", file=sys.stderr)
             continue
         print(f"scored   {rid}  P={s['P']:.3f} ACC={s['ACC']:.3f} "
-              f"forgetting={s['forgetting']:.3f} SPL={s['SPL']:.3f}")
+              f"forgetting={s['forgetting']:.3f} spl_own={s['spl_own']:.3f} "
+              f"spl_final={s['spl_final']:.3f}")
     print(f"{len(todo) - bad} scored, {bad} failed")
     return 1 if bad else 0
 
