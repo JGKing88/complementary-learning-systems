@@ -108,6 +108,8 @@ def test_fig3_arenas_are_the_jobs_arenas():
 # ---------------------------------------------------------------------------
 
 def _random_obs(arenas, rng):
+    """Mid-episode observations: three random moves, a random previous action
+    and the time penalty as the previous reward."""
     from hopfield_nav.world.env import at_goal
 
     obs = []
@@ -116,8 +118,12 @@ def _random_obs(arenas, rng):
         env.set_position((int(rng.randint(8)), int(rng.randint(8))))
         for _ in range(3):
             env.step(rng.uniform(-1, 1, 2))
-        obs.append(P.Obs(env=env, arena=a, t=0, at_goal=bool(at_goal(env)),
-                         reward=float(env.reward()), rng=None, mode=P.EVAL, key=()))
+        obs.append(P.Obs(env=env, arena=a, t=3, at_goal=bool(at_goal(env)),
+                         reward=float(env.reward()), view=env.obs(), heading=env.heading,
+                         prev_action=rng.uniform(-1, 1, 2).astype(np.float32),
+                         prev_reward=-0.05,
+                         prev_displacement=np.array(env._last_displacement),
+                         rng=None, mode=P.EVAL, key=()))
     return obs
 
 
@@ -134,15 +140,15 @@ def test_policy_input_is_agent_steps_input(model):
             a = arenas[ad.memory.num_memories]
             ad.memory.input_memory(ad.store_pattern(a.goal, a))
         obs = _random_obs(arenas, rng)
-        pr = torch.full((4, 1), -0.05)
-        pa = torch.tensor(rng.uniform(-1, 1, (4, 2)), dtype=torch.float32)
-        xb, _ = ad.policy_input(obs, pr, pa)
+        xb = ad.policy_input(obs)
         for i, a in enumerate(arenas):
-            x1, _ = ad.policy_input([obs[i]], pr[i:i + 1], pa[i:i + 1])
-            ref = agent_step(model.agent, copy.copy(obs[i].env), a.offset, model.vh,
+            x1 = ad.policy_input([obs[i]])
+            o = obs[i]
+            ref = agent_step(model.agent, copy.copy(o.env), a.offset, model.vh,
                              ad.memory, None, model.cfg, torch.device("cpu"),
                              deterministic=True, goal_local=a.goal, goal_in_memory=False,
-                             prev_reward=pr[i:i + 1], prev_action=pa[i:i + 1])["policy_input"]
+                             prev_reward=torch.tensor([[o.prev_reward]], dtype=torch.float32),
+                             prev_action=torch.from_numpy(o.prev_action[None]))["policy_input"]
             assert torch.equal(x1, ref), (n_mem, i)
             torch.testing.assert_close(xb[i:i + 1], ref, rtol=0, atol=1e-5)
 
@@ -165,8 +171,7 @@ def test_actions_come_only_from_the_episode_stream(model):
 
     ad = AgentHashAdapter(model)
     obs = _random_obs(arenas_for(model, 3), np.random.RandomState(1))
-    x, _ = ad.policy_input(obs, torch.zeros(3, 1), torch.zeros(3, 2))
-    dist = model.agent.forward(x, None)[0]
+    dist = model.agent.forward(ad.policy_input(obs), None)[0]
     assert isinstance(dist, PolarMove)
     a = sample_actions(dist, [P.episode_rng(42, 0, "store", 1, j, 0) for j in range(3)])
     torch.manual_seed(123)
@@ -174,6 +179,37 @@ def test_actions_come_only_from_the_episode_stream(model):
     assert np.array_equal(a, b) and a.dtype == np.float32
     lo, hi = model.cfg.env.min_action_norm, model.cfg.env.max_action_norm
     assert np.all((np.linalg.norm(a, axis=1) >= lo - 1e-5) & (np.linalg.norm(a, axis=1) <= hi + 1e-5))
+
+
+@pytest.mark.parametrize("kappa,mu,nu", [(0.3, 0.5, 2.0), (2.0, 0.2, 10.0),
+                                         (10.0, 0.8, 5.0), (60.0, 0.5, 50.0)])
+def test_the_numpy_sampler_draws_what_polar_move_sample_draws(kappa, mu, nu):
+    """Mean cos(heading - theta), mean speed and the 10% and 90% speed
+    quantiles of sample_actions against PolarMove.sample, N = 20000 each.
+    Means within 4 standard errors of their difference; for each quantile of
+    PolarMove's speeds, the fraction of sample_actions' speeds below it within
+    4 binomial standard errors."""
+    from hopfield_nav.policy.polar_head import PolarMove
+
+    N, theta, lo, hi = 20000, 0.7, 0.1, 1.0
+    full = lambda v: torch.full((N,), float(v), dtype=torch.float32)
+    dist = PolarMove(full(theta), full(kappa), full(mu), full(nu), lo=lo, hi=hi)
+    a = sample_actions(dist, [np.random.default_rng(i) for i in range(N)]).astype(np.float64)
+    torch.manual_seed(0)
+    b = dist.sample().double().numpy()
+
+    def stats(x):
+        speed = np.linalg.norm(x, axis=1)
+        return np.cos(np.arctan2(x[:, 1], x[:, 0]) - theta), speed
+
+    (ca, sa), (cb, sb) = stats(a), stats(b)
+    for xa, xb in ((ca, cb), (sa, sb)):
+        se = np.sqrt(xa.var() / N + xb.var() / N)
+        assert abs(xa.mean() - xb.mean()) < 4 * se + 1e-12, (xa.mean(), xb.mean(), se)
+    assert sa.min() >= lo - 1e-5 and sa.max() <= hi + 1e-5
+    for p in (0.1, 0.9):
+        frac = float(np.mean(sa <= np.quantile(sb, p)))
+        assert abs(frac - p) < 4 * np.sqrt(2 * p * (1 - p) / N), (p, frac)
 
 
 # ---------------------------------------------------------------------------
@@ -206,12 +242,96 @@ def test_batched_and_unbatched_evaluation_agree(model):
         assert diff < 1e-4, key
 
 
-def test_a_model_turns_cudnn_tf32_off_and_the_run_records_it():
-    """With TF32 a row's actions depend on its batch by 1e-3 (job 31391811)."""
+def _tf32_on():
     torch.backends.cudnn.allow_tf32 = True
-    d = AgentHashAdapter(fake_model()).describe()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+
+def test_the_driver_turns_tf32_off_for_every_adapter(model):
+    """With TF32 a row's actions depend on its batch by 1e-3 (job 31391811)."""
+    _tf32_on()
+    _run(RandomWalkAdapter(), arenas_for(model, 1), schedule=1, E=1)
     assert torch.backends.cudnn.allow_tf32 is False
-    assert d["cudnn_allow_tf32"] is False and d["cuda_matmul_allow_tf32"] is False
+    assert torch.backends.cuda.matmul.allow_tf32 is False
+    assert torch.backends.cudnn.benchmark is False
+    _tf32_on()
+    AgentHashAdapter(fake_model())                   # loading a model sets nothing
+    assert torch.backends.cudnn.allow_tf32 is True
+    assert "cudnn_allow_tf32" not in AgentHashAdapter(model).describe()
+    P.set_numerics()
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_the_config_records_numerics_whatever_ran_before(tmp_path):
+    from analysis.paper_memory import testsets
+
+    sha = registered_testset(stream=42, kind="test", seed=0, n=30)
+    (paths.testsets_dir(42) / testsets.SHA_FILE).write_text(
+        json.dumps({"test_p0_n30.json": sha}))
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    build = lambda: P.protocol_config(
+        stream=42, protocol_seed=0, n_arenas=10, schedule=10,
+        train_config=agenthash_config(), checkpoint=str(ck),
+        adapter=AgentHashAdapter(fake_model()).describe())
+    _tf32_on()
+    a = build()
+    b = build()
+    assert a == b
+    assert {k: a[k] for k in P.NUMERICS_KEYS} == P.set_numerics()
+    assert a["cudnn_allow_tf32"] is False and a["cuda_matmul_allow_tf32"] is False
+    assert a["cudnn_benchmark"] is False and a["torch_version"] == torch.__version__
+
+
+def test_execute_refuses_a_config_without_this_processes_numerics(model, tmp_path):
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    cfg = {k: v for k, v in _plain_config(ck).items() if k != "cudnn_allow_tf32"}
+    with pytest.raises(P.ProtocolError, match="numerics"):
+        P.execute("T1-agenthash-fake-noxi-s42@final--3x3--p0", AgentHashAdapter(model),
+                  arenas_for(model, 3, 2.5), cfg, contract_kind=None, model="agenthash")
+
+
+class RecordsObs(RandomWalkAdapter):
+    """Keeps every Obs it is shown, the action it returned, and what the env
+    gives at that moment (a fresh ray cast, reward, last move, heading)."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def act(self, obs):
+        from hopfield_nav.world.env import at_goal
+
+        a = super().act(obs)
+        env = obs.env
+        self.seen.append({"obs": obs, "action": np.array(a, dtype=np.float32),
+                          "view": env.obs(), "reward": env.reward(),
+                          "disp": np.array(getattr(env, "_last_displacement", np.zeros(2))),
+                          "heading": env.heading,
+                          "at_goal": bool(at_goal(env))})
+        return a
+
+
+def test_the_driver_zeroes_the_carried_inputs_and_passes_the_steps_view(model):
+    ad = RecordsObs()
+    _run(ad, arenas_for(model, 2), batched=False, schedule=2, E=2)
+    assert sum(r["obs"].t == 0 for r in ad.seen) == 2 * 2 + 3 * 2 + 3 * 2
+    for i, r in enumerate(ad.seen):
+        o = r["obs"]
+        assert np.array_equal(o.view, r["view"]) and o.reward == r["reward"]
+        assert np.array_equal(o.prev_displacement, r["disp"]) and o.heading == r["heading"]
+        assert o.at_goal == r["at_goal"]
+        if o.t == 0:
+            assert o.heading == 0.0 and o.prev_reward == 0.0
+            assert np.array_equal(o.prev_action, np.zeros(2, np.float32))
+            assert np.array_equal(o.prev_displacement, np.zeros(2))
+        else:
+            prev = ad.seen[i - 1]
+            assert prev["obs"].key == o.key and prev["obs"].t == o.t - 1
+            assert np.array_equal(o.prev_action, prev["action"])
+            assert o.prev_reward == prev["obs"].reward
 
 
 def test_records_fit_the_store_schemas(model):
@@ -230,19 +350,39 @@ def test_records_fit_the_store_schemas(model):
     assert np.all(pu["eval_optimal_len"][pu["eval_steps"] >= 0] > 0)
 
 
+class Homing(AgentHashAdapter):
+    """Agent-HaSH's store and lock with a controller that heads for the goal
+    (with noise from the episode stream), so every arena gets arrivals: the
+    fake model's random controller rarely arrives."""
+
+    def _step(self, obs, state, rows):
+        out = []
+        for o in obs:
+            v = o.env.oracle_unit_toward_goal() + 0.5 * o.rng.standard_normal(2)
+            out.append(0.75 * v / max(np.linalg.norm(v), 1e-8))
+        return np.asarray(out, dtype=np.float32)
+
+
 def test_the_store_fires_once_per_arena_at_the_first_arrival(model):
-    arenas = arenas_for(model, 3, goal_radius=2.5)
-    ad = AgentHashAdapter(model)
-    rec = _run(ad, arenas, schedule=6, E=2)
+    """Not vacuous: every block stores its own arena's goal at its first
+    store-allowed arrival, and later store-allowed arrivals in that arena,
+    in the same block, meet the lock."""
+    arenas = arenas_for(model, 3)
+    ad = Homing(model)
+    rec = _run(ad, arenas, schedule=4, E=2)
     pu = rec["per_update"]
+    assert rec["n_stored"] >= 1
+    locked_arrivals = 0
     for k in range(3):
         rows = np.flatnonzero(pu["block"] == k)
         hits = rows[pu["store_reached"][rows]]
         stored = rows[pu["store_stored"][rows]]
+        assert len(hits) >= 2, k
         assert list(stored) == list(hits[:1]), k
-    assert ad.memory.num_memories == rec["n_stored"] == int(pu["store_stored"].sum())
-    assert sorted(k for k, v in ad.stored.items() if v) == [
-        k for k in range(3) if pu["store_stored"][pu["block"] == k].any()]
+        locked_arrivals += int((hits > stored[0]).sum())
+    assert locked_arrivals >= 3
+    assert ad.memory.num_memories == rec["n_stored"] == int(pu["store_stored"].sum()) == 3
+    assert sorted(k for k, v in ad.stored.items() if v) == [0, 1, 2]
 
 
 def test_start_cells_follow_start_cell(model):
@@ -332,6 +472,49 @@ def test_the_fingerprint_moves_with_a_store_and_only_then(model):
     assert ad.fingerprint() != f0
 
 
+def test_the_cached_fingerprint_is_the_full_hash_and_sees_every_channel():
+    """Each change is caught, and the cached digest always equals a digest
+    computed from scratch. A .data write leaves _version unchanged, which is
+    why the cache compares bytes."""
+    from analysis.paper_memory.agenthash_adapter import TensorDigest
+
+    m = fake_model()
+    ad = AgentHashAdapter(m)
+    agent = m.agent
+    p = agent.value_head.bias
+
+    def fresh():
+        other = AgentHashAdapter(m)
+        other.memory, other.stored = ad.memory, ad.stored
+        return other.fingerprint()
+
+    seen = [ad.fingerprint()]
+    assert seen[-1] == fresh()
+    v = p._version
+    p.data.add_(1e-3)
+    assert p._version == v
+    changes = [lambda: None,                    # the .data write above
+               lambda: setattr(p, "grad", torch.zeros_like(p)),
+               lambda: setattr(ad.memory, "beta", ad.memory.beta * 2),
+               lambda: setattr(ad.memory, "scale", ad.memory.scale * 2),
+               lambda: setattr(ad.cfg.env, "time_penalty", ad.cfg.env.time_penalty * 2),
+               lambda: agent.train(),
+               lambda: ad.stored.__setitem__(0, True)]
+    for change in changes:
+        change()
+        f = ad.fingerprint()
+        assert f not in seen and f == fresh()
+        seen.append(f)
+    d = TensorDigest()
+    t = torch.zeros(4)
+    a0 = d([("t", t)])
+    t[0] = -0.0                                # equal to 0.0 as a number, not as bytes
+    assert torch.equal(t, torch.zeros(4))
+    assert d([("t", t)]) != a0 == TensorDigest()([("t", torch.zeros(4))])
+    agent.eval()
+    p.grad = None
+
+
 # ---------------------------------------------------------------------------
 # Runs in the store
 # ---------------------------------------------------------------------------
@@ -339,7 +522,7 @@ def test_the_fingerprint_moves_with_a_store_and_only_then(model):
 def _plain_config(checkpoint, n=3, schedule=3):
     return {"stream": 42, "protocol_seed": 0, "n_arenas": n, "schedule": schedule,
             "store_cap": 200, "eval_cap": 100, "blockend_episodes": 3,
-            "goal_radius": 2.5, "checkpoint": str(checkpoint)}
+            "goal_radius": 2.5, "checkpoint": str(checkpoint), **P.set_numerics()}
 
 
 @pytest.mark.usefixtures("repo_contract")

@@ -24,20 +24,19 @@ random stream (``Obs.rng``): for the polar head, heading from a von Mises
 nu) (``Generator.beta``), the distributions ``PolarMove.sample`` draws from
 with torch's global generator.
 
-The fingerprint hashes the memory matrix, its count, the set of locked arenas
-and the controller's weights.
+The fingerprint hashes everything that could carry learning across an
+evaluation batch: the memory matrix and its scalars (count, beta, scale,
+storage rule, zero diagonal, projection epsilon), the locked arenas, the
+controller's parameters, buffers, gradients and requires-grad flags, its
+train/eval mode, and the config. The scaffold is a read-only memory map, and
+the controller's state resets every episode, so neither is hashed. The
+memory and the controller go through ``TensorDigest``, which compares them
+bit for bit with the copy it last hashed and rehashes only when one changed,
+so the fingerprint always equals the full hash at a comparison's cost.
 
-Loading a model turns cuDNN's TF32 off for the process
-(``torch.backends.cudnn.allow_tf32 = False``; torch's default is on, and
-cuDNN runs the controller's RNN). On an A100 with TF32 on, the same row's
-action at an episode's first step differs by up to 1.1e-3 between a batch of 3
-and a batch of 1; of 210 evaluation episodes, 132 then have an action that
-differs by more than 1e-3, 21 take a different number of steps, and block-end
-success differs per episode. With it off the first-step difference is 1e-6; 5
-episodes differ by more than 1e-3, 1 takes a different number of steps, and
-success matches per episode (job 31391811,
-``smoke/pm_build/B6/diag_a4_a100/diag_a4.json``; an H100, job 31387344, gives
-the same picture). Repeated runs of one setting are bit-identical either way.
+The view, the reward and the inputs carried from the step before (previous
+reward, action and displacement) come from the driver's ``Obs``; the driver
+zeroes the carried ones at every episode start.
 """
 from __future__ import annotations
 
@@ -105,7 +104,6 @@ class AgentHashModel:
 
     def __init__(self, *, cfg, agent, vh, device, raw_config=None, checkpoint=""):
         check_supported(cfg)
-        torch.backends.cudnn.allow_tf32 = False   # see the module docstring
         self.cfg = cfg
         self.agent = agent.eval()
         for p in self.agent.parameters():
@@ -176,6 +174,56 @@ def sample_actions(move_dist, rngs) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().contiguous().reshape(-1).view(torch.uint8)
+
+
+class TensorDigest:
+    """The blake2b digest of named tensors, rehashed only when one changed.
+
+    Each call compares every tensor, as raw bytes, with the copy kept when it
+    was last hashed, on the tensor's own device, and rehashes when a name,
+    dtype, shape, device or byte differs (``None``, an absent ``.grad``, is a
+    value too). The result therefore always equals hashing every byte now. A
+    tensor's ``_version`` counter would be cheaper but misses writes through
+    ``.data`` or a shared numpy view, so it is not used.
+    """
+
+    def __init__(self):
+        self._copies: list | None = None
+        self._digest = ""
+
+    def __call__(self, named) -> str:
+        named = [(str(n), None if t is None else t.detach()) for n, t in named]
+        if self._copies is not None and self._unchanged(named):
+            return self._digest
+        h = hashlib.blake2b(digest_size=32)
+        for n, t in named:
+            h.update(n.encode() + b"\x00")
+            if t is None:
+                h.update(b"None")
+            else:
+                h.update(f"{t.dtype}|{tuple(t.shape)}|".encode())
+                h.update(_bytes(t).cpu().numpy().tobytes())
+        self._copies = [(n, None if t is None else t.clone()) for n, t in named]
+        self._digest = h.hexdigest()
+        return self._digest
+
+    def _unchanged(self, named) -> bool:
+        if len(named) != len(self._copies):
+            return False
+        for (n, t), (m, c) in zip(named, self._copies):
+            if n != m or (t is None) != (c is None):
+                return False
+            if t is None:
+                continue
+            if t.dtype != c.dtype or t.shape != c.shape or t.device != c.device:
+                return False
+            if not torch.equal(_bytes(t), _bytes(c)):
+                return False
+        return True
+
+
 class AgentHashAdapter(Adapter):
     """One protocol run of Agent-HaSH: a fresh memory, the model's frozen
     controller. See the module docstring."""
@@ -202,6 +250,8 @@ class AgentHashAdapter(Adapter):
         self._single = None
         self._episode_arena = None
         self._batch = None
+        self._memory_digest = TensorDigest()
+        self._controller_digest = TensorDigest()
 
     # -- what the run records -------------------------------------------
 
@@ -213,36 +263,39 @@ class AgentHashAdapter(Adapter):
                 "allow_offcell_store": bool(getattr(self.cfg.env, "allow_offcell_store", True)),
                 "controller_state": "reset to zeros at every episode",
                 "sampling": "numpy Generator.vonmises / .beta per episode stream",
-                "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
-                "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
                 "config_keys": {"oracle_store_at_goal": True,
                                 "lock_store_after_goal": True,
                                 "oracle_lock_store_not_at_goal": True}}
 
     def fingerprint(self) -> str:
+        """See the module docstring."""
+        m, agent = self.memory, self.model.agent
+        params = list(agent.named_parameters())
+        scalars = {"num_units": m.num_units, "num_memories": m.num_memories,
+                   "beta": m.beta, "scale": m.scale, "storage_rule": m.storage_rule,
+                   "zero_diag": m.zero_diag, "proj_eps": m.proj_eps,
+                   "locked": sorted(k for k, v in self.stored.items() if v),
+                   "training": agent.training,
+                   "requires_grad": [p.requires_grad for _, p in params]}
         h = hashlib.blake2b(digest_size=32)
-        h.update(f"n={self.memory.num_memories};".encode())
-        h.update(self.memory.W.detach().contiguous().cpu().numpy().tobytes())
-        h.update(repr(sorted(k for k, v in self.stored.items() if v)).encode())
-        for k, v in self.model.agent.state_dict().items():
-            h.update(k.encode())
-            h.update(v.detach().contiguous().cpu().numpy().tobytes())
+        h.update(repr(scalars).encode())
+        h.update(repr(self.cfg).encode())
+        h.update(self._memory_digest([("W", m.W)]).encode())
+        h.update(self._controller_digest(
+            list(agent.state_dict(keep_vars=True).items())
+            + [(f"{n}.grad", p.grad) for n, p in params]).encode())
         return h.hexdigest()
 
     # -- state ----------------------------------------------------------
 
     def _zeros(self, B: int) -> dict:
-        dev = self.model.device
-        return {"h": torch.zeros(self.n_layers, B, self.hidden, device=dev),
-                "prev_reward": torch.zeros(B, 1, device=dev),
-                "prev_action": torch.zeros(B, self.prev_action_dim, device=dev)}
+        return {"h": torch.zeros(self.n_layers, B, self.hidden, device=self.model.device)}
 
     # -- the step -------------------------------------------------------
 
-    def policy_input(self, obs: list[Obs], prev_reward: torch.Tensor,
-                     prev_action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(x, current_reward)``: x is (B, 1, input_dim), as ``agent_step``
-        builds it for one row, for rows in different arenas."""
+    def policy_input(self, obs: list[Obs]) -> torch.Tensor:
+        """x, (B, 1, input_dim): what ``agent_step`` builds for one row, for
+        rows in different arenas, from the driver's ``Obs``."""
         from hopfield_nav.policy import channels
         from hopfield_nav.rollout import signal as signal_ops
 
@@ -251,8 +304,7 @@ class AgentHashAdapter(Adapter):
         pos = np.array([o.env.current_location for o in obs], dtype=np.int32).reshape(B, 2)
         off = (np.array([o.arena.offset[0] for o in obs], dtype=np.int64),
                np.array([o.arena.offset[1] for o in obs], dtype=np.int64))
-        current_reward = torch.tensor([[o.reward] for o in obs], device=dev,
-                                      dtype=torch.float32)
+        f32 = torch.float32
         emb_np = vh.get_encoded_state(pos, off)
         emb = torch.from_numpy(emb_np).float().to(dev)
         D = emb.shape[1]
@@ -267,14 +319,17 @@ class AgentHashAdapter(Adapter):
                 hop_signal = sig_t
         else:
             hop_signal = torch.zeros(B, self.signal_dim, device=dev)
-        disp = np.stack([np.asarray(getattr(o.env, "_last_displacement", np.zeros(2)),
-                                    dtype=np.float32) for o in obs])
+        disp = np.stack([np.asarray(o.prev_displacement, dtype=np.float32) for o in obs])
+        prev_action = np.stack([np.asarray(o.prev_action, dtype=np.float32) for o in obs])
+        if prev_action.shape != (B, self.prev_action_dim):
+            raise ValueError(f"prev_action has shape {prev_action.shape}, the policy "
+                             f"reads {(B, self.prev_action_dim)}")
         values = {
-            "current_reward": current_reward,
-            "prev_reward": prev_reward,
+            "current_reward": torch.tensor([[o.reward] for o in obs], device=dev, dtype=f32),
+            "prev_reward": torch.tensor([[o.prev_reward] for o in obs], device=dev, dtype=f32),
             "encoded_state": emb,
             "hopfield_signal": hop_signal,
-            "prev_action": prev_action,
+            "prev_action": torch.from_numpy(prev_action).to(dev),
             "prev_displacement": torch.from_numpy(disp).view(B, 2).to(dev),
             "goal_in_memory": torch.tensor(
                 [[1.0 if self.stored.get(o.arena.index, False) else 0.0] for o in obs],
@@ -282,7 +337,7 @@ class AgentHashAdapter(Adapter):
         }
         if cfg.agent.input_sensory:
             values["sensory"] = torch.from_numpy(
-                np.stack([o.env.obs() for o in obs])).float().to(dev)
+                np.stack([o.view for o in obs])).float().to(dev)
         if cfg.agent.input_hopfield_multistep and cfg.agent.hopfield_mode == "continuous":
             if hop.num_memories > 0 and W is None:
                 W = vh.gram_schmidt_projection(pos, off)
@@ -292,19 +347,14 @@ class AgentHashAdapter(Adapter):
             for s, q_s in msq.items():
                 values[channels.multistep_name(s)] = torch.from_numpy(
                     q_s.astype(np.float32)).to(dev)
-        x = channels.build_policy_input(self.specs, values, batch_size=B).unsqueeze(1)
-        return x, current_reward
+        return channels.build_policy_input(self.specs, values, batch_size=B).unsqueeze(1)
 
     @torch.no_grad()
     def _step(self, obs: list[Obs], state: dict, rows: torch.Tensor) -> np.ndarray:
         h = state["h"][:, rows].contiguous()
-        x, cur = self.policy_input(obs, state["prev_reward"][rows],
-                                   state["prev_action"][rows])
-        move_dist, _store, _value, h_next = self.model.agent.forward(x, h)
+        move_dist, _store, _value, h_next = self.model.agent.forward(self.policy_input(obs), h)
         acts = sample_actions(move_dist, [o.rng for o in obs])
         state["h"][:, rows] = h_next
-        state["prev_reward"][rows] = cur
-        state["prev_action"][rows] = torch.from_numpy(acts).to(self.model.device)
         return acts
 
     # -- one episode at a time --------------------------------------------
