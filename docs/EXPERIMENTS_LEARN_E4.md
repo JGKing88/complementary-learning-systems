@@ -256,6 +256,7 @@ similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e
 | tanh, radius 8 | 1 | 10.45 | 0.150 | 0.69 | 0.0051 | 0.156 | 0.69 |
 | tanh, radius 10 | 1 | 12.12 | 0.217 | 0.75 | 0.0052 | 0.167 | 0.70 |
 | att0.5 (tanh, radius 20) | 1 | 18.52 | 0.407 | | 0.0073 | 0.211 | 0.65 |
+| Bound: E4's kernel as target, radius 8, cross-env pairs in | 2 | 8.43 [8.41, 8.44] | 0.078 | 0.59 | 0.0027 | 0.110 | 0.65 |
 
 - The claim loss matches E4's near curve. At radius 4.5 the similarity at 2.7 / 7.2 / 10.6 /
   14.5 cells is 0.90 / 0.53 / 0.26 / 0.09 against E4's 0.90 / 0.50 / 0.25 / 0.10, the half-width
@@ -266,7 +267,14 @@ similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e
 - The far field does not match. Every trained code keeps one-module revival aliases (0.60-0.75,
   E4 0.02) and about 0.3% of far pairs above 0.25 (E4 none), at every radius and with either
   output. Within-patch pairs never contain these displacements, so nothing in the claim loss
-  acts on them; only the rate term reaches across patches.
+  acts on them; only the rate term reaches across patches (wave `w77_e4_rate` raises it).
+- Supervising the far pairs does not remove the aliases either. The bound arm (`w75`) targets
+  E4's kernel on every pair, cross-environment ones included, so pairs at the revival
+  displacements are pushed toward 0. It keeps revivals of 0.65 and far pairs above 0.25 at
+  0.27%, and its near curve is worse than the claim's at radius 4.5 (RMS 0.078 against 0.017).
+  With this network the bound is not an upper bound. That points at the MLP rather than the
+  loss, as in IDEAL_ENCODER section 27 (a bias toward low harmonics), and is the case for
+  Stage 3.
 - Radius 4.5 and 5 are the same arm. The near mask is `dist < radius` on integer offsets, and no
   offset has a squared length between 20 and 25, so both radii select the same pairs and each
   seed trained identically (identical logs). Radii only differ where a sum of two squares falls
@@ -277,10 +285,20 @@ similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e
 The standard probe (section 2.3), whole scaffold and the 0-500 corner, scaffold seeds 0 1 2.
 Results in `$CLS_RUNS/results/learn_e4/probe_w73` and `probe_w73b`.
 
-Radius 4 (both encoder seeds, alpha 1): direction accuracy 0.70-0.72 against E4's 0.80, exact
-retrieval 0.75-0.78 against 0.90, basin 10.4-11.0 against 13.6, and dead goals 0.08-0.21 from
-one to twenty stored goals, where E4 has 0.00-0.06. At alpha 0.95 the first encoder seed scores
-0.77 (corner) and 0.83 (whole) against E4's 0.90 and 0.91, with dead goals up to 0.21 in the
-corner. The trained code navigates worse than E4 on the probe despite a near curve within
-0.04 of E4's: the far aliases make dead goals (a goal dies when one co-stored competitor
-crosses cosine 0.25, EXPERIMENTS_HOPFIELD_PROBE section 10.3). Radius 4.5: pending.
+Means over scaffold seeds, whole scaffold / corner. Dead goals at 1 and 20 stored goals.
+
+| Encoder | Alpha | Direction accuracy | Exact | Basin | Dead at K=1 | Dead at K=20 |
+|---|---|---|---|---|---|---|
+| E4 | 1 | 0.81 / 0.80 | 0.90 / 0.90 | 13.6 / 13.7 | 0.00 / 0.00 | 0.06 / 0.06 |
+| Radius 4, seed 43 | 1 | 0.71 / 0.70 | 0.78 / 0.75 | 11.0 / 10.4 | 0.21 / 0.17 | 0.15 / 0.19 |
+| Radius 4, seed 44 | 1 | 0.72 / 0.72 | 0.76 / 0.77 | 10.9 / 10.7 | 0.21 / 0.12 | 0.21 / 0.18 |
+| E4 | 0.95 | 0.91 / 0.90 | | | 0.00 / 0.00 | 0.00 / 0.00 |
+| Radius 4, seed 43 | 0.95 | 0.83 / 0.81 | | | 0.00 / 0.04 | 0.10 / 0.12 |
+| Radius 4, seed 44 | 0.95 | 0.83 / 0.83 | | | 0.00 / 0.00 | 0.07 / 0.10 |
+| att0.5 | 1 | 0.99 / 1.00 | 0.95 / 0.94 | 25.6 / 21.8 | 0.00 / 0.00 | 0.04 / 0.04 |
+
+The radius-4 code probes worse than E4 at both alphas, with dead goals where E4 has none at
+alpha 0.95. Two differences could cause it: the far aliases (a goal dies when one co-stored
+competitor crosses cosine 0.25, EXPERIMENTS_HOPFIELD_PROBE section 10.3) and the narrower
+half-width (6.4 against 7.2; att0.5, at 18.5, probes better than E4). Radius 4.5 matches E4's
+width and separates the two: pending.
