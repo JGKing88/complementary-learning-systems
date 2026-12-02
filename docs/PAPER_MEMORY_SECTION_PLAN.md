@@ -164,12 +164,14 @@ model's seed s is tested on stream s's test sets.
 | in-context agent | two lifetimes of 10 arenas, in stream order |
 | meta-learned in-weights agent | two inner lifetimes of 10 arenas, in stream order |
 
-Experience per arena is matched as well. Agent-HaSH spends about 800 steps
-per arena per update (8 episodes of 100 steps); the lifetime models come
-close with 1 or 2 rows per lifetime (about 600 steps per arena per row, at
-k = 10). Steps will not match exactly, since Agent-HaSH's episodes run to
-their step cap while lifetime trials end at the goal, so each model's actual
-steps are reported.
+Experience per arena. Agent-HaSH spends about 800 steps per arena per update
+(8 episodes of 100 steps). The lifetime models (the in-context and
+meta-learned agents) use 8 rows per lifetime, about 600 steps per arena per
+row at k = 10: about 6 times Agent-HaSH's experience per arena, for a usable
+batch of 16 sequences per update, inside the 10× budget cap (§2.5). Matched
+experience only needs to be a floor, so that the alternatives get at least as
+much; comparisons at equal experience come from shared checkpoint targets
+(§2.7). Each model's actual steps are reported.
 
 Each model keeps its own training procedure in those environments (PPO,
 behaviour cloning, DAgger lifetimes, meta-training): the in-context agent
@@ -393,7 +395,7 @@ in-weights agents.
   run if the first arm shows promise.
 - Inner loop: the in-context agent's training lifetimes exactly (up to 10
   arenas, a curriculum from 2 to 10, 10 consecutive trials in each new arena
-  then a pass over the earlier ones, 145 trials at 10), with one difference:
+  then a pass over the earlier ones, 145 trials at 10, 8 rows per lifetime), with one difference:
   it resets its state every episode and learns by a cloning step after each
   trial in the new arena, where the in-context agent carries its state (if
   it carried its state it would be the in-context agent). The pass over
@@ -438,10 +440,10 @@ agent trains on short lifetimes, and the test measures generalisation.
   badly even with decode pretraining (`GRID_MLP_NAV_PLAN.md` §7.6). A pilot at
   hidden 512 and 2048, one seed, picks the size; the main runs use that size
   with two seeds.
-- Batch: each update's 2 lifetimes × 1 or 2 rows (2 to 4 sequences) form one
-  optimizer batch, with 2 passes over it (`sup_epochs 2`); trials are capped
-  at 200 steps. If the training curve is too noisy, rows per lifetime rise
-  (the budget cap allows up to about 16), and actual steps are reported.
+- Batch: each update's 2 lifetimes × 8 rows (16 sequences) form one optimizer
+  batch, with 2 passes over it (`sup_epochs 2`); trials are capped at 200
+  steps. That is about 96k steps per update, so 16M steps come at about
+  update 170.
 - Trained until its training curve (panel F) has flattened, capped at the
   budget cap (below).
 - PPO arm: the same network at the chosen size, trained by PPO from reward
@@ -601,7 +603,15 @@ whether a failure comes from more arenas or longer stays.
     share the environments, the currency (environment steps) and the budget,
     which allows one axis. The supervised models get a label every step
     against a reward, which favours them; the caption says so.
-  - At least 3 log-spaced checkpoints per run, with seeds.
+  - Shared checkpoint targets: every model is saved and evaluated at 1, 4,
+    16, 64 and 160M environment steps, plus 2, 8, 32 and 128M where an
+    evaluation is cheap (Agent-HaSH and the in-context agent). Agent-HaSH
+    saves every 400k steps and stops at 16M, so it uses its checkpoints
+    nearest the targets up to 16M. Up to 16M the models compare at about equal
+    experience; beyond, the alternatives compare against Agent-HaSH's final
+    level. At equal steps the 8-row models have seen fewer distinct arenas
+    (at 16M, the first 3,400 or so of Agent-HaSH's 20,000, in the same order);
+    the caption says so.
   - Agent-HaSH and the in-context agent: score their own training
     checkpoints directly (evaluation only).
   - The best in-weights agent and the meta-learned in-weights agents: each
@@ -918,7 +928,7 @@ or open. Means with ±1 standard error over training seeds (§2.6).
 | C | final success at 10 arenas against episodes per arena (10, 50, 100, 200, log x): best in-weights agent without and with ξ, meta-learned in-weights agent, in-context agent, Agent-HaSH | sample efficiency at test |
 | D | success against N (1 to 30), same models, default schedule; one tick at the shared training N of 10 (or the N the curriculum reached, if lower) | generalisation in N |
 | E | forgetting curve from the 30-arena runs: success on an arena against arenas learned since; inset, the in-context agent's two one-variable tests as two bars | where goals are lost |
-| F | final success at 10 arenas, default schedule, against environment steps of training (log x), one curve per model, checkpoints as dots, Agent-HaSH's 16M steps and the 10× cap as vertical lines | sample efficiency in training; whether more training would help |
+| F | final success at 10 arenas, default schedule, against environment steps of training (log x), one curve per model, points at the shared checkpoint targets (1, 4, 16, 64, 160M, plus 2, 8, 32, 128M where cheap), Agent-HaSH's 16M steps and the 10× cap as vertical lines | sample efficiency in training; whether more training would help |
 
 Panels B and C are scored at 10 arenas, inside the trained N of the models
 that have one, so they separate forgetting and sample efficiency from
@@ -1045,7 +1055,7 @@ the old controls' GRU of width 128.
 | in-context agent by PPO: the chosen size, without and with ξ, 2 seeds, to the budget cap | 4 trainings |
 | in-context agent on the protocol: 30 arenas at 100 and 200; 10 arenas at 10 and 50; its training structure to 30 arenas; the aided arm at 10 arenas on both schedules; the arena-identity probe | evaluation |
 | in-context agent by PPO on the protocol: 10 arenas at 100 and 200 episodes per arena (panel B) | evaluation |
-| training-curve evaluations: 3+ log-spaced checkpoints per model and seed, 10 arenas, 100 and 200 episodes per arena | evaluation |
+| training-curve evaluations at the shared checkpoint targets (§2.7), 10 arenas, 100 and 200 episodes per arena | evaluation |
 
 **Part 2**
 
@@ -1055,8 +1065,8 @@ the old controls' GRU of width 128.
 
 The rest of part 2 is parked.
 
-**Estimated cost:** about 1,200 to 4,000 GPU-hours, most likely 1,800 to
-3,000, or 1.5 to 2 weeks on 8 GPUs. Roughly:
+**Estimated cost:** about 1,250 to 4,150 GPU-hours, most likely 1,850 to
+3,100, or 1.5 to 2 weeks on 8 GPUs. Roughly:
 - Agent-HaSH seeds 43 and 44: about 10;
 - the in-weights agents' 10-arena runs (every method at 100 and 200, PPO, the
   Agent-HaSH-controller arm) and configuration reselection: about 250 to 900,
@@ -1067,7 +1077,8 @@ The rest of part 2 is parked.
 - the in-context agent's training (pilot, main arms, aided arm, PPO), with
   k = 10 lifetimes and up to the 10× cap: about 400 to 1,500;
 - the meta-learned agent's meta-training and tests: about 300 to 900;
-- training-curve evaluations and the short schedules: about 100 to 250.
+- training-curve evaluations at the shared targets and the short schedules:
+  about 150 to 400.
 
 ### Wave 2: priority 1 first, then triggered items
 
@@ -1102,7 +1113,8 @@ lookup-table and plastic-network memory reruns.
 | item | notes |
 |---|---|
 | shared environment spec (§1) and one seeded arena stream read by every model's code: `train_navigate` (Agent-HaSH, the in-context agent's lifetime stage), the in-weights agents' code and the meta-learning loop | check the arenas are identical across codebases (placement differs today) |
-| rows per lifetime set to match Agent-HaSH's steps per arena (1 or 2) | in-context and meta-learned agents |
+| 8 rows per lifetime (16 sequences per update) | in-context and meta-learned agents |
+| checkpoints saved at the shared step targets (1, 2, 4, 8, 16, 32, 64, 128, 160M) | every model's training |
 | alternatives' training past 1,000 updates cycles the same arena stream | in-context, in-weights and meta-learned training |
 | Agent-HaSH seeds 43 and 44: the run's command and code (ffb6596) unchanged | |
 | in-weights agents rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | the existing continual-learning controls' code lacks both channels and bounds |

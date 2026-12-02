@@ -134,7 +134,9 @@ standard error over training seeds.
     arenas against longer stays.
 - **F. Is it training?**
   - x: environment steps of training (log). y: final success at 10 arenas,
-    one curve per model, checkpoints as dots.
+    one curve per model, with points at checkpoints shared by every model
+    (1, 4, 16, 64 and 160M steps), so models compare at equal experience up to
+    Agent-HaSH's 16M.
   - Two vertical lines: Agent-HaSH's 16M steps and the alternatives' cap at
     about 10 times that.
   - What to read: Agent-HaSH reaches its level within 16M; every other curve
