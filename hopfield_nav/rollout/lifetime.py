@@ -132,13 +132,27 @@ def run_lifetime(collector, agent, envs, offsets, *, n_envs: int, iters: int,
     return rollouts, order
 
 
-def pack(rollouts: list[RolloutBatch]) -> RolloutBatch:
+def pack(rollouts: list[RolloutBatch], *,
+         keep_bootstrap: bool = False) -> RolloutBatch:
     """The lifetime as one trajectory per row: real steps first, in order.
 
     A stable sort on "not alive" moves each row's alive steps to the front
     without reordering them. The padding is zeroed and marked not alive, and
     the bootstrap is zero because the lifetime is the episode.
+
+    ``keep_bootstrap`` (B9) keeps the trial's own bootstrap value instead, so
+    a row that ran out of steps is truncated, as PPO treats it, rather than
+    terminal. Only a lifetime of one trial allows it: its alive steps are
+    already a prefix, so a row still running at the end sits at the horizon
+    where ``compute_gae`` applies the bootstrap. A row whose arrival lands on
+    the horizon gets nothing from it, because the collector zeroes the
+    bootstrap of every row that reached the goal. Packing several trials
+    moves each row's last step to its own position, where no bootstrap can
+    reach.
     """
+    if keep_bootstrap and len(rollouts) != 1:
+        raise ValueError(f"keep_bootstrap needs a lifetime of one trial, got "
+                         f"{len(rollouts)}")
     alive = torch.cat([r.alive_mask for r in rollouts], dim=1)       # (B, S)
     B, S = alive.shape
     L = int(alive.sum(1).max().item())
@@ -156,7 +170,8 @@ def pack(rollouts: list[RolloutBatch]) -> RolloutBatch:
         out[name] = g * m
     return RolloutBatch(
         **out,
-        bootstrap_value=torch.zeros(B, device=alive.device),
+        bootstrap_value=(rollouts[0].bootstrap_value.clone() if keep_bootstrap
+                         else torch.zeros(B, device=alive.device)),
         alive_mask=keep,
         h_final=rollouts[-1].h_final,
     )

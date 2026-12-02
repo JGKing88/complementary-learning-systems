@@ -65,6 +65,7 @@ from .training import step_targets as step_targets_io
 from .training import link
 from .training.lifetime_gate import LifetimeGate
 from .world.arena_stream import ArenaSpec, specs_hash
+from .training import inweights  # B9 and B12, paper memory wave 1
 from .memory import backend as memory_backend
 from .training.stages import (
     Knobs, ScheduleError, Stage, format_schedule, parse_schedule, resolve,
@@ -670,7 +671,11 @@ def run_navigate(
                         teacher_noise_deg=cfg.teacher_noise_deg, k=knobs.k)
                     rollouts.extend(_rs)
                     pre_flags.extend([False] * len(_rs))
-                    lifetime_packed.append(lifetime.pack(_rs))
+                    # B9: --sup_value_targets ppo keeps a one-trial
+                    # lifetime's bootstrap, as PPO's returns would.
+                    lifetime_packed.append(lifetime.pack(
+                        _rs, keep_bootstrap=is_sup and getattr(
+                            cfg, "sup_value_targets", "mc") == "ppo"))
                     lifetime_out.append(lifetime.trial_outcomes(_rs, _order))
             if arena_stream is not None:
                 print(f"  u{update} stream lifetimes: line={arena_stream.line(update)} "
@@ -790,7 +795,10 @@ def run_navigate(
             losses = sup_update(agent, ppo_rollouts, cfg.ppo, optimizer,
                                 epochs=cfg.sup_epochs,
                                 n_minibatches=cfg.ppo.n_minibatches,
-                                accum_chunks=int(getattr(cfg, "sup_accum_chunks", 1) or 1))
+                                accum_chunks=int(getattr(cfg, "sup_accum_chunks", 1) or 1),
+                                # B9: PPO's lambda under --sup_value_targets ppo.
+                                value_lambda=(cfg.ppo.gae_lambda if getattr(
+                                    cfg, "sup_value_targets", "mc") == "ppo" else 1.0))
             losses["beta"] = t_beta
         else:
             losses = ppo_update(agent, ppo_rollouts, cfg.ppo, optimizer,
@@ -1179,6 +1187,15 @@ def train_navigate(
             agent.encoded_state_scale.copy_(_xi.to(device))
         print(xi_scale.describe(_xi_info), flush=True)
 
+    # B12: a fresh run started from another run's controller. A continuation
+    # restores its own weights below instead.
+    transplant_report = None
+    if (getattr(cfg, "warm_start_controller", None) and resume_ck is None
+            and load_checkpoint is None):
+        transplant_report = inweights.warm_start(agent, cfg, embed_dim, device)
+    if any(st.sup for st in stages):
+        print(inweights.describe(cfg), flush=True)
+
     if load_checkpoint is not None:
         ck = torch.load(load_checkpoint, map_location=device, weights_only=False)
         sd = ck["agent_state_dict"]
@@ -1255,6 +1272,8 @@ def train_navigate(
             parent=load_checkpoint,
             wandb_run=wandb.run if cfg.use_wandb else None,
         )
+        if transplant_report is not None:
+            inweights.write_report(cfg.save_dir, transplant_report)
 
     # Written on both paths: a run has to be able to say which envs it used,
     # and the historical path could not (see docs/EVAL_SPLITS_DESIGN.md 1.4).
@@ -2227,6 +2246,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vf_coef", type=float, default=None,
                    help="Value-loss weight (PPOConfig default 0.5).")
     _add_b13_args(p)
+    inweights.add_args(p)                      # B9 and B12
     return p
 
 
@@ -2245,6 +2265,7 @@ CFG_FIELDS.update({
     "exit_before_slurm_end_min": ("exit_before_slurm_end_min",),
     "stop_at_gate_n": ("stop_at_gate_n",),
 })
+CFG_FIELDS.update(inweights.CFG_FIELDS)        # B9 and B12
 
 
 def _add_b13_args(p: argparse.ArgumentParser) -> None:
@@ -2410,6 +2431,8 @@ def main():
             p.error("sup=1 task stages need --aux_disp_weight > 0 (the "
                     "displacement head carries the dense goal signal)")
     _check_b13(cfg, stages, p.error)
+    inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
+                    typed=explicit, continuing=args.continue_from is not None)
     trainable4 = bool(getattr(cfg.agent, "trainable_memory", False))
     if trainable4 and getattr(cfg.agent, "recurrent_memory_checkpoint", ""):
         p.error("--trainable_memory and --recurrent_memory_checkpoint are two arms; "

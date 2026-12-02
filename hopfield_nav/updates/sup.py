@@ -32,17 +32,23 @@ from .ppo import compute_gae
 def sup_update(agent: nn.Module, rollouts: list[RolloutBatch], cfg,
                optimizer: torch.optim.Optimizer, *, epochs: int = 2,
                n_minibatches: int = 8, speed_weight: float = 0.2,
-               value_weight: float = 0.5, accum_chunks: int = 1) -> dict[str, float]:
+               value_weight: float = 0.5, accum_chunks: int = 1,
+               value_lambda: float = 1.0) -> dict[str, float]:
     """``accum_chunks`` > 1 (B13) splits each minibatch's sequences into that
     many chunks and accumulates their gradients into one optimizer step, with
     every loss normalised by the whole minibatch's masks, so the step is the
     minibatch's own up to summation order. It bounds the memory of
-    backpropagation through long lifetimes. 1 is the original path."""
+    backpropagation through long lifetimes. 1 is the original path.
+
+    ``value_lambda`` (B9) is the GAE lambda of the value head's targets. 1
+    (default) is the discounted return every run so far trained on; B9 passes
+    PPO's ``gae_lambda``, so the targets are PPO's own returns."""
     if int(accum_chunks) > 1:
         return _sup_update_accumulated(
             agent, rollouts, cfg, optimizer, epochs=epochs,
             n_minibatches=n_minibatches, speed_weight=speed_weight,
-            value_weight=value_weight, accum_chunks=int(accum_chunks))
+            value_weight=value_weight, accum_chunks=int(accum_chunks),
+            value_lambda=value_lambda)
     for r in rollouts:
         if r.teacher_move_action is None or r.goal_disp is None:
             raise ValueError("sup_update needs the supervised teacher's labels "
@@ -60,7 +66,8 @@ def sup_update(agent: nn.Module, rollouts: list[RolloutBatch], cfg,
     alive = torch.cat([r.alive_mask if r.alive_mask is not None
                        else torch.ones_like(r.rewards) for r in rollouts], dim=0)
     returns = torch.cat([compute_gae(r.rewards, r.values, r.bootstrap_value,
-                                     cfg.gamma, 1.0, alive=r.alive_mask)[1]
+                                     cfg.gamma, float(value_lambda),
+                                     alive=r.alive_mask)[1]
                          for r in rollouts], dim=0)
     lmask = lmask * alive
     dmask = gknown * alive
@@ -118,7 +125,7 @@ def sup_update(agent: nn.Module, rollouts: list[RolloutBatch], cfg,
 
 def _sup_update_accumulated(agent, rollouts, cfg, optimizer, *, epochs,
                             n_minibatches, speed_weight, value_weight,
-                            accum_chunks):
+                            accum_chunks, value_lambda=1.0):
     """``sup_update`` with each minibatch run in ``accum_chunks`` pieces."""
     for r in rollouts:
         if r.teacher_move_action is None or r.goal_disp is None:
@@ -137,7 +144,8 @@ def _sup_update_accumulated(agent, rollouts, cfg, optimizer, *, epochs,
     alive = torch.cat([r.alive_mask if r.alive_mask is not None
                        else torch.ones_like(r.rewards) for r in rollouts], dim=0)
     returns = torch.cat([compute_gae(r.rewards, r.values, r.bootstrap_value,
-                                     cfg.gamma, 1.0, alive=r.alive_mask)[1]
+                                     cfg.gamma, float(value_lambda),
+                                     alive=r.alive_mask)[1]
                          for r in rollouts], dim=0)
     lmask = cat("move_label_mask") * alive
     dmask = gknown * alive

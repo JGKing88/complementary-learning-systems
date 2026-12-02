@@ -129,12 +129,17 @@ class NavAgent(nn.Module):
                 raise ValueError("encoded_state_unit_var needs input_encoded_state "
                                  "and encoded_state_dim (set from the encoder)")
             # The slice from the one layout definition; channels before xi do
-            # not depend on the view's width.
-            start = 0
-            for spec in channels.channel_specs(cfg, dim):
-                if spec.name == "encoded_state":
-                    break
-                start += spec.width
+            # not depend on the view's width. With xi last (B9/B12,
+            # AgentConfig.encoded_state_last) the view comes before it, so
+            # the slice is the last `dim` columns of the input.
+            if getattr(cfg, "encoded_state_last", False):
+                start = int(input_dim) - dim
+            else:
+                start = 0
+                for spec in channels.channel_specs(cfg, dim):
+                    if spec.name == "encoded_state":
+                        break
+                    start += spec.width
             self._xi_slice = (start, start + dim)
             self.register_buffer("encoded_state_scale", torch.ones(dim))
 
