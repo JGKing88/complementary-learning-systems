@@ -33,6 +33,13 @@ from dataclasses import dataclass
 import torch
 
 from ..config import AgentConfig
+from ..world.env import PANORAMA_BINS
+
+# Idea 4's memory input (policy/memory_agent.py): the view on the
+# direction-aligned canvas (values + mask, plastic.canvas), the agent's own
+# grid phases (3 modules x 2 axes x cos, sin) and the oracle store flag.
+MEMORY_CANVAS_WIDTH = 2 * PANORAMA_BINS
+MEMORY_INPUT_WIDTH = MEMORY_CANVAS_WIDTH + 12 + 1
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,27 @@ def channel_specs(
         specs.append(ChannelSpec("chart_frac", 1))
     if cfg.input_goal_in_memory:
         specs.append(ChannelSpec("goal_in_memory", 1))
+    if getattr(cfg, "input_q_magnitude", False):
+        # ||q|| apart from its direction (GRID_MLP_NAV_PLAN §9.3); appended so
+        # every existing layout is unchanged.
+        specs.append(ChannelSpec("q_magnitude", 1))
+    if (getattr(cfg, "memory_backend", "hopfield") == "sensory_kv"
+            and getattr(cfg, "input_memory_conf", True)):
+        # The recall similarity c (GRID_MLP_NAV_PLAN §1). Always on for that
+        # backend; appended last so every existing layout is unchanged.
+        specs.append(ChannelSpec("memory_conf", 1))
+    if getattr(cfg, "input_grid_code", False):
+        # The smoothed grid code at the agent's cell (GRID_MLP_NAV_PLAN §7.1,
+        # idea 3); appended last so every existing layout is unchanged.
+        if not getattr(cfg, "grid_code_dim", 0):
+            raise ValueError("input_grid_code needs grid_code_dim (set at "
+                             "startup from the scaffold's lambdas)")
+        specs.append(ChannelSpec("grid_code", int(cfg.grid_code_dim)))
+    if getattr(cfg, "trainable_memory", False):
+        # Idea 4 trained by RL (policy/memory_agent.py): what its memory reads
+        # each step -- view canvas, own grid phases, oracle store flag. The
+        # agent consumes it and fills hopfield_signal and memory_conf itself.
+        specs.append(ChannelSpec("memory_input", MEMORY_INPUT_WIDTH))
     return specs
 
 

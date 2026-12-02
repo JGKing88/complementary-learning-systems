@@ -34,6 +34,7 @@ from ..rollout.distractors import goal_encoding, sample_distractors
 from ..world.scaffold import VectorHash
 from hopfield import Hopfield
 from ..policy.agent import NavAgent
+from ..memory import backend as memory_backend
 
 
 def random_start(env_size: int, goal: tuple[int, int], rng: np.random.RandomState) -> tuple[int, int]:
@@ -70,8 +71,13 @@ def agent_step(
     prev_reward: torch.Tensor | None = None,
     prev_action: torch.Tensor | None = None,
     action_temperature: float = 1.0,
+    memory_store_flag: bool = False,
 ) -> dict:
     """Run one agent step. Env owns all position/movement state.
+
+    ``memory_store_flag``: for an agent with idea 4's memory inside it
+    (``policy/memory_agent.py``), whether this step's oracle store fires; the
+    write happens inside the step, so the caller decides it beforehand.
 
     If ``cfg.hopfield_oracle`` is set, ``goal_in_memory`` is True, the
     Hopfield has at least one memory, and ``goal_local`` is the env goal,
@@ -138,7 +144,48 @@ def agent_step(
         return sig
 
     _chart = None
-    if not cfg.agent.input_hopfield_signal:
+    q = np.zeros((1, 2), dtype=np.float32)       # q_magnitude when no recall
+    kv_conf = None
+    _mem_in = None
+    if getattr(agent, "has_trainable_memory", False):
+        # Idea 4 trained by RL: the agent runs its own memory on what it reads
+        # here (view canvas at its heading, own grid phases, the store flag)
+        # and fills d and c itself; their slots are placeholders.
+        from ..memory.plastic import canvas as _canvas, goal_phases as _goal_phases
+        _psi = env._obs_heading()
+        _own = _goal_phases([pos_tuple[0] + int(env_offset[0])],
+                            [pos_tuple[1] + int(env_offset[1])], cfg.vectorhash.lambdas)
+        _mem_in = np.concatenate(
+            [_canvas(env.obs_at(pos_tuple, _psi)[None, :], np.array([_psi])), _own,
+             np.array([[1.0 if memory_store_flag else 0.0]])], axis=1).astype(np.float32)
+        hop_signal = torch.zeros(1, signal_dim, device=device)
+        kv_conf = np.zeros(1, dtype=np.float32)
+        store_embeddings = [None]
+        # A frozen copy of this agent's memory (agenthash --recurrent_memory on
+        # weights pulled from the checkpoint) steps on the same read as a
+        # shadow: identical inputs, so identical states, and its decode
+        # diagnostics (tag, block_stats) describe the agent's own memory.
+        if getattr(hopfield, "is_recurrent_goal_memory", False):
+            memory_backend.readout_for(cfg).signal(
+                [hopfield], env.obs_at(pos_tuple, _psi)[None, :], np.array([_psi]),
+                pos_arr, env_offset)
+    elif memory_backend.is_kv(cfg):
+        # Sensory-keyed recall + grid MLP, as in the rollout collector: d on
+        # the hopfield_signal slot, c on memory_conf. The query is the view
+        # the agent sees, at the heading it was cast at.
+        _psi = env._obs_heading()
+        _ch, q, _m, kv_conf = memory_backend.readout_for(cfg).signal(
+            [hopfield], env.obs_at(pos_tuple, _psi)[None, :], np.array([_psi]),
+            pos_arr, env_offset)
+        hop_signal = torch.from_numpy(_ch).float().to(device)
+        # What a store on this step writes: the goal cell when at goal with
+        # off-cell stores suppressed (as get_store_patterns), else this cell.
+        _cell = (goal_local
+                 if (goal_local is not None and at_goal(env)
+                     and not getattr(cfg.env, "allow_offcell_store", True))
+                 else pos_tuple)
+        store_embeddings = [memory_backend.kv_entry_at(cfg, env, _cell, env_offset)]
+    elif not cfg.agent.input_hopfield_signal:
         hop_signal = torch.zeros(1, signal_dim, device=device)
     elif use_oracle:
         sig_np, q = signal_ops.oracle_signal_at(
@@ -183,6 +230,17 @@ def agent_step(
     }
     if _chart_v is not None:
         values["chart_frac"] = _chart_v
+    if kv_conf is not None:
+        values["memory_conf"] = torch.from_numpy(
+            kv_conf).float().to(device).unsqueeze(-1)
+    if _mem_in is not None:
+        values["memory_input"] = torch.from_numpy(_mem_in).to(device)
+    if getattr(cfg.agent, "input_grid_code", False):
+        values["grid_code"] = torch.from_numpy(
+            memory_backend.grid_code_for(cfg).at_local(pos_arr, env_offset)).to(device)
+    if getattr(cfg.agent, "input_q_magnitude", False):
+        values["q_magnitude"] = torch.from_numpy(
+            signal_ops.q_magnitude(q)).to(device)
     if cfg.agent.input_sensory:
         # env.obs() reads at the env's own heading; pos_tuple IS env's current
         # cell, so this was the same call before headings existed and is the
@@ -306,6 +364,7 @@ def evaluate_navigation(
     they survive changes to batching and RNG consumption order that would move
     the aggregates -- so this is what the golden fixtures pin.
     """
+    memory_backend.require_memory(cfg, "evaluate_navigation")
     if n_distractors_list is None:
         n_distractors_list = [0]
 
@@ -337,19 +396,29 @@ def evaluate_navigation(
             starts: list[tuple[int, int]] = []
             start_dists: list[float] = []
             for _trial_idx in range(num_trials):
-                hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
-                # Goal + distractors, shuffled so storage order is random.
-                patterns = [goal_enc]
-                # `env.size`, not `cfg.env.size`: the exclusion box is this
-                # arena's footprint, and a val set at a size the run never
-                # trained on would otherwise draw "distractors" from inside it.
-                patterns.extend(sample_distractors(
-                    vectorhash, env_offset, env.size, n_dist, rng,
-                ))
-                rng.shuffle(patterns)
-                for pat in patterns:
-                    hopfield.input_memory(torch.from_numpy(pat).float())
-                hopfields.append(hopfield)
+                if memory_backend.is_kv(cfg):
+                    # Same draws as the Hopfield branch, so both backends get
+                    # the same trials.
+                    entries = [memory_backend.kv_entry_at(cfg, env, goal, env_offset)]
+                    entries.extend(memory_backend.kv_distractor_entries(
+                        cfg, env_offset, env.size, n_dist, rng))
+                    rng.shuffle(entries)
+                    hopfields.append(memory_backend.kv_memory_with(cfg, entries))
+                else:
+                    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+                storage_rule=cfg.hopfield.storage_rule, device=str(device))
+                    # Goal + distractors, shuffled so storage order is random.
+                    patterns = [goal_enc]
+                    # `env.size`, not `cfg.env.size`: the exclusion box is this
+                    # arena's footprint, and a val set at a size the run never
+                    # trained on would otherwise draw "distractors" from inside it.
+                    patterns.extend(sample_distractors(
+                        vectorhash, env_offset, env.size, n_dist, rng,
+                    ))
+                    rng.shuffle(patterns)
+                    for pat in patterns:
+                        hopfield.input_memory(torch.from_numpy(pat).float())
+                    hopfields.append(hopfield)
 
                 start = random_start(env.size, goal, rng)
                 starts.append(start)
@@ -445,6 +514,7 @@ def evaluate_goal_discovery(
     n_arrivals, n_stores)``. See evaluate_navigation for why per-trial records,
     not aggregates, are what the golden fixtures pin.
     """
+    memory_backend.require_memory(cfg, "evaluate_goal_discovery")
     if n_distractors_list is None:
         n_distractors_list = [0]
 
@@ -471,12 +541,18 @@ def evaluate_goal_discovery(
             goal = env.goal_location
 
             for _trial_idx in range(num_trials):
-                distractors = sample_distractors(
-                    vectorhash, env_offset, env.size, n_dist, rng,
-                )
-                hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
-                for pat in distractors:
-                    hopfield.input_memory(torch.from_numpy(pat).float())
+                if memory_backend.is_kv(cfg):
+                    hopfield = memory_backend.kv_memory_with(
+                        cfg, memory_backend.kv_distractor_entries(
+                            cfg, env_offset, env.size, n_dist, rng))
+                else:
+                    distractors = sample_distractors(
+                        vectorhash, env_offset, env.size, n_dist, rng,
+                    )
+                    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+                storage_rule=cfg.hopfield.storage_rule, device=str(device))
+                    for pat in distractors:
+                        hopfield.input_memory(torch.from_numpy(pat).float())
 
                 start = random_start(env.size, goal, rng)
                 env.set_position(start)
@@ -665,14 +741,22 @@ def evaluate_exploration(
             # one would have.
             hopfields, starts = [], []
             for _trial_idx in range(num_trials):
-                distractors = sample_distractors(
-                    vectorhash, env_offset, grid_size, n_dist, rng,
-                )
-                hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
-                                    device=str(device))
-                for pat in distractors:
-                    hopfield.input_memory(torch.from_numpy(pat).float())
-                hopfields.append(hopfield)
+                if memory_backend.is_none(cfg):
+                    hopfields.append(None)      # idea 3: no memory to hold distractors
+                elif memory_backend.is_kv(cfg):
+                    hopfields.append(memory_backend.kv_memory_with(
+                        cfg, memory_backend.kv_distractor_entries(
+                            cfg, env_offset, grid_size, n_dist, rng)))
+                else:
+                    distractors = sample_distractors(
+                        vectorhash, env_offset, grid_size, n_dist, rng,
+                    )
+                    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+                storage_rule=cfg.hopfield.storage_rule,
+                                        device=str(device))
+                    for pat in distractors:
+                        hopfield.input_memory(torch.from_numpy(pat).float())
+                    hopfields.append(hopfield)
                 starts.append(random_start(grid_size, goal, rng))
 
             visited, found, steps_to_goal, swept_res = batched_exploration_trials(
@@ -793,9 +877,11 @@ def evaluate_realistic(
       - "summary": {mean_primary_reaches, mean_final_retest_reaches,
                     interference_drop, hopfield_final_memories}
     """
+    memory_backend.require_hopfield(cfg, "evaluate_realistic")
     agent.eval()
     embed_dim = vectorhash.encoded_Phi.shape[2]
-    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device))
     rng = np.random.RandomState(seed)
     # Declared, not inherited: this evaluator measures reach intervals against
     # the training distribution, so it takes the training contract at the goal.
@@ -963,6 +1049,7 @@ def evaluate_repeat(
     each ``trial_entry`` has ``intervals``, ``stored_at_reach``, ``tail_steps``,
     ``n_reaches``, ``start``, ``trial_idx``.
     """
+    memory_backend.require_hopfield(cfg, "evaluate_repeat")
     agent.eval()
     embed_dim = vectorhash.encoded_Phi.shape[2]
     rng = np.random.RandomState(seed)
@@ -1036,7 +1123,8 @@ def evaluate_repeat(
     for i, env in enumerate(val_envs):
         env_offset = env_offsets[i]
         for t in range(n_trials):
-            hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+            hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device))
             entry = _run_trial(env, env_offset, hopfield)
             entry["trial_idx"] = int(t)
             trials[i].append(entry)
@@ -1105,10 +1193,14 @@ def evaluate_sequential_episodes(
     store-event markers. Also returns per-block boundaries and summary
     statistics.
     """
+    memory_backend.require_memory(cfg, "evaluate_sequential_episodes")
     agent.eval()
     N = len(val_envs)
     embed_dim = vectorhash.encoded_Phi.shape[2]
-    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+    hopfield = (memory_backend.kv_memory_with(cfg, [])
+                if memory_backend.is_kv(cfg) else
+                Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device)))
     rng = np.random.RandomState(seed)
     goal_in_mem: dict[int, bool] = {i: False for i in range(N)}
     env_iters: dict[int, list[tuple[int, int]]] = {i: [] for i in range(N)}
@@ -1260,7 +1352,16 @@ def evaluate_task(
             grid_size = int(env.size)
             hops = []
             for _ in range(num_trials):
+                if memory_backend.is_none(cfg):
+                    # Idea 3: no memory, and so no distractors either.
+                    hops.append(None)
+                    continue
+                if memory_backend.is_kv(cfg):
+                    hops.append(memory_backend.new_kv_memory(
+                        cfg, env_offset, grid_size, n_dist, rng))
+                    continue
                 hop = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule,
                                device=str(device))
                 for pat in sample_distractors(vectorhash, env_offset,
                                               grid_size, n_dist, rng):
@@ -1269,10 +1370,12 @@ def evaluate_task(
             was_active = getattr(env, "goals_active", True)
             env.goals_active = True
             try:
-                fired = None
+                fired, h_carry = None, None
                 for v in range(max(int(visits), 1)):
+                    # Idea 3 keeps its recurrent state where the other
+                    # backends keep their memory: across the visits.
                     r = collector.collect_rollout(
-                        env, agent, hops, allow_store=True, h_rnn=None,
+                        env, agent, hops, allow_store=True, h_rnn=h_carry,
                         env_offset=env_offset, update_idx=0, aux_scale=1.0,
                         epsilon_now=0.0, goal_in_memory_init=False,
                         ends_on_goal=False, task_mode=True,
@@ -1283,6 +1386,8 @@ def evaluate_task(
                     if r.diag_post is not None:
                         diag_post.append(r.diag_post)
                     fired = r.store_fired_final
+                    if memory_backend.is_none(cfg):
+                        h_carry = r.h_final
             finally:
                 env.goals_active = was_active
         n_cells = float(grid_size * grid_size)
@@ -1305,3 +1410,57 @@ def evaluate_task(
         results[n_dist] = out
         torch.random.set_rng_state(torch_state)
     return results
+
+
+def evaluate_lifetime(
+    agent: NavAgent,
+    val_envs: list[GridEnv],
+    vectorhash: VectorHash,
+    env_offsets: list[tuple[int, int]],
+    cfg: TrainConfig,
+    device: torch.device,
+    *,
+    n_envs: int = 3,
+    iters: int = 2,
+    num_trials: int = 16,
+    max_steps: int = 200,
+    seed: int = 0,
+) -> dict[str, float]:
+    """Idea 3's continual protocol in small, on held-out arenas.
+
+    One lifetime per row over the first ``n_envs`` arenas
+    (``rollout/lifetime.py``): arenas introduced one at a time, ``iters``
+    passes over the seen ones per block, each trial ending at the goal or
+    after ``max_steps``, the recurrent state carried through the whole
+    lifetime. Sampled policy, no epsilon. Returns ``lifetime.summarise``:
+    ``first_found``, ``known_reached``, ``known_steps``, ``unknown_found``,
+    ``known_frac``.
+    """
+    import copy
+    from ..rollout.collector import RolloutCollector
+    from ..rollout import lifetime
+
+    embed_dim = vectorhash.encoded_Phi.shape[2]
+    ecfg = copy.deepcopy(cfg)
+    ecfg.batch_envs = int(num_trials)
+    ecfg.steps_per_rollout = int(max_steps)
+    ecfg.obs_dropout = 0.0
+    ecfg.hopfield.heading_dropout = 0.0
+    ecfg.hopfield.auto_store_warmup = 0
+    ecfg.hopfield.auto_nav_warmup = 0
+    collector = RolloutCollector(vectorhash, ecfg, embed_dim, device)
+    torch_state = torch.random.get_rng_state()
+    np_state = np.random.get_state()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    try:
+        rs, order = lifetime.run_lifetime(
+            collector, agent, val_envs, env_offsets,
+            n_envs=min(int(n_envs), len(val_envs)), iters=int(iters),
+            epsilon=0.0)
+    finally:
+        torch.random.set_rng_state(torch_state)
+        np.random.set_state(np_state)
+    out = lifetime.summarise([lifetime.trial_outcomes(rs, order)])
+    return {k: (round(float(v), 4) if v == v else float("nan"))
+            for k, v in out.items()}

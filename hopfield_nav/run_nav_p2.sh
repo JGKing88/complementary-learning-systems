@@ -1892,11 +1892,40 @@ case "$VARIANT" in
         #   _nos  INPUT_SENSORY=0 -- blind agent (q + path integration + prev_reward
         #         only); EXPERIMENTS_TASK_FAITHFUL §10: can a fixed goal be
         #         memorised without the wall barcode?
+        #   _distal  DISTAL_AMP=1.0 -- the per-env distal panorama
+        #            (docs/GRID_MLP_NAV_PLAN.md §2.3); Agent-HaSH's baseline
+        #            for the grid-MLP comparison is task3r_k2_h128_distal
+        #   _gmlp    idea 1 of GRID_MLP_NAV_PLAN: MEMORY_BACKEND=sensory_kv
+        #            with the Phase-1 grid MLP; implies _distal and drops the
+        #            multistep channel (a second Hopfield readout)
+        #   _scq     with _gmlp: SCALE_Q_BY_C=1, feed c*d (Agent-HaSH parity)
+        #   _qmag    Agent-HaSH with unit q + ||q|| on its own channel
+        #            (INPUT_HOPFIELD_RAW=0, INPUT_Q_MAGNITUDE=1): the Hopfield
+        #            analog of _gmlp's (d, c); GRID_MLP_NAV_PLAN 9.3
+        #   _proj    HOPFIELD_STORAGE_RULE=proj (projection rule; 9.6)
+        #   _noc     with _gmlp: INPUT_MEMORY_CONF=0, no c channel (with _scq:
+        #            only c*d -- the analog of raw q; 9.6)
+        #   _i3      idea 3 of GRID_MLP_NAV_PLAN (§7): MEMORY_BACKEND=none, a
+        #            plain GRU with no memory module, fed the grid code g_t
+        #            (INPUT_GRID_CODE) and the view with the panorama; its
+        #            hidden state is carried across the visits of a sequence
+        #            and PPO trains each sequence as one trajectory. No
+        #            distractors (there is no memory to hold them). A GRU, as
+        #            the plan says, not the line's ReLU RNN: the state is the
+        #            only memory, and gates are what let it hold a value.
+        #   _rp      arenas move: ENV_GENERATOR=1 with placements re-drawn
+        #            every update across the scaffold (REFRESH_PLACE=1) and
+        #            goals every update (REFRESH_GOAL=1, which replaces the
+        #            legacy per-sequence redraw: one visit sequence per arena
+        #            per update). Jack, 2026-11-02, option B for idea 3: the
+        #            GRU has to learn to turn grid codes into a direction at
+        #            places it has not seen, so it trains on many places.
         _rest="${VARIANT#task*_k?}"
         case "$_rest" in
           _h128*)  HIDDEN_SIZE=128;  _rest="${_rest#_h128}" ;;
           _h1024*) HIDDEN_SIZE=1024; _rest="${_rest#_h1024}" ;;
           _h256*)  HIDDEN_SIZE=256;  _rest="${_rest#_h256}" ;;
+          _h512*)  HIDDEN_SIZE=512;  _rest="${_rest#_h512}" ;;
         esac
         while [ -n "$_rest" ]; do
           case "$_rest" in
@@ -1905,6 +1934,124 @@ case "$VARIANT" in
             _c3*) NOVELTY_SCALE_CAP=3; _rest="${_rest#_c3}" ;;
             _g5*) GOAL_REWARD=5.0; _rest="${_rest#_g5}" ;;
             _nos*) INPUT_SENSORY=0; _rest="${_rest#_nos}" ;;
+            _distal*) DISTAL_AMP=1.0; _rest="${_rest#_distal}" ;;
+            _gmlp*) MEMORY_BACKEND=sensory_kv; DISTAL_AMP=${DISTAL_AMP:-1.0}
+                    GRID_MLP_CHECKPOINT=${GRID_MLP_CHECKPOINT:-/orcd/pool/003/jackking/cls_runs/agent_ckpts/goal_pairs_p1_grid64_bal_s0/pairs_final.pt}
+                    INPUT_HOPFIELD_MULTISTEP=""; _rest="${_rest#_gmlp}" ;;
+            _scq*) SCALE_Q_BY_C=1; _rest="${_rest#_scq}" ;;
+            _qmag*) INPUT_HOPFIELD_RAW=0; INPUT_Q_MAGNITUDE=1; _rest="${_rest#_qmag}" ;;
+            _proj*) HOPFIELD_STORAGE_RULE=proj; _rest="${_rest#_proj}" ;;
+            _noc*) INPUT_MEMORY_CONF=0; _rest="${_rest#_noc}" ;;
+            _i3*) MEMORY_BACKEND=none; INPUT_GRID_CODE=1; INPUT_HOPFIELD_SIGNAL=0
+                  RNN_CELL=gru; RNN_NONLINEARITY=tanh
+                  INPUT_HOPFIELD_MULTISTEP=""; DISTAL_AMP=${DISTAL_AMP:-1.0}
+                  N_TRAIN_DISTRACTORS_MIN=0; N_TRAIN_DISTRACTORS_MAX=0
+                  _rest="${_rest#_i3}" ;;
+            _ag*) # Idea 3 diagnostic: auxiliary goal head (aux_goal_weight;
+                  # §7.5). Plain runs stored no goal by u1000 (goal probe).
+                  AUX_GOAL_WEIGHT=${AUX_GOAL_WEIGHT:-0.1}; _rest="${_rest#_ag}" ;;
+            _ad*) # Idea 3 diagnostic: auxiliary displacement head
+                  # (aux_disp_weight; §7.5). With _ag the goal is stored by
+                  # u500 (goal probe) but the direction to it is not.
+                  AUX_DISP_WEIGHT=${AUX_DISP_WEIGHT:-1.0}; _rest="${_rest#_ad}" ;;
+            _mlp3*) # Idea 3: a 3-layer ReLU MLP between the GRU and the heads,
+                  # reading the GRU output and the step's input (Jack,
+                  # 2026-11-03: the comparison of the current grid code with a
+                  # held goal needs depth one GRU step does not have).
+                  HEAD_MLP_LAYERS=3; _rest="${_rest#_mlp3}" ;;
+            _l3*) # Idea 3: a 3-layer stacked GRU (depth per step, same reason).
+                  NUM_RNN_LAYERS=3; _rest="${_rest#_l3}" ;;
+            _rw*) # Idea 3: re-draw the training arenas' WALLS every update too
+                  # (with _rp). With 3 fixed wall layouts the stacked GRU learned
+                  # a displacement that reads at R^2 0.9 on its training arenas
+                  # and -0.3 on held-out ones: the view can stand in for the
+                  # grid code when there are only 3 layouts. Rebuilding 3 arenas
+                  # costs 0.4 s.
+                  REFRESH_WALL=${REFRESH_WALL:-1}; _rest="${_rest#_rw}" ;;
+            _sup*) # Idea 3 trained by supervision (GRID_MLP_NAV_PLAN §7.6; Jack,
+                  # 2026-11-04). The collector's teacher labels every step
+                  # (search before the find, straight at the goal after) and
+                  # makes a beta share of the moves: pretraining at beta 1
+                  # hands over to DAgger at beta 0, on two-visit tasks, then on
+                  # lifetimes of 3 and 6 arenas. 6 arenas x 16 rows per update
+                  # (more arenas per gradient step than task3r's 3 x 32, same
+                  # steps); the displacement head carries the dense goal signal.
+                  # Wave 2 (2026-11-04): wave 1 (lr 1e-4, 2 passes, noise 30,
+                  # disp weight 1) learned to copy the previous move while
+                  # the teacher drove (31 deg) and fell to chance as it
+                  # handed over; its displacement loss stayed 0.35-0.9 where
+                  # the RL arms reached 0.1 with 80 steps per update. So: lr
+                  # 1e-3 (the BC line's), 4 passes, displacement weight 2,
+                  # noise 60 (copying the last move is then ~48 deg off), and
+                  # 300 updates of pure teacher before the handover.
+                  [ -z "${SCHEDULE_SET:-}" ] && SCHEDULE=${I3_SUP_SCHEDULE:-'task:300,visits=2,sup=1,beta=1,lr=1e-3 ; task:700,visits=2,sup=1,beta=1->0,lr=1e-3 ; task:500,visits=2,sup=1,beta=0,lr=1e-3 ; lifetime:800,envs=3,iters=2,sup=1,beta=0,lr=1e-3 ; lifetime:700,envs=6,iters=1,sup=1,beta=0,lr=1e-3'}
+                  ENVS_PER_WORLD=6; BATCH_ENVS=${FIX_BATCH_ENVS:-16}; ENV_REPEATS=2
+                  AUX_DISP_WEIGHT=${AUX_DISP_WEIGHT:-2.0}
+                  SUP_EPOCHS=${SUP_EPOCHS:-4}; TEACHER_NOISE_DEG=${TEACHER_NOISE_DEG:-60}
+                  _rest="${_rest#_sup}" ;;
+            _fv*) # Idea 3: hold the view-input weights at zero (after synthetic
+                  # pretraining) while the rest of the trunk trains (§7.6).
+                  FREEZE_VIEW_INPUT=1; _rest="${_rest#_fv}" ;;
+            _ft*) # Idea 3: freeze the recurrent trunk (heads only) for the
+                  # real-task stages after synthetic pretraining (§7.6).
+                  FREEZE_TRUNK=1; _rest="${_rest#_ft}" ;;
+            _reh*) # Idea 3: rehearse synthetic lifetimes after every update
+                  # (training/synth_decode.py), so the real-task stages keep
+                  # what synthetic pretraining taught (§7.6).
+                  SYNTH_REHEARSAL_STEPS=${SYNTH_REHEARSAL_STEPS:-2}; _rest="${_rest#_reh}" ;;
+            _rl*) # Idea 3: rehearse LONG lifetimes, 2/5/10/20 passes per
+                  # block in windows of 600 steps, as long-block pretraining
+                  # did (§7.6). 2-pass rehearsal let the view-held fork lose
+                  # the 2-to-40-pass recall pretraining gave it.
+                  SYNTH_REHEARSAL_ITERS=${SYNTH_REHEARSAL_ITERS:-"2 5 10 20"}
+                  SYNTH_REHEARSAL_TBPTT=${SYNTH_REHEARSAL_TBPTT:-600}
+                  _rest="${_rest#_rl}" ;;
+            _bal*) # Idea 3: weight each arena position equally in the
+                  # rehearsal loss. Recall fell with the position a goal
+                  # arrives in, and a balanced loss halved the later
+                  # positions' error in pretraining (§7.6).
+                  SYNTH_REHEARSAL_BALANCE=1; _rest="${_rest#_bal}" ;;
+            _np*) # Idea 3: rehearse with the protocol-like walker (200-step
+                  # trials, no pursuit before a find, pursuit of a found goal
+                  # in half the trials), so the state must hold a goal it
+                  # cannot re-read (§7.6). Passes 2/5/10; 20 is too long at
+                  # 200-step trials.
+                  SYNTH_REHEARSAL_CAP=${SYNTH_REHEARSAL_CAP:-200}
+                  SYNTH_REHEARSAL_PREFIND=${SYNTH_REHEARSAL_PREFIND:-random}
+                  SYNTH_REHEARSAL_PURSUE_KNOWN=${SYNTH_REHEARSAL_PURSUE_KNOWN:-0.5}
+                  SYNTH_REHEARSAL_ITERS=${SYNTH_REHEARSAL_ITERS:-"2 5 10"}
+                  _rest="${_rest#_np}" ;;
+            _life*)
+                  # Idea 3 stage 2 (GRID_MLP_NAV_PLAN §7.3, §7.5): short
+                  # continual-protocol lifetimes, a curriculum on the number of
+                  # arenas, forked from a stage-1 checkpoint (I3_STAGE1; unset
+                  # = from scratch). 6 arenas per world so the last stage can
+                  # draw 6; one lifetime batch of 64 rows per update.
+                  [ -z "${SCHEDULE_SET:-}" ] && SCHEDULE=${I3_LIFE_SCHEDULE:-'lifetime:1000,envs=2,iters=2 ; lifetime:1000,envs=3,iters=2 ; lifetime:1000,envs=4,iters=2 ; lifetime:1000,envs=6,iters=1'}
+                  ENVS_PER_WORLD=6; BATCH_ENVS=${FIX_BATCH_ENVS:-64}; ENV_REPEATS=1
+                  LOAD_CKPT=${I3_STAGE1:-}
+                  _rest="${_rest#_life}" ;;
+            _i4*) # Idea 4 (GRID_MLP_NAV_PLAN §7b.15): with _gmlp, a trained
+                  # recurrent memory (frozen) in place of idea 1's table, one
+                  # per lifetime; with _life. I4_MEMORY = its memory.pt.
+                  RECURRENT_MEMORY_CHECKPOINT=${I4_MEMORY:?set I4_MEMORY to an idea 4 memory.pt}
+                  N_TRAIN_DISTRACTORS_MIN=0; N_TRAIN_DISTRACTORS_MAX=0
+                  _rest="${_rest#_i4}" ;;
+            _zr4*) # Idea 4 trained by RL (§7b.15 arm 3): with _gmlp and _life,
+                  # the memory inside the policy, random weights, trained by PPO.
+                  TRAINABLE_MEMORY=1; TRAINABLE_MEMORY_HIDDEN=${I4_RL_HIDDEN:-1024}
+                  N_TRAIN_DISTRACTORS_MIN=0; N_TRAIN_DISTRACTORS_MAX=0
+                  _rest="${_rest#_zr4}" ;;
+            _zf4*) # Idea 4, supervised memory unfrozen under PPO (§7b.15 arm 4):
+                  # starts from I4_MEMORY (its width).
+                  TRAINABLE_MEMORY=1; TRAINABLE_MEMORY_INIT=${I4_MEMORY:?set I4_MEMORY}
+                  TRAINABLE_MEMORY_HIDDEN=${I4_RL_HIDDEN:-2048}
+                  N_TRAIN_DISTRACTORS_MIN=0; N_TRAIN_DISTRACTORS_MAX=0
+                  _rest="${_rest#_zf4}" ;;
+            _rp*) ENV_GENERATOR=1; REFRESH_PLACE=${REFRESH_PLACE:-1}
+                  PLACE_REGION=${PLACE_REGION:-anywhere}; PLACE_MARGIN=${PLACE_MARGIN:-80}
+                  REFRESH_GOAL=${REFRESH_GOAL:-1}; REDRAW_GOAL_PER_ROLLOUT=""
+                  _rest="${_rest#_rp}" ;;
             *) echo "ERROR: unknown TASK lever '$_rest' in $VARIANT" >&2; exit 1 ;;
           esac
         done

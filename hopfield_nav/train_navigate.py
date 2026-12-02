@@ -38,6 +38,7 @@ from .encoder_io import load_encoder, validate_config
 from .world.env import warn_if_offcell_stores
 from .policy.agent import NavAgent, compute_input_dim
 from .policy.recurrent import add_recurrent_args
+from .policy import channels
 from .rollout.collector import RolloutCollector
 from .rollout import diagnostics as rollout_diag
 
@@ -47,15 +48,19 @@ from .rollout import diagnostics as rollout_diag
 # steps carrying a recall is a low bar that still excludes that case.
 MIN_COS_FRAC = 0.5
 from .updates.ppo import ppo_update
+from .updates.sup import sup_update
+from .training.synth_decode import Synth, rehearse
 from .evaluation.checkpoint_io import cfg_from_checkpoint
 from .training.cfg_args import settle_encoder
 from .training.explore import ExploreRegime
 from .training.exploit import ExploitRegime
-from .training.task import TaskRegime
+from .training.task import TaskRegime, merge_visits
 from .training.prior import ExplorerPrior
 from .rollout import task_stats
+from .rollout import lifetime
 from .training.refresh import Cadence, Refresher
 from .training import resume as resume_io
+from .memory import backend as memory_backend
 from .training.stages import (
     Knobs, ScheduleError, Stage, format_schedule, parse_schedule, resolve,
     stage_at, total_updates,
@@ -139,7 +144,18 @@ def run_navigate(
     set_phase_freeze(agent, freeze_move=False, freeze_store=cfg.freeze_store,
                      freeze_value=False, freeze_rnn=False)
     trainable = [p for p in agent.parameters() if p.requires_grad]
-    optimizer = torch.optim.Adam(trainable, lr=cfg.ppo.lr)
+    mem_scale = float(getattr(cfg.agent, "trainable_memory_lr_scale", 1.0))
+    if getattr(agent, "has_trainable_memory", False) and mem_scale != 1.0:
+        # The memory in its own group at lr x mem_scale; the lr schedule
+        # below multiplies each group's lr_scale in.
+        mem = {id(p) for p in agent.memory.parameters()}
+        optimizer = torch.optim.Adam(
+            [{"params": [p for p in trainable if id(p) not in mem], "lr_scale": 1.0},
+             {"params": [p for p in trainable if id(p) in mem], "lr_scale": mem_scale}],
+            lr=cfg.ppo.lr)
+        optimizer.param_groups[1]["lr"] = cfg.ppo.lr * mem_scale
+    else:
+        optimizer = torch.optim.Adam(trainable, lr=cfg.ppo.lr)
     # The explorer prior (training/prior.py, docs/EXPLORE_FIRST_PLAN.md §4):
     # anchored to the weights as they are RIGHT HERE, which is the parent
     # checkpoint's, before any step. A continued run would anchor to its own
@@ -385,6 +401,10 @@ def run_navigate(
         do_eval(cfg, agent, eval_world, device, "navigate_u0", use_wandb,
                 max_steps=eval_max_steps)
 
+    # Idea 3: rehearse synthetic lifetimes after every update (§7.6).
+    synth = (Synth(cfg, device) if getattr(cfg, "synth_rehearsal_steps", 0) > 0
+             else None)
+
     for update in range(start_update + 1, n_updates_total + 1):
         stage, local_update = stage_at(stages, update)
 
@@ -491,7 +511,7 @@ def run_navigate(
         lr_now = knobs.lr * _warm * adaptive_lr_mult
         if lr_now != current_lr:
             for group in optimizer.param_groups:
-                group["lr"] = lr_now
+                group["lr"] = lr_now * group.get("lr_scale", 1.0)
             current_lr = lr_now
 
         # Regime slots: envs x repeats. `n_reps` > 1 collects each env that
@@ -529,70 +549,109 @@ def run_navigate(
         _base_heading_dropout = float(getattr(cfg.hopfield, "heading_dropout", 0.0) or 0.0)
         is_task = stage.kind == "task"
         n_visits = int(getattr(knobs, "visits", 1) or 1) if is_task else 1
-        for w_idx, world in enumerate(worlds):
-            vh = world.field
-            collector = RolloutCollector(vh, cfg, embed_dim, device)
-            for local_idx, env in enumerate(world.envs):
-                env_offset = world.offsets[local_idx]
-                # The memory a visit sequence carries: None at the start of a
-                # sequence, otherwise the previous rollout's Hopfields and
-                # "goal stored" flags (task regime only).
-                _carry_hops, _carry_fired = None, None
-                for slot in range(local_idx * n_reps, (local_idx + 1) * n_reps):
-                    if is_task:
-                        regime = task_regime
-                    else:
-                        regime = (exploit_regime if is_pre[slot]
-                                  else explore_regime)
-                    pre_flags.append(bool(is_pre[slot]))
-                    # Before the spec: the exploit regime reads
-                    # `env.goal_location` when it builds the memory. Under
-                    # the task regime a redraw happens once per visit
-                    # sequence -- the goal the memory holds must stay the
-                    # goal the arena pays at.
-                    _visit = (slot - local_idx * n_reps) % n_visits
-                    if getattr(cfg, "redraw_goal_per_rollout", False) and (
-                            not is_task or _visit == 0):
-                        env.reset_goal()
-                    if is_task:
-                        if _visit == 0:
-                            _carry_hops, _carry_fired = None, None
-                        spec = regime.spec(w_idx, world, local_idx, env,
-                                           env_offset, knobs,
-                                           hops=_carry_hops,
-                                           store_fired=_carry_fired)
-                    else:
-                        spec = regime.spec(w_idx, world, local_idx, env,
-                                           env_offset, knobs)
-                    # The collector reads novelty off cfg and the goal reward
-                    # off the env, so the regime's choice has to be written
-                    # into both.
-                    cfg.hopfield.novelty_reward = spec.novelty_reward
-                    env.goals_active = spec.goals_active
-                    # Regime-specific input dropout: exploit rollouts may run
-                    # under their own rates; the run-wide values are restored
-                    # after the loop (as novelty is).
-                    _eod = getattr(cfg, "exploit_obs_dropout", None)
-                    _ehd = getattr(cfg, "exploit_heading_dropout", None)
-                    cfg.obs_dropout = (float(_eod) if (is_pre[slot] and _eod is not None)
-                                       else _base_obs_dropout)
-                    cfg.hopfield.heading_dropout = (
-                        float(_ehd) if (is_pre[slot] and _ehd is not None)
-                        else _base_heading_dropout)
-                    rollout = collector.collect_rollout(
-                        env, agent, spec.hop, allow_store=spec.allow_store,
-                        h_rnn=None, env_offset=env_offset,
-                        update_idx=update, aux_scale=1.0,
-                        epsilon_now=spec.epsilon,
-                        goal_in_memory_init=spec.goal_in_memory_init,
-                        ends_on_goal=spec.ends_on_goal,
-                        task_mode=spec.task_mode,
-                        store_fired_init=spec.store_fired_init,
-                    )
-                    rollouts.append(rollout)
-                    if is_task:
-                        _carry_hops = spec.hop
-                        _carry_fired = rollout.store_fired_final
+        # Idea 3 (memory_backend "none"): the recurrent state is the memory,
+        # so it is carried across a visit sequence the way the other backends
+        # carry theirs, and PPO trains each sequence as one trajectory.
+        carry_state = is_task and memory_backend.is_none(cfg)
+        seq_of: list[tuple] = []
+        # Idea 3, stage 2: one short continual-protocol lifetime per row
+        # (rollout/lifetime.py), recurrent state carried through it, each
+        # row's lifetime one PPO trajectory.
+        is_lifetime = stage.kind == "lifetime"
+        lifetime_packed, lifetime_out = [], []
+        # Idea 3, supervised (GRID_MLP_NAV_PLAN §7.6): the collector's teacher
+        # labels every step and makes a `beta` share of the moves; no epsilon.
+        is_sup = bool(getattr(knobs, "sup", False))
+        t_beta = float(knobs.beta) if is_sup else None
+        if is_lifetime:
+            cfg.hopfield.novelty_reward = knobs.novelty
+            for w_idx, world in enumerate(worlds):
+                collector = RolloutCollector(world.field, cfg, embed_dim, device)
+                for _rep in range(n_reps):
+                    # Which arenas, and in which order they are introduced,
+                    # re-drawn per lifetime from the run's own RNG.
+                    pick = np.random.permutation(len(world.envs))[:knobs.envs]
+                    _rs, _order = lifetime.run_lifetime(
+                        collector, agent, [world.envs[k] for k in pick],
+                        [world.offsets[k] for k in pick], n_envs=knobs.envs,
+                        iters=knobs.iters, epsilon=0.0 if is_sup else knobs.eps,
+                        update_idx=update, teacher_beta=t_beta,
+                        teacher_noise_deg=cfg.teacher_noise_deg)
+                    rollouts.extend(_rs)
+                    pre_flags.extend([False] * len(_rs))
+                    lifetime_packed.append(lifetime.pack(_rs))
+                    lifetime_out.append(lifetime.trial_outcomes(_rs, _order))
+        else:
+            for w_idx, world in enumerate(worlds):
+                vh = world.field
+                collector = RolloutCollector(vh, cfg, embed_dim, device)
+                for local_idx, env in enumerate(world.envs):
+                    env_offset = world.offsets[local_idx]
+                    # The memory a visit sequence carries: None at the start of a
+                    # sequence, otherwise the previous rollout's Hopfields and
+                    # "goal stored" flags (task regime only).
+                    _carry_hops, _carry_fired, _carry_h = None, None, None
+                    for slot in range(local_idx * n_reps, (local_idx + 1) * n_reps):
+                        if is_task:
+                            regime = task_regime
+                        else:
+                            regime = (exploit_regime if is_pre[slot]
+                                      else explore_regime)
+                        pre_flags.append(bool(is_pre[slot]))
+                        # Before the spec: the exploit regime reads
+                        # `env.goal_location` when it builds the memory. Under
+                        # the task regime a redraw happens once per visit
+                        # sequence -- the goal the memory holds must stay the
+                        # goal the arena pays at.
+                        _visit = (slot - local_idx * n_reps) % n_visits
+                        if getattr(cfg, "redraw_goal_per_rollout", False) and (
+                                not is_task or _visit == 0):
+                            env.reset_goal()
+                        if is_task:
+                            if _visit == 0:
+                                _carry_hops, _carry_fired, _carry_h = None, None, None
+                            spec = regime.spec(w_idx, world, local_idx, env,
+                                               env_offset, knobs,
+                                               hops=_carry_hops,
+                                               store_fired=_carry_fired)
+                        else:
+                            spec = regime.spec(w_idx, world, local_idx, env,
+                                               env_offset, knobs)
+                        # The collector reads novelty off cfg and the goal reward
+                        # off the env, so the regime's choice has to be written
+                        # into both.
+                        cfg.hopfield.novelty_reward = spec.novelty_reward
+                        env.goals_active = spec.goals_active
+                        # Regime-specific input dropout: exploit rollouts may run
+                        # under their own rates; the run-wide values are restored
+                        # after the loop (as novelty is).
+                        _eod = getattr(cfg, "exploit_obs_dropout", None)
+                        _ehd = getattr(cfg, "exploit_heading_dropout", None)
+                        cfg.obs_dropout = (float(_eod) if (is_pre[slot] and _eod is not None)
+                                           else _base_obs_dropout)
+                        cfg.hopfield.heading_dropout = (
+                            float(_ehd) if (is_pre[slot] and _ehd is not None)
+                            else _base_heading_dropout)
+                        rollout = collector.collect_rollout(
+                            env, agent, spec.hop, allow_store=spec.allow_store,
+                            h_rnn=_carry_h if carry_state else None,
+                            env_offset=env_offset,
+                            update_idx=update, aux_scale=1.0,
+                            epsilon_now=0.0 if is_sup else spec.epsilon,
+                            goal_in_memory_init=spec.goal_in_memory_init,
+                            ends_on_goal=spec.ends_on_goal,
+                            task_mode=spec.task_mode,
+                            store_fired_init=spec.store_fired_init,
+                            teacher_beta=t_beta,
+                            teacher_noise_deg=cfg.teacher_noise_deg,
+                        )
+                        rollouts.append(rollout)
+                        seq_of.append((w_idx, local_idx,
+                                       (slot - local_idx * n_reps) // n_visits))
+                        if is_task:
+                            _carry_hops = spec.hop
+                            _carry_fired = rollout.store_fired_final
+                            _carry_h = rollout.h_final
         cfg.hopfield.novelty_reward = 0.0
         cfg.obs_dropout = _base_obs_dropout
         cfg.hopfield.heading_dropout = _base_heading_dropout
@@ -618,8 +677,36 @@ def run_navigate(
                   f"{int(_fs['fisher_rows'])} rows / {int(_fs['fisher_steps'])} "
                   f"search steps (max {_fs['fisher_max']:.3e}, "
                   f"mean {_fs['fisher_mean']:.3e})", flush=True)
-        losses = ppo_update(agent, rollouts, cfg.ppo, optimizer, aux_scale=1.0,
-                            prior=prior)
+        if is_lifetime:
+            ppo_rollouts = lifetime.pad_common(lifetime_packed)
+        elif carry_state:
+            # seq_of is in collection order, so each sequence's visits are
+            # consecutive and already in visit order.
+            ppo_rollouts, _seqs = [], {}
+            for r, sid in zip(rollouts, seq_of):
+                _seqs.setdefault(sid, []).append(r)
+            ppo_rollouts = [merge_visits(v) for v in _seqs.values()]
+        else:
+            ppo_rollouts = rollouts
+        if is_sup:
+            losses = sup_update(agent, ppo_rollouts, cfg.ppo, optimizer,
+                                epochs=cfg.sup_epochs,
+                                n_minibatches=cfg.ppo.n_minibatches)
+            losses["beta"] = t_beta
+        else:
+            losses = ppo_update(agent, ppo_rollouts, cfg.ppo, optimizer,
+                                aux_scale=1.0, prior=prior)
+        if synth is not None:
+            losses["rehearse"] = rehearse(
+                agent, synth, optimizer, steps=cfg.synth_rehearsal_steps,
+                batch=cfg.synth_rehearsal_batch,
+                iters_choices=cfg.synth_rehearsal_iters,
+                tbptt=cfg.synth_rehearsal_tbptt,
+                balance=cfg.synth_rehearsal_balance,
+                cap=cfg.synth_rehearsal_cap,
+                prefind=cfg.synth_rehearsal_prefind,
+                pursue_known=cfg.synth_rehearsal_pursue_known,
+                max_grad_norm=cfg.ppo.max_grad_norm)
         if prior is not None:
             losses["prior_drift"] = prior.drift(agent)
         t_ppo_acc += time.time() - t_ppo0
@@ -657,6 +744,7 @@ def run_navigate(
             [r.task for r in rollouts if r.task is not None],
             n_cells=float(cfg.env.size * cfg.env.size))
             if is_task else {})
+        lt_now = lifetime.summarise(lifetime_out) if is_lifetime else {}
 
         if use_wandb:
             import wandb
@@ -693,6 +781,9 @@ def run_navigate(
             else:
                 pre_d = [r.diag for r in pre_rs if r.diag is not None]
                 emp_d = [r.diag for r in emp_rs if r.diag is not None]
+            for k, v in lt_now.items():
+                if v == v:
+                    log[f"train/lifetime/{k}"] = v
             for k, v in task_now.items():
                 if v == v:  # skip NaN
                     log[f"train/task/{k}"] = v
@@ -740,6 +831,8 @@ def run_navigate(
                              for k, v in losses.items())
                   + (f" | task: {task_stats.format_line(task_now)}"
                      if task_now else "")
+                  + (" | lifetime: " + " ".join(f"{k}={v:.3f}" for k, v in lt_now.items())
+                     if lt_now else "")
                   + (f" | refresh={','.join(refreshed)}" if refreshed else ""),
                   flush=True)
             t_update_mark, n_updates_timed = time.time(), 0
@@ -880,13 +973,32 @@ def train_navigate(
     input_dim = compute_input_dim(cfg.agent, embed_dim, cfg.env.observation_size)
     print(f"Agent input_dim={input_dim} init_log_std={cfg.agent.init_log_std}",
           flush=True)
-    agent = NavAgent(cfg.agent, input_dim,
-                     action_bounds=action_bounds_from(cfg.env)).to(device)
+    from .policy.memory_agent import build_agent
+    agent = build_agent(cfg, input_dim, action_bounds=action_bounds_from(cfg.env),
+                        specs=channels.channel_specs(cfg.agent, embed_dim,
+                                                     cfg.env.observation_size)).to(device)
 
     if load_checkpoint is not None:
         ck = torch.load(load_checkpoint, map_location=device, weights_only=False)
-        agent.load_state_dict(ck["agent_state_dict"])
-        print(f"Loaded agent state from {load_checkpoint}", flush=True)
+        sd = ck["agent_state_dict"]
+        if (getattr(agent, "has_trainable_memory", False)
+                and not any(k.startswith("memory.") for k in sd)):
+            # A plain controller forked into one with idea 4's memory inside
+            # (GRID_MLP_NAV_PLAN §7b.15 arm 5): the controller's weights come
+            # from the parent; the memory (--trainable_memory_init), the frozen
+            # grid MLP and the grid tables keep what the constructor built.
+            own = ("memory.", "grid_table_", "grid_mlp.")
+            missing, unexpected = agent.load_state_dict(sd, strict=False)
+            bad = [k for k in missing if not k.startswith(own)]
+            if bad or unexpected:
+                raise ValueError(f"{load_checkpoint}: forking into a memory agent "
+                                 f"left {bad} unloaded and {list(unexpected)} unused")
+            print(f"Loaded the controller from {load_checkpoint}; the memory "
+                  f"from {cfg.agent.trainable_memory_init or 'random weights'}",
+                  flush=True)
+        else:
+            agent.load_state_dict(sd)
+            print(f"Loaded agent state from {load_checkpoint}", flush=True)
         if getattr(cfg, "reset_kappa_head", False):
             head = getattr(agent, "polar_head", None)
             if head is None:
@@ -901,6 +1013,18 @@ def train_navigate(
     elif resume_ck is not None:
         agent.load_state_dict(resume_ck["agent_state_dict"])
         print(f"Continuing {resume_ck['_path']} from u{start_update}", flush=True)
+
+    if getattr(cfg.agent, "freeze_view_input", False):
+        # A gradient mask on the first layer's view columns: Adam then never
+        # moves them (its moments stay zero), so zeros stay zero.
+        _o = 0
+        for _s in channels.channel_specs(cfg.agent, embed_dim, cfg.env.observation_size):
+            if _s.name == "sensory":
+                _mask = torch.ones_like(agent.rnn.weight_ih_l0)
+                _mask[:, _o:_o + _s.width] = 0.0
+                agent.rnn.weight_ih_l0.register_hook(lambda g, m=_mask: g * m)
+                print(f"View input weights held (columns {_o}:{_o + _s.width})", flush=True)
+            _o += _s.width
 
     if cfg.use_wandb:
         import wandb
@@ -1016,6 +1140,7 @@ CFG_FIELDS: dict[str, tuple[str, ...]] = {
     "log_kappa_max": ("agent.log_kappa_max",),
     "input_abs_position": ("agent.input_abs_position",),
     "input_chart_frac": ("agent.input_chart_frac",),
+    "input_q_magnitude": ("agent.input_q_magnitude",),
     "input_visited": ("agent.input_visited",),
     "aux_visited_weight": ("agent.aux_visited_weight",),
     "aux_visited_radius": ("agent.aux_visited_radius",),
@@ -1039,6 +1164,33 @@ CFG_FIELDS: dict[str, tuple[str, ...]] = {
     "num_rnn_layers": ("agent.num_rnn_layers",),
     "rnn_cell": ("agent.rnn_cell",),
     "rnn_nonlinearity": ("agent.rnn_nonlinearity",),
+    "memory_backend": ("agent.memory_backend",),
+    "grid_mlp_checkpoint": ("agent.grid_mlp_checkpoint",),
+    "scale_q_by_c": ("agent.scale_q_by_c",),
+    "input_memory_conf": ("agent.input_memory_conf",),
+    "recurrent_memory_checkpoint": ("agent.recurrent_memory_checkpoint",),
+    "recurrent_c_scale": ("agent.recurrent_c_scale",),
+    "trainable_memory": ("agent.trainable_memory",),
+    "trainable_memory_init": ("agent.trainable_memory_init",),
+    "trainable_memory_hidden": ("agent.trainable_memory_hidden",),
+    "trainable_memory_lr_scale": ("agent.trainable_memory_lr_scale",),
+    "input_grid_code": ("agent.input_grid_code",),
+    "aux_goal_weight": ("agent.aux_goal_weight",),
+    "aux_disp_weight": ("agent.aux_disp_weight",),
+    "teacher_noise_deg": ("teacher_noise_deg",),
+    "sup_epochs": ("sup_epochs",),
+    "synth_rehearsal_steps": ("synth_rehearsal_steps",),
+    "synth_rehearsal_batch": ("synth_rehearsal_batch",),
+    "synth_rehearsal_iters": ("synth_rehearsal_iters",),
+    "synth_rehearsal_tbptt": ("synth_rehearsal_tbptt",),
+    "synth_rehearsal_balance": ("synth_rehearsal_balance",),
+    "synth_rehearsal_cap": ("synth_rehearsal_cap",),
+    "synth_rehearsal_prefind": ("synth_rehearsal_prefind",),
+    "synth_rehearsal_pursue_known": ("synth_rehearsal_pursue_known",),
+    "head_mlp_layers": ("agent.head_mlp_layers",),
+    "freeze_trunk": ("agent.freeze_trunk",),
+    "freeze_view_input": ("agent.freeze_view_input",),
+    "hopfield_storage_rule": ("hopfield.storage_rule",),
     # ppo
     "lr": ("ppo.lr",),
     "move_ent_coef": ("ppo.ent_coef",),
@@ -1226,6 +1378,64 @@ def build_parser() -> argparse.ArgumentParser:
                    help="How many +/-1 wall segments span one grid cell. 1 (default) is one segment per cell, the original coarse barcode. Above 1 a stripe edge can fall inside a cell, which is the only way a ray can report where within a cell it is looking from; at 1 roughly 9-14%% of cells share a bit-identical observation with another cell. 8 drives that to ~0. Changes env identity, so splits and checkpoints are tied to it.")
     p.add_argument("--distal_amp", type=float, default=0.0,
                    help="Distal panorama amplitude: each ray adds distal_amp x a per-env ±1 skyline value read by its ABSOLUTE angle (2-degree slices), so views identify the env from any cell and carry a compass. 0 (default) is off, bit-identical. See EnvConfig.distal_amp.")
+    p.add_argument("--input_grid_code", action=argparse.BooleanOptionalAction, default=False,
+                   help="Feed the smoothed grid code at the agent's cell (434 numbers at lambdas 11/12/13) on its own channel. Idea 3 of GRID_MLP_NAV_PLAN (with --memory_backend none).")
+    p.add_argument("--aux_goal_weight", type=float, default=0.0,
+                   help="Idea 3 diagnostic: weight of an auxiliary loss in which a head on the recurrent features predicts the grid code seen at the last rewarded step (the agent's own input then; never read by the policy). Needs --input_grid_code under --memory_backend none.")
+    p.add_argument("--aux_disp_weight", type=float, default=0.0,
+                   help="Idea 3 diagnostic: weight of an auxiliary loss in which a head on the recurrent features predicts the displacement to the cell of the last reward, worked out from the two grid codes (the code-pair-to-displacement supervision the Phase-1 grid MLP had). Never read by the policy. Needs --input_grid_code under --memory_backend none.")
+    p.add_argument("--freeze_view_input", action=argparse.BooleanOptionalAction, default=False,
+                   help="Idea 3: hold the trunk's view-input weights where they are (zero after synthetic pretraining) while the rest trains.")
+    p.add_argument("--freeze_trunk", action=argparse.BooleanOptionalAction, default=False,
+                   help="Idea 3: fix the recurrent trunk's weights so training reaches only the heads (after synthetic pretraining).")
+    p.add_argument("--head_mlp_layers", type=int, default=0,
+                   help="Layers of a ReLU MLP (hidden_size wide) between the recurrent trunk and every head, reading the trunk output and the step's input. 0 = none. Idea 3: the GRU holds the goal, the MLP compares it with the current grid code.")
+    p.add_argument("--teacher_noise_deg", type=float, default=30.0,
+                   help="sup=1 stages: SD of the Gaussian turn applied to the teacher's executed moves (labels stay clean).")
+    p.add_argument("--synth_rehearsal_steps", type=int, default=0,
+                   help="Idea 3: optimizer steps per update on synthetic lifetimes (training/synth_decode.py), keeping what synthetic pretraining taught. 0 = off.")
+    p.add_argument("--synth_rehearsal_batch", type=int, default=64)
+    p.add_argument("--synth_rehearsal_iters", type=int, nargs="+", default=[2],
+                   help="Idea 3: passes per block of each rehearsed lifetime, drawn uniformly from these (long-block pretraining used 2 5 10 20).")
+    p.add_argument("--synth_rehearsal_tbptt", type=int, default=0,
+                   help="Idea 3: truncated-BPTT window in steps for rehearsed lifetimes, gradients accumulated over windows into one optimizer step (0 = whole lifetime; pretraining used 600).")
+    p.add_argument("--synth_rehearsal_balance", action=argparse.BooleanOptionalAction, default=False,
+                   help="Idea 3: weight each arena position equally in the rehearsal loss (protocol order gives the first arena many times the trials of the last).")
+    p.add_argument("--synth_rehearsal_cap", type=int, default=50,
+                   help="Idea 3: steps per trial in rehearsed lifetimes (the protocol uses 200).")
+    p.add_argument("--synth_rehearsal_prefind", choices=["pursue", "random"], default="pursue",
+                   help="Idea 3: rehearsal walker before a find; pursue leaks the goal, random does not.")
+    p.add_argument("--synth_rehearsal_pursue_known", type=float, default=1.0,
+                   help="Idea 3: chance a rehearsed trial in a found arena heads for the goal; below 1 the goal must survive trials that do not refresh it.")
+    p.add_argument("--sup_epochs", type=int, default=2,
+                   help="sup=1 stages: passes of the supervised update over each update's sequences.")
+    p.add_argument("--memory_backend", choices=["hopfield", "sensory_kv", "none"],
+                   default="hopfield",
+                   help="Goal memory. hopfield (default): Agent-HaSH. sensory_kv: idea 1 of docs/GRID_MLP_NAV_PLAN.md -- sensory-keyed argmax store of goal grid codes; the frozen grid MLP's direction d rides the hopfield_signal channel and the recall similarity c gets a memory_conf channel. Task schedule + --eval_scope task + --distal_amp > 0 only (hopfield_nav/memory/backend.py).")
+    p.add_argument("--grid_mlp_checkpoint", default=None,
+                   help="sensory_kv: the Phase-1 grid MLP, e.g. $CLS_RUNS/agent_ckpts/goal_pairs_p1_grid64_bal_s0/pairs_final.pt")
+    p.add_argument("--scale_q_by_c", action=argparse.BooleanOptionalAction, default=False,
+                   help="sensory_kv: feed c*d instead of d (Agent-HaSH-parity variant). c is fed on memory_conf either way.")
+    p.add_argument("--input_memory_conf", action=argparse.BooleanOptionalAction, default=True,
+                   help="sensory_kv: feed c on its own memory_conf channel (default). --no-input_memory_conf with --scale_q_by_c leaves only c*d, the analog of Agent-HaSH's raw q.")
+    p.add_argument("--recurrent_memory_checkpoint", default="",
+                   help="Idea 4 (GRID_MLP_NAV_PLAN §7b.15): a trained recurrent memory "
+                        "(analysis/idea4/train_protocol.py memory.pt), frozen, in place of "
+                        "sensory_kv's table; lifetime stages, one memory per lifetime.")
+    p.add_argument("--recurrent_c_scale", type=float, default=0.5,
+                   help="Idea 4: c fed to the policy = sigmoid(memory logit) times this.")
+    p.add_argument("--trainable_memory", action=argparse.BooleanOptionalAction, default=False,
+                   help="Idea 4 trained by RL (§7b.15 arms 3, 4): the recurrent memory inside "
+                        "the policy (policy/memory_agent.py), trained by PPO, no memory loss; "
+                        "with --memory_backend sensory_kv and lifetime stages.")
+    p.add_argument("--trainable_memory_init", default="",
+                   help="Idea 4 RL: start the memory from this memory.pt (arm 4); empty = random.")
+    p.add_argument("--trainable_memory_hidden", type=int, default=1024,
+                   help="Idea 4 RL: the memory LSTM's width.")
+    p.add_argument("--trainable_memory_lr_scale", type=float, default=1.0,
+                   help="Idea 4 RL: the memory's lr as a multiple of the PPO lr.")
+    p.add_argument("--hopfield_storage_rule", choices=["hebb", "proj"], default="hebb",
+                   help="Hopfield storage rule: hebb (default) or proj, the projection rule (stored patterns are exact fixed points, no cross-talk). hopfield/core.py.")
     p.add_argument("--movement_mode", default="continuous")
     p.add_argument("--hopfield_mode", default="continuous")
     p.add_argument("--input_prev_reward", action=argparse.BooleanOptionalAction, default=True)
@@ -1266,6 +1476,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "jumping means localization was the blocker; "
                         "unchanged means optimization. ORACLE, not "
                         "shippable.")
+    p.add_argument("--input_q_magnitude", action=argparse.BooleanOptionalAction,
+                   default=False,
+                   help="Feed ||q|| as its own 1-wide channel (0 when memory is empty). With --no-input_hopfield_raw the q slot is unit, so direction and magnitude arrive apart -- the Hopfield analog of sensory_kv's (d, c); GRID_MLP_NAV_PLAN 9.3. Continuous hopfield_mode only.")
     p.add_argument("--input_chart_frac",
                    action=argparse.BooleanOptionalAction, default=False,
                    help="Feed ||q|| / ||recall - x||, the fraction of "
@@ -1821,6 +2034,12 @@ def main():
             # Checked against the original below: lengthening is allowed,
             # rewriting an update that already ran is not.
             cfg.schedule = args.schedule
+        # Idea 3's rehearsal recipe (passes per block, BPTT window) is a
+        # training knob like the schedule's lr: it touches no env, goal or
+        # placement, so a segment may change it. The new values go into this
+        # segment's checkpoints, and run.json records the segment's argv.
+        for k in _CONTINUE_RECIPE & explicit:
+            setattr(cfg, k, getattr(args, k))
     elif args.load_checkpoint is not None:
         ck = torch.load(args.load_checkpoint, map_location="cpu",
                         weights_only=False)
@@ -1852,6 +2071,73 @@ def main():
     cfg.schedule = format_schedule(stages)
     cfg.n_updates = total_updates(stages)
 
+    if not cfg.agent.input_memory_conf and not memory_backend.is_kv(cfg):
+        p.error("--no-input_memory_conf only applies to --memory_backend sensory_kv")
+    if cfg.agent.input_q_magnitude and cfg.agent.hopfield_mode != "continuous":
+        p.error("--input_q_magnitude needs continuous hopfield_mode")
+    if cfg.agent.input_grid_code:
+        cfg.agent.grid_code_dim = memory_backend.grid_code_dim(cfg)
+        cfg.agent.grid_lambdas = [int(l) for l in cfg.vectorhash.lambdas]
+    if (cfg.agent.aux_goal_weight > 0 or cfg.agent.aux_disp_weight > 0) and not (
+            cfg.agent.input_grid_code and memory_backend.is_none(cfg)):
+        # The target is read off the grid_code channel, which is the last
+        # input column only under 'none' (sensory_kv appends memory_conf).
+        p.error("--aux_goal_weight / --aux_disp_weight need --input_grid_code "
+                "and --memory_backend none")
+    kinds = {st.kind for st in stages}
+    if cfg.synth_rehearsal_steps > 0 and not (
+            memory_backend.is_none(cfg) and cfg.agent.input_grid_code
+            and cfg.agent.aux_disp_weight > 0):
+        p.error("--synth_rehearsal_steps needs --memory_backend none, "
+                "--input_grid_code and --aux_disp_weight > 0")
+    if any(st.sup for st in stages):
+        # The teacher's labels need idea 3's carried state and the
+        # displacement head (GRID_MLP_NAV_PLAN §7.6).
+        if not memory_backend.is_none(cfg):
+            p.error("sup=1 stages are idea 3's (--memory_backend none)")
+        if cfg.agent.aux_disp_weight <= 0:
+            p.error("sup=1 stages need --aux_disp_weight > 0 (the displacement "
+                    "head carries the dense goal signal)")
+    trainable4 = bool(getattr(cfg.agent, "trainable_memory", False))
+    if trainable4 and getattr(cfg.agent, "recurrent_memory_checkpoint", ""):
+        p.error("--trainable_memory and --recurrent_memory_checkpoint are two arms; "
+                "use --trainable_memory_init to start a trainable memory from a checkpoint")
+    idea4 = bool(getattr(cfg.agent, "recurrent_memory_checkpoint", "")) or trainable4
+    if idea4 and not memory_backend.is_kv(cfg):
+        p.error("idea 4's memory stands in for sensory_kv's table "
+                "(--memory_backend sensory_kv)")
+    if idea4 and kinds - {"lifetime"}:
+        p.error("idea 4's memory runs lifetime stages only "
+                "(one memory per lifetime, GRID_MLP_NAV_PLAN §7b.15)")
+    if trainable4 and (cfg.agent.hopfield_mode != "continuous"
+                       or not cfg.agent.input_hopfield_signal
+                       or not cfg.agent.input_memory_conf):
+        p.error("--trainable_memory fills the continuous d slot and the c slot "
+                "(hopfield_mode continuous, input_hopfield_signal, input_memory_conf)")
+    if "lifetime" in kinds:
+        # Idea 3, stage 2: the recurrent state is the only memory there is.
+        # Idea 4: one recurrent memory bank per lifetime (rollout/lifetime.py).
+        if not (memory_backend.is_none(cfg) or idea4):
+            p.error("lifetime stages are idea 3's (--memory_backend none) or "
+                    "idea 4's (--recurrent_memory_checkpoint, --trainable_memory)")
+        too_many = [st.envs for st in stages
+                    if st.kind == "lifetime" and (st.envs or 2) > cfg.envs_per_world]
+        if too_many:
+            p.error(f"a lifetime of {max(too_many)} arenas needs "
+                    f"--envs_per_world >= {max(too_many)}")
+    if memory_backend.is_kv(cfg) or memory_backend.is_none(cfg):
+        # Stage 1 of GRID_MLP_NAV_PLAN: the task regime and its evaluator only
+        # (and, under 'none', the lifetimes of stage 2).
+        other = sorted(kinds - ({"task", "lifetime"} if (memory_backend.is_none(cfg) or idea4)
+                                else {"task"}))
+        if other:
+            p.error(f"--memory_backend {cfg.agent.memory_backend} runs task "
+                    f"stages only; the schedule also has {other}")
+        try:
+            memory_backend.validate(cfg)
+        except ValueError as exc:
+            p.error(str(exc))
+
     if resume_ck is not None:
         _check_schedule_extends(resume_ck, stages, cfg, p.error)
 
@@ -1863,7 +2149,11 @@ def main():
 # typed alongside --continue_from. Everything else comes from the resume point:
 # a continuation that silently accepted --goal_reward would be the same class of
 # bug as an optimizer dropped without a word.
-_CONTINUE_ALLOWED = frozenset({"continue_from", "device", "schedule"})
+_CONTINUE_RECIPE = frozenset({"synth_rehearsal_iters", "synth_rehearsal_tbptt",
+                              "synth_rehearsal_balance", "synth_rehearsal_cap",
+                              "synth_rehearsal_prefind",
+                              "synth_rehearsal_pursue_known"})
+_CONTINUE_ALLOWED = frozenset({"continue_from", "device", "schedule"}) | _CONTINUE_RECIPE
 
 
 # Sentinel defaults for the schedule comparison below. `resolve` overwrites a

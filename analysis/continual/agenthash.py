@@ -42,6 +42,7 @@ from hopfield_nav.evaluation.checkpoint_io import (
 )
 from .baseline import merge_iter_traces
 from hopfield import Hopfield
+from hopfield_nav.memory import backend as memory_backend
 from hopfield_nav.world import generate as gen
 from hopfield_nav.world.scaffold import VectorHash, place_envs
 
@@ -165,8 +166,13 @@ def mini_episode(
     oracle_lock_store_not_at_goal: bool,
     lock_store_after_goal: bool,
     store_trainer: "_StoreTrainer | None" = None,
+    carry: dict | None = None,
 ) -> tuple[int, int | None, float | None, int, int]:
     """Run one mini-episode from a random non-goal start.
+
+    ``carry`` (idea 3, memory_backend 'none'): ``{"h": state}``, read as the
+    episode's starting recurrent state and overwritten with its final one, so
+    the state runs through the whole protocol as a memory would.
 
     Thin wrapper over ``evaluation.protocols.run_mini_episode``, which is
     shared with ``eval.evaluate_sequential_episodes``. The tuple return is kept
@@ -189,9 +195,83 @@ def mini_episode(
         suppress_off_goal_stores=oracle_lock_store_not_at_goal,
         lock_store_after_goal=lock_store_after_goal,
         on_step=(None if store_trainer is None else store_trainer.add),
+        h_init=None if carry is None else carry["h"],
+        # Idea 3: a trial starts with no previous move, as in training.
+        fresh_prev_displacement=carry is not None,
     )
+    if carry is not None:
+        carry["h"] = rec.h_final
     return (rec.reached, rec.steps_to_goal, rec.path_to_goal,
             rec.stored_at_goal, rec.stored_off_goal)
+
+
+def install_disp_head_hooks(agent, speed: float, steer: bool) -> dict:
+    """Read the agent's own displacement head in trials whose arena goal is
+    stored (``state["known"]``; idea 3 diagnostic, GRID_MLP_NAV_PLAN s7.6).
+
+    Every such step records the angle between the head and the straight line
+    to the goal (``state["env"]``), when the goal is 2 or more cells away, as
+    synthetic recall does. With ``steer`` the move also goes at full length
+    along the head. The head is read from the same step's features, so only
+    the agent's own state counts."""
+    if getattr(agent, "goal_disp_head", None) is None:
+        raise SystemExit("--follow_disp_head / --probe_disp_head need a "
+                         "displacement head (aux_disp_weight > 0)")
+    state = {"known": False, "env": None, "arena": -1, "block": -1, "t": 0,
+             "n_steered": 0, "records": []}
+    orig = agent.get_action_and_value
+
+    def hooked(x, h=None, **k):
+        if not state["known"]:
+            return orig(x, h, **k)
+        with torch.no_grad():
+            _, _, _, _, feats = agent(x, h, return_features=True)
+            d = agent.goal_disp_head(feats)
+        env = state["env"]
+        if env is not None:
+            v = (np.asarray(env._goal, dtype=np.float64)
+                 - np.asarray(env._continuous_pos, dtype=np.float64))
+            dist = float(np.linalg.norm(v))
+            if dist >= 2.0:
+                p = d[0, -1].detach().cpu().numpy().astype(np.float64)
+                ang = np.arctan2(p[1], p[0]) - np.arctan2(v[1], v[0])
+                err = abs((ang + np.pi) % (2 * np.pi) - np.pi) * 180.0 / np.pi
+                state["records"].append(
+                    (state["block"], state["arena"], state["t"], float(err), dist))
+        state["t"] += 1
+        if steer:
+            d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-6) * float(speed)
+            k["move_action_override"] = d
+            k["move_override_mask"] = torch.ones(x.shape[0], dtype=torch.bool,
+                                                 device=x.device)
+            state["n_steered"] += int(x.shape[0])
+        return orig(x, h, **k)
+
+    agent.get_action_and_value = hooked
+    return state
+
+
+def summarise_disp_head(records: list) -> dict:
+    """Median head error per arena: at a trial's first recorded step, and over
+    all recorded steps, by block too."""
+    out: dict = {}
+    if not records:
+        return out
+    arr = np.array(records, dtype=np.float64)
+    for j in sorted(set(arr[:, 1].astype(int))):
+        a = arr[arr[:, 1] == j]
+        # First recorded step of each trial: t resets per trial, so t == 0
+        # is the trial start when the start is 2+ cells from the goal.
+        start = a[a[:, 2] == 0]
+        out[f"arena{j}"] = {
+            "start_median_deg": float(np.median(start[:, 3])) if len(start) else None,
+            "all_median_deg": float(np.median(a[:, 3])),
+            "n_start": int(len(start)), "n_all": int(len(a)),
+            "all_median_by_block": {
+                int(b): float(np.median(a[a[:, 0] == b][:, 3]))
+                for b in sorted(set(a[:, 0].astype(int)))},
+        }
+    return out
 
 
 def run_sequential(
@@ -211,6 +291,8 @@ def run_sequential(
     lock_store_after_goal: bool,
     store_trainer: "_StoreTrainer | None" = None,
     train_store_updates_per_rollout: int = 1,
+    steer: dict | None = None,
+    memory_factory=None,
 ) -> tuple[
     list[tuple[int, int, dict[int, dict]]],
     list[tuple[int, int, int]],
@@ -218,12 +300,33 @@ def run_sequential(
 ]:
     """Outer continual protocol. Hopfield is created once and never reset.
 
+    ``steer`` (from ``install_disp_head_steer``) is told before each trial
+    whether that arena's goal is stored.
+
     Returns (trace, blocks, stored_at_goal_count). `blocks` end is inclusive.
     """
     agent.eval()
     N = len(val_envs)
     embed_dim = vectorhash.encoded_Phi.shape[2]
-    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+    # memory_backend='sensory_kv' (GRID_MLP_NAV_PLAN stage 2): the same one
+    # never-reset memory, as a sensory key-value store.
+    # memory_backend='none' (idea 3, GRID_MLP_NAV_PLAN §7.3): no memory at
+    # all; the recurrent state is carried through every mini-episode instead.
+    # Idea 4 (plan §7b.15): trained through lifetimes whose recurrent state runs
+    # through every trial (rollout/lifetime.py), so it is evaluated that way too.
+    idea4 = (bool(getattr(cfg.agent, "recurrent_memory_checkpoint", ""))
+             or bool(getattr(cfg.agent, "trainable_memory", False)))
+    carry = {"h": None} if (memory_backend.is_none(cfg) or idea4) else None
+    if store_trainer is not None and carry is not None:
+        raise ValueError("idea 3 has no store head to train")
+    # memory_factory (--recurrent_memory, plan §7b.14): idea 4's trained
+    # recurrent memory in place of idea 1's table, read by the same controller.
+    hopfield = (memory_factory() if memory_factory is not None else
+                None if carry is not None else
+                memory_backend.kv_memory_with(cfg, [])
+                if memory_backend.is_kv(cfg) else
+                Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device)))
     rng = np.random.RandomState(seed)
     goal_in_mem: dict[int, bool] = {i: False for i in range(N)}
     stored_at_goal_count: dict[int, int] = {i: 0 for i in range(N)}
@@ -244,6 +347,12 @@ def run_sequential(
                 env_j = val_envs[j]
                 env_offset_j = env_offsets[j]
                 allow_store = (j == i)
+                if steer is not None:
+                    steer.update(known=bool(goal_in_mem[j]), env=env_j,
+                                 arena=j, block=i, t=0)
+                if hasattr(hopfield, "tag"):              # idea 4 memory: diagnostics only
+                    hopfield.tag(block=i, arena=j, goal=tuple(env_j.goal_location),
+                                 known=bool(goal_in_mem[j]))
                 reached, stg, ptg, sag, sog = mini_episode(
                     agent=agent, env=env_j, env_offset=env_offset_j,
                     vectorhash=vectorhash, hopfield=hopfield,
@@ -257,6 +366,7 @@ def run_sequential(
                     oracle_lock_store_not_at_goal=oracle_lock_store_not_at_goal,
                     lock_store_after_goal=lock_store_after_goal,
                     store_trainer=store_trainer,
+                    carry=carry,
                 )
                 if store_trainer is not None:
                     info = store_trainer.end_episode_train(
@@ -280,7 +390,7 @@ def run_sequential(
             cur_iter += 1
         blocks.append((block_start, cur_iter - 1, i))
         line = (f"  block {i} done  cur_iter={cur_iter}  "
-                f"hopfield_mem={hopfield.num_memories}  "
+                f"hopfield_mem={0 if hopfield is None else hopfield.num_memories}  "
                 f"goal_in_mem={goal_in_mem[i]}")
         if store_trainer is not None:
             mean_bce = (block_bce_sum / block_bce_n) if block_bce_n > 0 else float("nan")
@@ -288,6 +398,11 @@ def run_sequential(
                      f"trained={block_bce_n}  skipped={block_skipped}  "
                      f"n_pos={block_n_pos_total}  n_neg={block_n_neg_total}")
         print(line, flush=True)
+        if hasattr(hopfield, "block_stats"):
+            for j, r in hopfield.block_stats(i).items():
+                print("    memory reads, arena %d: " % j + "  ".join(
+                    f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}"
+                    for k, v in r.items()), flush=True)
 
     return trace, blocks, stored_at_goal_count
 
@@ -435,6 +550,19 @@ def main() -> None:
     p.add_argument("--stochastic_policy", action="store_true",
                    help="Sample actions from the policy distribution instead "
                         "of using greedy argmax action selection.")
+    p.add_argument("--follow_disp_head", action="store_true",
+                   help="Idea 3 diagnostic (GRID_MLP_NAV_PLAN s7.6): in a trial "
+                        "whose arena goal is already stored, every move goes at "
+                        "full length along the agent's own displacement head; "
+                        "arenas not yet found still search with the policy. The "
+                        "ceiling of what the policy could do with the direction "
+                        "its state holds.")
+    p.add_argument("--probe_disp_head", action="store_true",
+                   help="Idea 3 diagnostic: record, without steering, the angle "
+                        "between the agent's displacement head and the straight "
+                        "line to the goal at each step of a trial whose arena "
+                        "goal is stored (2+ cells away); per-arena medians go "
+                        "into metadata.disp_head_probe.")
     # Store-control flags
     p.add_argument("--lock_store_after_goal", action="store_true",
                    help="Once an env's goal has been stored, suppress further "
@@ -461,6 +589,19 @@ def main() -> None:
                         "the current env (cap --max_steps), then one held-out "
                         "no-store episode per seen env at this cap. See "
                         "run_sequential_heldout. Needs --num_full_iters 1.")
+    p.add_argument("--recurrent_memory", default=None,
+                   help="idea 4's trained memory (a train_protocol / train_experience "
+                        "memory.pt) in place of an idea 1 checkpoint's sensory key-value "
+                        "table (plan §7b.14); needs --oracle_store_at_goal")
+    p.add_argument("--recurrent_c_scale", type=float, default=0.5,
+                   help="c fed to the controller = sigmoid(logit) times this")
+    p.add_argument("--recurrent_skip_stays", action="store_true",
+                   help="step the recurrent memory only when the agent's cell changes "
+                        "(its training walks move one cell every step)")
+    p.add_argument("--record_memory", default=None,
+                   help="with an idea 4 memory: write the agent's movement (arena, cell, "
+                        "heading, store flag, known per read; goals) to this .npz, for "
+                        "analysis/idea4/train_replay.py")
     p.add_argument("--goal_radius", type=float, default=None,
                    help="Override EnvConfig.goal_radius from the saved checkpoint. "
                         "Default: use the value saved at training time (or 0.5 for "
@@ -555,6 +696,12 @@ def main() -> None:
         offsets = []       # ditto
 
     agent = load_agent(cfg, ck["agent_state_dict"], embed_dim, device)
+    steer = (install_disp_head_hooks(agent, cfg.env.max_action_norm,
+                                     steer=args.follow_disp_head)
+             if (args.follow_disp_head or args.probe_disp_head) else None)
+    if steer is not None:
+        print(f"[agenthash] displacement head: probe=True  "
+              f"follow_disp_head={args.follow_disp_head}")
 
     n_full_iters = max(1, int(args.num_full_iters))
     print(f"[agenthash] iters_per_block={args.iters_per_block}  "
@@ -567,6 +714,30 @@ def main() -> None:
     if args.train_store:
         print(f"[agenthash] train_store=True  lr={args.train_store_lr}  "
               f"updates_per_rollout={args.train_store_updates_per_rollout}")
+    memory_factory = None
+    # A controller trained around a frozen idea 4 memory (plan §7b.15) names
+    # it in its config; --recurrent_memory overrides it.
+    if not args.recurrent_memory and getattr(cfg.agent, "recurrent_memory_checkpoint", ""):
+        args.recurrent_memory = cfg.agent.recurrent_memory_checkpoint
+        args.recurrent_c_scale = float(getattr(cfg.agent, "recurrent_c_scale", 0.5))
+    if args.recurrent_memory:
+        if not memory_backend.is_kv(cfg):
+            raise SystemExit("--recurrent_memory replaces an idea 1 checkpoint's sensory "
+                             "key-value table; this checkpoint's memory_backend is "
+                             f"{cfg.agent.memory_backend!r}")
+        if not args.oracle_store_at_goal or args.train_store:
+            raise SystemExit("--recurrent_memory writes only through the oracle store "
+                             "(--oracle_store_at_goal, no --train_store)")
+        from hopfield_nav.memory.recurrent_goal import RecurrentGoalMemory
+
+        def memory_factory():
+            return RecurrentGoalMemory(args.recurrent_memory, device=device,
+                                       arena_size=cfg.env.size,
+                                       c_scale=args.recurrent_c_scale,
+                                       skip_stays=args.recurrent_skip_stays,
+                                       record=args.record_memory or "")
+        print(f"[agenthash] recurrent_memory={args.recurrent_memory}  "
+              f"c_scale={args.recurrent_c_scale}  skip_stays={args.recurrent_skip_stays}")
 
     iter_traces: list[tuple[list, list]] = []
     iter_env_goals: list[list[list[int]]] = []
@@ -652,6 +823,8 @@ def main() -> None:
             lock_store_after_goal=args.lock_store_after_goal,
             store_trainer=store_trainer,
             train_store_updates_per_rollout=args.train_store_updates_per_rollout,
+            steer=steer,
+            memory_factory=memory_factory,
         )
         iter_traces.append((trace, blocks))
         iter_env_goals.append([list(env.goal_location) for env in val_envs])
@@ -692,6 +865,10 @@ def main() -> None:
                 "train_store_lr": float(args.train_store_lr),
                 "train_store_updates_per_rollout": int(args.train_store_updates_per_rollout),
                 "stochastic_policy": bool(args.stochastic_policy),
+                "follow_disp_head": bool(args.follow_disp_head),
+                "steered_steps": int(steer["n_steered"]) if steer is not None else 0,
+                "disp_head_probe": (summarise_disp_head(steer["records"])
+                                    if steer is not None else None),
                 "base_seed": int(args.seed),
                 "env_seed_base": int(args.env_seed) if args.env_seed is not None else None,
                 "movement_mode": cfg.env.movement_mode,
@@ -716,6 +893,12 @@ def main() -> None:
         json.dump(history, f, indent=2)
     print(f"[agenthash] wrote {args.out}  "
           f"trace={len(trace)} steps  blocks={len(blocks)}")
+    probe = history["metadata"].get("disp_head_probe")
+    if probe:
+        print("[agenthash] displacement head vs goal, median deg "
+              "(trial start / all known steps):  " + "  ".join(
+                  f"{k} {v['start_median_deg'] if v['start_median_deg'] is None else round(v['start_median_deg'])}"
+                  f"/{round(v['all_median_deg'])}" for k, v in probe.items()))
 
 
 if __name__ == "__main__":

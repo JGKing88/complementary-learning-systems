@@ -31,14 +31,15 @@ mini-episode ends instead. That is the ENDS_ON_ARRIVAL row of
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import torch
 
 from ..world.env import GridEnv, at_goal
 from ..world import episode
+from ..memory import backend as memory_backend
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,9 @@ class EpisodeRecord:
     # Float (x, y) the episode started from, so a caller can compute the
     # straight-line optimum (evaluation.rnn.optimal_path_to_goal) afterwards.
     start_xy: tuple[float, float] | None = None
+    # The recurrent state after the episode's last step. Idea 3 (memory
+    # backend "none") carries it into the next episode; nobody else reads it.
+    h_final: Any = field(default=None, compare=False, repr=False)
 
 
 def env_xy_float(env: GridEnv) -> np.ndarray:
@@ -89,6 +93,8 @@ def run_mini_episode(
     suppress_off_goal_stores: bool = False,
     lock_store_after_goal: bool = False,
     on_step: Callable[[torch.Tensor, bool], None] | None = None,
+    h_init: torch.Tensor | None = None,
+    fresh_prev_displacement: bool = False,
 ) -> EpisodeRecord:
     """One mini-episode from a random non-goal start, up to ``max_steps``.
 
@@ -98,6 +104,19 @@ def run_mini_episode(
 
     ``on_step(features, at_goal)`` is called after each agent step with the
     last-layer recurrent features -- the same trunk output the store head reads.
+
+    ``h_init`` starts the episode from a carried recurrent state instead of
+    zeros (idea 3, where the state is the memory); prev_reward and
+    prev_action still start at zero, as a new trial does in training.
+    ``hopfield`` may then be None: the oracle store only marks the goal found.
+
+    ``fresh_prev_displacement`` zeroes the env's last displacement at the
+    start, so the first step's prev_displacement input is zero as in the
+    training collector. Without it that input is the env's last move from its
+    previous episode (often the move made on the goal, which the collector
+    would have discarded). Off by default, the protocol as every model before
+    idea 3 was scored under; idea 3 turns it on (its state is its memory, and
+    a stale move at a trial start reads as mid-trial).
     """
     # Deferred import: agent_step still lives in eval.py, which imports this
     # module. Phase 6 moves it to evaluation/agent_step.py and this becomes a
@@ -110,7 +129,9 @@ def run_mini_episode(
 
     goal = env.goal_location
     env.set_position(random_start(env.size, goal, rng))
-    h_rnn = None
+    if fresh_prev_displacement and hasattr(env, "_last_displacement"):
+        env._last_displacement = np.zeros_like(env._last_displacement)
+    h_rnn = h_init
     prev_reward = None
     prev_action = None
     reached = False
@@ -124,11 +145,20 @@ def run_mini_episode(
 
     for step in range(max_steps):
         at_g = at_goal(env)
+        # Idea 4's memory writes inside the read, so it must know before
+        # agent_step whether this step's oracle store fires: the frozen memory
+        # (memory/recurrent_goal.py) through set_store_flag, the one inside an
+        # agent (policy/memory_agent.py) through agent_step. Others ignore it.
+        pre_allow = allow_store and not (lock_store_after_goal and goal_in_mem[local_idx])
+        pre_flag = bool(at_g) and pre_allow and oracle_store_at_goal
+        if hasattr(hopfield, "set_store_flag"):
+            hopfield.set_store_flag(pre_flag)
         out = agent_step(
             agent, env, env_offset, vectorhash, hopfield,
             h_rnn, cfg, device, deterministic=deterministic,
             goal_local=goal, goal_in_memory=goal_in_mem[local_idx],
             prev_reward=prev_reward, prev_action=prev_action,
+            memory_store_flag=pre_flag,
         )
         h_rnn = out["h_rnn"]
         prev_reward = out["next_prev_reward"]
@@ -147,7 +177,8 @@ def run_mini_episode(
         if at_g:
             store_fired = True if oracle_store_at_goal else agent_wants_store
             if allow_store_now and store_fired:
-                hopfield.input_memory(out["store_embedding"][0])
+                if hopfield is not None:
+                    hopfield.input_memory(out["store_embedding"][0])
                 goal_in_mem[local_idx] = True
                 stored_at_goal_count[local_idx] += 1
                 stored_at_goal = 1
@@ -162,7 +193,7 @@ def run_mini_episode(
         prev_xy = new_xy
 
         if not suppress_off_goal_stores:
-            if allow_store_now and agent_wants_store:
+            if allow_store_now and agent_wants_store and hopfield is not None:
                 hopfield.input_memory(out["store_embedding"][0])
                 stored_off_goal = 1
 
@@ -173,6 +204,7 @@ def run_mini_episode(
         stored_at_goal=stored_at_goal,
         stored_off_goal=stored_off_goal,
         start_xy=start_xy,
+        h_final=h_rnn,
     )
 
 

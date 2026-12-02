@@ -155,6 +155,12 @@ class HopfieldConfig:
     alpha: float = 1.0
     steps: int = 1
     init_mode: str = "empty"                # "empty" | "pre_stored"
+    # Hopfield storage rule (hopfield/core.py): "hebb" (default, every run
+    # before 2026-10-02) or "proj", the projection rule -- W is the projector
+    # onto span(stored patterns), so each stored pattern is an exact fixed
+    # point and stored patterns do not cross-talk. Passed to every Hopfield
+    # the trainers and evaluators build. GRID_MLP_NAV_PLAN §9.6.
+    storage_rule: str = "hebb"
     # May the agent's store action write to the Hopfield? Read by `train.py`,
     # which passes it to `collect_rollout(allow_store=...)`. The other
     # trainers decide per rollout instead: `train_navigate` off the regime's
@@ -211,6 +217,11 @@ class AgentConfig:
     input_hopfield_raw: bool = False        # Phase-2 enrichment: feed raw (unnormalized) q in continuous mode
     input_hopfield_multistep: list[int] = field(default_factory=list)  # If non-empty, project recall at these Hopfield iteration counts and pass each as 2-D extra input. Lets the policy read recall-convergence dynamics. Continuous mode only.
     input_abs_position: bool = False         # DIAGNOSTIC ONLY (P2 doc §29.4). Feeds the agent's ABSOLUTE (x, y) in the arena, normalised to [-1, 1], as a 2-dim channel. A boustrophedon is memoryless but position-DEPENDENT -- east on even rows, west on odd -- so it needs to know which row it is in, which relative self-motion cannot supply. Coverage jumping toward ~0.9 means localization was the blocker; unchanged means optimization. An oracle at test time and NOT shippable, but a fairer one than input_visited: position is derivable in principle from the wall code (that is what wall_resolution=4 is for), so this tests 'if localization were solved, would it help' without solving it.
+    # ||q|| as its own channel (width 1; 0 when memory is empty). With
+    # --no-input_hopfield_raw the q slot is then unit, so the policy sees
+    # direction and magnitude apart -- the Hopfield analog of the sensory_kv
+    # backend's (d, c). GRID_MLP_NAV_PLAN §9.3.
+    input_q_magnitude: bool = False
     input_chart_frac: bool = False           # Feed ||q|| / ||recall - x||, the fraction of the recalled 1024-dim displacement that the local 2-D chart explains. §7.7.2: AUC 0.974/0.988 at ten distractors against ||q||'s 0.698/0.930 -- +0.276 on the encoder §7 was measured on -- and it BEATS the env-fitted 64-dim basis while needing no fit at all. The policy currently receives only the 2-D projection, so 1022 dimensions of every recall are discarded; this is the one scalar that recovers them. NOT an oracle: computed from things the rollout already has.
     input_visited: bool = False              # DIAGNOSTIC ONLY (P2 doc §27.5). Feeds the 8-direction visitation vector to the policy as an INPUT CHANNEL, collapsing 'use memory' from 'learn to read your own hidden state' down to 'learn to weight an input'. This is an ORACLE at test time and is NOT a shippable configuration -- it exists to split two hypotheses after §27: does the policy fail to USE visitation, or fail to EXTRACT it? Uses `aux_visited_radius` for the probe distance.
     aux_visited_weight: float = 0.0          # BCE weight on an AUXILIARY head predicting, from the RNN features, which of 8 surrounding cells at `aux_visited_radius` the agent has ALREADY VISITED this episode. 0 = off, which is every run before 2026-09-01. Purpose (P2 doc §24.2, lever B): §22 measured that the policy replays on a state repeat -- it is a fixed (position, heading) vector field and does not consult where it has been. This forces the hidden state to encode visitation so the policy head CAN use it. Training-time oracle only: the target comes from the collector's visited_cells and nothing is added to the observation, the reward, or deployment.
@@ -291,6 +302,90 @@ class AgentConfig:
     # Recurrent trunk. Defaults reproduce the historical GRU exactly.
     rnn_cell: str = "gru"                   # "gru" | "rnn" (vanilla Elman)
     rnn_nonlinearity: str = "tanh"          # "tanh" | "relu" | "softplus"; rnn_cell="rnn" only
+    # Goal memory (docs/GRID_MLP_NAV_PLAN.md). "hopfield" (default) is
+    # Agent-HaSH, unchanged. "sensory_kv" is idea 1: a sensory-keyed argmax
+    # store of goal grid codes, read every step; the frozen grid MLP turns
+    # (current grid code, recalled one) into a unit direction d, which rides
+    # the hopfield_signal channel, and the recall similarity c gets its own
+    # memory_conf channel. See hopfield_nav/memory/backend.py for what it
+    # supports (task training path; needs --distal_amp > 0).
+    memory_backend: str = "hopfield"
+    grid_mlp_checkpoint: str | None = None  # sensory_kv: the Phase-1 grid MLP (pairs_final.pt)
+    # sensory_kv: feed c * d instead of d on hopfield_signal. Off by default;
+    # the Agent-HaSH-parity variant (its raw q carries magnitude). c is fed on
+    # memory_conf either way.
+    scale_q_by_c: bool = False
+    # sensory_kv: feed c on its own memory_conf channel (default). Off, with
+    # scale_q_by_c, the policy gets only c * d -- magnitude folded into the
+    # direction, the analog of Agent-HaSH's raw q. GRID_MLP_NAV_PLAN §9.6.
+    input_memory_conf: bool = True
+    # Idea 4 (GRID_MLP_NAV_PLAN §7b.15): a trained recurrent memory (a
+    # memory.pt from analysis/idea4/train_protocol.py) in place of idea 1's
+    # table, under memory_backend "sensory_kv" so d and c reach the policy on
+    # the same channels. Frozen; it steps once per env step on the live view,
+    # the agent's own grid phases and the oracle store flag
+    # (memory/recurrent_goal.py). c = sigmoid(logit) * recurrent_c_scale.
+    recurrent_memory_checkpoint: str = ""
+    recurrent_c_scale: float = 0.5
+    # Idea 4 trained by RL (§7b.15 arms 3 and 4): the recurrent memory inside
+    # the policy (policy/memory_agent.py), trained by PPO through the agent's
+    # own lifetimes with no supervised memory loss. It reads the memory_input
+    # channel (view canvas, own grid phases, oracle store flag) and fills idea
+    # 1's d and c slots, so it needs memory_backend "sensory_kv" and lifetime
+    # stages. trainable_memory_init: a memory.pt to start from (arm 4); empty
+    # = random weights (arm 3).
+    trainable_memory: bool = False
+    trainable_memory_init: str = ""
+    trainable_memory_hidden: int = 1024
+    # The memory's Adam lr as a multiple of the PPO lr (its own param group).
+    # Adam moves every weight by about lr per step, and a controller that
+    # follows d (idea 1's, arm 5) turns that into a large policy change.
+    trainable_memory_lr_scale: float = 1.0
+    # memory_backend "none" is idea 3 (GRID_MLP_NAV_PLAN §7): no memory
+    # module, so the GRU's hidden state is the only place a goal can live, and
+    # every path that would keep a memory across visits keeps the hidden
+    # state instead. input_grid_code feeds the smoothed grid code at the
+    # agent's cell (sum of lambda^2 numbers, 434 at 11/12/13) on its own
+    # channel; grid_code_dim is that width, filled in at startup from the
+    # scaffold's lambdas so the channel layout can be rebuilt from a
+    # checkpoint's agent config alone.
+    input_grid_code: bool = False
+    grid_code_dim: int = 0
+    # Idea 3 diagnostic: weight of an AUXILIARY loss in which a linear head on
+    # the recurrent features predicts the grid code the agent saw at its last
+    # rewarded step (squared error summed over the code). The target is the
+    # agent's own input at that moment, so nothing privileged enters, and the
+    # head is never read by the policy or at evaluation. It rewards storing
+    # the goal directly, where PPO rewards it only once the policy already
+    # steers by it. 0 = off.
+    aux_goal_weight: float = 0.0
+    # Idea 3 diagnostic: weight of a second auxiliary loss in which a head
+    # predicts the displacement from the agent's cell to the cell of its last
+    # reward (in units of 10 cells), worked out from the two grid codes -- the
+    # pairing of codes with displacement the Phase-1 grid MLP was trained on.
+    # grid_lambdas (filled at startup with grid_code_dim) lets the update
+    # invert a code to its phases.
+    aux_disp_weight: float = 0.0
+    grid_lambdas: list[int] = field(default_factory=list)
+    # Idea 3: a feedforward MLP between the recurrent trunk and every head,
+    # reading the trunk's output and the step's input, ReLU, hidden_size wide,
+    # this many layers. 0 = none (the heads read the trunk directly). One GRU
+    # step combines its input with its held state through a single tanh
+    # layer, and comparing the current grid code with a held goal code needs
+    # more depth (the Phase-1 grid MLP that does it has 5 layers); the GRU
+    # can hold the goal and the MLP compare, as in idea 1's split.
+    head_mlp_layers: int = 0
+    # Idea 3: the recurrent trunk's weights are fixed (requires_grad off), so
+    # training reaches only the heads. For real-task stages after synthetic
+    # pretraining, which otherwise wear down the goal memory (§7.6); the view
+    # input weights pretraining zeroed then stay zero.
+    freeze_trunk: bool = False
+    # Idea 3: hold the trunk's input weights from the view (the sensory
+    # channel) where they are -- zero, after synthetic pretraining -- while
+    # the rest of the trunk trains. Growing view weights change the trunk's
+    # dynamics on real inputs in a way synthetic rehearsal (no views) cannot
+    # constrain (§7.6).
+    freeze_view_input: bool = False
 
 
 @dataclass
@@ -504,6 +599,31 @@ class TrainConfig:
     # which is what made `--randomize_goal_per_rollout` wrong under the env
     # generator and is why this is a separate, legacy-path-only knob.
     redraw_goal_per_rollout: bool = False
+    # Idea 3, supervised stages (sup=1; GRID_MLP_NAV_PLAN §7.6): SD in degrees
+    # of the Gaussian turn on the teacher's executed moves (its labels stay
+    # clean), and passes of the supervised update over each update's data.
+    teacher_noise_deg: float = 30.0
+    sup_epochs: int = 2
+    # Idea 3: optimizer steps per update on synthetic lifetimes
+    # (training/synth_decode.py: displacement to the current arena's goal),
+    # so the real-task stages keep what synthetic pretraining taught. 0 = off.
+    synth_rehearsal_steps: int = 0
+    synth_rehearsal_batch: int = 64
+    # Passes per block of each rehearsed lifetime, drawn uniformly from this
+    # list, and the truncated-BPTT window in steps (0 = the whole lifetime).
+    # (2,) rehearses only short lifetimes, and the view-held fork lost the
+    # 2-to-40-pass recall that long-block pretraining had given it (§7.6).
+    synth_rehearsal_iters: tuple = (2,)
+    synth_rehearsal_tbptt: int = 0
+    # Weight each arena position equally in the rehearsal loss (§7.6).
+    synth_rehearsal_balance: bool = False
+    # The rehearsal walker: steps per trial, walk before a find ("pursue"
+    # leaks the goal, "random" does not), and the chance a trial in a found
+    # arena pursues the goal. Below 1 the goal must survive trials that do
+    # not refresh it, as in the protocol (§7.6).
+    synth_rehearsal_cap: int = 50
+    synth_rehearsal_prefind: str = "pursue"
+    synth_rehearsal_pursue_known: float = 1.0
     # Task regime only (docs/TASK_FAITHFUL_PLAN.md, wave 2): keep the novelty
     # / revisit shaping running after a trajectory's goal is stored instead of
     # switching to goal-reward-only. Wave 1 showed why: with novelty

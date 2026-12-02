@@ -26,7 +26,8 @@ from ..world import episode
 from ..config import TrainConfig
 from hopfield import Hopfield, recall_per_env_batch, recall_per_env_batch_trajectory
 from ..world.scaffold import VectorHash
-from ..world.vec_env import VecEnv, ContinuousVecEnv
+from ..world.vec_env import VecEnv, ContinuousVecEnv, obs_psi
+from ..memory import backend as memory_backend
 from ..world.env import GridEnv, at_goal
 from ..policy.agent import NavAgent
 from .types import RolloutBatch
@@ -50,6 +51,17 @@ class RolloutCollector:
         self.device = device
         self.B = cfg.batch_envs
         self.T = cfg.steps_per_rollout
+        # Goal memory backend (docs/GRID_MLP_NAV_PLAN.md). None = Hopfield, and
+        # every Hopfield line below runs exactly as before.
+        memory_backend.validate(cfg)
+        self.memory_readout = (memory_backend.readout_for(cfg)
+                               if memory_backend.is_kv(cfg) else None)
+        # Idea 3 (GRID_MLP_NAV_PLAN §7): no memory at all. The task regime's
+        # first-touch "store" still flips the goal-found flag (it ends the
+        # search shaping), but nothing is written and nothing is read.
+        self.no_memory = memory_backend.is_none(cfg)
+        self.grid_code = (memory_backend.grid_code_for(cfg)
+                          if getattr(cfg.agent, "input_grid_code", False) else None)
 
     def collect_rollout(
         self,
@@ -67,6 +79,9 @@ class RolloutCollector:
         ends_on_goal: bool = False,
         task_mode: bool = False,
         store_fired_init: np.ndarray | None = None,
+        freeze_done_state: bool = False,
+        teacher_beta: float | None = None,
+        teacher_noise_deg: float = 30.0,
     ) -> RolloutBatch:
         """Collect one rollout of T steps across B parallel episodes in one env.
 
@@ -92,6 +107,24 @@ class RolloutCollector:
             store_fired_init: (B,) bool -- task_mode visits > 1: which
                 trajectories arrive with the goal already in their memory.
             aux_scale: Scalar in [0, 1] applied to store_bonus this rollout (for linear annealing).
+            freeze_done_state: with ``ends_on_goal``, a finished row's
+                recurrent state stops changing (it would otherwise keep
+                stepping on its frozen at-goal input), and the rollout stops
+                once every row has finished, its remaining steps marked not
+                alive. Idea 3's lifetimes (training/lifetime.py) carry that
+                state into the next trial, so it must be the state right
+                after the row's last real step.
+            teacher_beta: idea 3's supervised training (GRID_MLP_NAV_PLAN
+                §7.6). None = no teacher, and nothing below changes. Otherwise
+                every step is labelled with the teacher's move -- toward the
+                nearest unvisited cell until this row has touched the goal
+                (``novelty_action_batch_continuous``), straight at the goal
+                after -- and with probability ``teacher_beta`` per row and
+                step the teacher's move, turned by Gaussian noise of
+                ``teacher_noise_deg``, is the one executed. The label is the
+                clean move, so the previous action does not give the next one
+                away. Also records the vector to the goal and whether the goal
+                was known before each step (``goal_disp``, ``goal_known``).
 
         Returns:
             RolloutBatch with all tensors on self.device.
@@ -102,6 +135,9 @@ class RolloutCollector:
         # `hopfields[b]` or use one object for the whole batch. Whether a write
         # is *permitted* is `allow_store`, declared by the caller.
         shared_hopfield = not isinstance(hopfields, list)
+        # Idea 4 trained by RL (policy/memory_agent.py): the memory is inside
+        # the agent; the collector only feeds it (memory_input channel).
+        trainable_memory = bool(getattr(agent, "has_trainable_memory", False))
         if allow_store and shared_hopfield:
             raise ValueError(
                 "allow_store=True needs one Hopfield per trajectory: with a "
@@ -113,6 +149,15 @@ class RolloutCollector:
             and cfg.hopfield.auto_store_warmup > 0
             and update_idx <= cfg.hopfield.auto_store_warmup
         )
+        teacher_on = teacher_beta is not None
+        if teacher_on and (cfg.agent.movement_mode != "continuous" or not task_mode):
+            raise ValueError("the supervised teacher runs continuous task-mode rollouts")
+        if freeze_done_state and not ends_on_goal:
+            raise ValueError("freeze_done_state needs ends_on_goal")
+        if (self.memory_readout is not None or self.no_memory) and not task_mode:
+            raise NotImplementedError(
+                f"memory_backend={cfg.agent.memory_backend!r} runs the task "
+                "regime only (GRID_MLP_NAV_PLAN stage 1)")
         if task_mode:
             if not allow_store:
                 raise ValueError("task_mode needs allow_store=True (the oracle "
@@ -231,7 +276,8 @@ class RolloutCollector:
         _last_vis = torch.zeros(B, visited_mod.N_DIR, device=self.device)
 
         # Buffers
-        all_obs = torch.zeros(B, T, agent.rnn.input_size, device=self.device)
+        all_obs = torch.zeros(B, T, getattr(agent, "obs_dim", agent.rnn.input_size),
+                              device=self.device)
         if cfg.agent.movement_mode == "discrete":
             all_move_actions = torch.zeros(B, T, dtype=torch.long, device=self.device)
         else:
@@ -280,7 +326,7 @@ class RolloutCollector:
         # visited_cells is needed for novelty + revisit shaping (and BC novelty
         # teacher). Wall + persistence shaping only need positional / action
         # info, not visited_cells.
-        need_visited = novelty_on or revisit_on or collect_teacher
+        need_visited = novelty_on or revisit_on or collect_teacher or teacher_on
         if need_visited:
             visited_cells = np.zeros((B, cfg.env.size, cfg.env.size), dtype=bool)
             # Mark initial positions as visited so first step doesn't award novelty for starting cell
@@ -297,6 +343,20 @@ class RolloutCollector:
             move_label_mask = torch.zeros(B, T, device=self.device)
             store_label_mask = torch.zeros(B, T, device=self.device)
             trust_hop_mask = torch.zeros(B, T, device=self.device)
+
+        # Idea 3's supervised teacher (see the docstring). Its own RNG, seeded
+        # from numpy's global stream, so the env's streams are untouched.
+        if teacher_on:
+            teacher_rng = np.random.RandomState(np.random.randint(2 ** 31 - 1))
+            # Inside the speed Beta's support: the label must have a finite
+            # likelihood under the polar head.
+            _lo = float(cfg.env.min_action_norm or 0.0)
+            _hi = float(cfg.env.max_action_norm or 1.0)
+            teacher_speed = _lo + 0.9 * (_hi - _lo)
+            teacher_lbl = torch.zeros(B, T, 2, device=self.device)
+            teacher_lmask = torch.zeros(B, T, device=self.device)
+            goal_disp_buf = torch.zeros(B, T, 2, device=self.device)
+            goal_known_buf = torch.zeros(B, T, device=self.device)
 
         # Caching for the Gram-Schmidt basis. We invalidate the cache for an
         # env on (a) the very first step (cached_W=None forces full recompute),
@@ -357,23 +417,71 @@ class RolloutCollector:
                     recompute_mask = invalidated_envs.copy()
                 invalidated_envs[:] = False
 
-                _sig_out = self._hopfield_signal_at(
-                    embeddings_np, embeddings, positions, env_offset,
-                    hopfields, shared_hopfield, signal_dim,
-                    cached_W=cached_W, recompute_mask=recompute_mask,
-                    return_chart=chart_on,
-                )
-                if chart_on:
-                    hopfield_signal, q_full, memory_mask, new_W, chart_np = \
-                        _sig_out
+                if trainable_memory:
+                    # Idea 4 trained by RL (policy/memory_agent.py): the agent
+                    # runs its own memory on the memory_input channel and fills
+                    # d and c itself, so those slots are placeholders here. The
+                    # oracle store flag goes in with this step, by step 7's rule.
+                    in_explore_pre = cfg.explore_steps is None or t < cfg.explore_steps
+                    store_now = ((auto_store_active & at_goal_mask) & ~agent_goal_store_fired
+                                 if (allow_store and in_explore_pre)
+                                 else np.zeros(B, dtype=bool))
+                    mem_input_np = self._memory_input(vec, positions, env_offset, store_now)
+                    q_full = np.zeros((B, 2), dtype=np.float32)
+                    memory_mask = np.zeros(B, dtype=bool)
+                    memory_conf = np.zeros(B, dtype=np.float32)
+                    hopfield_signal = torch.zeros(B, signal_dim, device=self.device)
+                    new_W, chart_np, multistep_q = None, None, {}
+                elif self.no_memory:
+                    # Nothing to read. q is zero so the diagnostics' cos(a, q)
+                    # stays undefined rather than inventing a direction.
+                    q_full = np.zeros((B, 2), dtype=np.float32)
+                    memory_mask = np.zeros(B, dtype=bool)
+                    hopfield_signal = torch.zeros(B, signal_dim, device=self.device)
+                    new_W, chart_np, multistep_q = None, None, {}
+                elif self.memory_readout is not None and getattr(
+                        hopfields, "is_recurrent_goal_bank", False):
+                    # Idea 4's recurrent memory (memory/recurrent_goal.py):
+                    # the oracle write happens inside this read, so its flag
+                    # is set first, by the rule step 7 applies to the table.
+                    # Rows that finished their trial are not stepped.
+                    in_explore_pre = cfg.explore_steps is None or t < cfg.explore_steps
+                    store_now = ((auto_store_active & at_goal_mask) & ~agent_goal_store_fired
+                                 if (allow_store and in_explore_pre)
+                                 else np.zeros(B, dtype=bool))
+                    hopfields.set_store_flags(store_now)
+                    _d, q_full, memory_mask, memory_conf = hopfields.signal(
+                        self.memory_readout, vec.obs_batch(), obs_psi(vec, None),
+                        positions, env_offset, active=~done)
+                    hopfield_signal = torch.from_numpy(_d).float().to(self.device)
+                    new_W, chart_np, multistep_q = None, None, {}
+                elif self.memory_readout is not None:
+                    # Sensory-keyed recall + grid MLP: d rides the q slot,
+                    # c goes on memory_conf. Queried with the view the agent
+                    # actually saw (before obs_dropout), at its heading.
+                    _d, q_full, memory_mask, memory_conf = self.memory_readout.signal(
+                        hopfields, vec.obs_batch(), obs_psi(vec, None),
+                        positions, env_offset)
+                    hopfield_signal = torch.from_numpy(_d).float().to(self.device)
+                    new_W, chart_np, multistep_q = None, None, {}
                 else:
-                    hopfield_signal, q_full, memory_mask, new_W = _sig_out
-                    chart_np = None
-                multistep_q = self._compute_multistep_q(
-                    embeddings_np, embeddings, hopfields, shared_hopfield,
-                    cached_W if new_W is None else new_W,
-                    cfg.agent.input_hopfield_multistep,
-                )
+                    _sig_out = self._hopfield_signal_at(
+                        embeddings_np, embeddings, positions, env_offset,
+                        hopfields, shared_hopfield, signal_dim,
+                        cached_W=cached_W, recompute_mask=recompute_mask,
+                        return_chart=chart_on,
+                    )
+                    if chart_on:
+                        hopfield_signal, q_full, memory_mask, new_W, chart_np = \
+                            _sig_out
+                    else:
+                        hopfield_signal, q_full, memory_mask, new_W = _sig_out
+                        chart_np = None
+                    multistep_q = self._compute_multistep_q(
+                        embeddings_np, embeddings, hopfields, shared_hopfield,
+                        cached_W if new_W is None else new_W,
+                        cfg.agent.input_hopfield_multistep,
+                    )
                 if new_W is not None:
                     cached_W = new_W
 
@@ -448,6 +556,38 @@ class RolloutCollector:
                 elif nav_action is not None:
                     move_action_override = nav_action
                     move_override_mask = nav_mask
+
+                if teacher_on:
+                    # The labels, every step; the executed move on a beta
+                    # fraction of rows (epsilon is off in supervised stages).
+                    pos_c = vec.positions_continuous()
+                    to_goal = np.asarray(vec._goal, dtype=np.float32)[None, :] - pos_c
+                    g_unit = to_goal / np.maximum(
+                        np.linalg.norm(to_goal, axis=1, keepdims=True), 1e-6)
+                    nov = novelty_action_batch_continuous(
+                        pos_c, visited_cells, cfg.env.size, teacher_rng)
+                    clean = np.where(fired_pre[:, None], g_unit, nov).astype(np.float32)
+                    ang = np.arctan2(clean[:, 1], clean[:, 0]) + teacher_rng.normal(
+                        0.0, np.deg2rad(teacher_noise_deg), B)
+                    noisy = np.stack([np.cos(ang), np.sin(ang)], 1).astype(np.float32)
+                    teacher_lbl[:, t] = torch.from_numpy(clean * teacher_speed).to(self.device)
+                    goal_disp_buf[:, t] = torch.from_numpy(to_goal.astype(np.float32)).to(self.device)
+                    goal_known_buf[:, t] = torch.from_numpy(
+                        fired_pre.astype(np.float32)).to(self.device)
+                    # An at-goal step's move is discarded, so it is not a label.
+                    teacher_lmask[:, t] = torch.from_numpy(
+                        (~at_goal_mask).astype(np.float32)).to(self.device)
+                    take = torch.from_numpy(
+                        teacher_rng.rand(B) < float(teacher_beta)).to(self.device)
+                    if take.any():
+                        t_act = torch.from_numpy(noisy * teacher_speed).to(
+                            self.device).unsqueeze(1)
+                        if move_action_override is None:
+                            move_action_override, move_override_mask = t_act, take
+                        else:
+                            move_action_override = torch.where(
+                                take.view(-1, 1, 1), t_act, move_action_override)
+                            move_override_mask = move_override_mask | take
 
                 # 4c. BC teacher-label computation. Movement label:
                 #   has_memory=True  -> Hopfield-derived direction (student
@@ -556,6 +696,17 @@ class RolloutCollector:
                         values["prev_displacement"] * keep)
                 if cfg.agent.input_sensory:
                     values["sensory"] = sensory
+                if self.memory_readout is not None:
+                    values["memory_conf"] = torch.from_numpy(
+                        memory_conf).float().to(self.device).unsqueeze(-1)
+                if trainable_memory:
+                    values["memory_input"] = torch.from_numpy(mem_input_np).to(self.device)
+                if self.grid_code is not None:
+                    values["grid_code"] = torch.from_numpy(
+                        self.grid_code.at_local(positions, env_offset)).to(self.device)
+                if getattr(cfg.agent, "input_q_magnitude", False):
+                    values["q_magnitude"] = torch.from_numpy(
+                        signal.q_magnitude(q_full)).to(self.device)
                 for s, q_s in multistep_q.items():
                     values[channels.multistep_name(s)] = (
                         torch.from_numpy(q_s).float().to(self.device))
@@ -589,7 +740,14 @@ class RolloutCollector:
                     move_action_override=move_action_override,
                     move_override_mask=move_override_mask,
                 )
-                h_rnn = result["h_next"]
+                if freeze_done_state and done.any() and h_rnn is not None:
+                    # `done` is still the state before this step: rows that
+                    # finished earlier keep their state; a row on its at-goal
+                    # step takes it in (that step is its last real one).
+                    keep = torch.from_numpy(done).to(self.device).view(1, -1, 1)
+                    h_rnn = torch.where(keep, h_rnn, result["h_next"])
+                else:
+                    h_rnn = result["h_next"]
 
                 # Store in buffers
                 all_obs[:, t] = rnn_input.squeeze(1)
@@ -646,12 +804,23 @@ class RolloutCollector:
                 # would claim "goal in memory" without actually storing it).
                 if allow_store and in_explore:
                     agent_goal_store_fired |= (effective_store & at_goal_mask)
+                    if (self.memory_readout is not None and not trainable_memory
+                            and not getattr(hopfields, "is_recurrent_goal_bank", False)):
+                        # The oracle store: (four-heading view at the goal,
+                        # the goal's grid code) -- the goal CELL, as the
+                        # Hopfield path's allow_offcell_store=False does.
+                        # (Idea 4's memory wrote inside the read above.)
+                        for b in np.flatnonzero(effective_store):
+                            self.memory_readout.write_goal(
+                                hopfields[b], env, vec._goal, env_offset)
                     # With goal_radius > 0.5 the at-goal ball can extend onto
                     # neighbouring cells, so `embeddings[b]` is not necessarily
                     # the goal cell's pattern. cfg.env.allow_offcell_store
                     # decides which one a store writes; the default (True)
                     # returns `embeddings` unchanged.
-                    if cfg.env.allow_offcell_store:
+                    if self.memory_readout is not None or self.no_memory:
+                        pass
+                    elif cfg.env.allow_offcell_store:
                         store_patterns = embeddings
                     else:
                         store_patterns = torch.from_numpy(
@@ -663,7 +832,8 @@ class RolloutCollector:
                             )
                         ).float().to(self.device)
                     for b in range(B):
-                        if effective_store[b]:
+                        if (effective_store[b] and self.memory_readout is None
+                                and not self.no_memory):
                             hopfields[b].input_memory(store_patterns[b])
 
                 # 8. Step environment — teleports envs that were at goal this step.
@@ -904,6 +1074,12 @@ class RolloutCollector:
                     # make from where it now stands.
                     prev_disp_shaping[np.where(reset)[0]] = 0.0
 
+                if freeze_done_state and done.all():
+                    # Every row has finished: nothing left to collect. The
+                    # unrun steps are not transitions.
+                    all_alive_mask[:, t + 1:] = 0.0
+                    break
+
             # Bootstrap value at truncation
             pos_final = vec.positions()
             at_goal_final = at_goal(vec)
@@ -923,15 +1099,39 @@ class RolloutCollector:
                     pos_final, getattr(cfg.hopfield, 'alias_mod', 0)),
                 env_offset)
             emb_final = torch.from_numpy(emb_final_np).float().to(self.device)
-            sig_final, q_final, _, W_final = self._hopfield_signal_at(
-                emb_final_np, emb_final, pos_final, env_offset,
-                hopfields, shared_hopfield, signal_dim,
-                cached_W=None, recompute_mask=None,
-            )
-            multistep_q_final = self._compute_multistep_q(
-                emb_final_np, emb_final, hopfields, shared_hopfield,
-                W_final, cfg.agent.input_hopfield_multistep,
-            )
+            if trainable_memory:
+                q_final = np.zeros((B, 2), dtype=np.float32)
+                sig_final = torch.zeros(B, signal_dim, device=self.device)
+                conf_final = np.zeros(B, dtype=np.float32)
+                multistep_q_final = {}
+            elif self.no_memory:
+                q_final = np.zeros((B, 2), dtype=np.float32)
+                sig_final = torch.zeros(B, signal_dim, device=self.device)
+                multistep_q_final = {}
+            elif self.memory_readout is not None and getattr(
+                    hopfields, "is_recurrent_goal_bank", False):
+                # Read without stepping: the next rollout starts elsewhere.
+                _d_final, q_final, _, conf_final = hopfields.signal(
+                    self.memory_readout, vec.obs_batch(), obs_psi(vec, None),
+                    pos_final, env_offset, advance=False)
+                sig_final = torch.from_numpy(_d_final).float().to(self.device)
+                multistep_q_final = {}
+            elif self.memory_readout is not None:
+                _d_final, q_final, _, conf_final = self.memory_readout.signal(
+                    hopfields, vec.obs_batch(), obs_psi(vec, None),
+                    pos_final, env_offset)
+                sig_final = torch.from_numpy(_d_final).float().to(self.device)
+                multistep_q_final = {}
+            else:
+                sig_final, q_final, _, W_final = self._hopfield_signal_at(
+                    emb_final_np, emb_final, pos_final, env_offset,
+                    hopfields, shared_hopfield, signal_dim,
+                    cached_W=None, recompute_mask=None,
+                )
+                multistep_q_final = self._compute_multistep_q(
+                    emb_final_np, emb_final, hopfields, shared_hopfield,
+                    W_final, cfg.agent.input_hopfield_multistep,
+                )
             if cfg.agent.input_hopfield_raw and cfg.agent.hopfield_mode == "continuous":
                 sig_for_rnn_final = torch.from_numpy(q_final).float().to(self.device)
             else:
@@ -951,6 +1151,20 @@ class RolloutCollector:
             if cfg.agent.input_sensory:
                 values_final["sensory"] = torch.from_numpy(
                     vec.obs_batch()).float().to(self.device)
+            if self.memory_readout is not None:
+                values_final["memory_conf"] = torch.from_numpy(
+                    conf_final).float().to(self.device).unsqueeze(-1)
+            if trainable_memory:
+                # Only for the bootstrap value; the state this forward returns
+                # is discarded, so the memory does not step.
+                values_final["memory_input"] = torch.from_numpy(self._memory_input(
+                    vec, pos_final, env_offset, np.zeros(B, dtype=bool))).to(self.device)
+            if self.grid_code is not None:
+                values_final["grid_code"] = torch.from_numpy(
+                    self.grid_code.at_local(pos_final, env_offset)).to(self.device)
+            if getattr(cfg.agent, "input_q_magnitude", False):
+                values_final["q_magnitude"] = torch.from_numpy(
+                    signal.q_magnitude(q_final)).to(self.device)
             for s, q_s in multistep_q_final.items():
                 values_final[channels.multistep_name(s)] = (
                     torch.from_numpy(q_s).float().to(self.device))
@@ -1000,21 +1214,39 @@ class RolloutCollector:
             alive_mask=all_alive_mask if ends_on_goal else None,
             visited_targets=all_visited_targets,
             trust_hop_mask=trust_hop_mask if collect_teacher else None,
-            teacher_move_action=teacher_move if collect_teacher else None,
+            teacher_move_action=(teacher_lbl if teacher_on else
+                                 teacher_move if collect_teacher else None),
             teacher_store_action=teacher_store if collect_teacher else None,
-            move_label_mask=move_label_mask if collect_teacher else None,
+            move_label_mask=(teacher_lmask if teacher_on else
+                             move_label_mask if collect_teacher else None),
             store_label_mask=store_label_mask if collect_teacher else None,
             diag=_diag.summary() if _diag is not None else None,
             diag_post=_diag_post.summary() if _diag_post is not None else None,
             task=_task.arrays() if _task is not None else None,
             store_fired_final=(agent_goal_store_fired.copy()
                                if task_mode else None),
+            h_final=None if h_rnn is None else h_rnn.detach().clone(),
+            goal_disp=goal_disp_buf if teacher_on else None,
+            goal_known=goal_known_buf if teacher_on else None,
         )
 
     # The three helpers below moved to signal.py so that eval.agent_step runs
     # the same code instead of its own B=1 reimplementation. They stay as thin
     # methods because the call sites read better with the collector's state
     # (cfg, vectorhash, device, embed_dim) supplied implicitly.
+
+    def _memory_input(self, vec, positions, env_offset, store_flag) -> np.ndarray:
+        """Idea 4's memory input (policy/memory_agent.py), (B, 373) float32:
+        the view on the direction-aligned canvas at the heading it was cast
+        at, the agent's own grid phases, and the oracle store flag."""
+        from ..memory.plastic import canvas, goal_phases
+        positions = np.asarray(positions).reshape(-1, 2)
+        own = goal_phases(positions[:, 0] + int(env_offset[0]),
+                          positions[:, 1] + int(env_offset[1]),
+                          self.cfg.vectorhash.lambdas)
+        canv = canvas(vec.obs_batch(), obs_psi(vec, None))
+        flag = np.asarray(store_flag, dtype=np.float32).reshape(-1, 1)
+        return np.concatenate([canv, own, flag], axis=1).astype(np.float32)
 
     def _hopfield_signal_at(
         self,

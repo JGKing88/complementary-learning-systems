@@ -45,6 +45,13 @@ SMOOTH=${SMOOTH:-10}
 # argmax explorer's dead spots are what a "dead env" is, and sampling removes
 # most of them.
 STOCHASTIC=${STOCHASTIC:-0}
+# FOLLOW_HEAD=1 (idea 3 diagnostic): in arenas whose goal is stored, move along
+# the agent's own displacement head (agenthash --follow_disp_head); outputs get
+# a _head tag.
+FOLLOW_HEAD=${FOLLOW_HEAD:-0}
+# PROBE_HEAD=1: record the displacement head's error on the agent's own
+# protocol trajectories without steering (--probe_disp_head); tag _probe.
+PROBE_HEAD=${PROBE_HEAD:-0}
 
 cd "$REPO"
 module load miniforge/24.3.0-0
@@ -79,6 +86,35 @@ declare -A RUN=(
   [task3r_k1_h128]=navigate_navp2_task3r_k1_h128_s42_22941535
   # Blind (no sensory input), fixed goals, wave-1 rule -- EXPERIMENTS_TASK_FAITHFUL §10.
   [task3_k2_h128_nos]=navigate_navp2_task3_k2_h128_nos_s42_22989777
+  # GRID_MLP_NAV_PLAN: idea 1 (sensory_kv) and Agent-HaSH q + |q| + proj
+  [gmlp_s42]=navigate_navp2_task3r_k2_h128_gmlp_s42_24342872
+  [gmlp_s43]=navigate_navp2_task3r_k2_h128_gmlp_s43_24660241
+  [qmagproj_s42]=navigate_navp2_task3r_k2_h128_distal_qmag_proj_s42_24570179
+  [qmagproj_s43]=navigate_navp2_task3r_k2_h128_distal_qmag_proj_s43_24659511
+  # GRID_MLP_NAV_PLAN §7: idea 3 (memory_backend none, a GRU whose state is
+  # the memory; agenthash carries it through the whole protocol). Stage 1
+  # (task, arenas moving every update).
+  [i3_h128]=navigate_navp2_task3r_k2_h128_i3_rp_s42_27665224
+  [i3_h512]=navigate_navp2_task3r_k2_h512_i3_rp_s42_27665225
+  # Idea 3 trained by supervision (§7.6): synthetic pretraining, then the
+  # teacher stages and lifetimes; one and three GRU layers.
+  [i3sup_h512]=navigate_navp2_task3r_k2_h512_i3_rp_rw_sup_s42_27921631
+  [i3sup_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_s42_27921633
+  # ... and from synthetic lifetime pretraining, with synthetic rehearsal.
+  [i3reh_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_reh_s42_27975445
+  # ... and with the trunk frozen in the real-task stages (heads only).
+  [i3ft_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_ft_s42_27989094
+  # ... long-block synthetic lifetimes, frozen trunk, a 2-layer MLP head.
+  [i3ftmlp_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_ft_s42_27998044
+  # ... long-block trunk trainable at lr 1e-4, view weights held, rehearsal 4.
+  [i3fv_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_reh_fv_s42_28010359
+  # ... from position-balanced long-block pretraining, long balanced rehearsal.
+  [i3bal_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_reh_fv_rl_bal_s42_28482187
+  # ... from no-pursuit pretraining (half the found-arena trials do not head
+  # for the goal), rehearsed with the same walker.
+  [i3np_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_reh_fv_rl_bal_np_s42_28593952
+  # ... same start, no single-arena stage: 6-arena lifetimes, student driving.
+  [i3nplife_l3]=navigate_navp2_task3r_k2_h512_i3_rp_rw_l3_sup_reh_fv_rl_bal_np_s42_28656514
 )
 
 for arm in $ARMS; do
@@ -92,11 +128,13 @@ for arm in $ARMS; do
   for split in $SPLITS; do
     tag=$(echo "$split" | tr '=' '-' | tr ',' '_')
     if [ "$STOCHASTIC" = "1" ]; then tag="${tag}_stoch"; fi
+    if [ "$FOLLOW_HEAD" = "1" ]; then tag="${tag}_head"; fi
+    if [ "$PROBE_HEAD" = "1" ]; then tag="${tag}_probe"; fi
     prefix="$OUT/cl_${arm}_u${UPDATE}_${tag}"
     echo; echo "=== $arm u$UPDATE split=$split  ($(date))"
     python -u -m analysis.continual.agenthash \
         --out "$prefix.json" \
-        --run_name "$arm u$UPDATE, $split, one store per env$([ "$STOCHASTIC" = "1" ] && echo ", sampled")" \
+        --run_name "$arm u$UPDATE, $split, one store per env$([ "$STOCHASTIC" = "1" ] && echo ", sampled")$([ "$FOLLOW_HEAD" = "1" ] && echo ", head-steered")" \
         --ckpt "$ckpt" --device cuda \
         --n_envs "$N_ENVS" --iters_per_block "$ITERS_PER_BLOCK" \
         --max_steps "$MAX_STEPS" --seed "$SEED" --num_full_iters 1 \
@@ -105,6 +143,8 @@ for arm in $ARMS; do
         --lock_store_after_goal --oracle_store_at_goal \
         --oracle_lock_store_not_at_goal --goal_radius 1 \
         $([ "$STOCHASTIC" = "1" ] && echo --stochastic_policy) \
+        $([ "$FOLLOW_HEAD" = "1" ] && echo --follow_disp_head) \
+        $([ "$PROBE_HEAD" = "1" ] && echo --probe_disp_head) \
       || { echo "!!! $arm $split agenthash FAILED"; continue; }
     python -u -m analysis.continual.plotting \
         --history "$prefix.json" --out_prefix "$prefix" \

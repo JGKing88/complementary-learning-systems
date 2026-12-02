@@ -24,12 +24,13 @@ from ..policy.agent import NavAgent
 from ..config import TrainConfig
 from ..world.env import make_env
 from ..evaluation.metrics import (
-    evaluate_exploration, evaluate_goal_discovery, evaluate_navigation,
-    evaluate_task,
+    evaluate_exploration, evaluate_goal_discovery, evaluate_lifetime,
+    evaluate_navigation, evaluate_task,
 )
 from hopfield import Hopfield
 from ..world import domains as dom
 from ..world import generate
+from ..memory import backend as memory_backend
 from ..world.scaffold import VectorHash, goal_encodings
 from ..world.spec import EnvSpec, GeneratedSplit, TraitDomains, WorldSpec
 from ..world.world import World, build_world
@@ -484,18 +485,21 @@ def make_hops(
     if role == "pre_stored_shared":
         per_env_templates = []
         for pattern in goal_encodings(world.field, envs, world.offsets):
-            hop = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+            hop = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device))
             hop.input_memory(torch.from_numpy(pattern).float())
             per_env_templates.append(hop)
         return per_env_templates  # one per env; shared across the B trajectories
     if role == "empty_shared":
-        return [Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+        return [Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device))
                 for _ in envs]
     if role == "empty_per_env":
         # For each env we build a fresh list of B Hopfields each rollout; here
         # we just return a factory.
         def factory():
-            return [Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+            return [Hopfield(embed_dim, beta=cfg.hopfield.beta,
+            storage_rule=cfg.hopfield.storage_rule, device=str(device))
                     for _ in range(B)]
         return factory
     raise ValueError(f"unknown role: {role}")
@@ -600,6 +604,17 @@ def do_eval(cfg, agent, eval_world: World, device, update_tag: str,
     # stale values, so a scope switch mid-project cannot be mistaken for a
     # collapse in nav.
     scope = getattr(cfg, "eval_scope", "all")
+    # Idea 3 (memory_backend "none") has no memory to pre-load a goal into, so
+    # there is no nav= to score, and distractors (memory content) do not exist:
+    # one distractor level stands for all.
+    no_memory = memory_backend.is_none(cfg)
+    # Idea 4 (GRID_MLP_NAV_PLAN §7b.15): its memory exists only inside a
+    # lifetime (rollout/lifetime.py), so only evaluate_lifetime reads it; the
+    # nav, expl and task evaluators would build idea 1's table instead.
+    idea4 = (bool(getattr(cfg.agent, "recurrent_memory_checkpoint", ""))
+             or bool(getattr(cfg.agent, "trainable_memory", False)))
+    if no_memory or idea4:
+        dist = [0]
     expl_only = scope == "expl"
     run_disc = scope == "all"
     # `task`: the task-faithful protocol on the held-out arenas (sampled,
@@ -612,7 +627,7 @@ def do_eval(cfg, agent, eval_world: World, device, update_tag: str,
     # (analysis/nav_tri/reeval_series.py --no-deterministic).
     det = bool(getattr(cfg, "eval_deterministic", True))
     t0 = time.time()
-    nav = {} if expl_only else evaluate_navigation(
+    nav = {} if (expl_only or no_memory or idea4) else evaluate_navigation(
         agent, val_envs, val_vh, val_offsets, cfg, device,
         num_trials=nt, max_steps=max_steps,
         n_distractors_list=dist, deterministic=det)
@@ -620,17 +635,24 @@ def do_eval(cfg, agent, eval_world: World, device, update_tag: str,
         agent, val_envs, val_vh, val_offsets, cfg, device,
         num_trials=nt, max_steps=max_steps,
         n_distractors_list=dist) if run_disc else {}
-    expl = evaluate_exploration(agent, val_envs, val_vh, val_offsets, cfg, device,
-                                num_trials=nt, max_steps=max_steps,
-                                n_distractors_list=dist, deterministic=det)
+    expl = {} if idea4 else evaluate_exploration(
+        agent, val_envs, val_vh, val_offsets, cfg, device,
+        num_trials=nt, max_steps=max_steps,
+        n_distractors_list=dist, deterministic=det)
     # evaluate_task runs the training collector, which always SAMPLES: the
     # task= rows have been sampled in every run; only nav= and expl= follow
     # `det`.
     task = evaluate_task(agent, val_envs, val_vh, val_offsets, cfg, device,
                          num_trials=nt, max_steps=max_steps,
-                         n_distractors_list=dist) if run_task else {}
+                         n_distractors_list=dist) if (run_task and not idea4) else {}
+    # Idea 3: the continual protocol in small (3 arenas, 2 passes per block),
+    # the state carried through, so every eval point reports retention.
+    # Idea 4: the same, its memory carried through.
+    life = evaluate_lifetime(agent, val_envs, val_vh, val_offsets, cfg, device,
+                             num_trials=nt, max_steps=max_steps) \
+        if (run_task and (no_memory or idea4)) else {}
     eval_s = time.time() - t0
-    if not expl_only:
+    if not expl_only and not no_memory:
         print(f"  [{update_tag}] nav={nav}")
     if run_disc:
         print(f"  [{update_tag}] disc={disc}")
@@ -639,6 +661,8 @@ def do_eval(cfg, agent, eval_world: World, device, update_tag: str,
         print(f"  [{update_tag}] eval_policy=sampled")
     if run_task:
         print(f"  [{update_tag}] task={task}")
+    if life:
+        print(f"  [{update_tag}] lifetime={life}")
     # Sizing a run needs the eval's own cost, not just the per-update total it
     # is folded into -- see docs/EXPERIMENTS_SCHEDULE_REPRO.md on how badly a
     # run can be mis-sized when that number has to be inferred after the fact.
@@ -651,10 +675,13 @@ def do_eval(cfg, agent, eval_world: World, device, update_tag: str,
             for k, v in nav.get(n_d, {}).items(): log[f"eval/nav_{n_d}/{k}"] = v
             for k, v in disc.get(n_d, {}).items(): log[f"eval/disc_{n_d}/{k}"] = v
             # union_coverage / redundancy now arrive inside expl.
-            for k, v in expl[n_d].items(): log[f"eval/expl_{n_d}/{k}"] = v
+            for k, v in expl.get(n_d, {}).items(): log[f"eval/expl_{n_d}/{k}"] = v
             for k, v in task.get(n_d, {}).items():
                 if v == v:
                     log[f"eval/task_{n_d}/{k}"] = v
+        for k, v in life.items():
+            if v == v:
+                log[f"eval/lifetime/{k}"] = v
         log["phase_tag"] = update_tag
         wandb.log(log)
 
