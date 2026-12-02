@@ -440,7 +440,8 @@ def run_sequential_heldout(
     agent.eval()
     N = len(val_envs)
     embed_dim = vectorhash.encoded_Phi.shape[2]
-    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta, device=str(device))
+    hopfield = Hopfield(embed_dim, beta=cfg.hopfield.beta,
+                        storage_rule=cfg.hopfield.storage_rule, device=str(device))
     rng = np.random.RandomState(seed)
     eval_rng = np.random.RandomState(seed + 1_000_003)
     goal_in_mem: dict[int, bool] = {i: False for i in range(N)}
