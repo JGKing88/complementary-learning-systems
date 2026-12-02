@@ -100,6 +100,25 @@ def _compute_log_kappa_max(update: int, base: float, end, anneal: int) -> float:
     return base + t * (float(end) - base)
 
 
+def _pm_run(cfg: TrainConfig):
+    """The paper memory results store's hook for this run (build B5), or None.
+
+    Only with --pm_run_dir. The import is deferred, so a run without the flag
+    never loads the store (test_layering's DEFERRED_UPWARD_IMPORTS).
+    """
+    if not getattr(cfg, "pm_run_dir", None):
+        return None
+    from analysis.paper_memory.store import TrainingHook
+    return TrainingHook.for_dir(cfg.pm_run_dir)
+
+
+def _pm_beat(cfg: TrainConfig, update: int, env_steps: int) -> None:
+    """Heartbeat from the update loop; the hook writes at most every 2 minutes."""
+    pm = _pm_run(cfg)
+    if pm is not None:
+        pm.beat(update, env_steps)
+
+
 def run_navigate(
     cfg: TrainConfig,
     stages: list[Stage],
@@ -810,6 +829,7 @@ def run_navigate(
             log["phase_name"] = "navigate"
             wandb.log(log)
 
+        _pm_beat(cfg, update, cum_env_steps)
         n_updates_timed += 1
         if update == 1 or update % max(int(getattr(cfg, "print_every", 10)), 1) == 0:
             # Under a state-dependent head there is no single sigma to print;
@@ -918,6 +938,9 @@ def train_navigate(
     are different operations rather than two spellings of one.
     """
     validate_train_config(cfg)
+    pm = _pm_run(cfg)
+    if pm is not None:
+        pm.start(cfg)
     warn_if_offcell_stores(cfg.env, where="train_navigate")
     # Before the encoder loads and the 12 GB scaffold builds: a refresh cadence
     # without --env_generator has nowhere to draw from, and finding that out
@@ -1095,6 +1118,8 @@ def train_navigate(
     }, os.path.join(cfg.save_dir, "navigate_final.pt"))
     run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
     run_manifest.finish(cfg.save_dir)
+    if pm is not None:
+        pm.finish()
     print(f"\nDone. Saved to {cfg.save_dir}/navigate_final.pt", flush=True)
 
     if cfg.use_wandb:
@@ -1254,6 +1279,7 @@ CFG_FIELDS: dict[str, tuple[str, ...]] = {
     "eval_max_steps": ("eval_max_steps",),
     "ckpt_every": ("ckpt_every",),
     "save_dir": ("save_dir",),
+    "pm_run_dir": ("pm_run_dir",),
     "seed": ("seed",),
     "device": ("device",),
     "use_wandb": ("use_wandb",),
@@ -1777,6 +1803,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "series (what analysis.trajectories draws rows from) "
                         "without paying for an eval at each one.")
     p.add_argument("--save_dir", type=str, default=None)
+    p.add_argument("--pm_run_dir", type=str, default=None,
+                   help="A run directory of the paper memory results store "
+                        "(runs/<run_id>/, planned first). The run writes "
+                        "heartbeat.json there at most every 2 minutes and moves "
+                        "manifest.json to running, then complete or failed, with "
+                        "its environment steps. A continuation keeps its run's "
+                        "value; a fork does not inherit it. Off by default.")
     p.add_argument("--use_wandb", action="store_true")
     p.add_argument("--wandb_project", type=str, default="hopfield-nav-phase-a-sweep")
     p.add_argument("--lambdas", type=int, nargs="+", default=[11, 12, 13])
@@ -2066,6 +2099,7 @@ def main():
         # Never inherited: that field holds where the parent wrote, and reusing
         # it would have this run overwrite its own parent.
         cfg.save_dir = args.save_dir
+        cfg.pm_run_dir = args.pm_run_dir  # likewise the parent's store record
     else:
         cfg = TrainConfig()
         apply_args(cfg, args, set(CFG_FIELDS))
@@ -2158,8 +2192,18 @@ def main():
     if resume_ck is not None:
         _check_schedule_extends(resume_ck, stages, cfg, p.error)
 
-    train_navigate(cfg, stages, load_checkpoint=args.load_checkpoint,
-                   resume_ck=resume_ck)
+    try:
+        train_navigate(cfg, stages, load_checkpoint=args.load_checkpoint,
+                       resume_ck=resume_ck)
+    except (Exception, KeyboardInterrupt) as exc:
+        # --pm_run_dir: the store's manifest says why the run stopped. A Slurm
+        # time limit (SIGTERM) raises nothing and leaves it running, which is
+        # right for a chain link the next link resumes.
+        pm = _pm_run(cfg)
+        if pm is not None:
+            pm.fail(f"{type(exc).__name__}: {exc}",
+                    status="killed" if isinstance(exc, KeyboardInterrupt) else "failed")
+        raise
 
 
 # The flags that describe *this segment* rather than the run, and so may be

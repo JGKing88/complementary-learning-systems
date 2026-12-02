@@ -1,0 +1,424 @@
+"""B5: run ids, manifests, atomic writes, heartbeats, records, the validator,
+the index and the loader."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+
+import numpy as np
+import pytest
+
+from analysis.paper_memory import cli, contract, paths, results, score, store
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    agenthash_config, complete_protocol_run, iw_config, protocol_config,
+    registered_testset, repo_contract, synthetic_blockend, synthetic_per_update,
+)
+
+pytestmark = pytest.mark.usefixtures("repo_contract")
+
+
+@pytest.fixture(autouse=True)
+def _writable_tmp():
+    """Complete runs are read-only; give pytest back write bits to clean up."""
+    yield
+    root = paths.root()
+    for dirpath, dirs, files in os.walk(root):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
+
+
+# ---------------------------------------------------------------------------
+# Run ids
+# ---------------------------------------------------------------------------
+
+def test_training_ids():
+    r = store.parse_run_id("T4-ictx-gru2048-xi-s42")
+    assert (r.kind, r.thread, r.model, r.arm, r.seed) == ("training", "T4", "ictx-gru2048", "xi", 42)
+    assert store.training_id("T2", "iw-pre", "noxi", 42) == "T2-iw-pre-noxi-s42"
+
+
+def test_protocol_and_probe_ids():
+    r = store.parse_run_id("T2-iw-ewc-noxi-s42@final--10x200--p3")
+    assert (r.kind, r.training_id, r.checkpoint, r.n_arenas, r.schedule, r.protocol_seed) == (
+        "protocol", "T2-iw-ewc-noxi-s42", "final", 10, 200, 3)
+    r = store.parse_run_id("T2-iw-ewc-noxi-s42@final--10x200--p9001--g07")
+    assert (r.protocol_seed, r.grid) == (9001, "07")
+    r = store.parse_run_id("T4-ictx-gru512-xi-s43@16M--30xk10pass--p0")
+    assert (r.checkpoint, r.schedule) == ("16M", "k10pass")
+    r = store.parse_run_id("T4-ictx-gru512-xi-s43@u700--probe-arena-id")
+    assert (r.kind, r.probe) == ("probe", "arena-id")
+    assert store.protocol_id("T1-agenthash-noxi-s44", "final", 30, 100, 7) == (
+        "T1-agenthash-noxi-s44@final--30x100--p7")
+
+
+@pytest.mark.parametrize("bad", [
+    "T2-iw-noxi", "T2-iw-both-s42", "t2-iw-noxi-s42", "T2-IW-noxi-s42",
+    "T2-iw-noxi-s042", "T2-iw-xi-noxi-s42", "T2--iw-noxi-s42",
+    "T2-iw-noxi-s42@final-10x200-p3", "T2-iw-noxi-s42@final--0x200--p3",
+    "T2-iw-noxi-s42@final--10x200", "T2-iw-noxi-s42@--10x200--p3",
+    "T2-iw-noxi-s42@final--10x200--p3--gG1", "T2 iw noxi s42",
+])
+def test_bad_ids_are_refused(bad):
+    with pytest.raises(store.StoreError):
+        store.parse_run_id(bad)
+
+
+def test_an_id_must_match_its_kind():
+    with pytest.raises(store.StoreError, match="training id, not a protocol id"):
+        store.validate_run_id("T2-iw-noxi-s42", "protocol")
+
+
+# ---------------------------------------------------------------------------
+# Planning and status
+# ---------------------------------------------------------------------------
+
+def test_plan_run_fills_the_manifest_from_the_id():
+    contract.install()
+    m = store.plan_run("T2-iw-ewc-noxi-s42@final--10x200--p3", "protocol",
+                       {"config": {"a": 1}, "model": "iw", "method": "ewc",
+                        "code": {"sha": "abc", "snapshot": "/snap"}})
+    assert (m["thread"], m["arm"], m["seed"], m["stream"], m["n_arenas"], m["schedule"],
+            m["protocol_seed"], m["checkpoint"]) == ("T2", "noxi", 42, 42, 10, 200, 3, "final")
+    assert m["status"] == "planned" and m["config_hash"] == store.config_hash({"a": 1})
+    assert m["contract"] == {"version": 1, "sha256": contract.CONTRACT_V1_SHA256, "kind": None}
+    on_disk = json.loads(store.manifest_path(m["run_id"]).read_text())
+    assert on_disk == m
+    assert set(store.REQUIRED_KEYS) <= set(on_disk)
+
+
+def test_plan_run_refuses_fields_that_disagree_with_the_id():
+    with pytest.raises(store.StoreError, match="seed = 43"):
+        store.plan_run("T2-iw-noxi-s42", "training", {"config": {}, "seed": 43})
+    with pytest.raises(store.StoreError, match="model part"):
+        store.plan_run("T2-iw-noxi-s42", "training", {"config": {}, "model": "ictx"})
+    with pytest.raises(store.StoreError, match="unknown fields"):
+        store.plan_run("T2-iw-noxi-s42", "training", {"config": {}, "sede": 42})
+    with pytest.raises(store.StoreError, match="config"):
+        store.plan_run("T2-iw-noxi-s42", "training", {})
+
+
+def test_plan_run_refuses_a_complete_id_and_a_different_config():
+    rid = "T2-iw-pre-noxi-s42"
+    store.plan_run(rid, "training", {"config": {"lr": 1}})
+    assert store.plan_run(rid, "training", {"config": {"lr": 1}})["status"] == "planned"
+    with pytest.raises(store.StoreError, match="different config needs a different id"):
+        store.plan_run(rid, "training", {"config": {"lr": 2}})
+    store.set_status(rid, "running", job="1")
+    with pytest.raises(store.StoreError, match="is running"):
+        store.plan_run(rid, "training", {"config": {"lr": 1}})
+    store.set_status(rid, "failed", reason="node failure")
+    m = store.plan_run(rid, "training", {"config": {"lr": 1}})
+    assert m["status"] == "planned"
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "failed", "planned"]
+    store.set_status(rid, "running", job="2")
+    store.set_status(rid, "complete", env_steps=5)
+    with pytest.raises(store.StoreError, match="exists as complete"):
+        store.plan_run(rid, "training", {"config": {"lr": 1}})
+
+
+def test_a_rerun_keeps_its_code():
+    rid = "T2-iw-pre-noxi-s42"
+    store.plan_run(rid, "training", {"config": {}, "code": {"sha": "aaa", "snapshot": "s"}})
+    store.set_status(rid, "killed", reason="preempted")
+    with pytest.raises(store.StoreError, match="reuses its code"):
+        store.plan_run(rid, "training", {"config": {}, "code": {"sha": "bbb", "snapshot": "t"}})
+
+
+def test_plan_run_checks_the_contract_when_given_a_kind():
+    contract.install()
+    with pytest.raises(contract.ContractError, match="input_goal_in_memory"):
+        cfg = iw_config()
+        cfg["agent"]["input_goal_in_memory"] = True
+        store.plan_run("T2-iw-pre-noxi-s42", "training",
+                       {"config": cfg, "contract_kind": "iw-pretrain"})
+    with pytest.raises(store.StoreError, match="not a training kind"):
+        store.plan_run("T2-iw-pre-noxi-s42", "training",
+                       {"config": iw_config(), "contract_kind": "iw-protocol"})
+    m = store.plan_run("T2-iw-pre-noxi-s42", "training",
+                       {"config": iw_config(), "contract_kind": "iw-pretrain"})
+    assert m["contract"]["kind"] == "iw-pretrain"
+
+
+def test_status_transitions():
+    rid = "T2-iw-pre-noxi-s42"
+    store.plan_run(rid, "training", {"config": {}})
+    with pytest.raises(store.StoreError, match="planned -> complete is not allowed"):
+        store.set_status(rid, "complete")
+    with pytest.raises(store.StoreError, match="needs a reason"):
+        store.set_status(rid, "failed")
+    m = store.set_status(rid, "running", job="11", host="h", gpu="A100")
+    m = store.set_status(rid, "running", job="12")          # the next chain link
+    assert m["slurm_jobs"] == ["11", "12"] and m["gpu"] == "A100"
+    m = store.set_status(rid, "complete", env_steps=1234)
+    assert m["env_steps"] == 1234 and m["ended"] and m["started"]
+    for s in ("running", "failed", "planned", "complete"):
+        with pytest.raises(store.StoreError, match="never changes"):
+            store.set_status(rid, s, reason="x")
+
+
+def test_a_complete_run_is_read_only():
+    rid = "T2-iw-pre-noxi-s42"
+    store.plan_run(rid, "training", {"config": {}})
+    d = store.run_path(rid)
+    (d / "ckpts").mkdir()
+    (d / "ckpts" / "u1.pt").write_bytes(b"x")
+    store.link_log(rid, "/nonexistent/slurm.out")
+    store.set_status(rid, "running", job="1")
+    store.set_status(rid, "complete", env_steps=1)
+    assert store.writable_paths(d) == []
+    assert os.path.islink(d / "log")
+    with pytest.raises(PermissionError):
+        (d / "new.txt").write_text("no")
+
+
+# ---------------------------------------------------------------------------
+# Atomic writes
+# ---------------------------------------------------------------------------
+
+def test_a_failed_write_leaves_the_old_file_and_no_temporary(tmp_path):
+    d = tmp_path / "w"
+    p = d / "a.json"
+    store.atomic_write_json(p, {"v": 1})
+
+    def boom(f):
+        f.write(b"half")
+        raise RuntimeError("killed mid-write")
+
+    with pytest.raises(RuntimeError):
+        store._atomic(p, boom)
+    assert json.loads(p.read_text()) == {"v": 1}
+    assert sorted(x.name for x in d.iterdir()) == ["a.json"]
+
+
+def test_npz_round_trip(tmp_path):
+    p = tmp_path / "r.npz"
+    store.atomic_write_npz(p, {"x": np.arange(3, dtype=np.int32)})
+    with np.load(p) as z:
+        assert z["x"].tolist() == [0, 1, 2] and z["x"].dtype == np.int32
+
+
+# ---------------------------------------------------------------------------
+# Heartbeats and the training hook
+# ---------------------------------------------------------------------------
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_heartbeat_throttles_and_measures_steps_per_second(tmp_path):
+    clock = Clock()
+    hb = store.Heartbeat(tmp_path, every_s=120, clock=clock)
+    assert hb.beat(update=1, env_steps=100)                  # the first beat writes
+    clock.t += 60
+    assert not hb.beat(update=2, env_steps=700)
+    clock.t += 60
+    assert hb.beat(update=3, env_steps=1300)
+    rec = json.loads((tmp_path / "heartbeat.json").read_text())
+    assert rec["update"] == 3 and rec["env_steps"] == 1300
+    assert rec["steps_per_s"] == pytest.approx(1200 / 120)
+    assert {"time", "host", "pid", "job"} <= set(rec)
+    clock.t += 1
+    assert hb.beat(force=True)
+
+
+def test_training_hook_start_beat_finish(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    contract.install()
+    rid = "T0-smoke-noxi-s7"
+    store.plan_run(rid, "training", {"config": {}})
+    hook = store.TrainingHook(store.run_path(rid), every_s=120)
+    hook.start({"anything": 1})
+    m = store.read_manifest(rid)
+    assert m["status"] == "running" and m["slurm_jobs"] == ["4242"]
+    hook.beat(1, 160)
+    hook.beat(2, 320)
+    hook.finish()
+    m = store.read_manifest(rid)
+    assert (m["status"], m["env_steps"]) == ("complete", 320)
+    assert json.loads((store.run_path(rid) / "heartbeat.json").read_text())["update"] == 2
+    assert store.validate(rid).valid
+
+
+def test_training_hook_fail_and_contract_refusal():
+    contract.install()
+    rid = "T2-iw-pre-noxi-s42"
+    store.plan_run(rid, "training", {"config": iw_config(), "contract_kind": "iw-pretrain"})
+    hook = store.TrainingHook(store.run_path(rid))
+    bad = iw_config()
+    bad["env"]["goal_radius"] = 0.5
+    with pytest.raises(contract.ContractError, match="env.goal_radius"):
+        hook.start(bad)
+    hook.fail("ContractError: env.goal_radius")
+    m = store.read_manifest(rid)
+    assert (m["status"], m["reason"]) == ("failed", "ContractError: env.goal_radius")
+    hook.fail("again")                                       # already ended: no change
+    assert store.read_manifest(rid)["reason"] == "ContractError: env.goal_radius"
+
+
+def test_hook_without_a_manifest_refuses_to_start(tmp_path):
+    hook = store.TrainingHook(tmp_path / "nowhere")
+    with pytest.raises(store.StoreError, match="plan the run first"):
+        hook.start()
+    hook.fail("x")                                           # nothing to record
+
+
+def test_for_dir_shares_one_hook_per_directory(tmp_path):
+    a = store.TrainingHook.for_dir(tmp_path / "r")
+    assert store.TrainingHook.for_dir(str(tmp_path / "r")) is a
+
+
+# ---------------------------------------------------------------------------
+# Records
+# ---------------------------------------------------------------------------
+
+def _planned_protocol(rid="T2-iw-ewc-noxi-s42@final--3x2--p0"):
+    contract.install()
+    store.plan_run(rid, "protocol", {"config": {"blockend_episodes": 4}})
+    return rid
+
+
+def test_records_are_checked_against_the_schema():
+    rid = _planned_protocol()
+    store.write_record(rid, store.BLOCKEND, synthetic_blockend())
+    store.write_record(rid, store.PER_UPDATE, synthetic_per_update())
+    cases = []
+    r = synthetic_blockend(); r["steps"] = r["steps"].astype(np.int64); cases.append((r, "dtype"))
+    r = synthetic_blockend(); r["reached"] = r["reached"][:, :, :3]; cases.append((r, "axis 2"))
+    r = synthetic_blockend(); r["reached"][0, 1, 0] = True; cases.append((r, "before an arena arrives"))
+    r = synthetic_blockend(); r["steps"][1, 1, 0] = 101; cases.append((r, "outside"))
+    r = synthetic_blockend(); r["path_len"][2, 0, 1] = np.nan; cases.append((r, "finite"))
+    r = synthetic_blockend(); r["arena_ids"][:] = [1, 1, 2]; cases.append((r, "distinct"))
+    r = synthetic_blockend(); del r["optimal_len"]; cases.append((r, "missing arrays"))
+    for rec, msg in cases:
+        with pytest.raises(store.StoreError, match=msg):
+            store.write_record(rid, store.BLOCKEND, rec)
+    p = synthetic_per_update(); p["block"][:] = [0, 0, 1, 2, 2, 2]
+    with pytest.raises(store.StoreError, match="2 updates"):
+        store.write_record(rid, store.PER_UPDATE, p)
+    p = synthetic_per_update(); p["store_steps"][0] = 201
+    with pytest.raises(store.StoreError, match="store_steps"):
+        store.write_record(rid, store.PER_UPDATE, p)
+    p = synthetic_per_update(); p["eval_reached"][0, 2] = True
+    with pytest.raises(store.StoreError, match="before an arena arrives"):
+        store.write_record(rid, store.PER_UPDATE, p)
+
+
+def test_records_only_for_open_protocol_runs():
+    store.plan_run("T2-iw-pre-noxi-s42", "training", {"config": {}})
+    with pytest.raises(store.StoreError, match="training run"):
+        store.write_record("T2-iw-pre-noxi-s42", store.BLOCKEND, synthetic_blockend())
+    rid = complete_protocol_run()
+    with pytest.raises(store.StoreError, match="never change"):
+        store.write_record(rid, store.BLOCKEND, synthetic_blockend())
+
+
+# ---------------------------------------------------------------------------
+# The validator
+# ---------------------------------------------------------------------------
+
+def test_a_complete_scored_run_validates_and_records_its_verdict():
+    rid = complete_protocol_run()
+    score.score(rid)
+    v = store.validate(rid)
+    assert v.valid, v.problems
+    m = store.read_manifest(rid)
+    assert m["validation"]["verdict"] == "valid"
+    assert store.writable_paths(store.run_path(rid)) == []
+    assert cli.main(["validate", rid]) == 0
+
+
+def test_the_validator_catches_tampering():
+    rid = complete_protocol_run()
+    score.score(rid)
+    d = store.run_path(rid)
+    m = store.read_manifest(rid)
+    m["config"]["blockend_episodes"] = 5
+    store.write_into_run(d, store.MANIFEST, lambda p: store.atomic_write_json(p, m))
+    s = json.loads((d / store.SUMMARY).read_text())
+    s["ACC"] = 0.99
+    store.write_into_run(d, store.SUMMARY, lambda p: store.atomic_write_json(p, s))
+    os.chmod(d / store.BLOCKEND, 0o664)
+    v = store.validate(rid)
+    text = "\n".join(v.problems)
+    assert not v.valid
+    assert "config hashes to" in text
+    assert "ACC is 0.99" in text
+    assert "writable" in text
+    assert "axis 2 (E) is 4, expected 5" in text
+
+
+def test_validator_on_a_missing_record_and_a_failed_run():
+    rid = _planned_protocol()
+    store.set_status(rid, "running", job="1")
+    store.write_record(rid, store.BLOCKEND, synthetic_blockend())
+    store.set_status(rid, "complete")
+    v = store.validate(rid)
+    assert any("without per_update.npz" in p for p in v.problems)
+    rid2 = _planned_protocol("T2-iw-ewc-noxi-s42@final--3x2--p1")
+    store.set_status(rid2, "failed", reason="out of memory")
+    assert store.validate(rid2).valid                  # its record is consistent
+    assert store.read_manifest(rid2)["validation"]["verdict"] == "valid"
+
+
+def test_validator_checks_contract_runs_against_the_contract():
+    sha = registered_testset()
+    cfg = protocol_config("iw", iw_config(), sha)
+    rid = "T2-iw-ewc-noxi-s42@final--10x100--p0"
+    store.plan_run(rid, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
+                                     "contract_kind": "iw-protocol"})
+    assert store.validate(rid, write=False).valid
+    d = store.run_path(rid)
+    m = store.read_manifest(rid)
+    m["config"]["sampled"] = False
+    m["config_hash"] = store.config_hash(m["config"])
+    store.atomic_write_json(d / store.MANIFEST, m)
+    v = store.validate(rid, write=False)
+    assert any("sampled" in p for p in v.problems)
+    assert store.read_manifest(rid)["validation"] is None    # running/planned: not written
+
+
+# ---------------------------------------------------------------------------
+# The index and the loader
+# ---------------------------------------------------------------------------
+
+def test_index_keeps_every_run_and_the_loader_reads_it(capsys):
+    rid = complete_protocol_run()
+    score.score(rid)
+    store.validate(rid)
+    rid2 = _planned_protocol("T2-iw-ewc-xi-s42@final--3x2--p0")
+    store.set_status(rid2, "killed", reason="preempted")
+    store.validate(rid2)
+    store.plan_run("T2-iw-pre-noxi-s42", "training", {"config": {}})
+    bad = paths.run_dir("T9-broken-noxi-s1")
+    bad.mkdir(parents=True)
+    (bad / "manifest.json").write_text("{not json")
+    assert cli.main(["index"]) == 0
+    df = results.runs()
+    assert len(df) == 4
+    assert set(df["status"]) == {"complete", "killed", "planned", "unreadable"}
+    assert df.set_index("run_id").loc[rid2, "reason"] == "preempted"
+    assert results.runs(kind="protocol", arm="xi")["run_id"].tolist() == [rid2]
+    assert results.runs(schedule=2, n_arenas=3, valid=True)["run_id"].tolist() == [rid, rid2]
+    assert results.runs(seed=[42], status="complete")["run_id"].tolist() == [rid]
+    assert df.attrs["index_sha256"] == results.index_sha256()
+
+
+def test_loader_reads_one_run_and_tidy_table():
+    rid = complete_protocol_run()
+    score.score(rid)
+    store.validate(rid)
+    store.write_index()
+    assert results.blockend(rid)["reached"].shape == (3, 3, 4)
+    assert results.per_update(rid)["block"].tolist() == [0, 0, 1, 1, 2, 2]
+    assert results.summary(rid)["ACC"] == pytest.approx(0.5)
+    t = results.table(model="iw", n=3, schedule=2)
+    assert len(t) == 4 + 3 + 3
+    acc = t[(t.metric == "ACC")]
+    assert acc["value"].tolist() == [pytest.approx(0.5)]
+    by_n = t[t.metric == "success_vs_n"].sort_values("position")
+    assert by_n["position"].tolist() == [1, 2, 3]
+    assert results.table(model="ictx").empty
