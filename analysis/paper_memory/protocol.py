@@ -31,17 +31,34 @@ stream for action noise (``episode_rng``), so an episode's actions do not
 depend on which other episodes share its batch, and two models see the same
 start in every episode.
 
-Episodes. An episode starts with the agent on its start cell facing north,
-with no previous move (the env's last displacement is zeroed; the old protocol
-carried the env's last move over from its previous episode). At step t the
-driver checks whether the agent is within the goal radius, builds the
-observation, and asks the adapter for an action. If the agent is at the goal
+Episodes. An episode starts with the agent on its start cell facing north.
+The driver zeroes, for every adapter, the inputs a step reads from the step
+before: the heading (0 rad, north), the previous displacement (0, 0), the
+previous action (0, 0) and the previous reward (0). The old protocol carried
+the env's last move over from its previous episode. Anything else a model
+carries between episodes (a recurrent state, a memory) is the adapter's. At
+step t the driver checks whether the agent is within the goal radius, builds
+the observation (``Obs``: the view, this step's reward and the previous
+step's action, reward and displacement), and asks the adapter for an action.
+The view after a move is the one the env's ``step`` returned, so the driver
+casts the rays once per move. If the agent is at the goal
 the episode ends there, reached at step t, and the action is not taken; the
 adapter still sees that last observation, so a model whose state carries
 across episodes sees the goal reward. Otherwise the env takes the action. An
 episode that never arrives ends after ``cap`` actions. This is the old
 protocol's ENDS_ON_ARRIVAL contract (``world/episode.py``,
 ``evaluation/protocols.run_mini_episode``).
+
+Numerics. Before it builds a config or plays an episode, the driver turns
+TF32 off in cuDNN and in CUDA matmuls and keeps cuDNN's autotuner off
+(``set_numerics``; runbook 0.4), and the config records those flags and the
+torch and cuDNN versions. With cuDNN's TF32 on (torch's default), Agent-HaSH's
+first-step action for the same episode differed by up to 1.1e-3 between a
+batch of 3 and a batch of 1 on an A100, 132 of 210 evaluation episodes then
+had an action off by more than 1e-3, and block-end success differed per
+episode; with it off the first-step difference was 1e-6, 5 episodes differed
+by more than 1e-3 and success matched per episode (job 31391811,
+``smoke/pm_build/B6/diag_a4_a100/diag_a4.json``).
 
 Records (``store.py``'s schemas). ``steps`` is the number of moves made: the
 arrival step for a reached episode, the cap otherwise. ``path_len`` is the
@@ -113,8 +130,11 @@ OPTIMAL_LEN_RULE = ("max(L2(start cell centre, goal cell centre) - goal_radius, 
                     "whose walls are its boundary, so the straight segment is attainable")
 STEPS_RULE = ("moves made: the arrival step if reached (the action at the arrival step "
               "is not taken), else the cap")
-EPISODE_START_RULE = ("start cell from testsets.start_cell, facing north, previous move "
-                      "zeroed; controller state per the adapter")
+EPISODE_START_RULE = ("start cell from testsets.start_cell; the driver zeroes, for every "
+                      "adapter, the heading (0 rad, north), the previous displacement (0, 0), "
+                      "the previous action (0, 0) and the previous reward (0), and the first "
+                      "view is from the start cell facing north; a recurrent state or memory "
+                      "carried between episodes is the adapter's")
 
 
 class ProtocolError(RuntimeError):
@@ -123,6 +143,28 @@ class ProtocolError(RuntimeError):
 
 class FingerprintChanged(ProtocolError):
     """An adapter's fingerprint changed across an evaluation batch."""
+
+
+NUMERICS_KEYS = ("cudnn_allow_tf32", "cuda_matmul_allow_tf32", "cudnn_benchmark",
+                 "torch_version", "cudnn_version")
+
+
+def set_numerics() -> dict:
+    """Turn TF32 off in cuDNN and CUDA matmuls and cuDNN's autotuner off, for
+    every model in this process, and return the flags as read back and the
+    torch and cuDNN versions (the config's ``NUMERICS_KEYS``). See the module
+    docstring."""
+    import torch
+
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+    v = torch.backends.cudnn.version()
+    return {"cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+            "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+            "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+            "torch_version": str(torch.__version__),
+            "cudnn_version": None if v is None else int(v)}
 
 
 # ---------------------------------------------------------------------------
@@ -214,21 +256,32 @@ def fig3_arena_specs(cfg, env_seed: int, n: int = FIG3["n_arenas"]) -> list:
 class Obs:
     """What an adapter sees at one step of one episode.
 
-    ``env`` is the episode's own env: its view (``env.obs()``), snapped cell
-    (``env.current_location``), heading and last move
-    (``env._last_displacement``) are the inputs a policy may read. ``reward``
-    is the env's reward for this step, goal reward at the goal and minus the
-    time penalty elsewhere, the current-reward input. ``at_goal`` is the
-    oracle store's trigger and ``arena.goal`` the teacher's and the oracle
-    store's target; neither is a policy input. ``rng`` is the episode's
-    action-noise stream (``episode_rng``): an adapter draws every random
-    number of its action from it and from nothing else.
+    The policy inputs: ``view`` is the env's observation from where the agent
+    stands, facing ``heading`` (radians clockwise from north). ``reward`` is
+    the env's reward for this step, goal reward at the goal and minus the time
+    penalty elsewhere, the current-reward input. ``prev_action`` (float32,
+    shape (2,), the action as the adapter returned it), ``prev_reward`` and
+    ``prev_displacement`` (the move the env made, shape (2,)) are the previous
+    step's, and all zero at t = 0 (``EPISODE_START_RULE``). An adapter reads
+    them here rather than keeping them itself. ``env`` is the episode's own
+    env, for its snapped cell (``env.current_location``) and geometry; an
+    adapter never steps it.
+
+    ``at_goal`` is the oracle store's trigger and ``arena.goal`` the teacher's
+    and the oracle store's target; neither is a policy input. ``rng`` is the
+    episode's action-noise stream (``episode_rng``): an adapter draws every
+    random number of its action from it and from nothing else.
     """
     env: Any
     arena: Arena
     t: int
     at_goal: bool
     reward: float
+    view: np.ndarray
+    heading: float
+    prev_action: np.ndarray
+    prev_reward: float
+    prev_displacement: np.ndarray
     rng: np.random.Generator
     mode: str
     key: tuple
@@ -306,9 +359,20 @@ class Adapter:
     still take a different path when a rounding difference tips a draw or a
     cell boundary (Agent-HaSH: 5 of 210 episodes, see its adapter).
 
-    In ``EVAL`` mode nothing may store or learn. The driver checks this with
-    ``fingerprint()`` (a hash of everything that carries across episodes:
-    memory, weights, carried state) around every evaluation batch.
+    In ``EVAL`` mode nothing may store or learn. The driver checks this by
+    comparing ``fingerprint()`` before and after every evaluation batch. The
+    fingerprint must hash everything that could carry learning across an
+    evaluation batch: the weights and their ``.grad``, optimizer state, replay
+    buffers, running normalisers, EWC or SI statistics, memories, and any
+    state carried between episodes, with the scalars and config that set how
+    they are used. Anything left out is a channel the check cannot see.
+    Hashing a frozen part only when it changed is allowed if the result is
+    exactly the full hash (see ``agenthash_adapter.TensorDigest``).
+
+    Per-step inputs the driver owns (``Obs``): an adapter reads the view, the
+    reward and the previous step's action, reward and displacement there and
+    keeps none of them itself, so every model starts every episode from the
+    same zeroed inputs.
     """
 
     name = "adapter"
@@ -407,9 +471,15 @@ def _play(adapter: Adapter, rows: list[Row], cap: int, mode: str, *, batch: bool
     envs = [r.arena.new_env() for r in rows]
     for env, r in zip(envs, rows):
         env.set_position(r.start)
+        env._heading_rad = 0.0                       # EPISODE_START_RULE
         if hasattr(env, "_last_displacement"):
             env._last_displacement = np.zeros(2, dtype=np.float64)
     rngs = [episode_rng(*r.key) for r in rows]
+    views = [env.obs() for env in envs]
+    rewards = [float(env.reward()) for env in envs]
+    prev_action = [np.zeros(2, dtype=np.float32) for _ in rows]
+    prev_reward = [0.0] * B
+    prev_disp = [np.zeros(2, dtype=np.float64) for _ in rows]
     if batch:
         adapter.begin_eval_batch([r.arena for r in rows], [r.start for r in rows])
     else:
@@ -427,9 +497,10 @@ def _play(adapter: Adapter, rows: list[Row], cap: int, mode: str, *, batch: bool
         obs = []
         for i in active:
             env = envs[i]
-            g = bool(at_goal(env))
-            obs.append(Obs(env=env, arena=rows[i].arena, t=t, at_goal=g,
-                           reward=float(env.reward()), rng=rngs[i], mode=mode,
+            obs.append(Obs(env=env, arena=rows[i].arena, t=t, at_goal=bool(at_goal(env)),
+                           reward=rewards[i], view=views[i], heading=float(env.heading),
+                           prev_action=prev_action[i].copy(), prev_reward=prev_reward[i],
+                           prev_displacement=prev_disp[i].copy(), rng=rngs[i], mode=mode,
                            key=rows[i].key))
         if batch:
             acts = np.asarray(adapter.act_batch(obs, np.asarray(active, dtype=np.int64)))
@@ -447,10 +518,17 @@ def _play(adapter: Adapter, rows: list[Row], cap: int, mode: str, *, batch: bool
                 steps[i] = t
                 final[i] = tuple(int(v) for v in envs[i].current_location)
                 continue
-            envs[i].step(acts[n])
+            state = envs[i].step(acts[n])
             xy = env_xy_float(envs[i])
             path[i] += float(np.linalg.norm(xy - prev_xy[i]))
+            prev_disp[i] = (np.array(envs[i]._last_displacement, dtype=np.float64)
+                            if hasattr(envs[i], "_last_displacement")
+                            else np.asarray(xy - prev_xy[i], dtype=np.float64))
             prev_xy[i] = xy
+            prev_action[i] = np.array(acts[n], dtype=np.float32)
+            prev_reward[i] = rewards[i]
+            views[i] = state.obs
+            rewards[i] = float(state.reward)
             still.append(i)
         active = still
     for i in active:
@@ -511,6 +589,7 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
     "n_stored": int}``, the arrays in ``store.py``'s schemas with K =
     len(arenas), T = K * schedule and E = blockend_episodes.
     """
+    set_numerics()
     K, E, S = len(arenas), int(blockend_episodes), int(schedule)
     if K < 1 or S < 1 or E < 1:
         raise ValueError("need at least one arena, one update per block and one "
@@ -586,6 +665,7 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
     """
     if regression not in (None, "fig3"):
         raise ValueError(f"unknown regression {regression!r}")
+    numerics = set_numerics()
     if regression == "fig3":
         kind, sha, final = None, None, False
         goal_radius = FIG3["goal_radius"]
@@ -628,6 +708,7 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         "optimal_len_rule": OPTIMAL_LEN_RULE,
         "steps_rule": STEPS_RULE,
         "episode_start_rule": EPISODE_START_RULE,
+        **numerics,
     }
     cfg.update(adapter.get("config_keys", {}))
     return cfg
@@ -658,7 +739,15 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     launcher planned it with the same config), moves it to running, writes
     heartbeats, ``arenas.json`` and both records, and marks it complete. Any
     error marks it failed, and SIGTERM marks it killed, with the reason.
+    The config must record this process's numerics (``protocol_config``
+    writes them; ``set_numerics``).
     """
+    numerics = set_numerics()
+    wrong = {k: (config.get(k, "missing"), v) for k, v in numerics.items()
+             if config.get(k, "missing") != v}
+    if wrong:
+        raise ProtocolError(f"config numerics differ from this process's "
+                            f"(config, process): {wrong}; build it with protocol_config")
     rid = store.validate_run_id(run_id, "protocol")
     if contract_kind is not None:
         contract.check(contract_kind, rid.arm, config)
@@ -731,6 +820,7 @@ def agenthash_run(run_id: str, *, checkpoint: str, stream: int, protocol_seed: i
     """
     from .agenthash_adapter import AgentHashAdapter, AgentHashModel
 
+    set_numerics()
     rid = store.validate_run_id(run_id, "protocol")
     if rid.seed != int(stream):
         raise ProtocolError(f"run id {run_id} names training seed {rid.seed}; "
