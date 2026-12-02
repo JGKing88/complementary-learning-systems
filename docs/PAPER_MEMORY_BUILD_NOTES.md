@@ -52,7 +52,8 @@ block in `config.py` with a comment naming the build, and keep edits to
 |---|---|
 | `--arena_stream <file>` | B2 |
 | `--pm_run_dir <dir>` (heartbeat and manifest updates) | B5 |
-| `--ckpt_step_targets`, `--encoded_state_unit_var` | B13 |
+| `--ckpt_step_targets`, `--encoded_state_unit_var`, `--exit_before_slurm_end_min`, `--stop_at_gate_n` | B13 |
+| `--label_speed_frac` (the cloning and DAgger label speed as a fraction of the step range; the contract checks this name at 0.9) | B9 |
 
 ## Where code runs
 
