@@ -60,6 +60,17 @@ everything to main, and started wave 1 the same day.
   be slower. Backpropagation through whole lifetimes at width 2048, three
   layers and 16 sequences may need 35 to 70 GB of GPU memory (an estimate,
   not a measurement); the pilot measures it.
+- Measured by B13 on 2026-12-02 (A100 80 GB, 10 arenas forced, untrained
+  student, `cls_runs/smoke/pm_build/B13/`):
+
+  | width | steps per update | time per update | GPU memory |
+  |---|---|---|---|
+  | 512 | about 435k | about 390 s | 48.5 GB |
+  | 2048, two accumulated passes of 8 | about 431k | about 400 s | 66 GB; the full batch of 16 needs more than 80 GB |
+
+  Most trials hit the 200-step cap, so trials will shorten as the student
+  learns. Both widths need an 80 GB GPU. Rollouts dominate the time, so the
+  160M cap takes about 40 to 45 hours at either width.
 - Agent-HaSH's arena stream is not saved: `world.json` holds only the last
   update's 20 arenas. The stream has to be replayed from the seed and the
   generator flags (§3.1). After update 1,000 the refresher draws new arenas
@@ -99,6 +110,8 @@ doing so is noted.
 | 12-02 | the per-update arena check also hashes the built walls and panorama, not only the spec fields | a loader that built different walls from the same seed would otherwise pass | none |
 | 12-02 | start cells exclude cells within the goal radius (at radius 1, the goal and its 4 neighbours) | a start inside the radius succeeds at step 0 and gives SPL a zero-length path; at Fig 3's radius 0.5 the rule equals the old one | re-mint nothing; rerun any protocol run made before the change |
 | 12-02 | the test and tuning sets' val seed is derived from the stream, the kind and the protocol seed, not the bare protocol seed | with the bare seed, streams 42 and 43 shared walls at the same protocol seed, so error bars over training seeds would understate test-set variance | re-mint the sets (seconds) and rerun protocol runs made before |
+| 12-02 | the curriculum gate counts each row (each of the 16 sequences per update) as one lifetime, so its window of 200 fills in 12.5 updates; the window clears after each move | counting each 8-row block as one lifetime would take at least 800 updates, 90 to 134M of the 160M budget, just to climb from 2 to 10 arenas; the 200 sets the sample size of the success estimate, and each row is an independent rollout | retrain any in-context run started before |
+| 12-02 | the in-context trainer writes a resume file every few updates and saves and exits cleanly before a link's Slurm limit; periodic checkpoints are off, leaving step-target checkpoints and the resume file | at about 400 s per update, a resume file every 25 updates would lose up to 2.7 h per 5.5-hour link; D11 keeps only step targets and the resume file | none |
 
 ---
 
