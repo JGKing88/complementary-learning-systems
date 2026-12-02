@@ -203,6 +203,16 @@ does nothing to a rank output, but the agent sets the Hopfield beta from it, so 
 Runs are `$CLS_CKPTS/navigate_le4_<tag>a95m2p_gseh_s<seed>`, held-out results
 `$CLS_RESULTS/embed_width/le4_<tag>a95m2p_gseh_s<seed>`.
 
+The runs' `run.json` has an empty `git` field: 78cb61b's manifest code calls git, which a
+snapshot does not have, and does not read the snapshot's `GIT_COMMIT`. The commit is in
+`$CLS_RUNS/code/le4_agent_a17dc2a/GIT_COMMIT` (le4-agent @ a17dc2a).
+
+| Tag | Encoder | Bump |
+|---|---|---|
+| d0 | att0.5 (`w52_attract_fwhm/001_att0.5_seed=43`), the reference | 0.25 |
+| r45s43 | claim, radius 4.5 (`w73b_e4_radius/000_e4form_r4.5_seed=43`) | 0.25 |
+| dspc47 | distilled E4, complex products at 47% (`learn_e4_distill/spc2048_f10_mixsmall_seed=43`) | 0.10 |
+
 ## 5. Results
 
 ### 5.1 Stage 1: fitting networks directly to E4
