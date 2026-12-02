@@ -256,6 +256,11 @@ def _at_goal_l2(pos, goal, radius: float = 0.5):
     raise ValueError(f"pos must be (2,) or (B, 2), got shape {pos_arr.shape}")
 
 
+# The public name, for code outside `world` that must apply the env's own
+# at-goal rule (paper_memory's start cells). The env calls `_at_goal_l2`.
+at_goal_l2 = _at_goal_l2
+
+
 def max_offcell_offset(goal_radius: float) -> int:
     """Largest per-axis cell offset between an at-goal position and the goal.
 

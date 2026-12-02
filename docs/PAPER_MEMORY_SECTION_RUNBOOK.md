@@ -624,9 +624,12 @@ paper_memory/
     summary.json         protocol runs: scores from the one scorer
     log                  symlink to the Slurm log
   index/runs.csv         rebuilt from the manifests by `pm index` (CSV: no pyarrow)
-  figures/               each figure, with a sidecar of the index hash and run ids
   status/                watchdog status, events log, ledger, daily notes
 ```
+
+Figures go to `cls_paths.figures_dir()/paper_memory/`, each with a sidecar of
+the index hash and run ids. They sit outside the store because `cls_paths`
+owns every output directory name (`test_layering.py` rule 6).
 
 **Run ids.** They are deterministic and readable, so the same run cannot go
 out twice under different names.

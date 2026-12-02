@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from cls_paths import figures_dir as cls_figures_dir
 from cls_paths import runs_root
 
 
@@ -54,7 +55,9 @@ def index_dir() -> Path:
 
 
 def figures_dir() -> Path:
-    return root() / "figures"
+    """Figures go under the repo's figure root, not the store (cls_paths
+    owns every output directory name)."""
+    return cls_figures_dir() / "paper_memory"
 
 
 def status_dir() -> Path:

@@ -306,7 +306,7 @@ def check_world(world: dict, cfg, initial, lines) -> dict:
             "world_spec_hash": world.get("spec_hash")}
 
 
-def _git_sha() -> str | None:
+def git_sha() -> str | None:
     root = Path(__file__).resolve().parents[2]
     try:
         return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
@@ -365,7 +365,7 @@ def export(seed: int, out_dir=None, *, run_dir=None,
         "source_run_dir": str(run_dir),
         "run_json_sha256": _sha256(run_dir / "run.json"),
         "source_git": run.get("git"),
-        "exporter_git": _git_sha(),
+        "exporter_git": git_sha(),
         "generator": {field: _get(cfg, field) for field in GENERATOR_FLAGS},
         "world_check": world_check,
         "arenas_per_update": len(lines[0]),

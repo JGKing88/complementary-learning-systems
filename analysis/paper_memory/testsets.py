@@ -49,7 +49,7 @@ episode)`` hashes its key with blake2b and takes the hash modulo the number of
 legal cells, so it has no state, gives the same cell on every machine, and costs
 one hash per episode. ``legal_start_cells(size, goal, goal_radius)`` holds the
 rule: every cell whose centre lies outside the goal radius of the goal's centre,
-by the env's own at-goal predicate (``env._at_goal_l2``, inclusive). At radius 1
+by the env's own at-goal predicate (``env.at_goal_l2``, inclusive). At radius 1
 that excludes the goal and its 4 neighbours; at radius 0.5 only the goal, the
 rule of the old protocol (``evaluation.metrics.random_start``). A start inside
 the radius would succeed at step 0, test nothing, and give SPL an optimal path
@@ -79,7 +79,7 @@ import numpy as np
 
 from hopfield_nav.world import domains as dom
 from hopfield_nav.world.arena_stream import ArenaSpec
-from hopfield_nav.world.env import _at_goal_l2
+from hopfield_nav.world.env import at_goal_l2
 from hopfield_nav.world.generate import (live_wall_bits, make_val_set,
                                          parse_levels, wall_code_for)
 from hopfield_nav.world.spec import WorldSpec
@@ -654,10 +654,10 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
         shas[path.name] = sha
         _write_atomic(path.parent / SHA_FILE, _dumps(shas))
     if status == "written":
-        from .stream import _git_sha
+        from .stream import git_sha
         prov = _read_json(path.parent / PROVENANCE_FILE, {})
         prov[path.name] = {
-            "sha256": sha, "git": _git_sha(),
+            "sha256": sha, "git": git_sha(),
             "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "world_json": info["world_json"], "stream_file": rec.path,
             "val_seed": seed, "val_seed_rule": VAL_SEED_RULE,
@@ -727,7 +727,7 @@ def legal_start_cells(size: int, goal: tuple[int, int],
 
     Every cell of the ``size`` x ``size`` arena whose centre is not within
     ``goal_radius`` of the goal's centre, by the env's own at-goal predicate
-    (``_at_goal_l2``: squared distance <= radius squared). At radius 1 that
+    (``at_goal_l2``: squared distance <= radius squared). At radius 1 that
     leaves out the goal and its 4 neighbours, at radius 0.5 only the goal (the
     old protocol's ``random_start``). A start the predicate accepts would end
     the episode at step 0. Ordered by x, then y. The order is part of
@@ -741,7 +741,7 @@ def legal_start_cells(size: int, goal: tuple[int, int],
     if not goal_radius >= 0:
         raise ValueError(f"goal radius must be >= 0, got {goal_radius}")
     cells = tuple((x, y) for x in range(size) for y in range(size)
-                  if not _at_goal_l2((x, y), goal, goal_radius))
+                  if not at_goal_l2((x, y), goal, goal_radius))
     if not cells:
         raise ValueError(f"goal radius {goal_radius} covers every cell of a "
                          f"{size}x{size} arena")
