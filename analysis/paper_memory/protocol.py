@@ -300,8 +300,11 @@ class Adapter:
     row still going. Rows are numbered in the order ``begin_eval_batch`` got
     them; ``act_batch`` gets the observations of the rows still going and
     their numbers. Batched and one-at-a-time evaluation must give the same
-    actions for the same episode: each row keeps its own state, and every
-    random draw comes from ``obs.rng``.
+    actions for the same episode up to float rounding: each row keeps its own
+    state, and every random draw comes from ``obs.rng``. On a GPU a row's
+    forward pass rounds differently in a batch than alone, so an episode can
+    still take a different path when a rounding difference tips a draw or a
+    cell boundary (Agent-HaSH: 5 of 210 episodes, see its adapter).
 
     In ``EVAL`` mode nothing may store or learn. The driver checks this with
     ``fingerprint()`` (a hash of everything that carries across episodes:
