@@ -42,16 +42,26 @@ def _new_process():
     store.TrainingHook._by_dir.clear()
 
 
-def _fake_train(finish: bool, update: int, steps: int, fill: bool = False):
-    """train_navigate's store calls without the training: start, beat, and
-    finish only when the run really ends. ``fill`` mimics a resumed link,
-    whose config comes from a checkpoint with the startup fills in it."""
+def _fill(cfg):
+    cfg.encoder_gain = 5.0
+    cfg.hopfield.beta = 5.0
+
+
+def _fake_train(finish: bool, update: int, steps: int, resumed: bool = False,
+                exit_code=None):
+    """train_navigate's store calls without the training: start, the startup
+    fills and their record, beat, and finish only when the run really ends.
+    ``resumed`` mimics a later link, whose config comes from a checkpoint with
+    the fills already in it. ``exit_code`` raises SystemExit after start."""
     def train_navigate(cfg, stages, load_checkpoint=None, resume_ck=None):
-        if fill:
-            cfg.encoder_gain = 5.0
-            cfg.hopfield.beta = 5.0
+        if resumed:
+            _fill(cfg)
         pm = tn._pm_run(cfg)
         pm.start(cfg)
+        if exit_code is not None:
+            raise SystemExit(exit_code)
+        _fill(cfg)
+        pm.record_derived(cfg)
         tn._pm_beat(cfg, update, steps)
         if finish:
             pm.finish()
@@ -76,7 +86,7 @@ def test_a_link_exit_leaves_the_run_running_and_the_next_link_ends_it(
     assert not store.TrainingHook.for_dir(d).open
 
     _new_process()
-    monkeypatch.setattr(tn, "train_navigate", _fake_train(True, 9, 900, fill=True))
+    monkeypatch.setattr(tn, "train_navigate", _fake_train(True, 9, 900, resumed=True))
     tn.main(argv)
     m = store.read_manifest(RID)
     assert (m["status"], m["env_steps"]) == ("complete", 900)
@@ -97,6 +107,29 @@ def test_a_link_with_a_changed_config_fails_the_run(monkeypatch, tmp_path):
         tn.main([*argv, "--goal_radius", "0.5"])
     m = store.read_manifest(RID)
     assert m["status"] == "failed" and "env.goal_radius" in m["reason"]
+
+
+def test_a_system_exit_after_start(monkeypatch, tmp_path):
+    """A preflight's SystemExit (a message, so a nonzero code) fails the run;
+    SystemExit(0) is a normal exit and, like a return, ends a link."""
+    contract.install()
+    d = store.run_path(RID)
+    argv = _argv(d, tmp_path)
+    store.plan_run(RID, "smoke", {"config": asdict(tn.build_run(argv)[0])})
+    _new_process()
+    monkeypatch.setattr(tn, "train_navigate", _fake_train(False, 1, 1, exit_code=0))
+    with pytest.raises(SystemExit):
+        tn.main(argv)
+    assert store.read_manifest(RID)["status"] == "running"
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "link_done"
+    _new_process()
+    monkeypatch.setattr(tn, "train_navigate",
+                        _fake_train(False, 1, 1, exit_code="ERROR [train]: preflight"))
+    with pytest.raises(SystemExit):
+        tn.main(argv)
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed" and m["reason"] == "SystemExit: ERROR [train]: preflight"
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
 
 
 def test_without_the_flag_main_never_touches_the_store(monkeypatch, tmp_path):

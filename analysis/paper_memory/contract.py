@@ -9,8 +9,9 @@ git. ``CONTRACT_V1_SHA256`` below is the sha256 of that file's bytes, so an edit
 to the file without a matching edit here fails every check. Changing either is
 Jack's decision and makes a new version.
 
-Every training and protocol entry point calls ``check(kind, arm, config)`` at
-start and refuses to run on a mismatch; ``ContractError`` lists every mismatch,
+Every training and protocol entry point calls
+``check(kind, arm, config, run_model)`` at start and refuses to run on a
+mismatch; ``ContractError`` lists every mismatch,
 not only the first.
 
 Kinds and what ``check`` reads
@@ -25,13 +26,16 @@ Trainer kinds (``iw-pretrain``, ``meta-train``, ``ictx-train``,
 input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
 network groups, the kind's own entries (``lifetime_order`` for the in-context
 kinds), the arena source (``arena_stream``, ``place_region`` and the other
-generator flags) and the budget (``ckpt_step_targets`` and
-``stop_at_last_step_target``). Where the arm feeds xi, or the memory is
+generator flags; the stream file must be the config seed's) and the budget
+(``ckpt_step_targets`` and ``stop_at_last_step_target``). Where the arm feeds
+xi, or the memory is
 Agent-HaSH's, the encoder must be E4 by path and by the file's sha256. Where
 the kind's learner is not PPO (cloning, DAgger) the head's initial spread and
 the label speed are checked too; where its ``returns`` flag is set
-(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is. With
-``run_model`` (the model the run id names), the kind's model must equal it.
+(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is. The kind's
+model must be ``run_model``, the model the run id names. The store ties the
+rest of the run id (seed, stream, protocol seed, arena count, schedule, grid
+point) to the config (``store._id_problems``).
 
 Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
 ``ictx-protocol``) take the protocol run's config, a mapping with these keys:
@@ -87,7 +91,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "9cdcfabaa12fff00b6f9667e18abe9ef736e2224f69ea2dfc9f6d84f3c0aa8e1"
+CONTRACT_V1_SHA256 = "bf70882fa9a3831726b5ce7455ee546acaef832c06a2fa1183b5e2c518a0cda5"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -438,7 +442,11 @@ def _with_defaults(cfg: Mapping) -> dict:
 
 def _lookup(cfg: Mapping, name: str) -> list[tuple[str, Any]]:
     """Every (dotted path, value) for field ``name`` at the top level and one
-    block down."""
+    block down. A dotted name (``hopfield.alpha``) names one block's field."""
+    if "." in name:
+        block, leaf = name.split(".", 1)
+        sub = cfg.get(block)
+        return [(name, sub[leaf])] if isinstance(sub, Mapping) and leaf in sub else []
     found = []
     if name in cfg and not isinstance(cfg[name], Mapping):
         found.append((name, cfg[name]))
@@ -529,13 +537,16 @@ def _check_budget(budget: Mapping, cfg: Mapping) -> list[Mismatch]:
 
 
 def _check_arenas(arenas: Mapping, cfg: Mapping) -> list[Mismatch]:
-    """A training's arena source: a stream file (B2) and the generator flags."""
+    """A training's arena source: its own seed's stream file (B2) and the
+    generator flags."""
     key = arenas["stream_key"]
-    want = "a stream file from `pm stream export`"
+    seed = cfg.get("seed")
+    name = Path(arenas["stream_file"].format(seed=seed)).name
+    want = f"a stream file named {name}, from `pm stream export --seed {seed}`"
     hits = _lookup(cfg, key)
     out = [] if hits else [Mismatch("arena source", key, want, _MISSING)]
     for path, got in hits:
-        if not (isinstance(got, str) and got.strip()):
+        if not (isinstance(got, str) and got.strip() and Path(got).name == name):
             out.append(Mismatch("arena source", path, want, got))
     return out + _check_fields("arena source", arenas["generator"], cfg)
 
@@ -760,12 +771,12 @@ def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:
     return _check_protocol(c, kind, model, arm, cfg)
 
 
-def check(kind: str, arm: str, config: Any, run_model: str | None = None) -> str:
+def check(kind: str, arm: str, config: Any, run_model: str) -> str:
     """Raise ContractError listing every mismatch; return the contract's sha256.
 
     ``run_model`` is the model the run id names (``store.model_family``: the
-    first token of its model part); when given it must be the kind's model, so
-    an ictx kind cannot check a run whose id names iw.
+    first token of its model part). It is required and must be the kind's
+    model, so an ictx kind cannot check a run whose id names iw.
 
     Also refuses if the store's installed copy exists and differs from the
     frozen file. A store without one is reported by ``verify`` and
@@ -775,7 +786,7 @@ def check(kind: str, arm: str, config: Any, run_model: str | None = None) -> str
     inst = installed_path()
     problems = _installed_problems() if inst.exists() else []
     kinds = load()["kinds"]
-    if run_model is not None and kind in kinds and kinds[kind]["model"] != run_model:
+    if kind in kinds and kinds[kind]["model"] != run_model:
         problems.append(f"kind {kind} is a {kinds[kind]['model']} kind, but the "
                         f"run id names model {run_model}")
     problems += [str(m) for m in mismatches(kind, arm, config)]
