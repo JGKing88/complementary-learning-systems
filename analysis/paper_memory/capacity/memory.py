@@ -27,10 +27,14 @@ The read key is unit-normalised, as every stored key is, so a key as similar
 to its stored key as xi(cell) is to xi(s) gives a read of the same size. With
 ``auto=True`` the key is the value, the diagonal is zeroed and the read takes
 the raw cue, and ``HebbianKV`` is ``Hopfield``: ``parity`` checks this on the
-same writes and reads, and the capacity run requires the difference to be
-exactly 0. A second recall step feeds x_1 back through ``W``, which a memory
-whose keys and values live in different spaces cannot do without reading the
-current cell's xi again, so ``HebbianKV`` refuses it for hetero keys.
+same writes and reads, and the capacity run requires every difference to be
+finite and exactly 0. ``parity_hetero`` checks the path the view and grid keys
+use, ``HebbianKV(auto=False)`` through ``kv_read``, with key = value = xi
+against ``Hopfield(zero_diag=False)`` through ``hopfield_signal_at``, to a
+stated float32 tolerance. A second recall step feeds x_1 back through
+``W``, which a memory whose keys and values live in different spaces cannot do
+without reading the current cell's xi again, so ``HebbianKV`` refuses it for
+hetero keys.
 
 Reads never change ``W`` (a Hebbian read is a matrix product), so reading every
 arena from one memory after the last write is reading from copies of it;
@@ -186,11 +190,14 @@ def kv_read(field, cfg, mem: HebbianKV, emb_np: np.ndarray, keys: np.ndarray,
 
 def parity(field, cfg, patterns: np.ndarray, emb_np: np.ndarray,
            positions: np.ndarray, env_offset, device) -> dict:
-    """``HebbianKV(auto=True)`` against ``Hopfield`` on the same writes and reads.
+    """``HebbianKV(auto=True)`` against ``Hopfield`` on the same writes and reads,
+    and the hetero path (``parity_hetero``).
 
     ``patterns`` (N, D) are written to both; ``emb_np`` (B, D) at ``positions``
-    are read from both. Returns the largest absolute differences of ``W``, of
-    the recalled state after each step and of ``q`` after each step.
+    are read from both. ``exact`` holds the largest absolute differences of
+    ``W``, of the recalled state after each step, of ``q`` after each step and
+    of the read's norm; ``all_exact_zero`` is True only when every one is finite
+    and exactly 0 (a NaN anywhere makes it False, and ``max_abs_diff`` NaN).
     """
     D = emb_np.shape[1]
     hop = new_xi_memory(cfg, D, device)
@@ -210,19 +217,73 @@ def parity(field, cfg, patterns: np.ndarray, emb_np: np.ndarray,
     mine = kv.recall(emb_t, steps=max(steps))
     _, _, Wgs = signal.project_to_signal(field, emb_np, mine[steps[0]].cpu().numpy(),
                                          positions, env_offset, cfg.agent)
-    out = {"n_patterns": int(len(patterns)), "n_reads": int(len(emb_np)),
-           "W_max_abs_diff": float((hop.W - kv.W).abs().max()),
-           "steps": steps, "state": {}, "q": {}}
+    exact = {"W": _max_abs(hop.W - kv.W)}
     for s in steps:
         q_mine = field.project_displacement(emb_np, mine[s].cpu().numpy(), Wgs)
-        out["state"][str(s)] = float((traj_ref[s] - mine[s]).abs().max())
-        out["q"][str(s)] = float(np.abs(ref["q"][s] - q_mine).max())
-    out["read_norm_max_abs_diff"] = float(np.abs(
-        ref["read_norm"] - kv.read(emb_t).norm(dim=-1).cpu().numpy()).max())
-    out["max_abs_diff"] = max([out["W_max_abs_diff"], out["read_norm_max_abs_diff"]]
-                              + list(out["state"].values()) + list(out["q"].values()))
-    return out
+        exact[f"state_{s}"] = _max_abs(traj_ref[s] - mine[s])
+        exact[f"q_{s}"] = _max_abs(ref["q"][s] - q_mine)
+    exact["read_norm"] = _max_abs(ref["read_norm"]
+                                  - kv.read(emb_t).norm(dim=-1).cpu().numpy())
+    vals = np.array(list(exact.values()), dtype=np.float64)
+    return {"n_patterns": int(len(patterns)), "n_reads": int(len(emb_np)),
+            "steps": steps, "exact": exact,
+            "max_abs_diff": float(np.max(vals)),           # NaN if any entry is
+            "all_exact_zero": bool(np.isfinite(vals).all() and (vals == 0.0).all()),
+            "hetero_xi": parity_hetero(field, cfg, patterns, emb_np, positions,
+                                       env_offset, device)}
 
 
-__all__ = ["HebbianKV", "fingerprint", "kv_read", "new_xi_memory", "parity",
-           "q_steps", "xi_read"]
+def _max_abs(d) -> float:
+    """Largest absolute entry, NaN if any entry is NaN."""
+    if isinstance(d, torch.Tensor):
+        d = d.detach().cpu().numpy()
+    return float(np.max(np.abs(np.asarray(d, dtype=np.float64))))
+
+
+HETERO_RTOL = 1e-5
+HETERO_ATOL = 1e-6
+HETERO_TOL_REASON = (
+    "float32 rounding only: HebbianKV normalises the read key, and xi(cell) is "
+    "already unit length to float32, so normalising it again moves it by about "
+    "one ulp; beta 100 carries that into tanh's argument. W itself agrees "
+    "exactly. On the CPU test field the largest |q1 difference| was 4.3e-7 at "
+    "|q1| 0.63 (D 32) and 4e-8 at D 1024, so rtol 1e-5 with atol 1e-6 leaves "
+    "about 10x room")
+
+
+def parity_hetero(field, cfg, patterns: np.ndarray, emb_np: np.ndarray,
+                  positions: np.ndarray, env_offset, device) -> dict:
+    """The path the view and grid keys use, with key = value = xi.
+
+    ``HebbianKV(auto=False)`` written ``write(xi(s), xi(s))`` and read through
+    ``kv_read`` with key xi(cell), against ``Hopfield(zero_diag=False)`` (the
+    same outer product, the diagonal kept, as a hetero memory keeps it) read
+    through ``signal.hopfield_signal_at``. The two differ only in rounding, so
+    q after one step is compared with ``np.allclose(rtol=HETERO_RTOL,
+    atol=HETERO_ATOL)``; ``HETERO_TOL_REASON`` says why it is not exact.
+    """
+    D = emb_np.shape[1]
+    hop = Hopfield(D, beta=cfg.hopfield.beta, storage_rule=cfg.hopfield.storage_rule,
+                   zero_diag=False, device=str(device))
+    kv = HebbianKV(D, D, beta=cfg.hopfield.beta, alpha=cfg.hopfield.alpha,
+                   scale=hop.scale, auto=False, device=device)
+    for z in patterns:
+        zt = torch.from_numpy(np.ascontiguousarray(z)).float()
+        hop.input_memory(zt)
+        kv.write(zt, zt)
+    ref = xi_read(field, cfg, hop, emb_np, positions, env_offset, device)
+    mine = kv_read(field, cfg, kv, emb_np, emb_np, positions, env_offset)
+    q_ref = np.asarray(ref["q"][1], dtype=np.float64)
+    q_mine = np.asarray(mine["q"][1], dtype=np.float64)
+    finite = bool(np.isfinite(q_ref).all() and np.isfinite(q_mine).all())
+    return {"q1_max_abs_diff": _max_abs(q_ref - q_mine),
+            "q1_max_abs": _max_abs(q_ref),
+            "W_max_abs_diff": _max_abs(hop.W - kv.W),
+            "read_norm_max_abs_diff": _max_abs(ref["read_norm"] - mine["read_norm"]),
+            "rtol": HETERO_RTOL, "atol": HETERO_ATOL, "tolerance_reason": HETERO_TOL_REASON,
+            "allclose": bool(finite and np.allclose(q_mine, q_ref, rtol=HETERO_RTOL,
+                                                    atol=HETERO_ATOL))}
+
+
+__all__ = ["HETERO_ATOL", "HETERO_RTOL", "HebbianKV", "fingerprint", "kv_read",
+           "new_xi_memory", "parity", "parity_hetero", "q_steps", "xi_read"]

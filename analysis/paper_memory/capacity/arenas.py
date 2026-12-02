@@ -17,12 +17,17 @@ slot is legal when ``legal_offsets_mask`` says so: inside the held-out half
 across the torus seam, and at least the margin from every arena the stream
 used. The slots are shuffled, and lifetimes draw N of them.
 
-**Crowd sets** (``crowd_n<N>_s<spacing>_p<p>.json``). N arenas packed as a
-compact block at a spacing below 80: the max-count lattice of pitch
-``size + spacing``, then the N legal slots nearest a random slot in lattice
-index space (ties broken at random). Every arena then has neighbours exactly
-``spacing`` cells away, so crowding grows as the spacing falls while N, the
-memory's load, stays fixed. The walls and goals of a crowd set depend on
+**Crowd sets** (``crowd_v2_n<N>_s<spacing>_p<p>.json``). N arenas packed as
+a compact block at a spacing below 80: the max-count lattice of pitch
+``size + spacing``, then the N legal slots nearest a random legal slot by
+toroidal distance in cells between offsets (``block_order``; ties broken at
+random). Every arena then has neighbours exactly ``spacing`` cells away, so
+crowding grows as the spacing falls while N, the memory's load, stays fixed.
+Distance in cells, not in lattice index, matters where an axis is a full
+torus (stream 42's y axis): the lattice's last slot and its first are then
+neighbours across a wrap gap that index distance puts at the far end, which
+cut v1's blocks (``crowd_n...``, ranked by index distance) into half-discs or
+strips near the cut. v1 files are no longer read. The walls and goals of a crowd set depend on
 (stream, protocol seed, N) only, so the sets of one protocol seed differ across
 spacings in their placement alone.
 
@@ -65,7 +70,10 @@ from .. import paths, testsets
 
 FORMAT_VERSION = 1
 LATTICE_TAG = "pm.capacity.lattice.v1"
-CROWD_TAG = "pm.capacity.crowd.v1"
+CROWD_TAG = "pm.capacity.crowd.v1"           # the seeds; placement is CROWD_RULE
+CROWD_RULE = ("v2: the n legal slots of the max-count lattice nearest a random "
+              "legal slot by toroidal Euclidean distance in cells between "
+              "offsets, ties broken at random")
 SEED_RULE = ("int.from_bytes(hashlib.blake2b(key, digest_size=4).digest(), 'big') "
              "with key the UTF-8 string '<tag>|<part>|...', integers in decimal; "
              "lattice: tag pm.capacity.lattice.v1, parts (stream, protocol seed) "
@@ -134,7 +142,7 @@ def lattice_name(protocol_seed: int) -> str:
 
 
 def crowd_name(n: int, spacing: int, protocol_seed: int) -> str:
-    return f"crowd_n{int(n)}_s{int(spacing)}_p{int(protocol_seed)}.json"
+    return f"crowd_v2_n{int(n)}_s{int(spacing)}_p{int(protocol_seed)}.json"
 
 
 def sha256_list(stream: int) -> dict:
@@ -406,19 +414,30 @@ def draw_crowd(geo: Geometry, protocol_seed: int, n: int, spacing: int):
     if len(slots) < n:
         raise ArenaSetError(f"the lattice of pitch {pitch} holds {len(slots)} "
                             f"legal slots, fewer than {n}")
-    ij = np.array([s[2:] for s in slots], dtype=np.float64)
+    xy = np.array([s[:2] for s in slots], dtype=np.int64)
     c = int(rng.randint(len(slots)))
-    d2 = ((ij - ij[c]) ** 2).sum(1)
-    tie = rng.random_sample(len(slots))
-    order = np.lexsort((tie, d2))[:n]                 # nearest first
+    order, d2 = block_order(xy, c, geo.period, rng)
+    order = order[:n]                                  # nearest first
     offsets = [slots[int(k)][:2] for k in order]
     arenas = _specs(geo, offsets, draw_walls(geo, seed_traits, n),
                     draw_goals(geo, seed_traits, n))
     meta = {"seed_traits": seed_traits, "seed_place": seed_place,
-            "pitch": pitch, "shift": list(shift), "legal_slots": len(slots),
-            "center_index": [int(v) for v in ij[c]],
-            "max_index_radius": float(np.sqrt(d2[order].max()))}
+            "rule": CROWD_RULE, "pitch": pitch, "shift": list(shift),
+            "legal_slots": len(slots), "center_offset": [int(v) for v in xy[c]],
+            "center_index": [int(v) for v in slots[c][2:]],
+            "max_radius_cells": float(np.sqrt(d2[order].max()))}
     return arenas, meta
+
+
+def block_order(xy: np.ndarray, center: int, period: int, rng):
+    """Slots ``xy`` (n, 2) ordered by toroidal Euclidean distance in cells
+    from slot ``center``, ties broken by ``rng``. Returns ``(order, d2)``."""
+    xy = np.asarray(xy, dtype=np.int64)
+    d = np.mod(xy - xy[center], period)
+    d = np.minimum(d, period - d)
+    d2 = (d.astype(np.float64) ** 2).sum(1)
+    tie = rng.random_sample(len(xy))
+    return np.lexsort((tie, d2)), d2
 
 
 def _record(geo: Geometry, kind: str, protocol_seed: int, spacing: int,

@@ -194,6 +194,46 @@ def test_crowd_blocks_sit_at_their_spacing_with_fixed_walls_and_goals(store):
     assert len({tuple(a.offset for a in v) for v in sets.values()}) == len(sets)
 
 
+def test_block_order_ranks_by_cells_across_the_lattice_wrap():
+    """Lattice index distance would put the last slot of a torus axis far from
+    the first; in cells it is a neighbour across the wrap gap."""
+    P, pitch = 100, 12
+    ys = np.arange(8) * pitch                     # 0..84; wrap gap 100 - 84 = 16
+    xy = np.stack([np.zeros_like(ys), ys], 1)
+    order, d2 = A.block_order(xy, 0, P, np.random.RandomState(0))
+    assert list(order[:3]) == [0, 1, 7]           # 0, 12 cells, 16 cells (wrap)
+    assert np.sqrt(d2[7]) == 16 and np.sqrt(d2[2]) == 24
+
+
+def _check_disc(arenas, geo, protocol_seed, n, spacing):
+    """Every legal slot nearer the centre (toroidal cells) than the block's
+    farthest arena is in the block: a disc, not a half-disc or strip."""
+    seed_place = A.set_seed(A.CROWD_TAG, geo.stream, protocol_seed, n, spacing)
+    rng = dom.trait_rng(seed_place, "place", 0, role="val")
+    _, _, slots = A.max_lattice(geo.legal, geo.size, spacing, rng)
+    xy = np.array([s[:2] for s in slots])
+    c = int(rng.randint(len(slots)))
+    _, d2 = A.block_order(xy, c, geo.period, np.random.RandomState(0))
+    chosen = {tuple(a.offset) for a in arenas}
+    r2 = max(d2[i] for i, o in enumerate(map(tuple, xy)) if o in chosen)
+    inner = {tuple(o) for o, d in zip(xy, d2) if d < r2}
+    assert inner <= chosen and len(chosen) == n
+    return xy, c
+
+
+def test_crowd_blocks_are_discs_in_toroidal_cells(store):
+    geo = A.geometry(SEED)
+    crossed = False
+    for p in range(8):
+        for s in (6, 0):
+            arenas, meta = A.draw_crowd(geo, p, 12, s)
+            xy, c = _check_disc(arenas, geo, p, 12, s)
+            assert meta["center_offset"] == list(xy[c])
+            ys = np.array([a.offset[1] for a in arenas])
+            crossed |= bool(ys.min() < 20 and ys.max() > geo.period - 30)
+    assert crossed            # some block straddles the y wrap and stays whole
+
+
 def test_minting_is_deterministic_and_never_changes_a_set(store):
     geo = A.geometry(SEED)
     r1 = A.mint_lattice(SEED, 0, geo)
@@ -239,6 +279,9 @@ def test_real_stream_42_lattice_holds_119_arenas_80_apart():
         block = A.draw_crowd(geo, 0, 30, s)[0]
         assert A.problems(block, geo, s) == []
         assert A.pairwise_gaps([a.offset for a in block], 20, 1716).min() == s
+    for p in A.PROTOCOL_SEEDS:              # stream 42's y axis is a full torus
+        block = A.draw_crowd(geo, p, 100, 0)[0]
+        _check_disc(block, geo, p, 100, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +314,29 @@ def _ctx(cfg, field):
             "source_git": None, "git_sha": "test",
             "encoder": {"path": "fake", "sha256": "0" * 64}}
     return R.Context(field, cfg, K.KeyMaker(field, cfg), torch.device("cpu"), info)
+
+
+def _fake_encoder(ctx):
+    """An encoder for the fake field: the grid code -> encoded_Phi at its cell.
+    The fake code is not a function of the grid code, so this looks the cell
+    up; lambdas 13 and 17 make the grid code unique on the 221-cell torus."""
+    P = ctx.field.Npos
+    gx, gy = np.meshgrid(np.arange(P), np.arange(P), indexing="ij")
+    table = np.asarray(ctx.keys.grid_code.at(gx.ravel(), gy.ravel()), np.float32)
+    index = {row.tobytes(): i for i, row in enumerate(table)}
+    assert len(index) == P * P
+    flat = ctx.field.encoded_Phi.reshape(P * P, -1)
+
+    def enc(g):
+        rows = g.cpu().numpy().astype(np.float32)
+        return torch.from_numpy(flat[[index[r.tobytes()] for r in rows]])
+    return enc
+
+
+def _passing_parity(ctx):
+    rep = R.run_parity(ctx, SEED, log=lambda m: None, encoder=_fake_encoder(ctx))
+    assert rep["failures"] == [], rep["failures"]
+    return rep
 
 
 def test_write_cell_follows_allow_offcell_store():
@@ -307,7 +373,7 @@ def test_every_key_writes_the_goal_cell_at_an_off_cell_arrival(arrival):
     ref.input_memory(torch.from_numpy(xi_goal))
     assert torch.equal(hop.W, ref.W)
     v = torch.nn.functional.normalize(torch.from_numpy(xi_goal), dim=0)
-    for key in ("view", "grid"):
+    for key in ("view", "view_mask", "grid"):
         mem = R.write_memory(ctx, key, [spec], draw)
         k = torch.from_numpy(ctx.keys.key(key, spec, [(2, 3)], [psi])[0])
         k = torch.nn.functional.normalize(k, dim=0)
@@ -317,10 +383,18 @@ def test_every_key_writes_the_goal_cell_at_an_off_cell_arrival(arrival):
         wrong = R.write_memory(ctx, key, [spec], dataclasses.replace(
             draw, arrival_psi=np.array([psi + 1.0])))
         assert key == "grid" or not torch.allclose(wrong.W, mem.W)
-    # the view key is the agent's view from the goal cell at the arrival heading
+    # the view keys are the agent's view from the goal cell at the arrival
+    # heading on plastic.canvas: view_mask the whole canvas, view its values
     env = ctx.keys.env(spec)
-    view = K.view_canvas(env.obs_at((2, 3), psi)[None], np.array([psi]))[0]
-    assert np.array_equal(ctx.keys.key("view", spec, [(2, 3)], [psi])[0], view)
+    full = K.view_canvas(env.obs_at((2, 3), psi)[None], np.array([psi]))[0]
+    vm = ctx.keys.key("view_mask", spec, [(2, 3)], [psi])[0]
+    assert np.array_equal(vm, full) and vm.shape == (2 * K.PANORAMA_BINS,)
+    assert np.array_equal(ctx.keys.key("view", spec, [(2, 3)], [psi])[0],
+                          full[:K.PANORAMA_BINS])
+    vals, mask = full[:K.PANORAMA_BINS], full[K.PANORAMA_BINS:]
+    assert set(np.unique(mask)) == {0.0, 1.0} and mask.sum() > 0
+    assert not (vals[mask == 0] != 0).any()            # values only where seen
+    assert ctx.keys.key_dim("view_mask") == 2 * ctx.keys.key_dim("view")
 
 
 def test_hebbian_kv_with_xi_keys_is_agenthashs_memory():
@@ -334,7 +408,61 @@ def test_hebbian_kv_with_xi_keys_is_agenthashs_memory():
     emb = field.encoded_Phi[pos[:, 0], pos[:, 1]]
     rep = M.parity(field, ctx.cfg, pats, emb, pos, (0, 0), torch.device("cpu"))
     assert rep["steps"] == [1, 2]
-    assert rep["max_abs_diff"] == 0.0, rep
+    assert set(rep["exact"]) == {"W", "state_1", "state_2", "q_1", "q_2", "read_norm"}
+    assert rep["all_exact_zero"] and rep["max_abs_diff"] == 0.0, rep
+
+
+@pytest.mark.parametrize("D,n", [(32, 1), (32, 7), (1024, 30)])
+def test_hetero_path_with_xi_keys_matches_hopfield_without_zeroed_diagonal(D, n):
+    """The path view and grid keys use: HebbianKV(auto=False) written
+    (xi(s), xi(s)) and read through kv_read with key xi(cell), against
+    Hopfield(zero_diag=False) read through hopfield_signal_at. q1 agrees to
+    rtol 1e-5, atol 1e-6 (memory.HETERO_TOL_REASON: the read key is
+    normalised again, about one ulp, and beta 100 carries it into tanh)."""
+    cfg = _cfg()
+    field = _fake_field(cfg, D=D)
+    ctx = _ctx(cfg, field)
+    rng = np.random.RandomState(D + n)
+    goals = rng.randint(0, 200, size=(n, 2))
+    pats = field.encoded_Phi[goals[:, 0], goals[:, 1]]
+    pos = rng.randint(1, 200, size=(300, 2))
+    emb = field.encoded_Phi[pos[:, 0], pos[:, 1]]
+    h = M.parity_hetero(field, ctx.cfg, pats, emb, pos, (0, 0), torch.device("cpu"))
+    assert (h["rtol"], h["atol"]) == (1e-5, 1e-6)
+    assert h["allclose"], h
+    assert h["W_max_abs_diff"] == 0.0
+    assert h["q1_max_abs_diff"] < 1e-6               # rounding, not a bug
+    if n > 1:      # the comparison is not vacuous: one goal fewer fails it
+        hop = Hopfield(D, beta=100.0, zero_diag=False)
+        for z in pats[:-1]:
+            hop.input_memory(torch.from_numpy(np.ascontiguousarray(z)))
+        other = M.xi_read(field, ctx.cfg, hop, emb, pos, (0, 0), torch.device("cpu"))
+        kv = M.HebbianKV(D, D, beta=100.0, alpha=0.95, auto=False)
+        for z in pats:
+            zt = torch.from_numpy(np.ascontiguousarray(z))
+            kv.write(zt, zt)
+        mine = M.kv_read(field, ctx.cfg, kv, emb, emb, pos, (0, 0))
+        assert not np.allclose(mine["q"][1], other["q"][1], rtol=1e-5, atol=1e-6)
+
+
+def test_parity_failures_catch_a_nan_after_the_first_entry():
+    exact = {"W": 0.0, "state_1": 0.0, "q_1": 0.0, "state_2": 0.0,
+             "q_2": float("nan"), "read_norm": 0.0}
+    assert max(exact.values()) == 0.0              # what max() over floats does
+    rep = {"steps": [1, 2], "exact": exact,
+           "hetero_xi": {"allclose": True, "q1_max_abs_diff": 1e-8,
+                         "W_max_abs_diff": 0.0, "read_norm_max_abs_diff": 0.0},
+           "grid_key_encoder_vs_encoded_Phi_max_abs_diff": 0.0}
+    assert R.parity_failures(rep) == ["HebbianKV(auto) vs Hopfield q_2: nan"]
+    rep["exact"]["q_2"] = 0.0
+    assert R.parity_failures(rep) == []
+    for change in ({"hetero_xi": dict(rep["hetero_xi"], allclose=False)},
+                   {"hetero_xi": dict(rep["hetero_xi"], q1_max_abs_diff=float("nan"))},
+                   {"grid_key_encoder_vs_encoded_Phi_max_abs_diff": float("nan")},
+                   {"grid_key_encoder_vs_encoded_Phi_max_abs_diff": 2e-5},
+                   {"exact": {k: v for k, v in exact.items() if k != "q_2"}},
+                   {"exact": dict(exact, W=float("inf"))}):
+        assert R.parity_failures(dict(rep, **change)), change
 
 
 def test_hetero_memory_has_one_recall_step_and_empty_reads():
@@ -393,21 +521,29 @@ def test_run_curve_writes_one_file_per_key(store, monkeypatch):
         ts.mint(SEED, p, 30, "test")
     cfg = store["cfg"]
     ctx = _ctx(cfg, _fake_field(cfg))
+    rep = _passing_parity(ctx)
     written = R.run_curve(ctx, SEED, "testset", 2, lifetimes=8, max_lifetimes=8,
                           reads=4, log=lambda m: None)
     assert sorted(p.name for p in written) == sorted(
         f"{k}_testset_N2.json" for k in K.KEYS)
+    assert K.KEYS == ("xi", "view", "view_mask", "grid")
     for p in written:
         assert p.parent == paths.capacity_dir() / f"s{SEED}"
         r = json.loads(p.read_text())
         assert r["n_lifetimes"] == 8 and r["n_reads"] == 8 * 2 * 4
         assert r["git_sha"] == "test"
+        assert r["parity"] == json.loads(A.dumps(rep))
         assert set(r["arena_sets"].values()) == {ts.set_sha256(SEED, q) for q in
                                                  ts.TEST_SEEDS}
         sc = r["scores"]
         assert sc["q1"]["frac45"]["se_cluster"] is not None
         assert (sc["q2"] is not None) == (r["key"] == "xi")
         assert len(sc["q1"]["frac45_by_position"]) == 2
+        ne = sc["q1"]["nonempty"]
+        assert ne["n_reads"] == round(r["n_reads"] * (1 - sc["empty_frac"]))
+        if r["key"] == "xi":
+            assert ne["frac45_pooled"] == pytest.approx(
+                np.mean(sc["q1"]["lifetime_frac45"]), abs=1e-4)
     # every file is complete JSON and no temporary file is left behind
     assert not list((paths.capacity_dir() / f"s{SEED}").glob(".*tmp"))
 
@@ -418,10 +554,13 @@ def test_run_all_writes_lattice_and_crowd_files(store, monkeypatch):
     monkeypatch.setattr(A, "CROWD_N", (4,))
     monkeypatch.setattr(A, "CROWD_SPACINGS", (6, 0))
     A.mint_all(SEED, crowd_n=(4,), spacings=(6, 0), log=lambda m: None)
+    for p in ts.TEST_SEEDS:                  # run_all checks parity on test set p0
+        ts.mint(SEED, p, 30, "test")
     cfg = store["cfg"]
     ctx = _ctx(cfg, _fake_field(cfg))
     written = R.run_all(ctx, SEED, families=("lattice", "crowd"), n_values=[2, 4],
-                        lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None)
+                        lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None,
+                        encoder=_fake_encoder(ctx))
     want = {f"{k}_lattice_N{n}.json" for k in K.KEYS for n in (2, 4)}
     want |= {f"{k}_crowd_s{s}_N4.json" for k in K.KEYS for s in (6, 0)}
     assert {p.name for p in written} == want
@@ -435,27 +574,122 @@ def test_run_all_writes_lattice_and_crowd_files(store, monkeypatch):
             assert r["spacing"] == A.geometry(SEED).margin
     lines = []
     R.table(SEED, log=lines.append)
-    assert len(lines) == 1 + len(want)
+    assert len(lines) == 2 + len(want)
+    assert "only at q1" in lines[0]
 
 
 def test_run_parity_writes_parity_json(store):
-    """``run_parity`` end to end on the small run. The fake field's code is not
-    an encoder of the grid code, so only the plumbing of that check is tested
-    here; the GPU test checks its value on the real scaffold."""
+    """``run_parity`` end to end on the small run, with an encoder that is
+    right (``_fake_encoder``) and one that is wrong."""
     for p in ts.TEST_SEEDS:
         ts.mint(SEED, p, 30, "test")
     cfg = store["cfg"]
     field = _fake_field(cfg)
     ctx = _ctx(cfg, field)
-    D = field.encoded_Phi.shape[-1]
-    rep = R.run_parity(ctx, SEED, log=lambda m: None,
-                       encoder=lambda g: torch.zeros(len(g), D))
-    assert rep["max_abs_diff"] == 0.0
+    rep = _passing_parity(ctx)
+    assert rep["all_exact_zero"] and rep["max_abs_diff"] == 0.0
+    assert rep["hetero_xi"]["allclose"]
+    assert rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] == 0.0
     assert rep["n_patterns"] == R.TESTSET_N
     assert rep["n_reads"] == R.TESTSET_N * R.READS_PER_ARENA
-    assert rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] > 0
     on_disk = json.loads((paths.capacity_dir() / f"s{SEED}" / "parity.json").read_text())
     assert on_disk["arena_set"] == {ts.file_name("test", 0): ts.set_sha256(SEED, 0)}
+    assert (on_disk["git_sha"], on_disk["device"], on_disk["device_name"]) == (
+        "test", "cpu", "cpu")
+    D = field.encoded_Phi.shape[-1]
+    bad = R.run_parity(ctx, SEED, log=lambda m: None,
+                       encoder=lambda g: torch.zeros(len(g), D))
+    assert bad["failures"] and "grid key" in bad["failures"][0]
+
+
+def test_no_result_is_written_without_a_passing_parity_record(store):
+    for p in ts.TEST_SEEDS:
+        ts.mint(SEED, p, 30, "test")
+    cfg = store["cfg"]
+    ctx = _ctx(cfg, _fake_field(cfg))
+    out = paths.capacity_dir() / f"s{SEED}"
+    kw = dict(keys=("xi",), lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None)
+    with pytest.raises(R.ParityError, match="no "):          # no parity.json
+        R.run_curve(ctx, SEED, "testset", 1, **kw)
+    rep = _passing_parity(ctx)
+    stale = dataclasses.replace(ctx, info=dict(ctx.info, git_sha="other"))
+    with pytest.raises(R.ParityError, match="checked at test"):
+        R.run_curve(stale, SEED, "testset", 1, **kw)
+    unknown = dataclasses.replace(ctx, info=dict(ctx.info, git_sha=None))
+    with pytest.raises(R.ParityError, match="no git sha"):
+        R.run_curve(unknown, SEED, "testset", 1, **kw)
+    moved = dict(rep, device_name="NVIDIA A100")
+    with pytest.raises(R.ParityError, match="checked on"):
+        R.run_curve(ctx, SEED, "testset", 1, parity_rec=moved, **kw)
+    nan = dict(rep, exact=dict(rep["exact"], q_2=float("nan")))
+    with pytest.raises(R.ParityError, match="q_2: nan"):
+        R.run_curve(ctx, SEED, "testset", 1, parity_rec=nan, **kw)
+    # a failing parity.json on disk stops run_curve too
+    A.write_atomic(out / R.PARITY_FILE, A.dumps(dict(rep, exact=dict(rep["exact"], W=1e-9))))
+    with pytest.raises(R.ParityError, match="W: 1e-09"):
+        R.run_curve(ctx, SEED, "testset", 1, **kw)
+    assert not list(out.glob("*_N*.json"))
+    # run_all checks parity itself and then writes
+    written = R.run_all(ctx, SEED, families=("testset",), keys=("xi",), n_values=[1],
+                        lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None,
+                        encoder=_fake_encoder(ctx))
+    assert [p.name for p in written] == ["xi_testset_N1.json"]
+    D = ctx.field.encoded_Phi.shape[-1]
+    with pytest.raises(R.ParityError, match="grid key"):
+        R.run_all(ctx, SEED, families=("testset",), keys=("xi",), n_values=[1],
+                  lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None,
+                  encoder=lambda g: torch.zeros(len(g), D))
+
+
+def test_view_keys_are_cast_once_per_lifetime_and_reused_only_for_the_same_arenas(
+        store):
+    """A crowd lifetime reuses its view canvases across spacings; the results
+    equal a fresh cast, and reuse for other arenas is refused."""
+    for p in ts.TEST_SEEDS:
+        ts.mint(SEED, p, 30, "test")
+    cfg = store["cfg"]
+    ctx = _ctx(cfg, _fake_field(cfg))
+    arenas, _, _, _ = R.arena_set(SEED, "testset", 0)
+    draw = R.draw_lifetime(SEED, "testset", 3, 0, [a.goal for a in arenas], 6, 1.0,
+                           reads=4)
+    ar = [arenas[int(j)] for j in draw.order]
+    moved = [dataclasses.replace(a, offset=(a.offset[0], (a.offset[1] + 7) % 221))
+             for a in ar]
+    canv = {}
+    first = R.eval_lifetime(ctx, ar, draw, K.KEYS, canv)
+    calls = []
+    real = ctx.keys.canvas
+    ctx.keys.canvas = lambda *a, **k: calls.append(1) or real(*a, **k)
+    again = R.eval_lifetime(ctx, moved, draw, K.KEYS, canv)
+    assert calls == []                                    # nothing ray-cast again
+    fresh = R.eval_lifetime(ctx, moved, draw, K.KEYS)
+    assert calls                                          # a fresh call does cast
+    for key in ("view", "view_mask"):
+        for f in ("read_norm", "empty"):
+            assert np.array_equal(again[key][f], fresh[key][f])
+        assert np.array_equal(again[key]["err"][1], fresh[key]["err"][1])
+    # emptiness depends on the keys alone, so moving the arenas keeps it
+    assert np.array_equal(first["view"]["empty"], again["view"]["empty"])
+    other = [dataclasses.replace(a, wall_seed=a.wall_seed + 1) for a in ar]
+    with pytest.raises(RuntimeError, match="different arenas"):
+        R.eval_lifetime(ctx, other, draw, K.KEYS, canv)
+
+
+def test_nonempty_scores_drop_the_empty_reads():
+    errs = [np.array([[10.0, 180.0, 50.0, 180.0]]), np.array([[30.0, 40.0, 180.0, 5.0]])]
+    empt = [np.array([[False, True, False, True]]), np.array([[False, False, True, False]])]
+    dists = [np.full((1, 4), 3.0)] * 2
+    qn = [np.ones((1, 4))] * 2
+    sc = R.score_step(errs, dists, qn, np.array([0, 1]), 0, empt)
+    assert sc["frac45"]["mean"] == pytest.approx((0.25 + 0.75) / 2)
+    ne = sc["nonempty"]
+    assert ne["n_reads"] == 5 and ne["frac_of_reads"] == pytest.approx(5 / 8)
+    assert ne["frac45_pooled"] == pytest.approx(4 / 5)
+    assert ne["frac45"]["mean"] == pytest.approx((0.5 + 1.0) / 2)
+    assert ne["median_err_deg"] == 30.0
+    none = R.score_step(errs, dists, qn, np.array([0, 1]), 0,
+                        [np.ones((1, 4), dtype=bool)] * 2)["nonempty"]
+    assert none["n_reads"] == 0 and none["frac45"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -477,13 +711,18 @@ def _real_store():
 
 @pytest.mark.slow
 def test_gpu_parity_and_one_goal_reads():
-    """On the real scaffold: HebbianKV(auto) equals Hopfield exactly; one
-    stored goal (xi keys) gives a near-zero angle error near the goal; the grid
-    key is the code the encoder reads."""
+    """On the real scaffold: HebbianKV(auto) equals Hopfield exactly; the hetero
+    path agrees within its tolerance; one stored goal (xi keys) gives a
+    near-zero angle error near the goal; the grid key is the code the encoder
+    reads."""
     ctx = _real_store()
     rep = R.run_parity(ctx, 42, log=print)
-    assert rep["max_abs_diff"] == 0.0, rep
-    assert rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] < 1e-5
+    print("parity exact:", rep["exact"], "hetero:",
+          {k: rep["hetero_xi"][k] for k in ("q1_max_abs_diff", "q1_max_abs",
+                                           "W_max_abs_diff", "allclose")})
+    assert rep["failures"] == [], rep["failures"]
+    assert rep["all_exact_zero"] and rep["hetero_xi"]["allclose"]
+    assert rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] <= R.GRID_KEY_TOL
     R.run_curve(ctx, 42, "testset", 1, keys=("xi",), lifetimes=64,
                 max_lifetimes=64, log=print)
     r = json.loads(R.result_path(42, "xi", "testset", 1).read_text())
