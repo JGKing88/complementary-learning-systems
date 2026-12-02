@@ -10,6 +10,7 @@ import os
 import stat
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -53,10 +54,26 @@ def _run(args, env, check=True):
     return proc
 
 
-def _train(env, run_dir: Path | None, save_dir: Path, *extra, check=True):
+def _argv(env, run_dir: Path | None, save_dir: Path, *extra) -> list[str]:
     pm = ["--pm_run_dir", str(run_dir)] if run_dir is not None else []
-    return _run(["hopfield_nav.train_navigate", "--encoder_checkpoint", env["_ENC"],
-                 *TASK_ARGS, "--save_dir", str(save_dir), *pm, *extra], env, check=check)
+    return ["--encoder_checkpoint", env["_ENC"], *TASK_ARGS, "--save_dir",
+            str(save_dir), *pm, *extra]
+
+
+def _train(env, run_dir: Path | None, save_dir: Path, *extra, check=True):
+    return _run(["hopfield_nav.train_navigate", *_argv(env, run_dir, save_dir, *extra)],
+                env, check=check)
+
+
+def _plan(rid: str, env, save: str = "ckpts", **fields) -> Path:
+    """Plan a smoke run with the config its command line builds, as a
+    launcher does; the hook refuses a run whose config differs from it."""
+    import hopfield_nav.train_navigate as tn
+
+    d = store.run_path(rid)
+    cfg = asdict(tn.build_run(_argv(env, d, d / save))[0])
+    store.plan_run(rid, store.parse_run_id(rid).kind, {"config": cfg, **fields})
+    return d
 
 
 def test_the_flag_is_off_by_default():
@@ -70,9 +87,8 @@ def test_the_flag_is_off_by_default():
 
 def test_a_run_moves_its_manifest_and_writes_heartbeats(env):
     contract.install()
-    rid = "T0-smoke-noxi-s7"
-    store.plan_run(rid, "training", {"config": {"recipe": "golden_task_run"}})
-    d = store.run_path(rid)
+    rid = "smoke--T0-toy-noxi-s7"
+    d = _plan(rid, env)
     _train(env, d, d / "ckpts")
     m = store.read_manifest(rid)
     hb = json.loads((d / store.HEARTBEAT).read_text())
@@ -80,7 +96,7 @@ def test_a_run_moves_its_manifest_and_writes_heartbeats(env):
     assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
     assert m["slurm_jobs"] == ["777"] and m["host"]
     assert m["env_steps"] == hb["env_steps"] > 0
-    assert hb["update"] == 3 and hb["job"] == "777"
+    assert hb["update"] == 3 and hb["job"] == "777" and hb["state"] == "complete"
     run_json = json.loads((d / "ckpts" / "run.json").read_text())
     assert run_json["config"]["pm_run_dir"] == str(d)
     # A continuation takes its config from the resume point, so a chain's next
@@ -94,9 +110,8 @@ def test_a_run_moves_its_manifest_and_writes_heartbeats(env):
 
 def test_a_fork_does_not_inherit_the_parents_run_dir(env, tmp_path):
     contract.install()
-    rid = "T0-smoke-noxi-s7"
-    store.plan_run(rid, "training", {"config": {}})
-    d = store.run_path(rid)
+    rid = "smoke--T0-toy-noxi-s7"
+    d = _plan(rid, env)
     _train(env, d, d / "ckpts")
     before = store.read_manifest(rid)
     # Had the fork inherited --pm_run_dir it would try to restart a complete
@@ -118,10 +133,9 @@ def test_an_unplanned_run_dir_stops_the_run_at_once(env, tmp_path):
 
 def test_a_crash_marks_the_run_failed_with_its_reason(env, tmp_path):
     contract.install()
-    rid = "T0-smoke-noxi-s8"
-    store.plan_run(rid, "training", {"config": {}})
-    d = store.run_path(rid)
+    rid = "smoke--T0-toy-noxi-s8"
     env = dict(env, _ENC=str(tmp_path / "missing_encoder.pt"))
+    d = _plan(rid, env)
     proc = _train(env, d, d / "ckpts", check=False)
     assert proc.returncode != 0
     m = store.read_manifest(rid)
@@ -143,4 +157,17 @@ def test_a_contract_run_is_checked_before_it_starts(env):
     assert proc.returncode != 0 and "ContractError" in proc.stderr
     m = store.read_manifest(rid)
     assert m["status"] == "failed" and "env.size" in m["reason"]
+    assert not (d / "ckpts").exists()
+
+
+def test_a_run_whose_config_differs_from_the_plan_is_refused(env):
+    """A link typed with another setting is another run: the hook refuses it
+    before training and the run is marked failed with the keys that differ."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s9"
+    d = _plan(rid, env)
+    proc = _train(env, d, d / "ckpts", "--goal_radius", "0.5", check=False)
+    assert proc.returncode != 0 and "StoreError" in proc.stderr
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and "env.goal_radius" in m["reason"]
     assert not (d / "ckpts").exists()

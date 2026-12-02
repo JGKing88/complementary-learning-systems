@@ -21,6 +21,12 @@ The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``) but no token of
 an arm name; the arm is ``noxi``, ``xi``, ``xi-aided`` or ``grid-aided``; the
 schedule is store-allowed episodes per arena or a named schedule (``k10pass``).
 
+A manifest's ``model`` is the model family, the first token of the model part
+(``model_family``). A paper run's model is one of the contract's (agenthash,
+iw, meta, ictx). Every paper protocol run, and every paper training of iw,
+meta or ictx, names a contract kind whose model is the run id's and passes its
+check, or it is not planned and does not validate.
+
 Smoke runs and the Fig 3 regression are not contract runs and not paper
 results. Their kinds keep them out of ``pm index`` and the loader unless asked
 for (``pm index --nonpaper``, ``results.runs(nonpaper=True)``). The id after
@@ -47,6 +53,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -345,9 +352,39 @@ def _check_fields_agree(rid: RunId, fields: Mapping) -> list[str]:
         if k in fields and fields[k] is not None and fields[k] != v:
             problems.append(f"{k} = {fields[k]!r}, but the run id says {v!r}")
     model = fields.get("model")
-    if model is not None and not (rid.model == model or rid.model.startswith(f"{model}-")):
-        problems.append(f"model = {model!r}, but the run id's model part is {rid.model!r}")
+    if model is not None and model != model_family(rid.model):
+        problems.append(f"model = {model!r}, but the run id's model part is "
+                        f"{rid.model!r}, whose model is {model_family(rid.model)!r}")
     return problems
+
+
+def model_family(model_part: str) -> str:
+    """The model a run id names: the first token of its model part
+    (``iw-ewc`` -> ``iw``, ``ictx-gru2048`` -> ``ictx``). The manifest's and
+    the index's ``model`` is this; the rest of the model part stays in the
+    run id."""
+    return model_part.split("-", 1)[0]
+
+
+def _paper_problems(rid: RunId, contract_kind: str | None) -> list[str]:
+    """What a paper run (training, protocol or probe) must have: a model the
+    contract knows and, for every protocol run and every training of a model
+    the contract has training kinds for (iw, meta, ictx), a contract kind.
+    Agent-HaSH's trainings (seed 42 ran before the contract) and probes are
+    not checked against one. Smoke and regression runs are not paper runs."""
+    if rid.kind in NONPAPER_KINDS:
+        return []
+    c = contract.load()
+    fam = model_family(rid.model)
+    if fam not in c["models"]:
+        return [f"{rid.run_id}: a paper run's model is one of {sorted(c['models'])}, "
+                f"not {fam!r}; anything else runs under a smoke-- id"]
+    trained = {k["model"] for k in c["kinds"].values() if k["stage"] == "train"}
+    if contract_kind is None and (rid.shape == "protocol" or
+                                  (rid.shape == "training" and fam in trained)):
+        return [f"{rid.run_id}: a paper {rid.shape} run of {fam} needs a contract "
+                "kind, and so a contract check; without one it never validates"]
+    return []
 
 
 def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
@@ -356,9 +393,13 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
     ``fields`` holds the manifest's identity (see PLAN_FIELDS); ``config`` is
     required. Parts the run id already says (thread, arm, seed and, for
     protocol runs, checkpoint, arena count, schedule, protocol seed) are filled
-    from it, and must agree with it where given. With ``contract_kind`` the
-    config must pass ``contract.check``: a TrainConfig mapping for a training,
-    the protocol config for a protocol run.
+    from it, and must agree with it where given; ``model`` is the run id's
+    model family (``model_family``). With ``contract_kind`` the config must
+    pass ``contract.check``, and the kind's model must be the run id's: a
+    TrainConfig mapping for a training, the protocol config for a protocol
+    run. A paper run's model must be one the contract knows, and every paper
+    protocol run and every paper training of iw, meta or ictx must name a
+    contract kind (``_paper_problems``).
 
     Refuses an id that exists as complete, or exists with a different config
     hash. Planning a planned run again is a no-op; planning a failed or killed
@@ -382,12 +423,15 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
         config = dataclasses.asdict(config)
     chash = config_hash(config)
     ckind = fields.get("contract_kind")
+    problems = _paper_problems(rid, ckind)
+    if problems:
+        raise StoreError("; ".join(problems))
     if ckind is not None:
         stage = contract.load()["kinds"].get(ckind, {}).get("stage")
         want = {"training": "train", "protocol": "protocol"}.get(rid.shape)
         if stage != want:
             raise StoreError(f"contract kind {ckind!r} is not a {rid.shape} kind")
-        contract.check(ckind, rid.arm, config)
+        contract.check(ckind, rid.arm, config, run_model=model_family(rid.model))
 
     d = paths.run_dir(run_id)
     if (d / MANIFEST).exists():
@@ -414,7 +458,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
         "run_id": run_id,
         "kind": kind,
         "thread": rid.thread,
-        "model": fields.get("model", rid.model),
+        "model": model_family(rid.model),
         "arm": rid.arm,
         "method": fields.get("method"),
         "seed": rid.seed,
@@ -559,6 +603,13 @@ class Heartbeat:
     and writes only when ``every_s`` has passed since the last write (or with
     ``force``). The first beat always writes. Steps per second are measured
     between writes.
+
+    ``start_thread`` adds a daemon thread that writes the latest numbers
+    whenever ``every_s`` passes without a write, so a run whose updates take
+    longer than that (an in-context lifetime can take many minutes) still
+    writes one at least every ``every_s``. Steps per second then reads 0 over
+    a window in which no update ended. ``stop_thread`` ends it. A lock keeps
+    the thread's writes and the update loop's from interleaving.
     """
 
     def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S,
@@ -572,41 +623,132 @@ class Heartbeat:
         self._ref: tuple[float, int] | None = None
         self._gpu = _GPU()
         self.latest: dict[str, Any] = {}
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def beat(self, *, update: int | None = None, episode: int | None = None,
              env_steps: int | None = None, force: bool = False, **extra) -> bool:
-        for k, v in (("update", update), ("episode", episode), ("env_steps", env_steps)):
-            if v is not None:
-                self.latest[k] = int(v)
-        self.latest.update(extra)
-        t = self._clock()
-        steps = self.latest.get("env_steps")
-        if steps is not None and self._ref is None:
-            self._ref = (t, steps)
-        if not force and self._last_t is not None and t - self._last_t < self.every_s:
-            return False
-        sps = None
-        if steps is not None and self._ref is not None and t > self._ref[0]:
-            sps = round((steps - self._ref[1]) / (t - self._ref[0]), 3)
-        rec = {"time": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds"),
-               "unix": t, "host": socket.gethostname(), "pid": os.getpid(),
-               "job": os.environ.get("SLURM_JOB_ID"),
-               "update": None, "episode": None, "env_steps": None,
-               **self.latest, "steps_per_s": sps, **self._gpu.stats()}
-        atomic_write_json(self.path, rec)
-        self._last_t = t
-        if steps is not None:
-            self._ref = (t, steps)
-        return True
+        with self._lock:
+            for k, v in (("update", update), ("episode", episode),
+                         ("env_steps", env_steps)):
+                if v is not None:
+                    self.latest[k] = int(v)
+            self.latest.update(extra)
+            t = self._clock()
+            steps = self.latest.get("env_steps")
+            if steps is not None and self._ref is None:
+                self._ref = (t, steps)
+            if not force and self._last_t is not None and t - self._last_t < self.every_s:
+                return False
+            sps = None
+            if steps is not None and self._ref is not None and t > self._ref[0]:
+                sps = round((steps - self._ref[1]) / (t - self._ref[0]), 3)
+            rec = {"time": datetime.fromtimestamp(t, timezone.utc).isoformat(
+                       timespec="seconds"),
+                   "unix": t, "host": socket.gethostname(), "pid": os.getpid(),
+                   "job": os.environ.get("SLURM_JOB_ID"), "state": None,
+                   "update": None, "episode": None, "env_steps": None,
+                   **self.latest, "steps_per_s": sps, **self._gpu.stats()}
+            atomic_write_json(self.path, rec)
+            self._last_t = t
+            if steps is not None:
+                self._ref = (t, steps)
+            return True
+
+    def _due_in(self) -> float:
+        with self._lock:
+            if self._last_t is None:
+                return 0.0
+            return max(0.0, self._last_t + self.every_s - self._clock())
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._due_in()):
+            self.beat()
+
+    def start_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f"pm-heartbeat {self.path.parent.name}")
+        self._thread.start()
+
+    def stop_thread(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+
+
+# Config fields a resumed link may differ in from the planned config without
+# being a different run (TrainingHook.start). SEGMENT_FIELDS describe one
+# Slurm link, not the run. DERIVED_FIELDS are filled at startup from the
+# encoder (or, for save_dir, from the run's name) when planned as their
+# "unset" value, so the first link starts with the unset value and every
+# later link resumes from a checkpoint holding the filled one; a planned value
+# that is set must stay as it is.
+SEGMENT_FIELDS = frozenset({"device", "resume_every", "exit_before_slurm_end_min"})
+DERIVED_FIELDS: dict[str, tuple] = {
+    "encoder_gain": (None,),
+    "hopfield.beta": (None,),
+    "agent.encoded_state_dim": (None, 0),
+    "save_dir": (None,),
+}
+
+
+def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        obj = dataclasses.asdict(obj)
+    if not isinstance(obj, Mapping):
+        return {prefix: obj}
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        key = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, Mapping):
+            out.update(_flatten(v, key))
+        else:
+            out[key] = v
+    return out
+
+
+def config_changes(planned: Any, actual: Any) -> list[str]:
+    """The dotted keys where ``actual`` is not ``planned``, leaving out
+    SEGMENT_FIELDS and a DERIVED_FIELDS key planned as unset; [] if the two
+    are the same run's config."""
+    a, b = _flatten(planned), _flatten(actual)
+    out = []
+    for k in sorted(set(a) | set(b)):
+        if k in SEGMENT_FIELDS:
+            continue
+        if k in DERIVED_FIELDS and a.get(k) in DERIVED_FIELDS[k]:
+            continue
+        if k not in a or k not in b:
+            out.append(f"{k} ({'absent' if k not in a else repr(a[k])} -> "
+                       f"{'absent' if k not in b else repr(b[k])})")
+        elif canonical_json(a[k]) != canonical_json(b[k]):
+            out.append(f"{k} ({a[k]!r} -> {b[k]!r})")
+    return out
 
 
 class TrainingHook:
     """What ``train_navigate --pm_run_dir DIR`` does with the store (B5).
 
-    ``start`` checks the contract when the manifest names a contract kind,
-    then moves the run to running; ``beat`` is called every update and writes
-    a heartbeat at most every two minutes; ``finish`` marks it complete with
-    its environment steps; ``fail`` marks it failed (or killed) with a reason.
+    ``start`` checks the contract when the manifest names a contract kind (and
+    that the kind's model is the run id's), refuses a config that differs from
+    the planned one (``config_changes``: a resumed link must be the same run),
+    moves the run to running and starts the heartbeat thread. ``beat`` is
+    called every update; the thread writes a heartbeat at least every two
+    minutes whatever the update length.
+
+    A run ends one of three ways. ``finish`` (the trainer's TRAINING_DONE
+    path) marks it complete, which makes it read-only. ``fail`` marks it
+    failed or killed with a reason. ``link_done`` (a chained link that ended
+    before its Slurm time limit, B13's LINK_DONE) leaves the status running
+    and the directory writable, and writes a heartbeat whose state is
+    ``link_done``, so the next link's ``start`` picks the run up. The
+    heartbeat's ``state`` is running, link_done, complete, failed or killed.
+
     One hook per run directory per process, so the update loop and the start
     and end of a run share the latest numbers.
     """
@@ -625,34 +767,62 @@ class TrainingHook:
         self.heartbeat = Heartbeat(self.run_dir, every_s)
         self.update: int | None = None
         self.env_steps: int | None = None
+        self.started = False
+        self.ended = False
 
-    def start(self, config: Any = None) -> None:
+    @property
+    def open(self) -> bool:
+        """Started in this process and not yet finished, failed or link_done."""
+        return self.started and not self.ended
+
+    def start(self, config: Any) -> None:
         m = read_manifest(self.run_dir)
+        fam = model_family(parse_run_id(m["run_id"]).model)
         ckind = (m.get("contract") or {}).get("kind")
         if ckind is not None:
-            if config is None:
-                raise StoreError(f"{m['run_id']} is under contract kind {ckind}; "
-                                 "start() needs the run's config to check it")
-            contract.check(ckind, m["arm"], config)
+            contract.check(ckind, m["arm"], config, run_model=fam)
+        if config_hash(config) != m["config_hash"]:
+            changed = config_changes(m["config"], config)
+            if changed:
+                raise StoreError(
+                    f"{m['run_id']}: the run's config differs from the planned one "
+                    f"(config hash {m['config_hash'][:12]}) in {changed}; a "
+                    "resumed link must be the same run, and a different config "
+                    "needs a different id")
         set_status(self.run_dir, "running", job=os.environ.get("SLURM_JOB_ID"),
                    host=socket.gethostname(), gpu=self.heartbeat._gpu.name())
-        self.heartbeat.beat(force=True)
+        self.started, self.ended = True, False
+        self.heartbeat.beat(force=True, state="running")
+        self.heartbeat.start_thread()
 
     def beat(self, update: int, env_steps: int) -> None:
         self.update, self.env_steps = int(update), int(env_steps)
         self.heartbeat.beat(update=update, env_steps=env_steps)
 
+    def _end(self, state: str) -> None:
+        self.ended = True
+        self.heartbeat.stop_thread()
+        self.heartbeat.beat(force=True, state=state)
+
     def finish(self) -> None:
-        self.heartbeat.beat(force=True)
+        self._end("complete")
         set_status(self.run_dir, "complete", env_steps=self.env_steps)
+
+    def link_done(self) -> None:
+        """A chained link ended early; the run goes on in the next link."""
+        self._end("link_done")
 
     def fail(self, reason: str, status: str = "failed") -> None:
         """Record a failure, unless there is no manifest to record it in or the
         run already ended (the caller re-raises the original error either way)."""
+        self.heartbeat.stop_thread()
         if not manifest_path(self.run_dir).exists():
             return
         if read_manifest(self.run_dir)["status"] not in ("planned", "running"):
             return
+        if self.started and not self.ended:
+            self._end(status)
+        self.ended = True
         set_status(self.run_dir, status, reason=reason[:2000], env_steps=self.env_steps)
 
 
@@ -896,9 +1066,11 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
         problems.append(f"planned under contract {c.get('sha256')}, the frozen one is {sha}")
     if not contract.installed_path().exists():
         problems.append(f"the store has no contract ({contract.installed_path()})")
+    problems += _paper_problems(rid, c.get("kind"))
     if c.get("kind") is not None:
         try:
-            contract.check(c["kind"], m["arm"], m["config"])
+            contract.check(c["kind"], m["arm"], m["config"],
+                           run_model=model_family(rid.model))
         except contract.ContractError as exc:
             problems += exc.problems
     if rid.shape == "protocol" and c.get("kind") is not None:

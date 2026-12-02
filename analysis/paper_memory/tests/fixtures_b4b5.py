@@ -41,7 +41,8 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
     Agent-HaSH's config with the memory off, plus the fields later builds add:
     B2's arena_stream and B13's ckpt_step_targets and stop_at_last_step_target
     at the top level, B13's encoded_state_unit_var in the agent block. The
-    in-context agent gets its three-layer GRU at width 512; the aided arms use
+    in-context agent gets its three-layer GRU at width 512 and B13's
+    lifetime_order "stream"; the aided arms use
     what they are allowed (the auxiliary losses, and the grid code for
     grid-aided)."""
     cfg = copy.deepcopy(agenthash_config())
@@ -53,6 +54,7 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
         ag["encoded_state_unit_var"] = True
     if model == "ictx":
         ag.update(rnn_cell="gru", num_rnn_layers=3, hidden_size=512)
+        cfg["lifetime_order"] = "stream"            # B13's field; frozen for ictx
     if arm in ("xi-aided", "grid-aided"):
         ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0)
     if arm == "grid-aided":
@@ -74,12 +76,22 @@ K10PASS = {"trials_per_new_arena": 10, "pass_over_earlier": True, "carry_state":
 
 def mint_fake_testset(stream: int = 42, kind: str = "test", seed: int = 0,
                       n: int = 30, body: str | None = None) -> Path:
+    """Write a set file and its line in sha256.json, as B3's mint does."""
     d = paths.testsets_dir(stream)
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{kind}_p{seed}_n{n}.json"
     p.write_text(body if body is not None else json.dumps(
         {"stream": stream, "kind": kind, "protocol_seed": seed, "arenas": []}))
+    write_sha_list(stream, {p.name: contract.file_sha256(p)})
     return p
+
+
+def write_sha_list(stream: int, entries: dict) -> Path:
+    """Merge ``entries`` into the stream's sha256.json."""
+    f = paths.testsets_dir(stream) / "sha256.json"
+    have = json.loads(f.read_text()) if f.exists() else {}
+    f.write_text(json.dumps({**have, **entries}, indent=1, sort_keys=True))
+    return f
 
 
 def registered_testset(stream: int = 42, kind: str = "test", seed: int = 0,
@@ -97,6 +109,9 @@ def protocol_config(model: str, train_config: dict, testset_hash: str, **over) -
          "start_cells": "testsets.start_cell", "n_arenas": 10, "schedule": 100,
          "stream": 42, "testset_hash": testset_hash, "final": True,
          "train_config": train_config}
+    entry = contract.testset_entry(testset_hash)
+    c["testset_file"] = str(paths.testsets_dir(entry["stream"]) / entry["file"]
+                            if entry else "/nonexistent/testset.json")
     if model == "agenthash":
         c.update(oracle_store_at_goal=True, lock_store_after_goal=True)
     if model in ("iw", "meta"):
@@ -134,6 +149,21 @@ def synthetic_blockend() -> dict[str, np.ndarray]:
     return rec
 
 
+def patterned_blockend(K: int, E: int) -> dict[str, np.ndarray]:
+    """A valid record of any size: a fixed pattern on and below the diagonal."""
+    rec = store.empty_record(store.BLOCKEND, K, E)
+    for k in range(K):
+        for j in range(k + 1):
+            r = (np.arange(E) + k + j) % 3 != 0
+            rec["reached"][k, j] = r
+            rec["steps"][k, j] = np.where(r, 10, 100)
+            rec["optimal_len"][k, j] = 2.0
+            rec["path_len"][k, j] = 3.0
+            rec["start_cell"][k, j] = [[1, 2]] * E
+    rec["arena_ids"][:] = np.arange(K) + 100
+    return rec
+
+
 def synthetic_per_update(K: int = 3, schedule: int = 2) -> dict[str, np.ndarray]:
     T = K * schedule
     rec = store.empty_record(store.PER_UPDATE, K, T=T)
@@ -152,9 +182,10 @@ def synthetic_per_update(K: int = 3, schedule: int = 2) -> dict[str, np.ndarray]
     return rec
 
 
-def complete_protocol_run(run_id: str = "T2-iw-ewc-noxi-s42@final--3x2--p0") -> str:
-    """A complete, non-contract protocol-shaped run with both records written.
-    The run id may be a smoke or regression id."""
+def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p0") -> str:
+    """A complete, non-contract protocol-shaped run with both records written:
+    a smoke or regression id, since a paper protocol run needs a contract kind
+    (contract_protocol_run)."""
     contract.install()
     rid = store.parse_run_id(run_id)
     store.plan_run(run_id, rid.kind, {"config": {"blockend_episodes": 4},
@@ -164,4 +195,26 @@ def complete_protocol_run(run_id: str = "T2-iw-ewc-noxi-s42@final--3x2--p0") -> 
     store.write_record(run_id, store.PER_UPDATE, synthetic_per_update())
     store.set_status(run_id, "running", job="101")
     store.set_status(run_id, "complete")
+    return run_id
+
+
+PAPER_RUN = "T2-iw-ewc-noxi-s42@final--10x10--p0"
+
+
+def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str:
+    """A paper iw protocol run under contract kind iw-protocol: 10 arenas,
+    schedule 10, 20 block-end episodes, on a registered test set."""
+    sha = registered_testset()
+    rid = store.parse_run_id(run_id)
+    cfg = protocol_config("iw", iw_config(rid.arm), sha, n_arenas=rid.n_arenas,
+                          schedule=rid.schedule)
+    store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
+                                         "final": True, "method": "ewc",
+                                         "contract_kind": "iw-protocol"})
+    if complete:
+        store.write_record(run_id, store.BLOCKEND, patterned_blockend(rid.n_arenas, 20))
+        store.write_record(run_id, store.PER_UPDATE,
+                           synthetic_per_update(rid.n_arenas, rid.schedule))
+        store.set_status(run_id, "running", job="102")
+        store.set_status(run_id, "complete")
     return run_id
