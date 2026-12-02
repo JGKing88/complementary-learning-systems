@@ -9,7 +9,23 @@ whether a network trained with the project's contrastive loss learns a code equi
 
 ## 0. Status
 
-Stages 0 to 2 launched 2026-12-02. Results are filled in below as they land.
+Where things stand on 2026-12-02 (evening). Runs still going are named in each section.
+
+- The claim loss learns E4's near curve and not its far field. At radius 4.5, att0.5's recipe
+  with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.03 of E4's out to
+  28 cells, on both seeds (section 5.2). It keeps one-module revival aliases (0.66 against
+  0.02) and twice E4's share of power on each module's lowest harmonics (5.2.2). No radius,
+  output form, bump, rate setting run so far or E4-kernel target removes the aliases with the
+  MLP.
+- Multiplicative networks under the claim loss drop a module outright (revival 0.98 at 143
+  cells), because two modules already tell apart every position in a 50-cell patch (5.3).
+- Fitted directly to E4's units, complex products learn E4 exactly from 47% of the scaffold:
+  code cosine 0.993 on positions never trained on, every screen number equal to E4's (5.1.1).
+  They fail at 10-20%, and the MLP fails at 47%. A network can learn E4; within-patch pairs do
+  not give it the signal.
+- Running: rate wave `w77`, pair losses with products at 47% (`w78`), coverage controls
+  (distill arms 13-14), probes, and agent runs (att0.5, the radius-4.5 claim encoder, and the
+  distilled E4) in the paper run's configuration.
 
 ## 1. What counts
 
@@ -230,11 +246,35 @@ The complex rows are arms 5-8 of `run_distill.sh` (screens in `screen_b.json`, `
   patches the cosine is 0.11 and similarity at 10 cells is 0.46. Learning rate 1e-3 and twice
   the units change nothing. The function class contains E4 and the fit on 10% of positions does
   not pick it out, so the limit is what 118 patches determine, not what the network can
-  represent. Arms 9-12 test this with 20%, 47% and 70% coverage (section 5.1.1).
+  represent. Section 5.1.1 confirms it: at 47% coverage the same network learns E4 exactly.
 
 #### 5.1.1 Coverage
 
-Arms 9-12 of `run_distill.sh` (job 31361962): pending.
+Arms 9-12 of `run_distill.sh` (job 31361962), screens in `screen_distill_cov.json`. Held out is
+still positions in no patch (53% of the scaffold at 47% coverage, 30% at 70%).
+
+| Network | Mix (patches) | Coverage | R^2 held out | Code cosine held out | Half-width | RMS to E4 | Far > 0.25 | Max revival |
+|---|---|---|---|---|---|---|---|---|
+| Complex products 2048, bump 0.10 | sm50 (118 x 50) | 10% | -0.65 | 0.11 | 9.13 | 0.111 | 0.0011 | 0.49 |
+| same | mix2 (9 x 200, 24 x 100) | 20% | -0.20 | 0.27 | 8.73 | 0.107 | 0.0006 | 0.32 |
+| same | mixsmall (12 x 200, 40 x 100, 200 x 50) | 47% | 0.996 | 0.993 | 7.16 | 0.005 | 0 | 0.02 |
+| same | mixtop_xxl (73 patches, 100-200) | 70% | 1.000 | 0.997 | 7.17 | 0.006 | 0 | 0.02 |
+| MLP 4 x 1024, bump 0.25 | mixsmall | 47% | -0.67 | 0.11 | 10.26 | 0.149 | 0.0002 | 0.19 |
+| E4 | | | | | 7.19 | 0.006 | 0 | 0.02 |
+
+- A network learns E4. Complex products trained on 47% of the scaffold reproduce E4's units on
+  positions they never saw (R^2 0.996, code cosine 0.993) and every screen number with them:
+  half-width 7.16, far pairs above 0.25 none, p99 0.080, revivals 0.02. This is the first
+  network in the project to learn an ideal code exactly, far field included.
+- The MLP does not, at the same coverage. It fits a wider code (half-width 10.3) whose units are
+  unrelated to E4's off the patches. The product form is necessary.
+- Between 20% and 47% coverage the product network goes from not identifying E4 to identifying
+  it. mix2 and mixsmall also differ in patch count (33 against 252), so arms 13-14 (50-cell
+  patches only: 236 at 20%, 470 at 40%) separate coverage from patch count.
+- So the obstacle for the claim is neither representation nor bump: products at bump 0.10 can
+  hold E4 and find it from half the scaffold. It is the training signal. Stage 1's target is
+  E4's units at every position; the claim loss sees only pairs inside a patch. Wave
+  `w78_e4_products_cov` asks whether a pair loss reaches E4 with this network and coverage.
 
 ### 5.2 Stage 2: the contrastive loss at E4's output form
 
