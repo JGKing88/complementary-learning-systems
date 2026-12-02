@@ -722,9 +722,9 @@ class TrainConfig:
     # lifetime_gate_start arenas and moves from n to n + 1, up to the stage's
     # `envs`, when revisit success on found goals (lifetime.summarise's
     # known_reached, pooled) over the last lifetime_gate_window lifetimes at
-    # the current n reaches this value. One lifetime is one block of arenas
-    # with all its rows. Its state rides in every checkpoint and the resume
-    # point (training/lifetime_gate.py).
+    # the current n reaches this value. One lifetime is one row of a block
+    # (16 per update at 2 blocks of 8 rows). Its state rides in every
+    # checkpoint and the resume point (training/lifetime_gate.py).
     lifetime_gate: float | None = None
     lifetime_gate_window: int = 200
     lifetime_gate_start: int = 2
@@ -733,6 +733,17 @@ class TrainConfig:
     # same step up to summation order), when backpropagation through whole
     # lifetimes does not fit in GPU memory (runbook gate G2). 1 = off.
     sup_accum_chunks: int = 1
+    # Chained Slurm links (runbook section 8.2, training/link.py). Write the
+    # resume point every resume_every updates, independent of ckpt_every
+    # (None = with each periodic checkpoint, as before). With
+    # exit_before_slurm_end_min set, end the link once the job has fewer
+    # minutes left than this at the end of an update: write the resume
+    # point, print LINK_DONE, exit 0. stop_at_gate_n ends training once the
+    # curriculum gate has reached that many arenas and held it for one full
+    # window.
+    resume_every: int | None = None
+    exit_before_slurm_end_min: float | None = None
+    stop_at_gate_n: int | None = None
 
 
 @dataclass

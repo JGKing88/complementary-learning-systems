@@ -75,7 +75,10 @@ def test_a_nonpositive_cadence_saves_every_update(every):
     """`max(every, 1)` is what stops a ZeroDivisionError on `--ckpt_every 0`.
 
     Saving every update is the sane reading of "0": the alternative is a crash
-    partway into a training job.
+    partway into a training job. This is train_store's cadence. Since B13,
+    train_navigate reads an explicit `--ckpt_every 0` as "no periodic
+    checkpoints" and refuses a negative one (analysis/paper_memory/tests/
+    test_b13_lifetimes.py).
     """
     assert _saves(4, every) == [1, 2, 3, 4]
 

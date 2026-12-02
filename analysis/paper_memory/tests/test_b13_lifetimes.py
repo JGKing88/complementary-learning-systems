@@ -1,16 +1,19 @@
-"""B13: the in-context agent's lifetimes, curriculum gate, xi scale and
-step-target checkpoints (runbook section 4.4).
+"""B13: the in-context agent's lifetimes, curriculum gate, xi scale,
+step-target checkpoints and chained Slurm links (runbook sections 4.4, 8.2).
 
-The fast tests run on CPU without a scaffold. The one slow test trains a tiny
-model end to end through ``train_navigate`` and checks that a continued run
-reproduces the uninterrupted one bit for bit, the gate's state included.
+The fast tests run on CPU without a scaffold. The slow tests train a tiny
+model end to end through ``train_navigate`` on CPU and check that a continued
+run reproduces the uninterrupted one bit for bit, the gate's state included,
+whether it was cut by a schedule end or by a link exit near the Slurm end time.
 """
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,6 +23,7 @@ from hopfield_nav.config import AgentConfig
 from hopfield_nav.policy import xi_scale
 from hopfield_nav.policy.agent import NavAgent, compute_input_dim
 from hopfield_nav.rollout.lifetime import block_order, stream_lifetimes
+from hopfield_nav.training import link
 from hopfield_nav.training import step_targets as st
 from hopfield_nav.training.lifetime_gate import LifetimeGate
 from hopfield_nav.training.stages import (
@@ -101,97 +105,126 @@ def test_k_refuses_bad_stages(bad):
 
 
 # ---------------------------------------------------------------------------
-# The curriculum gate
+# The curriculum gate. The unit is the row: each row of a block is one
+# lifetime in the window (coordinator's decision, 2026-12-02).
 # ---------------------------------------------------------------------------
 
-def _life(n_known, n_hit, rows=8, trials=20):
-    """A lifetime outcome with ``n_known`` known trials, ``n_hit`` reached."""
+def _block(rows, n_known, n_hit, trials=20):
+    """A lifetime block of ``rows`` rows, each with ``n_known`` known trials
+    of which ``n_hit`` reached the goal."""
     known = np.zeros((rows, trials), dtype=bool)
     reached = np.zeros((rows, trials), dtype=bool)
-    flat_k, flat_r = known.reshape(-1), reached.reshape(-1)
-    flat_k[:n_known] = True
-    flat_r[:n_hit] = True
+    known[:, :n_known] = True
+    reached[:, :n_hit] = True
     # Reached-but-unknown trials (searches that found the goal) must not count.
-    flat_r[n_known:n_known + 5] = True
+    reached[:, n_known:n_known + 3] = True
     return {"known": known, "reached": reached}
 
 
-def test_gate_waits_for_a_full_window_even_at_perfect_success():
+def _update(n_known, n_hit, blocks=2, rows=8):
+    """One update's outcomes: 2 blocks of 8 rows, 16 lifetimes."""
+    return [_block(rows, n_known, n_hit) for _ in range(blocks)]
+
+
+def test_gate_counts_rows_not_blocks():
     g = LifetimeGate(0.9, 200, 2)
-    for u in range(99):
-        assert not g.observe([_life(10, 10), _life(10, 10)], n_max=10, update=u + 1)
-    assert g.n == 2
-    # Lifetimes 199 and 200: the window is full now.
-    assert g.observe([_life(10, 10), _life(10, 10)], n_max=10, update=100)
+    g.observe([_block(8, 10, 7)], n_max=10, update=1)
+    assert g.state_dict()["counts"] == [[10, 7]] * 8
+    assert "window=8/200 rows" in g.describe()
+
+
+def test_gate_window_of_200_fills_in_12_5_updates():
+    g = LifetimeGate(0.9, 200, 2)
+    for u in range(1, 13):
+        # 12 updates are 192 rows: not full, however good.
+        assert not g.observe(_update(10, 10), n_max=10, update=u)
+    assert g.n == 2 and len(g.state_dict()["counts"]) == 192
+    # The 13th brings 208 rows; the window keeps the last 200 and is full.
+    assert g.observe(_update(10, 10), n_max=10, update=13)
     assert g.n == 3
-
-
-def test_gate_counts_lifetimes_not_rows():
-    g = LifetimeGate(0.9, 4, 2)
-    g.observe([_life(10, 10, rows=8)], n_max=10, update=1)
-    assert g.state_dict()["counts"] == [[10, 10]]
 
 
 @pytest.mark.parametrize("hit,moves", [(9, True), (8, False)])
 def test_gate_moves_only_at_or_above_the_threshold(hit, moves):
     # Success exactly 0.9 moves; 0.8 does not, however long it runs.
     g = LifetimeGate(0.9, 200, 2)
-    moved = [g.observe([_life(10, hit)], n_max=10, update=u) for u in range(1, 401)]
+    moved = [g.observe(_update(10, hit), n_max=10, update=u) for u in range(1, 41)]
     assert any(moved) == moves
     if moves:
-        # The 200th lifetime, and 200 more at the new n (the window restarts).
-        assert [i for i, m in enumerate(moved) if m] == [199, 399]
-        assert g.n == 4
+        # Update 13 fills the first window; the window restarts after each
+        # move and fills again 13 updates later.
+        assert [u + 1 for u, m in enumerate(moved) if m] == [13, 26, 39]
+        assert g.n == 5
     else:
         assert g.n == 2
 
 
-def test_gate_pools_the_last_200_lifetimes():
-    """200 lifetimes at 0.5, then lifetimes at 1.0: the pooled rate over the
-    last 200 reaches 0.9 when 160 of them are new, not before."""
+def test_gate_pools_the_last_200_rows():
+    """200 rows at 0.5, then rows at 1.0: the pooled rate over the last 200
+    reaches 0.9 when 160 of them are new, not before."""
     g = LifetimeGate(0.9, 200, 2)
-    for u in range(200):
-        assert not g.observe([_life(10, 5)], n_max=10, update=u)
+    for u in range(25):
+        assert not g.observe([_block(8, 10, 5)], n_max=10, update=u)
     for j in range(1, 161):
-        moved = g.observe([_life(10, 10)], n_max=10, update=200 + j)
+        moved = g.observe([_block(1, 10, 10)], n_max=10, update=100 + j)
         assert moved == (j == 160), j
     assert g.n == 3
 
 
 def test_gate_starts_a_new_window_after_a_move_and_stops_at_the_ceiling():
-    g = LifetimeGate(0.9, 2, 9)
-    assert g.observe([_life(4, 4), _life(4, 4)], n_max=10, update=1)
+    g = LifetimeGate(0.9, 16, 9)
+    assert g.observe(_update(4, 4), n_max=10, update=1)
     assert g.n == 10 and g.state_dict()["counts"] == []
     # Still perfect, but already at the stage's envs.
     for u in range(2, 10):
-        assert not g.observe([_life(4, 4), _life(4, 4)], n_max=10, update=u)
+        assert not g.observe(_update(4, 4), n_max=10, update=u)
     assert g.n == 10
     assert g.arenas(10) == 10 and g.arenas(6) == 6
     assert [m["update"] for m in g.moves] == [1]
 
 
 def test_gate_never_moves_on_a_window_without_known_trials():
-    g = LifetimeGate(0.0, 2, 2)
+    g = LifetimeGate(0.0, 16, 2)
     for u in range(1, 20):
-        assert not g.observe([_life(0, 0), _life(0, 0)], n_max=10, update=u)
+        assert not g.observe(_update(0, 0), n_max=10, update=u)
     assert g.rate() != g.rate()       # NaN
 
 
+def test_gate_held_needs_a_full_window_at_the_target():
+    g = LifetimeGate(0.9, 32, 10)
+    assert not g.held(10)
+    g.observe(_update(4, 2), n_max=10, update=1)       # 16 of 32 rows
+    assert not g.held(10)
+    g.observe(_update(4, 2), n_max=10, update=2)       # 32 of 32
+    assert g.held(10) and not g.held(11)
+    # The move into the target clears the window, so holding starts over.
+    g2 = LifetimeGate(0.0, 16, 9)
+    assert g2.observe(_update(4, 4), n_max=10, update=1)
+    assert g2.n == 10 and not g2.held(10)
+    g2.observe(_update(4, 4), n_max=10, update=2)
+    assert g2.held(10)
+    # Past the target counts: leaving 3 needed a full window at 3.
+    g3 = LifetimeGate(0.0, 16, 3)
+    assert g3.observe(_update(4, 4), n_max=10, update=1)
+    assert g3.n == 4 and g3.held(3) and not g3.held(4)
+
+
 def test_gate_state_round_trips_exactly():
-    a = LifetimeGate(0.9, 5, 2)
+    a = LifetimeGate(0.9, 40, 2)
     rng = np.random.default_rng(0)
     for u in range(1, 30):
         k = int(rng.integers(1, 20))
-        a.observe([_life(k, int(rng.integers(0, k + 1)))], n_max=10, update=u)
-    b = LifetimeGate(0.9, 5, 2)
+        a.observe([_block(int(rng.integers(1, 9)), k, int(rng.integers(0, k + 1)))],
+                  n_max=10, update=u)
+    b = LifetimeGate(0.9, 40, 2)
     b.load_state_dict(a.state_dict())
     assert b.state_dict() == a.state_dict()
     for u in range(30, 60):
-        o = [_life(10, 10)]
+        o = _update(10, 10)
         assert a.observe(o, n_max=10, update=u) == b.observe(o, n_max=10, update=u)
     assert b.state_dict() == a.state_dict()
     with pytest.raises(ValueError):
-        LifetimeGate(0.8, 5, 2).load_state_dict(a.state_dict())
+        LifetimeGate(0.8, 40, 2).load_state_dict(a.state_dict())
 
 
 # ---------------------------------------------------------------------------
@@ -441,3 +474,194 @@ def test_e2e_continuation_matches_uninterrupted_weights_and_gate(b13_runs):
         assert a["update"] == b["update"]
         for k in a["agent_state_dict"]:
             assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k])
+
+
+# ---------------------------------------------------------------------------
+# Chained Slurm links: cadence, end time, atomic writes (fast)
+# ---------------------------------------------------------------------------
+
+def _no_scontrol(*a, **kw):
+    raise AssertionError("scontrol must not be called")
+
+
+def test_due_fires_on_the_cadence_and_never_at_zero():
+    assert [u for u in range(1, 11) if link.due(u, 3)] == [3, 6, 9]
+    assert not any(link.due(u, 0) for u in range(1, 11))
+    assert not any(link.due(u, None) for u in range(1, 11))
+
+
+def test_slurm_end_time_prefers_the_env_var():
+    end, src = link.slurm_end_time(
+        {"SLURM_JOB_END_TIME": "1800000000", "SLURM_JOB_ID": "5"}, run=_no_scontrol)
+    assert end == 1800000000.0 and src == "SLURM_JOB_END_TIME"
+
+
+def test_slurm_end_time_asks_scontrol_without_the_env_var():
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(stdout=(
+            "JobId=5 JobName=x\n   RunTime=00:01:00 TimeLimit=05:30:00\n"
+            "   StartTime=2026-12-02T10:00:00 EndTime=2026-12-02T15:30:00 "
+            "Deadline=N/A\n"))
+    end, src = link.slurm_end_time({"SLURM_JOB_ID": "5"}, run=fake)
+    assert calls == [["scontrol", "show", "job", "5"]]
+    assert end == time.mktime(time.strptime("2026-12-02T15:30:00", "%Y-%m-%dT%H:%M:%S"))
+    assert "scontrol" in src
+
+
+def test_slurm_end_time_is_none_outside_slurm_or_when_unknown():
+    assert link.slurm_end_time({}, run=_no_scontrol)[0] is None
+    unknown = lambda cmd, **kw: SimpleNamespace(stdout="EndTime=Unknown Deadline=N/A")
+    assert link.slurm_end_time({"SLURM_JOB_ID": "5"}, run=unknown)[0] is None
+    assert link.slurm_end_time({"SLURM_JOB_END_TIME": "soon"}, run=_no_scontrol)[0] is None
+
+
+def test_atomic_torch_save_leaves_no_temp(tmp_path):
+    # Its own directory: the package's conftest puts a store root in tmp_path.
+    d = tmp_path / "ck"
+    d.mkdir()
+    p = d / "a.pt"
+    link.atomic_torch_save({"x": 1}, str(p))
+    assert torch.load(p) == {"x": 1}
+    assert [f.name for f in d.iterdir()] == ["a.pt"]
+
+
+def test_atomic_torch_save_keeps_the_old_file_when_a_write_dies(tmp_path, monkeypatch):
+    p = tmp_path / "a.pt"
+    link.atomic_torch_save({"x": 1}, str(p))
+
+    def dies(obj, f):
+        with open(f, "wb") as fh:
+            fh.write(b"torn")
+        raise KeyboardInterrupt
+    monkeypatch.setattr(link.torch, "save", dies)
+    with pytest.raises(KeyboardInterrupt):
+        link.atomic_torch_save({"x": 2}, str(p))
+    monkeypatch.undo()
+    assert torch.load(p) == {"x": 1}
+
+
+# ---------------------------------------------------------------------------
+# End to end: --ckpt_every 0 with --resume_every, the link exit and its
+# continuation, and --stop_at_gate_n (slow, CPU)
+# ---------------------------------------------------------------------------
+
+def _set(args, flag, value):
+    """Set the last ``flag`` in ``args`` (the one argparse keeps)."""
+    args = list(args)
+    i = len(args) - 1 - args[::-1].index(flag)
+    args[i + 1] = value
+    return args
+
+
+@pytest.fixture(scope="module")
+def b13_link_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("b13_link")
+    env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], env)
+    sched = "lifetime:5,envs=2,k=2,sup=1,beta=0"
+
+    def off_args(save):
+        a = _train_args(enc, sched, save)
+        a = _set(a, "--ckpt_every", "0")
+        a = _set(a, "--eval_every", "4")
+        return a + ["--resume_every", "2"]
+
+    out = {"root": root}
+    out["ref"] = _run(off_args(root / "ref"), env)
+    # A link whose job is already at its end: it stops after u1.
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time())))
+    out["link1"] = _run(off_args(root / "link") + ["--exit_before_slurm_end_min", "5"],
+                        near)
+    out["link1_files"] = sorted(p.name for p in (root / "link").iterdir())
+    far = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    out["link2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                         str(root / "link" / "resume" / "latest.pt"),
+                         "--schedule", sched], far)
+    out["gate"] = _run(_train_args(enc, sched, root / "gate")
+                       + ["--stop_at_gate_n", "2"], env)
+    bad = subprocess.run([sys.executable, "-m", *_set(_train_args(enc, sched, root / "bad"),
+                                                      "--ckpt_every", "0")],
+                         cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+                         timeout=600)
+    out["bad"] = bad
+    return out
+
+
+@pytest.mark.slow
+def test_e2e_ckpt_every_0_keeps_evals_targets_and_the_resume_point(b13_link_runs):
+    r = b13_link_runs
+    ref = r["root"] / "ref"
+    assert not list(ref.glob("navigate_u*.pt"))
+    assert sorted(p.name for p in ref.glob("navigate_s*.pt")) == [
+        "navigate_s120.pt", "navigate_s160.pt", "navigate_s40.pt", "navigate_s400.pt",
+        "navigate_s80.pt"]
+    assert "[navigate_u4]" in r["ref"].stdout          # the eval at --eval_every 4
+    assert _ck(ref / "resume" / "latest.pt")["update"] == 4   # --resume_every 2
+    assert "TRAINING_DONE reason=schedule_end u=5" in r["ref"].stdout
+    assert (ref / "navigate_final.pt").exists()
+    assert not list(ref.rglob("*.tmp"))
+    # The gate counts rows: 2 blocks of 2 rows per update.
+    assert "u1 lifetime gate: arenas=1 | n=2 window=0/2 rows" in r["ref"].stdout
+
+
+@pytest.mark.slow
+def test_e2e_ckpt_every_0_needs_resume_every(b13_link_runs):
+    bad = b13_link_runs["bad"]
+    assert bad.returncode == 2
+    assert "--ckpt_every 0" in bad.stderr and "--resume_every" in bad.stderr
+
+
+@pytest.mark.slow
+def test_e2e_link_exit_writes_the_resume_point_and_exits_0(b13_link_runs):
+    r = b13_link_runs
+    out = r["link1"].stdout
+    assert "LINK_DONE u=1 " in out and "TRAINING_DONE" not in out
+    assert "Link exit: the job ends at" in out
+    # No final eval and no final checkpoint: the run is not finished.
+    assert "after_navigate" not in out
+    assert "navigate_final.pt" not in r["link1_files"]
+    assert not [f for f in r["link1_files"] if f.endswith(".tmp")]
+    assert "TRAINING_DONE reason=schedule_end u=5" in r["link2"].stdout
+
+
+@pytest.mark.slow
+def test_e2e_link_continuation_matches_the_uninterrupted_run(b13_link_runs):
+    root = b13_link_runs["root"]
+    a = _ck(root / "ref" / "resume" / "latest.pt")
+    b = _ck(root / "link" / "resume" / "latest.pt")
+    assert a["update"] == b["update"] == 4
+    for k in a["agent_state_dict"]:
+        assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k]), k
+    sa, sb = a["optimizer_state_dict"]["state"], b["optimizer_state_dict"]["state"]
+    assert sa.keys() == sb.keys()
+    for i in sa:
+        for k in sa[i]:
+            assert torch.equal(sa[i][k], sb[i][k]), (i, k)
+    for key in ("lifetime_gate", "step_targets_saved", "cum_env_steps", "cum_episodes"):
+        assert a[key] == b[key], key
+    fa, fb = _ck(root / "ref" / "navigate_final.pt"), _ck(root / "link" / "navigate_final.pt")
+    for k in fa["agent_state_dict"]:
+        assert torch.equal(fa["agent_state_dict"][k], fb["agent_state_dict"][k]), k
+    for p in sorted((root / "ref").glob("navigate_s*.pt")):
+        x, y = _ck(p), _ck(root / "link" / p.name)
+        assert x["update"] == y["update"]
+        for k in x["agent_state_dict"]:
+            assert torch.equal(x["agent_state_dict"][k], y["agent_state_dict"][k])
+
+
+@pytest.mark.slow
+def test_e2e_stop_at_gate_n_after_one_full_window(b13_link_runs):
+    out = b13_link_runs["gate"].stdout
+    # The gate moves 1 -> 2 at u1; u2's 4 rows fill the window of 2 at n=2.
+    assert "MOVED 1 -> 2" in out
+    assert "stopping at u2: the curriculum gate reached 2 arenas" in out
+    assert "TRAINING_DONE reason=gate_held_2 u=2" in out
+    assert (b13_link_runs["root"] / "gate" / "navigate_final.pt").exists()

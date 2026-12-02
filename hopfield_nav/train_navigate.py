@@ -61,6 +61,7 @@ from .rollout import lifetime
 from .training.refresh import Cadence, Refresher
 from .training import resume as resume_io
 from .training import step_targets as step_targets_io
+from .training import link
 from .training.lifetime_gate import LifetimeGate
 from .memory import backend as memory_backend
 from .training.stages import (
@@ -119,7 +120,7 @@ def run_navigate(
     start_update: int = 0,
     resume_state: dict | None = None,
     parent_ckpt: str | None = None,
-) -> None:
+) -> dict:
     """Walk the schedule, one pooled PPO update per step.
 
     Everything the schedule does not control is read off `cfg`: the run-wide
@@ -427,6 +428,24 @@ def run_navigate(
               + " ".join(step_targets_io.label(t) for t in step_targets)
               + (f" (the run stops at {step_targets_io.label(max(step_targets))})"
                  if stop_at_cap else ""), flush=True)
+    # B13: chained Slurm links (training/link.py). The resume cadence, the
+    # job's end time for --exit_before_slurm_end_min, and the curriculum stop.
+    resume_every = getattr(cfg, "resume_every", None)
+    stop_gate_n = getattr(cfg, "stop_at_gate_n", None)
+    link_end = link_margin_s = None
+    if getattr(cfg, "exit_before_slurm_end_min", None) is not None:
+        link_margin_s = 60.0 * float(cfg.exit_before_slurm_end_min)
+        link_end, _src = link.slurm_end_time()
+        if link_end is None:
+            print(f"Link exit: INACTIVE, {_src}", flush=True)
+        else:
+            print(f"Link exit: the job ends at "
+                  f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(link_end))} "
+                  f"({_src}, {(link_end - time.time()) / 60:.1f} min from now); "
+                  f"the link ends after the first update that finishes with "
+                  f"less than {cfg.exit_before_slurm_end_min:g} min left",
+                  flush=True)
+    last_update, done_reason = start_update, "schedule_end"
 
     for update in range(start_update + 1, n_updates_total + 1):
         stage, local_update = stage_at(stages, update)
@@ -916,8 +935,22 @@ def run_navigate(
         crossed = step_targets_io.crossed(step_targets, cum_before,
                                           cum_env_steps, step_targets_saved)
         stop_now = stop_at_cap and cum_env_steps >= max(step_targets)
-        periodic = update % max(ckpt_every, 1) == 0 or stop_now
-        if periodic or crossed:
+        # B13: --stop_at_gate_n ends training once the gate has held that
+        # many arenas for one full window. --ckpt_every 0 turns periodic
+        # checkpoints off (a positive cadence fires exactly as before), and
+        # --resume_every sets the resume point's own cadence (unset: with each
+        # periodic checkpoint, as before). A stop or a link exit always
+        # writes the resume point.
+        stop_gate = (gate is not None and stop_gate_n is not None
+                     and gate.held(stop_gate_n))
+        final_stop = stop_now or stop_gate
+        periodic = link.due(update, ckpt_every) or (final_stop and ckpt_every > 0)
+        link_exit = (link_end is not None and not final_stop
+                     and update < n_updates_total
+                     and link_end - time.time() < link_margin_s)
+        resume_now = ((link.due(update, resume_every) if resume_every else periodic)
+                      or final_stop or link_exit)
+        if periodic or crossed or resume_now:
             # Rewrite `world.json` first, so the summary this checkpoint carries
             # names the file as it now stands. The `used` union grows with every
             # refresh tick, and it is what a later `make_val_set` excludes
@@ -938,18 +971,19 @@ def run_navigate(
                 ckpt_payload["lifetime_gate"] = gate.state_dict()
             for _t in crossed:
                 _name = step_targets_io.filename(_t)
-                torch.save({**ckpt_payload, "step_target": _t},
-                           os.path.join(cfg.save_dir, _name))
+                link.atomic_torch_save({**ckpt_payload, "step_target": _t},
+                                       os.path.join(cfg.save_dir, _name))
                 run_manifest.record_checkpoint(cfg.save_dir, _name, update)
                 step_targets_saved.append(_t)
                 print(f"  step target {step_targets_io.label(_t)} reached at "
                       f"u{update} (cum_env_steps={cum_env_steps}): {_name}",
                       flush=True)
         if periodic:
-            torch.save(ckpt_payload,
-                       os.path.join(cfg.save_dir, f"navigate_u{update}.pt"))
+            link.atomic_torch_save(
+                ckpt_payload, os.path.join(cfg.save_dir, f"navigate_u{update}.pt"))
             run_manifest.record_checkpoint(
                 cfg.save_dir, f"navigate_u{update}.pt", update)
+        if resume_now:
             # The rolling resume point, beside the fork point rather than inside
             # it -- see training/resume.py for why the two are separate files.
             # `parent` rides along so a continuation of a continuation still
@@ -974,11 +1008,29 @@ def run_navigate(
                                      if gate is not None else {}),
                                   **({"step_targets_saved": list(step_targets_saved)}
                                      if step_targets else {})})
+        last_update = update
         if stop_now:
             print(f"  stopping at u{update}: cum_env_steps={cum_env_steps} "
                   f"reached the last step target "
                   f"{step_targets_io.label(max(step_targets))}", flush=True)
+            done_reason = "last_step_target"
             break
+        if stop_gate:
+            print(f"  stopping at u{update}: the curriculum gate reached "
+                  f"{stop_gate_n} arenas and held it for a full window "
+                  f"({gate.describe()})", flush=True)
+            done_reason = f"gate_held_{stop_gate_n}"
+            break
+        if link_exit:
+            # The resume point above is on disk (written through a rename);
+            # nothing else of this run is open. No final eval and no
+            # navigate_final.pt: the run is not finished.
+            print(f"{link.LINK_DONE} u={update} cum_env_steps={cum_env_steps} "
+                  f"minutes_left={(link_end - time.time()) / 60:.1f} "
+                  f"resume={os.path.join(cfg.save_dir, resume_io.RESUME_SUBDIR, resume_io.RESUME_NAME)}",
+                  flush=True)
+            return {"status": "link", "update": update,
+                    "cum_env_steps": cum_env_steps}
 
     do_eval(cfg, agent, eval_world, device, "after_navigate", use_wandb,
             max_steps=eval_max_steps)
@@ -988,6 +1040,8 @@ def run_navigate(
             setattr(cfg.hopfield, k, v)
         else:
             setattr(cfg.ppo, k, v)
+    return {"status": "done", "reason": done_reason, "update": last_update,
+            "cum_env_steps": cum_env_steps}
 
 
 def train_navigate(
@@ -1159,10 +1213,13 @@ def train_navigate(
     record_world = rw.record
     ckpt_world = record_world()
 
-    run_navigate(
+    outcome = run_navigate(
         cfg, stages, worlds, agent, embed_dim, device,
         cfg.use_wandb, eval_world, cfg.eval_every,
-        cfg.ckpt_every if cfg.ckpt_every is not None else cfg.eval_every,
+        # B13: an explicit --ckpt_every 0 turns periodic checkpoints off. Unset
+        # still follows --eval_every, floored at 1 as the cadence always was.
+        (cfg.ckpt_every if cfg.ckpt_every is not None
+         else max(int(cfg.eval_every), 1)),
         dist_rng=rng, ckpt_world=ckpt_world, refresher=refresher,
         # A run whose envs never move needs no rewrite: the startup record
         # already describes them for the whole run.
@@ -1170,6 +1227,13 @@ def train_navigate(
         start_update=start_update, resume_state=resume_ck,
         parent_ckpt=parent_ckpt,
     )
+    if outcome.get("status") == "link":
+        # B13: this Slurm link ended before the job's time ran out; the next
+        # link continues from the resume point. The run is not finished.
+        if cfg.use_wandb:
+            import wandb
+            wandb.finish()
+        return
 
     # `run_navigate` rewrote the record on its own cadence, into its own local;
     # take a final one so navigate_final.pt names the file as it ends up, with
@@ -1178,7 +1242,7 @@ def train_navigate(
         ckpt_world = record_world()
 
     os.makedirs(cfg.save_dir, exist_ok=True)
-    torch.save({
+    link.atomic_torch_save({
         "agent_state_dict": agent.state_dict(),
         "config": asdict(cfg),
         "world_spec": ckpt_world,
@@ -1186,6 +1250,9 @@ def train_navigate(
     run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
     run_manifest.finish(cfg.save_dir)
     print(f"\nDone. Saved to {cfg.save_dir}/navigate_final.pt", flush=True)
+    print(f"{link.TRAINING_DONE} reason={outcome.get('reason')} "
+          f"u={outcome.get('update')} cum_env_steps={outcome.get('cum_env_steps')}",
+          flush=True)
 
     if cfg.use_wandb:
         import wandb
@@ -1856,7 +1923,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "--eval_every, which is what this did unconditionally "
                         "before. Set it lower to keep a dense checkpoint "
                         "series (what analysis.trajectories draws rows from) "
-                        "without paying for an eval at each one.")
+                        "without paying for an eval at each one. 0 turns periodic "
+                        "checkpoints off; evaluations, step-target checkpoints and "
+                        "the resume point (--resume_every) go on.")
     p.add_argument("--save_dir", type=str, default=None)
     p.add_argument("--use_wandb", action="store_true")
     p.add_argument("--wandb_project", type=str, default="hopfield-nav-phase-a-sweep")
@@ -2108,6 +2177,9 @@ CFG_FIELDS.update({
     "lifetime_gate_window": ("lifetime_gate_window",),
     "lifetime_gate_start": ("lifetime_gate_start",),
     "sup_accum_chunks": ("sup_accum_chunks",),
+    "resume_every": ("resume_every",),
+    "exit_before_slurm_end_min": ("exit_before_slurm_end_min",),
+    "stop_at_gate_n": ("stop_at_gate_n",),
 })
 
 
@@ -2141,8 +2213,9 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
                         "the last --lifetime_gate_window lifetimes at n reaches "
                         "this. Off by default.")
     g.add_argument("--lifetime_gate_window", type=int, default=200,
-                   help="Lifetimes the gate pools (one lifetime = one block of "
-                        "arenas with all its rows).")
+                   help="Lifetimes the gate pools. One lifetime is one row of a "
+                        "block (16 per update at 2 blocks of 8 rows), so 200 "
+                        "fills in 12.5 updates.")
     g.add_argument("--lifetime_gate_start", type=int, default=2,
                    help="Arenas per lifetime when the gate starts.")
     g.add_argument("--sup_accum_chunks", type=int, default=1,
@@ -2150,6 +2223,23 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
                         "chunks, accumulating gradients into one optimizer step "
                         "(runbook gate G2, when whole-lifetime backpropagation "
                         "does not fit in GPU memory). 1 = off.")
+    g.add_argument("--stop_at_gate_n", type=int, default=None,
+                   help="End training (TRAINING_DONE) once the curriculum gate "
+                        "has reached this many arenas and held it for one full "
+                        "--lifetime_gate_window.")
+    g = p.add_argument_group("chained Slurm links (B13, runbook section 8.2)")
+    g.add_argument("--resume_every", type=int, default=None,
+                   help="Write the resume point every N updates, independent of "
+                        "--ckpt_every. Default: with each periodic checkpoint. "
+                        "Required with --ckpt_every 0. May change on "
+                        "--continue_from.")
+    g.add_argument("--exit_before_slurm_end_min", type=float, default=None,
+                   help="End this Slurm link once the job has fewer than M "
+                        "minutes left at the end of an update: write the resume "
+                        "point, print LINK_DONE, exit 0. The end time is "
+                        "SLURM_JOB_END_TIME, else scontrol's EndTime. Pick M "
+                        "above one update plus the resume write. May change on "
+                        "--continue_from.")
 
 
 def main():
@@ -2192,7 +2282,7 @@ def main():
         # training knob like the schedule's lr: it touches no env, goal or
         # placement, so a segment may change it. The new values go into this
         # segment's checkpoints, and run.json records the segment's argv.
-        for k in _CONTINUE_RECIPE & explicit:
+        for k in (_CONTINUE_RECIPE | _CONTINUE_LINK) & explicit:
             setattr(cfg, k, getattr(args, k))
     elif args.load_checkpoint is not None:
         ck = torch.load(args.load_checkpoint, map_location="cpu",
@@ -2311,7 +2401,11 @@ _CONTINUE_RECIPE = frozenset({"synth_rehearsal_iters", "synth_rehearsal_tbptt",
                               "synth_rehearsal_balance", "synth_rehearsal_cap",
                               "synth_rehearsal_prefind",
                               "synth_rehearsal_pursue_known"})
-_CONTINUE_ALLOWED = frozenset({"continue_from", "device", "schedule"}) | _CONTINUE_RECIPE
+# B13: how a Slurm link writes its resume point and when it ends. Neither
+# touches training, so the next link may change them.
+_CONTINUE_LINK = frozenset({"resume_every", "exit_before_slurm_end_min"})
+_CONTINUE_ALLOWED = (frozenset({"continue_from", "device", "schedule"})
+                     | _CONTINUE_RECIPE | _CONTINUE_LINK)
 
 
 def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
@@ -2357,6 +2451,24 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
     if cfg.sup_accum_chunks > 1 and not any(st.sup for st in stages):
         fail("--sup_accum_chunks splits the supervised update; the schedule has "
              "no sup=1 stage")
+    if cfg.ckpt_every is not None and cfg.ckpt_every < 0:
+        fail("--ckpt_every must be 0 (no periodic checkpoints) or positive")
+    if cfg.resume_every is not None and cfg.resume_every < 1:
+        fail("--resume_every must be at least 1")
+    if cfg.ckpt_every == 0 and cfg.resume_every is None:
+        fail("--ckpt_every 0 turns off the periodic checkpoints, which also "
+             "wrote the resume point; give --resume_every")
+    if (cfg.exit_before_slurm_end_min is not None
+            and cfg.exit_before_slurm_end_min <= 0):
+        fail("--exit_before_slurm_end_min must be positive")
+    if cfg.stop_at_gate_n is not None:
+        if cfg.lifetime_gate is None:
+            fail("--stop_at_gate_n reads the curriculum gate; give --lifetime_gate")
+        top = max(st.envs for st in life)
+        if not cfg.lifetime_gate_start <= cfg.stop_at_gate_n <= top:
+            fail(f"--stop_at_gate_n {cfg.stop_at_gate_n} must be between "
+                 f"--lifetime_gate_start {cfg.lifetime_gate_start} and the "
+                 f"largest lifetime stage's envs ({top})")
 
 
 # Sentinel defaults for the schedule comparison below. `resolve` overwrites a

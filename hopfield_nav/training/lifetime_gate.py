@@ -6,12 +6,16 @@ success on found goals reaches a threshold (0.9) over the last W lifetimes
 (200). Revisit success is ``lifetime.summarise``'s ``known_reached``: the
 share of trials, in an arena whose goal the row had already reached, that
 reach it again. The gate pools it over the window, so it is the same number
-``summarise`` would give for those lifetimes together.
+``summarise`` would give for those rows together.
 
 Three choices the plan leaves open, settled here:
 
-- One lifetime is one block of arenas with all its rows: an update with two
-  lifetimes of 8 rows adds 2 entries to the window, not 16.
+- The unit is the row. Each row of a lifetime block is its own rollout
+  through the arenas, with its own state, starts and goal finds, so each row
+  is one lifetime in the window: an update with two blocks of 8 rows adds 16
+  entries, and a window of 200 fills in 12.5 updates. The plan's "200
+  lifetimes" sets the sample size of the success estimate (coordinator's
+  decision, 2026-12-02).
 - The window holds only lifetimes run at the current n. A move clears it, so
   each n gets at least W lifetimes and a move is never made on the previous
   n's success.
@@ -41,7 +45,7 @@ class LifetimeGate:
         self.threshold = float(threshold)
         self.window = int(window)
         self.n = int(start)
-        # (known trials, known trials that reached the goal), one per lifetime.
+        # (known trials, known trials that reached the goal), one per row.
         self._counts: deque[tuple[int, int]] = deque(maxlen=self.window)
         self.moves: list[dict] = []
 
@@ -58,14 +62,16 @@ class LifetimeGate:
 
     def observe(self, outcomes: list[dict], *, n_max: int, update: int,
                 cum_env_steps: int | None = None) -> bool:
-        """Add one update's lifetimes (``lifetime.trial_outcomes`` dicts) and
+        """Add one update's lifetime blocks (``lifetime.trial_outcomes``
+        dicts, arrays of shape (rows, trials)), one window entry per row, and
         move n if the full window has reached the threshold. Returns whether
         n moved; a move takes effect from the next update.
         """
         for o in outcomes:
-            known = np.asarray(o["known"], dtype=bool)
-            reached = np.asarray(o["reached"], dtype=bool)
-            self._counts.append((int(known.sum()), int((known & reached).sum())))
+            known = np.atleast_2d(np.asarray(o["known"], dtype=bool))
+            reached = np.atleast_2d(np.asarray(o["reached"], dtype=bool))
+            for k_row, r_row in zip(known, reached):
+                self._counts.append((int(k_row.sum()), int((k_row & r_row).sum())))
         r = self.rate()
         if (self.n < int(n_max) and len(self._counts) == self.window
                 and r == r and r >= self.threshold):
@@ -78,10 +84,17 @@ class LifetimeGate:
             return True
         return False
 
+    def held(self, n_target: int) -> bool:
+        """Whether the curriculum has reached ``n_target`` arenas and held it
+        for one full window (``--stop_at_gate_n``). Past ``n_target`` counts
+        too: a move out of it needed a full window at it."""
+        return self.n > int(n_target) or (
+            self.n == int(n_target) and len(self._counts) == self.window)
+
     # ------------------------------------------------------------------
     def describe(self) -> str:
         r = self.rate()
-        return (f"n={self.n} window={len(self._counts)}/{self.window} "
+        return (f"n={self.n} window={len(self._counts)}/{self.window} rows "
                 f"known_reached={'nan' if r != r else f'{r:.3f}'} "
                 f"(moves at {self.threshold:g})")
 
