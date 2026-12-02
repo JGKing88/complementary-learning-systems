@@ -55,14 +55,19 @@ def _cl_results():
 
 
 def history_from_run(rid: str) -> dict:
-    """A run's per-update record as a Fig 3 history (``trace`` and ``blocks``,
-    steps numbered from 1), so Fig 3's scorer reads it unchanged."""
+    """A run's per-update record as a Fig 3 history (``trace``, ``blocks`` and
+    the store-allowed episodes' ``train_trace``, steps numbered from 1), so Fig
+    3's scorer reads it unchanged."""
     pu = store.load_record(rid, store.PER_UPDATE)
     m = store.read_manifest(rid)
     S, K = int(m["schedule"]), int(m["n_arenas"])
-    trace = []
+    trace, train_trace = [], []
     for t in range(K * S):
         k = int(pu["block"][t])
+        sr = bool(pu["store_reached"][t])
+        train_trace.append([t + 1, k, {"reached": int(sr),
+                                       "steps_to_goal": int(pu["store_steps"][t]) if sr else None,
+                                       "stored_at_goal": int(pu["store_stored"][t])}])
         inner = {}
         for j in range(k + 1):
             r = bool(pu["eval_reached"][t, j])
@@ -76,7 +81,7 @@ def history_from_run(rid: str) -> dict:
         trace.append([t + 1, k, inner])
     blocks = [[k * S + 1, (k + 1) * S, k] for k in range(K)]
     return {"metadata": {"run_id": rid, "source": "paper_memory protocol driver"},
-            "trace": trace, "blocks": blocks}
+            "trace": trace, "blocks": blocks, "train_trace": train_trace}
 
 
 def _summary(paths) -> dict:
