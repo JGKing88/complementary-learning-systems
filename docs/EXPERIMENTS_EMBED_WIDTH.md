@@ -30,9 +30,12 @@ files.
   with the sample-efficient recipe works. The known-good configuration scores
   0.989 to 0.998 there at a sixth of d0_base's episodes.
 - The preferred configuration (E/4 at 26%, alpha 0.95, q once, panorama,
-  generated arenas, 100-step sample-efficient recipe) has one seed scored:
-  0.962, with full success on interior goals and its losses on wall and corner
-  goals. Seed 43 is training.
+  generated arenas, 100-step sample-efficient recipe) scores 0.962 and 0.974,
+  with near-full success on interior goals and its losses on wall and corner
+  goals. Its paths are about four steps longer than the anchor's.
+- Feeding the policy a second q channel, read after two recall steps, makes
+  that configuration learn at the anchor's pace (16 steps to a stored goal at
+  update 200, against 44 to 47 with one q). Those runs are in progress.
 - Every held-out number here uses goal radius 0.5, the Cosyne controls'
   criterion. The agents train at radius 1.0.
 
@@ -332,17 +335,33 @@ E4 at 26%, alpha 0.95, q once, panorama, generated arenas, `se_b8_lr1_h100`,
 1000 updates. Run `embw_E4a95qp_gseh`, directory
 `$CLS_CKPTS/navigate_embw_E4a95qp_gseh_s42`, commit `ffb6596`.
 
-| | Preferred, seed 42 | Anchor, 100-step, seed 42 |
-|---|---|---|
-| In-training success, last 4 evaluations | 1.000 | 1.000 |
-| In-training steps to goal | 18.9 | 14.7 |
-| ACC | 0.962 +- 0.024 | 0.989 +- 0.005 |
-| P | 0.953 | 0.994 |
-| Path ratio | 1.74 | 1.51 |
+| | Preferred, seed 42 | Preferred, seed 43 | Anchor, 100-step (42, 43) |
+|---|---|---|---|
+| In-training success, last 4 evaluations | 1.000 | 1.000 | 1.000, 1.000 |
+| In-training steps to goal | 18.9 | 18.8 | 14.7, 16.0 |
+| ACC | 0.962 +- 0.024 | 0.974 +- 0.010 | 0.989, 0.992 |
+| P | 0.953 | 0.975 | 0.994, 0.991 |
+| Path ratio | 1.74 | 1.96 | 1.51, 1.56 |
 
-It learned (success 1.00 from update 500), with paths about four steps longer
-than the anchor's. The same configuration in the old setup scored 0.959 and
-0.329. Seed 43 started training on 2026-12-01 at 19:36.
+Both seeds learned (success 1.00 from update 500), with paths about four steps
+longer than the anchor's. The same configuration in the old setup scored 0.959
+and 0.329.
+
+### 8.3 Two q channels
+
+`MULTISTEP=2` feeds q after one recall step and q after two, 70 inputs, with
+everything else as in 8.2. Runs `embw_E4a95m2p_gseh` (panorama) and
+`embw_E4a95m2_gseh` (no panorama), seeds 42 and 43, started 2026-12-01 at
+22:53 on the lab partitions. In-training steps to a stored goal:
+
+| Run | u100 | u200 | About u250 |
+|---|---|---|---|
+| Single q (8.2), seeds 42, 43 | 55, 65 | 44, 47 | |
+| Two channels, panorama | 30, 30 | 16, 16 | 15.7, 16.3 |
+| Two channels, no panorama | 45, 71 | 17, 22 | 17.8, 20.3 |
+| Anchor, 100-step | 39, 23 | 16, 17 | |
+
+Final curves and held-out scores are to be added.
 
 ## 9. Where the remaining failures are
 
@@ -353,6 +372,7 @@ interior. Held-out failure rate by goal position:
 | Run | Corner | Wall | 1 to 2 from wall | Interior |
 |---|---|---|---|---|
 | Preferred, seed 42 | 50.0% | 7.5% | 2.4% | 0.1% |
+| Preferred, seed 43 | 22.8% | 4.4% | 2.5% | 0.4% |
 | Anchor, 100-step | 8.9% | 0.8% | 0.8% | 0.0% |
 | Anchor, 200-step | 2.1% | 1.4% | 0.4% | 0.0% |
 | Test, 100-step | 4.0% | 2.0% | 1.2% | 0.0% |
@@ -389,7 +409,6 @@ test this and has not been done.
 
 ## 11. Open items
 
-- Seed 43 of the preferred configuration.
 - Preferred configuration with two q channels, one after one recall step and
   one after two (`MULTISTEP=2`), with and without the panorama. Submitted
   2026-12-01 about 21:10: `embw_E4a95m2p_gseh_s42/43` (training jobs 31281722,
