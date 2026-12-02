@@ -8,18 +8,25 @@ stream and protocol seed. Every arena is new in all three ways the plan asks
 for: its footprint lies in the half of the scaffold the run never trained in,
 its wall seed is one the stream never used, and its goal is one of the stream's
 reserved goal cells. The arenas come from the code's own split machinery,
-``make_val_set(split, n, place=ood,wall=held_out,goal=held_out, seed=protocol
-seed)``, on the split the run recorded in its ``world.json``: the call
-``eval_all --split place=ood,wall=held_out,goal=held_out --val_seed p`` makes.
-Before drawing, ``run_split`` checks that split against the stream, field by
-field, so a set is new with respect to exactly the arenas in the stream file.
-The wall draw also excludes the run's validation arenas' seeds, which
-``make_val_set`` leaves in (the run evaluated on those walls while training).
-On the real streams that changed no draw: ``verify`` reports each set equal to
-``eval_all``'s.
+``make_val_set(split, n, place=ood,wall=held_out,goal=held_out, seed=v)``, on
+the split the run recorded in its ``world.json``: the call ``eval_all --split
+place=ood,wall=held_out,goal=held_out --val_seed v`` makes. Before drawing,
+``run_split`` checks that split against the stream, field by field, so a set is
+new with respect to exactly the arenas in the stream file. The wall draw also
+excludes the run's validation arenas' seeds, which ``make_val_set`` leaves in
+(the run evaluated on those walls while training). On the real streams that
+changed no draw: ``verify`` reports each set equal to ``eval_all``'s.
+
+The val seed ``v`` is ``val_seed(stream, kind, protocol_seed)``: the 4-byte
+blake2b digest (``digest_size=4``), read big-endian, of
+``"pm.testset.val_seed.v1|<stream>|<kind>|<protocol seed>"``
+(``VAL_SEED_RULE``, recorded in every set file). With the bare protocol seed, two
+streams' sets at the same protocol seed drew the same wall seeds in the same
+order, because the wall generator is keyed on the val seed alone; keyed on the
+stream as well, the sets of different streams are independent.
 
 - Test sets: protocol seeds 0 to 7, 30 arenas each. A 10-arena run uses the
-  first 10, which are also what a 10-arena draw at the same seed gives.
+  first 10, which are also what a 10-arena draw at the same val seed gives.
 - Tuning sets (D9): protocol seeds 9001 and 9002, 10 arenas each. The draw
   excludes the wall seeds of every test set of the stream as well as the
   stream's, so no tuning arena shares a wall with a test arena. Places and goals
@@ -40,12 +47,16 @@ hash differs from ``sha256.json``.
 **Start cells.** ``start_cell(stream, protocol_seed, phase, update, arena,
 episode)`` hashes its key with blake2b and takes the hash modulo the number of
 legal cells, so it has no state, gives the same cell on every machine, and costs
-one hash per episode. The legal cells follow the existing protocol's rule
-(``evaluation.metrics.random_start``): any cell of the arena except the goal
-cell. The arena has no wall cells, because its walls are segments on the
-boundary (``GridEnv``), and the rule does not exclude cells within the goal
-radius: at radius 1 the goal's 4-neighbours are legal starts that end the
-episode at step 0, as they do in the old protocol.
+one hash per episode. ``legal_start_cells(size, goal, goal_radius)`` holds the
+rule: every cell whose centre lies outside the goal radius of the goal's centre,
+by the env's own at-goal predicate (``env._at_goal_l2``, inclusive). At radius 1
+that excludes the goal and its 4 neighbours; at radius 0.5 only the goal, the
+rule of the old protocol (``evaluation.metrics.random_start``). A start inside
+the radius would succeed at step 0, test nothing, and give SPL an optimal path
+of length 0. The arena has no wall cells, because its walls are segments on the
+boundary (``GridEnv``). The radius comes from a built env, or else from the
+``goal_radius`` argument, or else ``GOAL_RADIUS``, the contract's 1.0 for
+wave 1.
 
     scripts/pm testset mint --stream 42 --protocol-seeds 0-7 --n 30
     scripts/pm testset mint --stream 42 --tuning
@@ -68,6 +79,7 @@ import numpy as np
 
 from hopfield_nav.world import domains as dom
 from hopfield_nav.world.arena_stream import ArenaSpec
+from hopfield_nav.world.env import _at_goal_l2
 from hopfield_nav.world.generate import (live_wall_bits, make_val_set,
                                          parse_levels, wall_code_for)
 from hopfield_nav.world.spec import WorldSpec
@@ -83,7 +95,15 @@ TUNE_SEED_MIN = 9001          # D9: tuning protocol seeds are 9001 and up
 SHA_FILE = "sha256.json"
 PROVENANCE_FILE = "provenance.json"
 PHASES = ("store", "update_eval", "blockend")
-START_CELL_TAG = "pm.start_cell.v1"
+# v2: starts exclude the goal radius (orchestrator, 2026-12-02); v1 excluded
+# only the goal cell and was never used by a protocol run.
+START_CELL_TAG = "pm.start_cell.v2"
+GOAL_RADIUS = 1.0             # the contract's goal radius for wave 1 (runbook §3.4)
+VAL_SEED_TAG = "pm.testset.val_seed.v1"
+VAL_SEED_RULE = ("int.from_bytes(hashlib.blake2b(key, digest_size=4).digest(), "
+                 "'big') with key the UTF-8 string 'pm.testset.val_seed.v1|"
+                 "<stream>|<kind>|<protocol_seed>', kind 'test' or 'tune', "
+                 "integers in decimal")
 
 
 class TestsetError(RuntimeError):
@@ -109,6 +129,18 @@ def _check_kind(kind: str, protocol_seed: int) -> None:
             "test seeds are below it")
     if int(protocol_seed) < 0:
         raise ValueError(f"protocol seeds are >= 0, got {protocol_seed}")
+
+
+def val_seed(stream: int, kind: str, protocol_seed: int) -> int:
+    """The ``make_val_set`` seed of one set (``VAL_SEED_RULE``).
+
+    Keyed on the stream and the kind as well as the protocol seed, so the sets
+    of two streams, or a test and a tuning set, never share a wall draw.
+    """
+    _check_kind(kind, protocol_seed)
+    key = "|".join([VAL_SEED_TAG, str(int(stream)), kind, str(int(protocol_seed))])
+    return int.from_bytes(hashlib.blake2b(key.encode("utf-8"),
+                                          digest_size=4).digest(), "big")
 
 
 def file_name(kind: str, protocol_seed: int) -> str:
@@ -450,9 +482,10 @@ def _extra_walls(rec: StreamRecord, test_walls=()) -> list[int]:
     return sorted(set(rec.base_val_walls) | {int(s) for s in test_walls})
 
 
-def _draw(split, rec: StreamRecord, protocol_seed: int, n: int,
+def _draw(split, rec: StreamRecord, seed: int, n: int,
           extra_walls=()) -> list[ArenaSpec]:
-    """``make_val_set`` on the run's split, with ``extra_walls`` also excluded.
+    """``make_val_set`` at val seed ``seed`` on the run's split, with
+    ``extra_walls`` also excluded.
 
     The wall draw rejects a seed that is excluded and draws again, so extra
     exclusions move a draw only where it would have hit one of them. The place
@@ -462,7 +495,7 @@ def _draw(split, rec: StreamRecord, protocol_seed: int, n: int,
         used = dict(split.used)
         used["wall"] = set(used["wall"]) | set(int(s) for s in extra_walls)
         split = dataclasses.replace(split, used=used)
-    specs = make_val_set(split, int(n), parse_levels(SPLIT), int(protocol_seed))
+    specs = make_val_set(split, int(n), parse_levels(SPLIT), int(seed))
     return [ArenaSpec(int(s.wall_seed), int(s.size),
                       (int(s.offset[0]), int(s.offset[1])),
                       (int(s.goal[0]), int(s.goal[1])),
@@ -477,7 +510,8 @@ def _record(stream, protocol_seed, kind, arenas, rec, info, excluded, report):
         "protocol_seed": int(protocol_seed),
         "n": len(arenas),
         "split": SPLIT,
-        "val_seed": int(protocol_seed),
+        "val_seed": val_seed(stream, kind, protocol_seed),
+        "val_seed_rule": VAL_SEED_RULE,
         "arenas": [a.to_json() for a in arenas],
         "excluded_walls": {
             "base_val": sorted(rec.base_val_walls),
@@ -578,7 +612,8 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
     split, info = run_split(stream, world_json)
     excluded = _test_set_walls(stream) if kind == "tune" else None
     test_walls = {s for _, ws in (excluded or {}).values() for s in ws}
-    arenas = _draw(split, rec, protocol_seed, n, _extra_walls(rec, test_walls))
+    seed = val_seed(stream, kind, protocol_seed)
+    arenas = _draw(split, rec, seed, n, _extra_walls(rec, test_walls))
 
     env_cfg = _run_env_config(rec)
     report = measure(arenas, rec, env_cfg)
@@ -625,6 +660,7 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
             "sha256": sha, "git": _git_sha(),
             "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "world_json": info["world_json"], "stream_file": rec.path,
+            "val_seed": seed, "val_seed_rule": VAL_SEED_RULE,
             "argv": sys.argv,
         }
         _write_atomic(path.parent / PROVENANCE_FILE, _dumps(prov))
@@ -685,20 +721,44 @@ def _cached_arenas(path: str, stamp: str, stream: int, protocol_seed: int,
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=4096)
-def legal_start_cells(size: int, goal: tuple[int, int]) -> tuple:
+def legal_start_cells(size: int, goal: tuple[int, int],
+                      goal_radius: float = GOAL_RADIUS) -> tuple:
     """Every cell an episode may start in, in a fixed order.
 
-    The existing protocol's rule (``evaluation.metrics.random_start``): every
-    cell of the ``size`` x ``size`` arena except the goal cell. Ordered by x,
-    then y. The order is part of ``start_cell``'s definition: changing it moves
-    every start.
+    Every cell of the ``size`` x ``size`` arena whose centre is not within
+    ``goal_radius`` of the goal's centre, by the env's own at-goal predicate
+    (``_at_goal_l2``: squared distance <= radius squared). At radius 1 that
+    leaves out the goal and its 4 neighbours, at radius 0.5 only the goal (the
+    old protocol's ``random_start``). A start the predicate accepts would end
+    the episode at step 0. Ordered by x, then y. The order is part of
+    ``start_cell``'s definition: changing it moves every start.
     """
     size = int(size)
     goal = (int(goal[0]), int(goal[1]))
+    goal_radius = float(goal_radius)
     if not (0 <= goal[0] < size and 0 <= goal[1] < size):
         raise ValueError(f"goal {goal} is outside a {size}x{size} arena")
-    return tuple((x, y) for x in range(size) for y in range(size)
-                 if (x, y) != goal)
+    if not goal_radius >= 0:
+        raise ValueError(f"goal radius must be >= 0, got {goal_radius}")
+    cells = tuple((x, y) for x in range(size) for y in range(size)
+                  if not _at_goal_l2((x, y), goal, goal_radius))
+    if not cells:
+        raise ValueError(f"goal radius {goal_radius} covers every cell of a "
+                         f"{size}x{size} arena")
+    return cells
+
+
+def _goal_radius(where, goal_radius) -> float:
+    """The radius a start must clear: the env's, else the argument, else the
+    contract's ``GOAL_RADIUS``. An argument that contradicts the env raises."""
+    env_r = getattr(where, "goal_radius", None)
+    if env_r is not None and goal_radius is not None and \
+            float(env_r) != float(goal_radius):
+        raise ValueError(f"goal_radius {goal_radius} contradicts the env's "
+                         f"{env_r}")
+    if env_r is not None:
+        return float(env_r)
+    return float(GOAL_RADIUS if goal_radius is None else goal_radius)
 
 
 def _key_int(name: str, v) -> int:
@@ -737,21 +797,25 @@ def _size_goal(where) -> tuple[int, tuple[int, int]]:
 
 
 def start_cell(stream: int, protocol_seed: int, phase: str, update: int,
-               arena: int, episode: int, where=None) -> tuple[int, int]:
+               arena: int, episode: int, where=None,
+               goal_radius: float | None = None) -> tuple[int, int]:
     """The cell episode ``episode`` starts in, the same for every model.
 
     The key: ``stream`` and ``protocol_seed`` name the set; ``phase`` is
     ``store`` (the store-allowed episode), ``update_eval`` (the per-update
     evaluation) or ``blockend`` (the block-end evaluation); ``update`` is the
-    protocol's update counter; ``arena`` is the arena's index in its set file;
-    ``episode`` counts episodes within one (phase, update, arena), from 0. All
-    are integers >= 0. Changing any of them gives an independent draw.
+    protocol's update counter (B6 fixes its value for block-end episodes);
+    ``arena`` is the arena's index in its set file; ``episode`` counts episodes
+    within one (phase, update, arena), from 0. All are integers >= 0. Changing
+    any of them gives an independent draw.
 
     ``where`` is the arena's ``ArenaSpec``, ``EnvSpec`` or built env, which
     gives its size and goal. Without it the arena is read from the set file
-    (once; later calls hit a cache). The cell is uniform over
-    ``legal_start_cells(size, goal)``: a 128-bit blake2b hash of the key,
-    modulo the number of legal cells (the bias is below 1e-35).
+    (once; later calls hit a cache). The goal radius is a built env's
+    ``goal_radius``, else ``goal_radius``, else ``GOAL_RADIUS`` (1.0, the
+    contract's). The cell is uniform over ``legal_start_cells(size, goal,
+    radius)``: a 128-bit blake2b hash of the key, modulo the number of legal
+    cells (the bias is below 1e-35).
     """
     if where is None:
         kind = kind_of(protocol_seed)
@@ -769,7 +833,7 @@ def start_cell(stream: int, protocol_seed: int, phase: str, update: int,
                              f"{path.name}")
         where = arenas[a]
     size, goal = _size_goal(where)
-    cells = legal_start_cells(size, goal)
+    cells = legal_start_cells(size, goal, _goal_radius(where, goal_radius))
     return cells[start_draw(stream, protocol_seed, phase, update, arena,
                             episode) % len(cells)]
 
@@ -879,33 +943,42 @@ def verify(stream: int, *, remint: bool = True,
         add(f"{f}: spacing", not bad["spacing"], detail(
             f"min gap within the set {m['min_place_gap_within_set']} (margin "
             f"{rec.margin})", "spacing"))
+        want_seed = val_seed(stream, r["kind"], r["protocol_seed"])
+        if (r.get("val_seed"), r.get("val_seed_rule")) != (want_seed,
+                                                           VAL_SEED_RULE):
+            bad["format"].append(f"val seed {r.get('val_seed')} is not "
+                                 f"val_seed(...) = {want_seed} under the "
+                                 "current rule")
         if bad["format"]:
             add(f"{f}: format", False, "; ".join(bad["format"]))
         if split is not None:
             tw = {int(a["wall_seed"]) for name in excl
                   for a in records.get(name, {}).get("arenas", [])}
-            again = _draw(split, rec, r["protocol_seed"], r["n"],
-                          _extra_walls(rec, tw))
+            again = _draw(split, rec, want_seed, r["n"], _extra_walls(rec, tw))
             same = [a.to_json() for a in again] == r["arenas"]
-            plain = _draw(split, rec, r["protocol_seed"], r["n"])
+            plain = _draw(split, rec, want_seed, r["n"])
             n_plain = sum(a.to_json() != b for a, b in zip(plain, r["arenas"]))
             add(f"{f}: remint", same,
                 ("make_val_set on the run's world.json gives the same arenas"
                  if same else "make_val_set now gives different arenas")
                 + ("; equal to eval_all's set (--split "
-                   f"{SPLIT} --val_seed {r['protocol_seed']})" if not n_plain
+                   f"{SPLIT} --val_seed {want_seed})" if not n_plain
                    else f"; {n_plain} arenas differ from eval_all's set, by "
                         "the extra wall exclusions"))
-        bad_starts = 0
+        # Checked against the radius directly, not through legal_start_cells.
+        bad_starts = n_draws = 0
+        r2 = GOAL_RADIUS * GOAL_RADIUS
         for j, a in enumerate(arenas):
-            legal = set(legal_start_cells(a.size, a.goal))
             for k in range(start_draws // len(arenas) + 1):
-                if start_cell(stream, r["protocol_seed"], PHASES[k % 3], k, j,
-                              k, where=a) not in legal:
+                x, y = start_cell(stream, r["protocol_seed"], PHASES[k % 3], k,
+                                  j, k, where=a)
+                n_draws += 1
+                if not (0 <= x < a.size and 0 <= y < a.size) or \
+                        (x - a.goal[0]) ** 2 + (y - a.goal[1]) ** 2 <= r2:
                     bad_starts += 1
         add(f"{f}: start cells legal", bad_starts == 0,
-            f"{bad_starts} illegal start cells in "
-            f"{len(arenas) * (start_draws // len(arenas) + 1)} draws")
+            f"{bad_starts} of {n_draws} start cells outside the arena or within "
+            f"the goal radius {GOAL_RADIUS}")
     return rows
 
 
@@ -962,7 +1035,8 @@ def _cmd_show(args) -> int:
     print(f"{testset_path(args.stream, args.protocol_seed, kind)}  sha256 "
           f"{sha256_list(args.stream)[name]}")
     print(f"{r['kind']} set, stream {r['stream']}, protocol seed "
-          f"{r['protocol_seed']}, {r['n']} arenas, split {r['split']}")
+          f"{r['protocol_seed']}, {r['n']} arenas, split {r['split']}, val seed "
+          f"{r['val_seed']}")
     print(f"report: {json.dumps(r['report'], sort_keys=True)}")
     n = args.n or r["n"]
     for j, a in enumerate(r["arenas"][:n]):
@@ -1000,8 +1074,10 @@ def register(subparsers) -> None:
     s.set_defaults(func=_cmd_show)
 
 
-__all__ = ["FORMAT_VERSION", "KIND_N", "PHASES", "SPLIT", "TEST_SEEDS",
+__all__ = ["FORMAT_VERSION", "GOAL_RADIUS", "KIND_N", "PHASES", "SPLIT",
+           "TEST_SEEDS", "VAL_SEED_RULE",
            "TUNE_SEEDS", "TestsetError", "file_name", "kind_of",
            "legal_start_cells", "load", "measure", "mint", "read", "register",
            "run_split", "set_sha256", "sha256_list", "start_cell", "start_draw",
-           "stream_arenas_digest", "stream_record", "testset_path", "verify"]
+           "stream_arenas_digest", "stream_record", "testset_path", "val_seed",
+           "verify"]
