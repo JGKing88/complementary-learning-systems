@@ -15,7 +15,7 @@ Where things stand on 2026-12-02 (evening). Runs still going are named in each s
   with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.03 of E4's out to
   28 cells, on both seeds (section 5.2). It keeps one-module revival aliases (0.66 against
   0.02) and twice E4's share of power on each module's lowest harmonics (5.2.2). No radius,
-  output form, bump, rate setting run so far or E4-kernel target removes the aliases with the
+  output form, bump, rate term (up to 8x, 5.2.3) or E4-kernel target removes the aliases with the
   MLP.
 - Multiplicative networks under the claim loss drop a module outright (revival 0.98 at 143
   cells), because two modules already tell apart every position in a 50-cell patch (5.3).
@@ -378,6 +378,29 @@ this is the revival alias seen in the screen. It is the same signature IDEAL_ENC
 found for att0.5, now at E4's half-width: narrowing the code did not spread its power. The
 distilled complex network reaches E4's wave count and still over-weights the low harmonics.
 By the section 1 diagnostic the claim found another code with E4's near curve, not E4.
+
+#### 5.2.3 The rate term
+
+Wave `w77_e4_rate`, seed 43, screens `screen_w77_a.json` and `screen_w77_b.json`. The rate term
+is the only part of the claim loss that acts across patches, so it is the only one that could
+reach the revival displacements.
+
+| Radius | rate_lambda | Half-width | RMS to E4 | Far > 0.25 | Far p99 | Max revival |
+|---|---|---|---|---|---|---|
+| 4.5 | 0.5 (recipe, w73b) | 7.48 | 0.017 | 0.0033 | 0.122 | 0.66 |
+| 4.5 | 1 | 7.68 | 0.028 | 0.0026 | 0.108 | 0.63 |
+| 4.5 | 2 | 7.77 | 0.035 | 0.0025 | 0.105 | 0.62 |
+| 4.5 | 4 | 7.89 | 0.039 | 0.0025 | 0.103 | 0.62 |
+| 6 | 0.5 (w73) | 8.88 | 0.082 | 0.0040 | 0.136 | 0.69 |
+| 6 | 1 | 8.94 | 0.088 | 0.0032 | 0.115 | 0.67 |
+| 6 | 2 | 8.90 | 0.089 | 0.0029 | 0.115 | 0.66 |
+| 6 | 4 | 8.74 | 0.085 | 0.0026 | 0.107 | 0.64 |
+
+Eight times the recipe's rate term lowers the far share by a quarter and the revivals by 0.04
+and saturates by rate 2. The aliases stay at 0.62. The half-width widens a little (7.48 to
+7.89), so the near-curve match gets worse; the narrowing UNIQUE_RADIUS w19 saw in an older
+recipe does not happen here. Under the production constraint no setting of the claim loss
+removes the aliases.
 
 ### 5.3 Stage 3: multiplicative networks with the claim loss
 
