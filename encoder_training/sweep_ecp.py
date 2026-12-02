@@ -2617,6 +2617,11 @@ WAVES["w73_e4_radius"] = {
     "arm": {f"e4form_r{r:g}": {**_ATT05, **E4_FORM, "radius": float(r)} for r in (4, 6, 8, 10, 12)},
     "seed": [43, 44],
 }
+# W73b -- w73 between radius 4 (half-width 6.4 cells) and 8 (10.7): E4's 7.2 lies near 4.5-5.
+WAVES["w73b_e4_radius"] = {
+    "arm": {f"e4form_r{r:g}": {**_ATT05, **E4_FORM, "radius": float(r)} for r in (4.5, 5)},
+    "seed": [43, 44],
+}
 # W74 -- the same radii with att0.5's own tanh output: does the output form or the width set
 # what changes against att0.5?
 WAVES["w74_tanh_radius"] = {

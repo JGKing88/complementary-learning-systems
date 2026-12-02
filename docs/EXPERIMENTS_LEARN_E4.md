@@ -61,8 +61,27 @@ The script reproduces section 24's numbers for the r 16 ideal and att0.5 exactly
 
 ### 2.3 Probe
 
-Pending (`analysis/learn_e4/run_probe.sh SET=base`: E4 at alpha 1 and 0.95, att0.5 s43, scaffold
-seeds 0 1 2, whole scaffold and the 500-cell corner).
+`analysis/learn_e4/run_probe.sh SET=base`, summarised by `python -m analysis.learn_e4.probe_summary
+$CLS_RUNS/results/learn_e4/probe_base`. K = 5, one recall step, Hebbian storage, 20-cell
+arenas, mean and range over scaffold seeds 0, 1 and 2.
+
+| Code | Region | Direction error | Within 45 degrees | Exact | Basin | Continuous reach | Dead goals at K = 20 |
+|---|---|---|---|---|---|---|---|
+| E4, alpha 1 | whole | 28.9 (24.7-33.3) | 0.81 | 0.90 | 13.6 | 0.89 (0.84-0.92) | 0.06 |
+| E4, alpha 1 | corner | 29.2 (24.7-34.0) | 0.80 | 0.90 | 13.7 | 0.87 | 0.06 |
+| E4, alpha 0.95 | whole | 16.9 (15.0-18.9) | 0.91 | (n/a) | (n/a) | 0.95 (0.92-0.97) | 0.00 |
+| E4, alpha 0.95 | corner | 17.5 (16.4-19.9) | 0.90 | (n/a) | (n/a) | 0.93 | 0.00 |
+| att0.5 s43, alpha 1 | whole | 7.8 (7.5-8.1) | 0.99 | 0.95 | 25.6 | 0.98 | 0.04 |
+| att0.5 s43, alpha 1 | corner | 6.6 | 1.00 | 0.94 | 21.8 | 0.98 | 0.04 |
+
+- On this probe E4 looks worse than att0.5, although it is the better agent code
+  (EMBED_WIDTH section 2). The probe scores direction at every cell of a 20-cell arena, and
+  E4's recall direction holds only to about 1.8 half-widths (13 cells); the forward-difference
+  readout adds an offset that scales as 1 / width (EMBED_WIDTH section 3). So trained codes are
+  compared with E4's row, not att0.5's.
+- At alpha below 1 recall moves the current code a step toward the stored one instead of
+  settling on it, so exact retrieval and basin do not apply (they read 0.02 and 1.0). Direction,
+  reach and dead goals do.
 
 ### 2.4 Agent
 
