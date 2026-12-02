@@ -27,6 +27,8 @@ refresh nobody recorded.
 """
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,6 +36,7 @@ import numpy as np
 from ..config import TrainConfig
 from ..world import domains as dom
 from ..world import generate
+from ..world.arena_stream import ArenaStream, specs_hash, world_arenas
 from ..world.generate import build_envs, sample_places
 from ..world.scaffold import fit_env_assoc
 from ..world.spec import EnvSpec, GeneratedSplit
@@ -326,9 +329,154 @@ class Refresher:
                                             world.offsets)
 
 
+# ---------------------------------------------------------------------------
+# Arenas from a recorded stream (--arena_stream, paper memory build B2)
+# ---------------------------------------------------------------------------
+
+ARENA_HASHES_NAME = "arena_hashes.jsonl"
+
+
+def stream_from_config(cfg: TrainConfig) -> ArenaStream | None:
+    """Read ``--arena_stream`` and refuse the flags it cannot be combined with.
+
+    Called before the scaffold builds, so a bad stream fails in seconds.
+    ``None`` when the flag is off, and then nothing else here runs.
+    """
+    path = getattr(cfg, "arena_stream", None)
+    if not path:
+        return None
+    if not cfg.env_generator:
+        raise ValueError(
+            "--arena_stream needs --env_generator: the stream's arenas are "
+            "checked against the declared domains and the held-out split, "
+            "and are recorded in split.used, which only the generator keeps.")
+    other = {t: getattr(cfg, f"refresh_{t}", None) for t in TRAITS}
+    if other["size"] is not None or any(
+            other[t] not in (None, 1) for t in ("place", "wall", "goal")):
+        raise ValueError(
+            f"--arena_stream sets every arena on every update, but the run "
+            f"also asks for --refresh_* {other}. Drop those flags or set "
+            "place, wall and goal to 1.")
+    stream = ArenaStream.read(path)
+    if stream.seed is None:
+        raise ValueError(f"{path} has no sidecar with its seed "
+                         f"({os.path.basename(path)} needs its .meta.json)")
+    if stream.seed != int(cfg.seed):
+        raise ValueError(
+            f"{path} is the stream of seed {stream.seed}, but this run is "
+            f"--seed {cfg.seed}. The held-out goal cells and validation "
+            "arenas are drawn from the run's seed, so another seed's stream "
+            "would train on this run's held-out values.")
+    return stream
+
+
+class StreamRefresher(Refresher):
+    """Every update's train arenas taken from a stream, not drawn.
+
+    Update ``u`` gets line ``((u - 1) mod n) + 1`` of the stream. Everything
+    else is the parent class: ``_draw`` writes ``split.train`` and records it
+    into ``split.used``, which keeps the invariant in the module docstring,
+    and ``_apply`` rebuilds every env each update, as a run refreshing walls
+    every update does. The cadence is fixed at every update for place, wall
+    and goal, so ``fast_forward`` and the counts in ``report`` work unchanged.
+
+    Each stream arena must keep the run's split: its goal in the train goal
+    cells, its wall seed outside the validation seeds and the domain's range,
+    and its footprint ``margin`` cells clear of every validation arena. The
+    preflight replays every update through ``_draw``, so a stream that breaks
+    this fails at startup.
+
+    After each refresh the envs actually built are read back
+    (``ArenaSpec.from_env``) and their hash must equal the stream's hash for
+    that update. With ``hash_log`` set, each update's hash is appended there.
+    """
+
+    STREAM_CADENCE = Cadence(place=1, wall=1, goal=1)
+
+    def __init__(self, stream: ArenaStream, split: GeneratedSplit,
+                 worlds: list[World] | None, env_cfg, movement_mode: str,
+                 seed: int, hash_log: str | None = None):
+        super().__init__(self.STREAM_CADENCE, split, worlds, env_cfg,
+                         movement_mode, seed)
+        self.stream = stream
+        self.hash_log = hash_log
+        n = len(stream.update(1))
+        if n != len(split.train):
+            raise ValueError(
+                f"the stream holds {n} arenas per update but this run trains "
+                f"on {len(split.train)} (--envs_per_world x --num_worlds)")
+        first = stream.update(1)[0]
+        first.env_config(env_cfg)         # raises on another wall code or panorama
+
+    def _draw(self, traits, tick: int) -> tuple[str, ...]:
+        specs = [a.to_env_spec() for a in self.stream.update(tick)]
+        self._check_split(specs, tick)
+        changed = {"place", "wall", "goal"}
+        if [s.size for s in specs] != [s.size for s in self.split.train]:
+            changed.add("size")
+        self.split.train = specs
+        self.split.record_used(specs)
+        return tuple(t for t in TRAITS if t in changed)
+
+    def _check_split(self, specs, tick: int) -> None:
+        split, d = self.split, self.split.domains
+        bad = []
+        for i, s in enumerate(specs):
+            if s.size not in d.size.values:
+                bad.append(f"arena {i}: size {s.size} not in {d.size.values}")
+            if not d.place.contains(s.offset, s.size, split.Npos):
+                bad.append(f"arena {i}: offset {s.offset} outside {d.place!r}")
+            if not d.wall.lo <= s.wall_seed < d.wall.hi:
+                bad.append(f"arena {i}: wall seed {s.wall_seed} outside {d.wall!r}")
+            if s.wall_seed in self._val_seeds:
+                bad.append(f"arena {i}: wall seed {s.wall_seed} is a "
+                           "validation seed")
+            if s.goal not in split.goal_cells_train:
+                bad.append(f"arena {i}: goal {s.goal} is not a train goal cell")
+            for vo, vs in self._val_footprints:
+                gap = generate.toroidal_gap(s.offset, s.size, vo, vs,
+                                            split.period)
+                if gap < split.margin:
+                    bad.append(f"arena {i}: {gap} cells from the validation "
+                               f"arena at {vo}, below margin {split.margin}")
+        if bad:
+            raise ValueError(
+                f"stream line {self.stream.line(tick)} (update {tick}) breaks "
+                "this run's train/validation split:\n    " + "\n    ".join(bad))
+
+    def maybe_refresh(self, tick: int) -> tuple[str, ...]:
+        traits = super().maybe_refresh(tick)
+        if self.worlds is not None:
+            self.check_built(tick)
+        return traits
+
+    def check_built(self, tick: int) -> str:
+        """Hash the envs as built, compare with the stream, log the result."""
+        got = specs_hash(world_arenas(self.worlds))
+        want = self.stream.update_hash(tick)
+        if got != want:
+            raise RuntimeError(
+                f"update {tick}: the arenas built hash to {got[:12]}..., the "
+                f"stream's line {self.stream.line(tick)} to {want[:12]}.... "
+                "The run is not training on the stream's arenas.")
+        if self.hash_log:
+            with open(self.hash_log, "a") as f:
+                f.write(json.dumps({"update": int(tick),
+                                    "line": self.stream.line(tick),
+                                    "hash": got}) + "\n")
+        return got
+
+    def report(self) -> dict:
+        rep = super().report()
+        rep["stream"] = {"path": self.stream.path, "seed": self.stream.seed,
+                         "n_updates": len(self.stream),
+                         "file_sha256": self.stream.meta.get("file_sha256")}
+        return rep
+
+
 def preflight(split: GeneratedSplit, cadence: Cadence, n_updates: int,
               env_cfg, movement_mode: str, seed: int, *,
-              n_val_envs: int) -> dict:
+              n_val_envs: int, stream: ArenaStream | None = None) -> dict:
     """What a post-hoc held-out validation set will still be able to ask for.
 
     Refreshed values are a pure function of ``(seed, tick)`` and the declared
@@ -359,7 +507,11 @@ def preflight(split: GeneratedSplit, cadence: Cadence, n_updates: int,
     import copy
 
     sim = copy.deepcopy(split)
-    runner = Refresher(cadence, sim, None, env_cfg, movement_mode, seed)
+    # A stream run's ticks read the stream rather than draw, and checking each
+    # line against the split here is what makes a bad stream fail at startup.
+    runner = (Refresher(cadence, sim, None, env_cfg, movement_mode, seed)
+              if stream is None else
+              StreamRefresher(stream, sim, None, env_cfg, movement_mode, seed))
     dies_at, dies_of = None, None
     for tick in range(1, int(n_updates) + 1):
         try:
@@ -456,4 +608,5 @@ def format_preflight(report: dict) -> str:
               "the run continues.")
 
 
-__all__ = ["Cadence", "Refresher", "TRAITS", "format_preflight", "preflight"]
+__all__ = ["ARENA_HASHES_NAME", "Cadence", "Refresher", "StreamRefresher",
+           "TRAITS", "format_preflight", "preflight", "stream_from_config"]
