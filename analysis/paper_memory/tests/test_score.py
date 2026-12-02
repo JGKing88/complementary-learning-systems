@@ -99,16 +99,25 @@ def test_pm_score_writes_the_summary_into_a_read_only_run(capsys):
 
 
 def test_only_complete_protocol_runs_are_scored():
-    store.plan_run("T2-iw-ewc-noxi-s42@final--3x2--p5", "protocol",
+    store.plan_run("smoke--T2-iw-ewc-noxi-s42@final--3x2--p5", "smoke",
                    {"config": {"blockend_episodes": 4}})
     with pytest.raises(store.StoreError, match="only complete runs"):
-        score.score("T2-iw-ewc-noxi-s42@final--3x2--p5")
-    store.plan_run("T2-iw-pre-noxi-s42", "training", {"config": {}})
+        score.score("smoke--T2-iw-ewc-noxi-s42@final--3x2--p5")
+    store.plan_run("T1-agenthash-noxi-s42", "training", {"config": {}})
     with pytest.raises(store.StoreError, match="only protocol runs"):
-        score.score("T2-iw-pre-noxi-s42")
+        score.score("T1-agenthash-noxi-s42")
     store.plan_run("smoke--T2-iw-pre-noxi-s42", "smoke", {"config": {}})
     with pytest.raises(store.StoreError, match="only protocol runs"):
         score.score("smoke--T2-iw-pre-noxi-s42")
+
+
+@pytest.mark.parametrize("field", ["path_len", "optimal_len"])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_scores_refuse_a_length_that_is_not_finite(field, bad):
+    r = synthetic_blockend()
+    r[field][2, 1, 3] = bad
+    with pytest.raises(ValueError, match=rf"{field}\[2, 1, 3\] is"):
+        score.scores(r["reached"], r["path_len"], r["optimal_len"])
 
 
 def test_smoke_and_regression_protocol_runs_are_scored_too():

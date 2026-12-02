@@ -572,7 +572,8 @@ def test_agenthash_values_come_from_its_run():
               c["inputs"]["forbidden"], c["inputs"]["memory"]["agenthash"],
               c["arms"]["noxi"]["config"], c["policy_head"]["config"],
               c["policy_init"]["config"], c["networks"]["controller"],
-              c["input_dropouts"]["config"], c["aux_losses"]["config"]]
+              c["input_dropouts"]["config"], c["aux_losses"]["config"],
+              c["oracles"]["config"]]
     for g in groups:
         for name, want in g.items():
             hits = contract._lookup(cfg, name)
@@ -583,3 +584,159 @@ def test_agenthash_values_come_from_its_run():
     raw = agenthash_config()
     for k, v in gen.items():
         assert raw[k] == v, k
+    enc = c["xi_encoder"]
+    assert raw[enc["config_key"]].endswith("/" + enc["path_suffix"])
+    assert contract.file_sha256(contract.Path(raw[enc["config_key"]])) == enc["sha256"]
+    assert raw[enc["gain_key"]] == 100.0
+
+
+# ---------------------------------------------------------------------------
+# Round 3: oracles, the xi encoder, frozen head values, kind entries, the run
+# id's model and the test-set file
+# ---------------------------------------------------------------------------
+
+def test_the_place_region_is_frozen_with_the_generator_flags():
+    for kind, model in KIND_MODEL.items():
+        cfg = train_config(model)
+        cfg["place_region"] = "rect:0,0,500,500"
+        assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == [
+            "place_region"], kind
+
+
+def test_the_oracles_are_off_for_every_kind():
+    for kind, model in KIND_MODEL.items():
+        cfg = train_config(model)
+        cfg.update(hopfield_oracle=True, action_oracle=True)
+        assert {(m.group, m.key) for m in contract.mismatches(kind, "noxi", cfg)} == {
+            ("oracles", "hopfield_oracle"), ("oracles", "action_oracle")}, kind
+    sha = registered_testset()
+    cfg = protocol_config("agenthash", dict(agenthash_config(), action_oracle=True), sha)
+    assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+        "action_oracle"]
+
+
+def test_the_xi_encoder_is_e4(tmp_path):
+    """The xi arms and Agent-HaSH's memory read E4, by path and by bytes."""
+    e4 = contract.load()["xi_encoder"]
+    for kind, model in KIND_MODEL.items():
+        for arm in ("xi", "xi-aided"):
+            if arm not in contract.load()["models"][model]["arms"]:
+                continue
+            assert contract.mismatches(kind, arm, train_config(model, arm)) == [], (kind, arm)
+            cfg = train_config(model, arm)
+            cfg["encoder_checkpoint"] = "/pool/encoders/E5_r9_t0.5_n1024/encoder_final.pt"
+            assert [(m.group, m.key) for m in contract.mismatches(kind, arm, cfg)] == [
+                (f"xi encoder ({arm} arm)", "encoder_checkpoint")], (kind, arm)
+    # Same path suffix, other bytes: refused by the file's sha256.
+    fake = tmp_path / "E4_r7.5_t0.64_n1024" / "encoder_final.pt"
+    fake.parent.mkdir()
+    fake.write_bytes(b"not E4")
+    cfg = train_config("iw", "xi")
+    cfg["encoder_checkpoint"] = str(fake)
+    ms = contract.mismatches("iw-pretrain", "xi", cfg)
+    assert [m.key for m in ms] == ["encoder_checkpoint"]
+    assert e4["sha256"] in str(ms[0])
+    fake.unlink()
+    assert "not a readable file" in str(contract.mismatches("iw-pretrain", "xi", cfg)[0])
+    # Its own gain, or the checkpoint's (None).
+    cfg = train_config("iw", "xi")
+    cfg["encoder_gain"] = None
+    assert contract.mismatches("iw-pretrain", "xi", cfg) == []
+    cfg["encoder_gain"] = 50.0
+    assert [m.key for m in contract.mismatches("iw-pretrain", "xi", cfg)] == ["encoder_gain"]
+    # The noxi arms of the alternatives read no encoder code: not checked.
+    cfg = train_config("iw", "noxi")
+    cfg["encoder_checkpoint"] = "/elsewhere/encoder.pt"
+    assert contract.mismatches("iw-pretrain", "noxi", cfg) == []
+    # Agent-HaSH's memory key is E4 too.
+    sha = registered_testset()
+    tc = dict(agenthash_config(), encoder_checkpoint="/elsewhere/encoder.pt")
+    cfg = protocol_config("agenthash", tc, sha)
+    assert [(m.group, m.key) for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+        ("xi encoder (Agent-HaSH's memory)", "encoder_checkpoint")]
+
+
+def test_the_head_values_from_seed_42_are_frozen():
+    for kind, model in KIND_MODEL.items():
+        cfg = train_config(model)
+        cfg["agent"].update(dir_soft=0.01, log_kappa_min=-2.0, log_std_min=-3.0,
+                            log_std_max=1.0, init_speed_mu=0.4, init_speed_nu=2.0,
+                            speed_nu_min=1.0, speed_nu_max=100.0, speed_mu_eps=0.1,
+                            dropout=0.1)
+        cfg["log_std_anneal_target"] = -1.5
+        cfg["ppo"]["store_bc_weight"] = 0.5
+        keys = {m.key for m in contract.mismatches(kind, "noxi", cfg)}
+        assert keys == {"agent.dir_soft", "agent.log_kappa_min", "agent.log_std_min",
+                        "agent.log_std_max", "log_std_anneal_target",
+                        "agent.init_speed_mu", "agent.init_speed_nu",
+                        "agent.speed_nu_min", "agent.speed_nu_max",
+                        "agent.speed_mu_eps", "agent.dropout",
+                        "ppo.store_bc_weight"}, kind
+
+
+def test_input_q_magnitude_is_off_for_agenthash():
+    sha = registered_testset()
+    tc = agenthash_config()
+    tc["agent"]["input_q_magnitude"] = True
+    cfg = protocol_config("agenthash", tc, sha)
+    assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+        "agent.input_q_magnitude"]
+
+
+def test_the_in_context_kinds_read_lifetimes_in_stream_order():
+    for kind in ("ictx-train", "ictx-ppo-train"):
+        cfg = train_config("ictx")
+        assert contract.mismatches(kind, "noxi", cfg) == []
+        cfg["lifetime_order"] = "random"
+        assert [(m.group, m.key) for m in contract.mismatches(kind, "noxi", cfg)] == [
+            (f"kind ({kind})", "lifetime_order")]
+        del cfg["lifetime_order"]           # missing before B13; "random" after
+        assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == ["lifetime_order"]
+    cfg = train_config("iw")
+    cfg["lifetime_order"] = "random"
+    assert contract.mismatches("iw-pretrain", "noxi", cfg) == []
+
+
+def test_check_refuses_a_kind_of_another_model_than_the_run_id():
+    cfg = train_config("ictx")
+    assert contract.check("ictx-train", "noxi", cfg, run_model="ictx")
+    with pytest.raises(contract.ContractError,
+                       match="ictx-train is a ictx kind, but the run id names model iw"):
+        contract.check("ictx-train", "noxi", cfg, run_model="iw")
+
+
+def test_the_protocol_reads_the_registered_test_set_file():
+    sha = registered_testset()
+    ok = protocol_config("agenthash", agenthash_config(), sha)
+    assert contract.check("agenthash-protocol", "noxi", ok)
+    f = contract.paths.testsets_dir(42) / "test_p0_n30.json"
+    # The config must name the registered file.
+    for bad in (None, "/elsewhere/test_p0_n30.json"):
+        cfg = dict(ok, testset_file=bad)
+        assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+            "testset_file"], bad
+    cfg = dict(ok)
+    del cfg["testset_file"]
+    assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+        "testset_file"]
+    # The file edited after registration: its hash, and the entry, both fail.
+    body = f.read_bytes()
+    f.write_bytes(body + b" ")
+    text = [str(m) for m in contract.mismatches("agenthash-protocol", "noxi", ok)]
+    assert any("the run names" in t for t in text)
+    assert any("registered as" in t for t in text)
+    f.write_bytes(body)
+    assert contract.mismatches("agenthash-protocol", "noxi", ok) == []
+    # B3's sha256.json disagrees.
+    lst = f.parent / "sha256.json"
+    good = lst.read_text()
+    lst.write_text(json.dumps({f.name: "0" * 64}))
+    text = [str(m) for m in contract.mismatches("agenthash-protocol", "noxi", ok)]
+    assert any("sha256.json lists test_p0_n30.json as " + "0" * 64 in t for t in text)
+    lst.write_text(good)
+    # Git's registry copy lacks the entry.
+    reg = json.loads(contract.repo_registry_path().read_text())
+    contract.repo_registry_path().write_text(json.dumps(dict(reg, entries=[])))
+    text = [str(m) for m in contract.mismatches("agenthash-protocol", "noxi", ok)]
+    assert any("git's registry" in t for t in text)
+    assert any("differs from git's" in p for p in contract.verify())
