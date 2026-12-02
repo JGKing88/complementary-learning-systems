@@ -1,0 +1,990 @@
+"""Test sets, tuning sets and start cells (B3).
+
+Runbook §3.2 and D9; plan §1 ("Test sets per stream", "Every test is on fully
+new environments") and §2.6.
+
+**Sets.** ``mint(stream, protocol_seed, n, kind)`` writes one file of arenas per
+stream and protocol seed. Every arena is new in all three ways the plan asks
+for: its footprint lies in the half of the scaffold the run never trained in,
+its wall seed is one the stream never used, and its goal is one of the stream's
+reserved goal cells. The arenas come from the code's own split machinery,
+``make_val_set(split, n, place=ood,wall=held_out,goal=held_out, seed=protocol
+seed)``, on the split the run recorded in its ``world.json``: the call
+``eval_all --split place=ood,wall=held_out,goal=held_out --val_seed p`` makes.
+Before drawing, ``run_split`` checks that split against the stream, field by
+field, so a set is new with respect to exactly the arenas in the stream file.
+The wall draw also excludes the run's validation arenas' seeds, which
+``make_val_set`` leaves in (the run evaluated on those walls while training).
+On the real streams that changed no draw: ``verify`` reports each set equal to
+``eval_all``'s.
+
+- Test sets: protocol seeds 0 to 7, 30 arenas each. A 10-arena run uses the
+  first 10, which are also what a 10-arena draw at the same seed gives.
+- Tuning sets (D9): protocol seeds 9001 and 9002, 10 arenas each. The draw
+  excludes the wall seeds of every test set of the stream as well as the
+  stream's, so no tuning arena shares a wall with a test arena. Places and goals
+  may coincide with test arenas: the held-out half and the 80 reserved cells
+  are all there is.
+
+Arenas are ``ArenaSpec`` records, the stream's own format, so every model builds
+them the same way (``spec.env_config(env_cfg)``, then ``build_envs``).
+
+**Files.** ``paths.testsets_dir(stream)`` holds ``test_p{p}_n30.json``,
+``tune_p{p}_n10.json`` and ``sha256.json`` ({file name: sha256}). A set file
+holds only what defines the set, with no time or commit, so minting it again
+gives the same bytes. ``provenance.json`` records who minted each file, from
+which commit and when. ``mint`` never changes a file that exists: it leaves an
+identical one alone and refuses a different one. ``load`` refuses a file whose
+hash differs from ``sha256.json``.
+
+**Start cells.** ``start_cell(stream, protocol_seed, phase, update, arena,
+episode)`` hashes its key with blake2b and takes the hash modulo the number of
+legal cells, so it has no state, gives the same cell on every machine, and costs
+one hash per episode. The legal cells follow the existing protocol's rule
+(``evaluation.metrics.random_start``): any cell of the arena except the goal
+cell. The arena has no wall cells, because its walls are segments on the
+boundary (``GridEnv``), and the rule does not exclude cells within the goal
+radius: at radius 1 the goal's 4-neighbours are legal starts that end the
+episode at step 0, as they do in the old protocol.
+
+    scripts/pm testset mint --stream 42 --protocol-seeds 0-7 --n 30
+    scripts/pm testset mint --stream 42 --tuning
+    scripts/pm testset verify --stream 42
+    scripts/pm testset show --stream 42 --protocol-seed 3
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import operator
+import os
+import sys
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from hopfield_nav.world import domains as dom
+from hopfield_nav.world.arena_stream import ArenaSpec
+from hopfield_nav.world.generate import (live_wall_bits, make_val_set,
+                                         parse_levels, wall_code_for)
+from hopfield_nav.world.spec import WorldSpec
+
+from . import paths
+
+FORMAT_VERSION = 1
+SPLIT = "place=ood,wall=held_out,goal=held_out"
+KIND_N = {"test": 30, "tune": 10}
+TEST_SEEDS = tuple(range(8))
+TUNE_SEEDS = (9001, 9002)
+TUNE_SEED_MIN = 9001          # D9: tuning protocol seeds are 9001 and up
+SHA_FILE = "sha256.json"
+PROVENANCE_FILE = "provenance.json"
+PHASES = ("store", "update_eval", "blockend")
+START_CELL_TAG = "pm.start_cell.v1"
+
+
+class TestsetError(RuntimeError):
+    """A set cannot be minted or read as asked."""
+
+
+# ---------------------------------------------------------------------------
+# Names and paths
+# ---------------------------------------------------------------------------
+
+def kind_of(protocol_seed: int) -> str:
+    """The kind of set a protocol seed names: tuning from 9001 up, else test."""
+    return "tune" if int(protocol_seed) >= TUNE_SEED_MIN else "test"
+
+
+def _check_kind(kind: str, protocol_seed: int) -> None:
+    if kind not in KIND_N:
+        raise ValueError(f"kind is 'test' or 'tune', got {kind!r}")
+    if kind_of(protocol_seed) != kind:
+        raise ValueError(
+            f"protocol seed {protocol_seed} names a {kind_of(protocol_seed)} set, "
+            f"not a {kind} set: tuning seeds are {TUNE_SEED_MIN} and up (D9), "
+            "test seeds are below it")
+    if int(protocol_seed) < 0:
+        raise ValueError(f"protocol seeds are >= 0, got {protocol_seed}")
+
+
+def file_name(kind: str, protocol_seed: int) -> str:
+    _check_kind(kind, protocol_seed)
+    return f"{kind}_p{int(protocol_seed)}_n{KIND_N[kind]}.json"
+
+
+def testset_path(stream: int, protocol_seed: int, kind: str = "test") -> Path:
+    return paths.testsets_dir(int(stream)) / file_name(kind, protocol_seed)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path) -> str:
+    with open(path, "rb") as f:
+        return _sha256_bytes(f.read())
+
+
+def _dumps(record: dict) -> bytes:
+    return (json.dumps(record, indent=1, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path, default):
+    if not path.exists():
+        return default
+    with open(path) as f:
+        return json.load(f)
+
+
+def sha256_list(stream: int) -> dict:
+    """{file name: sha256} for every minted set of ``stream``."""
+    return dict(_read_json(paths.testsets_dir(int(stream)) / SHA_FILE, {}))
+
+
+def set_sha256(stream: int, protocol_seed: int, kind: str = "test") -> str:
+    """The recorded sha256 of one set, for a protocol run's manifest."""
+    name = file_name(kind, protocol_seed)
+    shas = sha256_list(stream)
+    if name not in shas:
+        raise TestsetError(f"{name} of stream {stream} is not in {SHA_FILE}")
+    return shas[name]
+
+
+# ---------------------------------------------------------------------------
+# The stream's record of what training used
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class StreamRecord:
+    """What a set must be new against, read from the stream file and sidecar.
+
+    ``walls``, ``boxes`` and ``goals`` are the union over the stream's lines and
+    the initial draw (``meta["initial_arenas"]``), which ``world.json``'s used
+    union also holds; ``Stream.used`` covers the lines only.
+    """
+
+    seed: int
+    path: str
+    file_sha256: str
+    n_updates: int
+    meta: dict
+    walls: frozenset
+    boxes: tuple                 # sorted ((x, y), size)
+    goals: frozenset
+    base_val_walls: frozenset
+    reserved_goals: frozenset    # meta["goal_cells_val"]
+    size: int
+    wall_resolution: int
+    distal_amp: float
+    region: dom.PlaceDomain
+    margin: int
+    period: int
+
+
+def stream_record(stream: int) -> StreamRecord:
+    """The stream of ``stream`` from the store, read once per file hash."""
+    from .stream import stream_path
+
+    path = stream_path(stream)
+    if not path.exists():
+        raise TestsetError(f"no stream file {path}; export it first "
+                           "(pm stream export)")
+    sha = _sha256_file(path)
+    return _stream_record_cached(int(stream), str(path), sha)
+
+
+@lru_cache(maxsize=8)
+def _stream_record_cached(seed: int, path: str, sha: str) -> StreamRecord:
+    from .stream import Stream
+
+    s = Stream.load(seed, path)
+    meta = s.meta
+    if meta.get("file_sha256") not in (None, sha):
+        raise TestsetError(f"{path} hashes to {sha[:12]}, its sidecar records "
+                           f"{meta['file_sha256'][:12]}")
+    for key in ("initial_arenas", "goal_cells_val", "base_val", "generator"):
+        if key not in meta:
+            raise TestsetError(f"{path}'s sidecar has no {key!r}; re-export it")
+    initial = [ArenaSpec.from_json(d) for d in meta["initial_arenas"]]
+    walls = set(s.used("wall")) | {a.wall_seed for a in initial}
+    boxes = set(s.used("place")) | {(a.offset, a.size) for a in initial}
+    goals = set(s.used("goal")) | {a.goal for a in initial}
+    every = [a for u in range(1, len(s) + 1) for a in s.update(u)] + initial
+    sizes = {a.size for a in every}
+    res = {a.wall_resolution for a in every}
+    amp = {a.distal_amp for a in every}
+    if len(sizes) != 1 or len(res) != 1 or len(amp) != 1:
+        raise TestsetError(f"{path} mixes arena sizes {sorted(sizes)}, wall "
+                           f"resolutions {sorted(res)} or panoramas {sorted(amp)}")
+    gen = meta["generator"]
+    lambdas = [int(v) for v in gen["vectorhash.lambdas"]]
+    rec = StreamRecord(
+        seed=seed, path=path, file_sha256=sha, n_updates=len(s), meta=meta,
+        walls=frozenset(walls), boxes=tuple(sorted(boxes)),
+        goals=frozenset(goals),
+        base_val_walls=frozenset(int(d["wall_seed"]) for d in meta["base_val"]),
+        reserved_goals=frozenset((int(c[0]), int(c[1]))
+                                 for c in meta["goal_cells_val"]),
+        size=sizes.pop(), wall_resolution=res.pop(), distal_amp=amp.pop(),
+        region=dom.parse_place(gen["place_region"]),
+        margin=int(gen["place_margin"]), period=int(np.prod(lambdas)))
+    if (rec.size != int(gen["env.size"])
+            or rec.wall_resolution != int(gen["env.wall_resolution"])
+            or rec.distal_amp != float(gen["env.distal_amp"])):
+        raise TestsetError(f"{path}'s arenas disagree with its sidecar's "
+                           "generator flags (size, wall resolution, panorama)")
+    return rec
+
+
+def _source_run_dir(rec: StreamRecord) -> Path:
+    d = rec.meta.get("source_run_dir")
+    if not d:
+        raise TestsetError(f"{rec.path}'s sidecar names no source_run_dir")
+    return Path(d)
+
+
+def run_split(stream: int, world_json=None):
+    """The run's split from its ``world.json``, checked against the stream.
+
+    Returns ``(split, world_info)``. Raises ``TestsetError`` unless the file
+    records the run's last refresh tick and its used union, reserved goal cells,
+    validation arenas and domains equal what the stream and its sidecar say. A
+    run still training fails the tick check, so its sets wait for it to finish.
+    """
+    rec = stream_record(stream)
+    path = Path(world_json) if world_json else _source_run_dir(rec) / "world.json"
+    if not path.exists():
+        raise TestsetError(f"no world.json at {path}")
+    raw = _read_json(path, None)
+    ws = WorldSpec.from_json(raw)          # checks the file's own hash
+    split = ws.split
+    diffs = []
+    ticks = (split.diagnostics.get("refresh") or {}).get("ticks")
+    if ticks != rec.n_updates:
+        diffs.append(f"world.json records {ticks} refresh ticks, the stream has "
+                     f"{rec.n_updates} lines (is the run still training?)")
+    used = split.used
+    if set(used.get("wall", ())) != rec.walls:
+        diffs.append("used wall seeds differ from the stream's lines plus its "
+                     "initial draw")
+    if set(used.get("place", ())) != set(rec.boxes):
+        diffs.append("used placements differ from the stream's")
+    if set(used.get("goal", ())) != rec.goals:
+        diffs.append("used goal cells differ from the stream's")
+    if set(split.goal_cells_val) != rec.reserved_goals:
+        diffs.append("reserved goal cells differ from the sidecar's goal_cells_val")
+    base_val = [s.to_json() for s in split.base_val]
+    if base_val != [dict(d) for d in rec.meta["base_val"]]:
+        diffs.append("validation arenas differ from the sidecar's base_val")
+    gen = rec.meta["generator"]
+    d = split.domains
+    if d.place != rec.region:
+        diffs.append(f"place domain {d.place!r}, sidecar {gen['place_region']!r}")
+    if d.wall != dom.parse_seed_range(gen["wall_seeds"]):
+        diffs.append(f"wall domain {d.wall!r}, sidecar {gen['wall_seeds']!r}")
+    if tuple(d.size.values) != (rec.size,):
+        diffs.append(f"size domain {d.size!r}, stream size {rec.size}")
+    if split.margin != rec.margin:
+        diffs.append(f"margin {split.margin}, sidecar {rec.margin}")
+    if split.period != rec.period or split.Npos != rec.period:
+        diffs.append(f"period {split.period} and Npos {split.Npos}; the "
+                     f"lambdas give {rec.period}, and the toroidal gaps assume "
+                     "Npos equals the period")
+    if diffs:
+        raise TestsetError(f"{path} does not match stream {stream}:\n    "
+                           + "\n    ".join(diffs))
+    info = {"world_json": str(path), "world_spec_hash": raw.get("spec_hash"),
+            "world_ticks": int(ticks), "Npos": int(split.Npos)}
+    return split, info
+
+
+def _run_env_config(rec: StreamRecord):
+    """The run's env config, for which wall bits a view can see."""
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    path = _source_run_dir(rec) / "run.json"
+    want = rec.meta.get("run_json_sha256")
+    if want and _sha256_file(path) != want:
+        raise TestsetError(f"{path} changed since the stream was exported")
+    run = _read_json(path, None)
+    return cfg_from_checkpoint(run["config"]).env
+
+
+# ---------------------------------------------------------------------------
+# Geometry and separation measures
+# ---------------------------------------------------------------------------
+
+def _axis_sep(a, size_a, b, size_b, period):
+    """``generate.axis_separation``, vectorised over numpy arrays."""
+    delta = np.mod(b - a, period)
+    return np.minimum(delta - size_a, period - delta - size_b)
+
+
+def _gaps_to_boxes(offsets, size: int, boxes, period: int) -> np.ndarray:
+    """(k, m) toroidal edge-to-edge gaps, ``generate.toroidal_gap`` per pair."""
+    a = np.asarray(offsets, dtype=np.int64).reshape(-1, 2)
+    b = np.asarray([o for o, _ in boxes], dtype=np.int64).reshape(-1, 2)
+    bs = np.asarray([s for _, s in boxes], dtype=np.int64)
+    gx = _axis_sep(a[:, None, 0], size, b[None, :, 0], bs[None, :], period)
+    gy = _axis_sep(a[:, None, 1], size, b[None, :, 1], bs[None, :], period)
+    return np.maximum(gx, gy)
+
+
+def _gap_to_region(offset, size: int, region, period: int) -> int:
+    """Toroidal gap from a footprint to the training rectangle."""
+    if not isinstance(region, dom.Rect):
+        raise TestsetError(f"the training region {region!r} is not a Rect, so "
+                           "the run has no held-out half")
+    gx = _axis_sep(offset[0], size, region.x0, region.w, period)
+    gy = _axis_sep(offset[1], size, region.y0, region.h, period)
+    return int(max(gx, gy))
+
+
+@lru_cache(maxsize=4)
+def _wall_codes(walls: frozenset, size: int, res: int):
+    order = sorted(walls)
+    return order, np.stack([wall_code_for(s, size, res) for s in order]
+                           ).reshape(len(order), -1).astype(np.int8)
+
+
+def _min_wall_hamming(rec: StreamRecord, seeds, env_cfg) -> tuple[int, int]:
+    """(min Hamming distance to any stream wall over live bits, live bits)."""
+    live = np.array(live_wall_bits(rec.size, int(env_cfg.observation_size),
+                                   bool(env_cfg.egocentric_heading),
+                                   rec.wall_resolution), dtype=bool).reshape(-1)
+    _, codes = _wall_codes(rec.walls, rec.size, rec.wall_resolution)
+    codes = codes[:, live]
+    best = None
+    for s in seeds:
+        c = wall_code_for(int(s), rec.size, rec.wall_resolution).reshape(-1)[live]
+        h = int((codes != c.astype(np.int8)[None, :]).sum(1).min())
+        best = h if best is None else min(best, h)
+    return int(best), int(live.sum())
+
+
+def measure(arenas, rec: StreamRecord, env_cfg=None) -> dict:
+    """The separation a set achieved, measured against the stream."""
+    offs = [a.offset for a in arenas]
+    size = rec.size
+    vs_train = _gaps_to_boxes(offs, size, rec.boxes, rec.period).min(1)
+    within = _gaps_to_boxes(offs, size, [(o, size) for o in offs], rec.period)
+    np.fill_diagonal(within, np.iinfo(np.int64).max)
+    out = {
+        "n_envs": len(arenas),
+        "margin": rec.margin,
+        "min_place_gap_vs_train": int(vs_train.min()),
+        "min_place_gap_vs_region": int(min(
+            _gap_to_region(o, size, rec.region, rec.period) for o in offs)),
+        "min_place_gap_within_set": (int(within.min()) if len(offs) > 1
+                                     else None),
+        "n_wall_seeds_shared": len({a.wall_seed for a in arenas} & rec.walls),
+        "n_goal_cells_shared": len({a.goal for a in arenas} & rec.goals),
+        "n_goals_not_reserved": sum(a.goal not in rec.reserved_goals
+                                    for a in arenas),
+    }
+    if env_cfg is not None:
+        h, live = _min_wall_hamming(rec, [a.wall_seed for a in arenas], env_cfg)
+        out["min_wall_hamming_vs_train"] = h
+        out["live_wall_bits"] = live
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Minting
+# ---------------------------------------------------------------------------
+
+def _test_set_walls(stream: int) -> dict:
+    """{file name: (sha256, wall seeds)} for every test set of the stream."""
+    out = {}
+    for p in TEST_SEEDS:
+        if not testset_path(stream, p, "test").exists():
+            raise TestsetError(
+                f"tuning sets exclude the walls of every test set, and test set "
+                f"p{p} of stream {stream} is not minted; mint protocol seeds "
+                f"{TEST_SEEDS[0]}-{TEST_SEEDS[-1]} first")
+    for path in sorted(paths.testsets_dir(stream).glob("test_p*_n*.json")):
+        rec = _read_checked(stream, path)
+        out[path.name] = (_sha256_file(path),
+                          sorted(int(a["wall_seed"]) for a in rec["arenas"]))
+    return out
+
+
+def _extra_walls(rec: StreamRecord, test_walls=()) -> list[int]:
+    """Wall seeds a draw excludes beyond the run's used union.
+
+    The run's validation arenas' seeds, because the run evaluated on those
+    walls during training and ``make_val_set`` does not exclude them, and for a
+    tuning set the seeds of every test set (D9). With the real runs' range of
+    10M seeds neither has ever changed a draw: each test set equals the plain
+    ``make_val_set`` draw, which ``verify`` reports.
+    """
+    return sorted(set(rec.base_val_walls) | {int(s) for s in test_walls})
+
+
+def _draw(split, rec: StreamRecord, protocol_seed: int, n: int,
+          extra_walls=()) -> list[ArenaSpec]:
+    """``make_val_set`` on the run's split, with ``extra_walls`` also excluded.
+
+    The wall draw rejects a seed that is excluded and draws again, so extra
+    exclusions move a draw only where it would have hit one of them. The place
+    and goal draws use their own generators and do not change at all.
+    """
+    if extra_walls:
+        used = dict(split.used)
+        used["wall"] = set(used["wall"]) | set(int(s) for s in extra_walls)
+        split = dataclasses.replace(split, used=used)
+    specs = make_val_set(split, int(n), parse_levels(SPLIT), int(protocol_seed))
+    return [ArenaSpec(int(s.wall_seed), int(s.size),
+                      (int(s.offset[0]), int(s.offset[1])),
+                      (int(s.goal[0]), int(s.goal[1])),
+                      rec.wall_resolution, rec.distal_amp) for s in specs]
+
+
+def _record(stream, protocol_seed, kind, arenas, rec, info, excluded, report):
+    return {
+        "format_version": FORMAT_VERSION,
+        "kind": kind,
+        "stream": int(stream),
+        "protocol_seed": int(protocol_seed),
+        "n": len(arenas),
+        "split": SPLIT,
+        "val_seed": int(protocol_seed),
+        "arenas": [a.to_json() for a in arenas],
+        "excluded_walls": {
+            "base_val": sorted(rec.base_val_walls),
+            "test_sets": (None if excluded is None else
+                          {name: sha for name, (sha, _) in excluded.items()}),
+        },
+        "source": {
+            "stream_file": os.path.basename(rec.path),
+            "stream_sha256": rec.file_sha256,
+            "source_run": rec.meta.get("source_run"),
+            "world_spec_hash": info["world_spec_hash"],
+            "world_ticks": info["world_ticks"],
+        },
+        "geometry": {
+            "place_region": rec.meta["generator"]["place_region"],
+            "margin": rec.margin, "period": rec.period, "Npos": info["Npos"],
+        },
+        "report": report,
+    }
+
+
+CATEGORIES = ("half", "walls", "goals", "spacing", "format")
+
+
+def _problems(record: dict, rec: StreamRecord, test_walls=None,
+              m: dict | None = None) -> dict:
+    """Every acceptance property a set fails, as {category: [messages]}.
+
+    Categories: ``half`` (the training half and the stream's arenas),
+    ``walls``, ``goals``, ``spacing`` (within the set) and ``format``.
+    """
+    arenas = [ArenaSpec.from_json(d) for d in record["arenas"]]
+    bad = {c: [] for c in CATEGORIES}
+    outside = rec.region.complement(rec.margin)
+    for i, a in enumerate(arenas):
+        if (a.size, a.wall_resolution, a.distal_amp) != (
+                rec.size, rec.wall_resolution, rec.distal_amp):
+            bad["format"].append(f"arena {i}: size, wall resolution or "
+                                 "panorama differs from the stream's")
+        if not outside.contains(a.offset, a.size, rec.period):
+            bad["half"].append(f"arena {i} at {a.offset} is not {rec.margin} "
+                               "cells clear of the training half")
+        g = _gap_to_region(a.offset, a.size, rec.region, rec.period)
+        if g < rec.margin:
+            bad["half"].append(f"arena {i} at {a.offset} is {g} cells from the "
+                               "training half across the torus seam, below "
+                               f"{rec.margin}")
+        if a.wall_seed in rec.walls:
+            bad["walls"].append(f"arena {i}: wall seed {a.wall_seed} is in the "
+                                "stream")
+        if a.wall_seed in rec.base_val_walls:
+            bad["walls"].append(f"arena {i}: wall seed {a.wall_seed} is one of "
+                                "the run's validation arenas'")
+        if test_walls and a.wall_seed in test_walls:
+            bad["walls"].append(f"arena {i}: tuning wall seed {a.wall_seed} is "
+                                "in a test set")
+        if a.goal not in rec.reserved_goals:
+            bad["goals"].append(f"arena {i}: goal {a.goal} is not a reserved "
+                                "cell")
+        if a.goal in rec.goals:
+            bad["goals"].append(f"arena {i}: goal {a.goal} is a cell the stream "
+                                "used")
+    if len({a.wall_seed for a in arenas}) != len(arenas):
+        bad["walls"].append("wall seeds repeat within the set")
+    m = m or measure(arenas, rec)
+    if m["min_place_gap_vs_train"] < rec.margin:
+        bad["half"].append(f"an arena is {m['min_place_gap_vs_train']} cells "
+                           f"from an arena of the stream, below {rec.margin}")
+    if m["min_place_gap_within_set"] is not None and \
+            m["min_place_gap_within_set"] < rec.margin:
+        bad["spacing"].append(f"two arenas are {m['min_place_gap_within_set']} "
+                              f"cells apart, below {rec.margin}")
+    if m.get("min_wall_hamming_vs_train") == 0:
+        bad["walls"].append("a wall code equals a stream wall code bit for bit")
+    geo = record.get("geometry", {})
+    if (geo.get("margin"), geo.get("period"), geo.get("place_region")) != (
+            rec.margin, rec.period, rec.meta["generator"]["place_region"]):
+        bad["format"].append(f"geometry {geo} differs from the stream's")
+    return bad
+
+
+def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
+         world_json=None) -> dict:
+    """Mint one set and write it, its hash and its provenance.
+
+    Returns ``{"path", "sha256", "status", "record"}`` where status is
+    ``written`` or ``unchanged``. Raises ``TestsetError`` if the run's split
+    does not match the stream, if the drawn set fails any acceptance property,
+    or if a different set already exists under the name.
+    """
+    stream, protocol_seed = int(stream), int(protocol_seed)
+    _check_kind(kind, protocol_seed)
+    if int(n) != KIND_N[kind]:
+        raise ValueError(f"{kind} sets have {KIND_N[kind]} arenas (runbook "
+                         f"§3.2), got n={n}; a {min(KIND_N.values())}-arena run "
+                         "reads the first arenas of its set")
+    rec = stream_record(stream)
+    split, info = run_split(stream, world_json)
+    excluded = _test_set_walls(stream) if kind == "tune" else None
+    test_walls = {s for _, ws in (excluded or {}).values() for s in ws}
+    arenas = _draw(split, rec, protocol_seed, n, _extra_walls(rec, test_walls))
+
+    env_cfg = _run_env_config(rec)
+    report = measure(arenas, rec, env_cfg)
+    report["n_excluded_test_walls"] = len(test_walls) if kind == "tune" else None
+    record = _record(stream, protocol_seed, kind, arenas, rec, info, excluded,
+                     report)
+    problems = _problems(record, rec, test_walls, report)
+    bad = [b for c in CATEGORIES for b in problems[c]]
+    if kind == "test":
+        # A tuning set minted earlier must stay disjoint from this one.
+        for path in sorted(paths.testsets_dir(stream).glob("tune_p*_n*.json")):
+            tw = {int(a["wall_seed"]) for a in _read_checked(stream, path)["arenas"]}
+            clash = tw & {a.wall_seed for a in arenas}
+            if clash:
+                bad.append(f"wall seeds {sorted(clash)} are in {path.name}")
+    if bad:
+        raise TestsetError(f"stream {stream} {kind} p{protocol_seed}: the draw "
+                           "fails acceptance:\n    " + "\n    ".join(bad))
+
+    path = testset_path(stream, protocol_seed, kind)
+    data = _dumps(record)
+    sha = _sha256_bytes(data)
+    status = "written"
+    if path.exists():
+        if path.read_bytes() != data:
+            raise TestsetError(
+                f"{path} exists with different contents (sha256 "
+                f"{_sha256_file(path)[:12]}, new draw {sha[:12]}). Minted sets "
+                "are never changed (runbook §7.3); find out why the draw moved")
+        status = "unchanged"
+    else:
+        _write_atomic(path, data)
+    shas = sha256_list(stream)
+    if shas.get(path.name) not in (None, sha):
+        raise TestsetError(f"{SHA_FILE} records {shas[path.name][:12]} for "
+                           f"{path.name}, which hashes to {sha[:12]}")
+    if shas.get(path.name) != sha:
+        shas[path.name] = sha
+        _write_atomic(path.parent / SHA_FILE, _dumps(shas))
+    if status == "written":
+        from .stream import _git_sha
+        prov = _read_json(path.parent / PROVENANCE_FILE, {})
+        prov[path.name] = {
+            "sha256": sha, "git": _git_sha(),
+            "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "world_json": info["world_json"], "stream_file": rec.path,
+            "argv": sys.argv,
+        }
+        _write_atomic(path.parent / PROVENANCE_FILE, _dumps(prov))
+    return {"path": path, "sha256": sha, "status": status, "record": record}
+
+
+# ---------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------
+
+def _read_checked(stream: int, path: Path) -> dict:
+    """A set file, refused unless its sha256 is the one ``sha256.json`` holds."""
+    if not path.exists():
+        raise TestsetError(f"no set file {path}")
+    shas = sha256_list(stream)
+    want = shas.get(path.name)
+    if want is None:
+        raise TestsetError(f"{path.name} is not in {path.parent / SHA_FILE}")
+    data = path.read_bytes()
+    got = _sha256_bytes(data)
+    if got != want:
+        raise TestsetError(f"{path} hashes to {got[:12]}, {SHA_FILE} records "
+                           f"{want[:12]}: the file changed after it was minted")
+    return json.loads(data)
+
+
+def read(stream: int, protocol_seed: int, kind: str = "test") -> dict:
+    """The whole hash-checked record of one set."""
+    path = testset_path(stream, protocol_seed, kind)
+    record = _read_checked(int(stream), path)
+    if (record.get("kind"), record.get("stream"), record.get("protocol_seed")) != (
+            kind, int(stream), int(protocol_seed)) or \
+            record.get("n") != len(record.get("arenas", ())):
+        raise TestsetError(f"{path}'s header does not match its name")
+    return record
+
+
+def load(stream: int, protocol_seed: int, kind: str = "test",
+         n: int | None = None) -> list[ArenaSpec]:
+    """The set's arenas in file order; ``n`` takes the first ``n``."""
+    arenas = [ArenaSpec.from_json(d) for d in read(stream, protocol_seed, kind)["arenas"]]
+    if n is None:
+        return arenas
+    if not 1 <= int(n) <= len(arenas):
+        raise ValueError(f"the set holds {len(arenas)} arenas, asked for {n}")
+    return arenas[:int(n)]
+
+
+@lru_cache(maxsize=64)
+def _cached_arenas(path: str, stamp: str, stream: int, protocol_seed: int,
+                   kind: str) -> tuple:
+    """A set's arenas, read once per state of its ``sha256.json`` (``stamp``)."""
+    return tuple(load(stream, protocol_seed, kind))
+
+
+# ---------------------------------------------------------------------------
+# Start cells
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=4096)
+def legal_start_cells(size: int, goal: tuple[int, int]) -> tuple:
+    """Every cell an episode may start in, in a fixed order.
+
+    The existing protocol's rule (``evaluation.metrics.random_start``): every
+    cell of the ``size`` x ``size`` arena except the goal cell. Ordered by x,
+    then y. The order is part of ``start_cell``'s definition: changing it moves
+    every start.
+    """
+    size = int(size)
+    goal = (int(goal[0]), int(goal[1]))
+    if not (0 <= goal[0] < size and 0 <= goal[1] < size):
+        raise ValueError(f"goal {goal} is outside a {size}x{size} arena")
+    return tuple((x, y) for x in range(size) for y in range(size)
+                 if (x, y) != goal)
+
+
+def _key_int(name: str, v) -> int:
+    if isinstance(v, (bool, np.bool_)):
+        raise TypeError(f"{name} must be an integer, got {v!r}")
+    try:
+        i = operator.index(v)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer, got {v!r}") from None
+    if i < 0:
+        raise ValueError(f"{name} must be >= 0, got {i}")
+    return i
+
+
+def start_draw(stream, protocol_seed, phase, update, arena, episode) -> int:
+    """The 128-bit counter-based draw behind ``start_cell``."""
+    if phase not in PHASES:
+        raise ValueError(f"phase is one of {PHASES}, got {phase!r}")
+    parts = [START_CELL_TAG, _key_int("stream", stream),
+             _key_int("protocol_seed", protocol_seed), phase,
+             _key_int("update", update), _key_int("arena", arena),
+             _key_int("episode", episode)]
+    payload = "\x1f".join(str(p) for p in parts).encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=16).digest(), "big")
+
+
+def _size_goal(where) -> tuple[int, tuple[int, int]]:
+    if hasattr(where, "goal_location"):          # a built GridEnv
+        g = where.goal_location
+    elif hasattr(where, "goal"):                 # ArenaSpec or EnvSpec
+        g = where.goal
+    else:
+        raise TypeError(f"start_cell needs an ArenaSpec, EnvSpec or env, got "
+                        f"{type(where).__name__}")
+    return int(where.size), (int(g[0]), int(g[1]))
+
+
+def start_cell(stream: int, protocol_seed: int, phase: str, update: int,
+               arena: int, episode: int, where=None) -> tuple[int, int]:
+    """The cell episode ``episode`` starts in, the same for every model.
+
+    The key: ``stream`` and ``protocol_seed`` name the set; ``phase`` is
+    ``store`` (the store-allowed episode), ``update_eval`` (the per-update
+    evaluation) or ``blockend`` (the block-end evaluation); ``update`` is the
+    protocol's update counter; ``arena`` is the arena's index in its set file;
+    ``episode`` counts episodes within one (phase, update, arena), from 0. All
+    are integers >= 0. Changing any of them gives an independent draw.
+
+    ``where`` is the arena's ``ArenaSpec``, ``EnvSpec`` or built env, which
+    gives its size and goal. Without it the arena is read from the set file
+    (once; later calls hit a cache). The cell is uniform over
+    ``legal_start_cells(size, goal)``: a 128-bit blake2b hash of the key,
+    modulo the number of legal cells (the bias is below 1e-35).
+    """
+    if where is None:
+        kind = kind_of(protocol_seed)
+        path = testset_path(stream, protocol_seed, kind)
+        try:
+            st = os.stat(path.parent / SHA_FILE)
+            stamp = f"{st.st_mtime_ns}:{st.st_size}"
+        except FileNotFoundError:
+            stamp = ""
+        arenas = _cached_arenas(str(path), stamp, int(stream),
+                                int(protocol_seed), kind)
+        a = _key_int("arena", arena)
+        if a >= len(arenas):
+            raise ValueError(f"arena {a} is past the {len(arenas)} of "
+                             f"{path.name}")
+        where = arenas[a]
+    size, goal = _size_goal(where)
+    cells = legal_start_cells(size, goal)
+    return cells[start_draw(stream, protocol_seed, phase, update, arena,
+                            episode) % len(cells)]
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+def verify(stream: int, *, remint: bool = True,
+           start_draws: int = 400) -> list[tuple[str, bool, str]]:
+    """Every acceptance check of runbook §3.2 on the minted sets of ``stream``.
+
+    Returns ``(check, passed, detail)`` rows. ``remint`` draws every set again
+    from the run's ``world.json`` and compares it with the file, which shows the
+    file is what ``make_val_set`` gives; it needs the run to have finished.
+    """
+    stream = int(stream)
+    rows: list[tuple[str, bool, str]] = []
+
+    def add(name, ok, detail):
+        rows.append((name, bool(ok), detail))
+
+    d = paths.testsets_dir(stream)
+    shas = sha256_list(stream)
+    files = sorted(p.name for p in d.glob("*_p*_n*.json")) if d.exists() else []
+    want = ([file_name("test", p) for p in TEST_SEEDS]
+            + [file_name("tune", p) for p in TUNE_SEEDS])
+    missing = [f for f in want if f not in files]
+    add("complete", not missing,
+        f"{len(files)} set files; missing {missing}" if missing
+        else f"test p{TEST_SEEDS[0]}-p{TEST_SEEDS[-1]} n30 and tune "
+             f"p{TUNE_SEEDS[0]}-p{TUNE_SEEDS[-1]} n10 present")
+    unlisted = [f for f in files if f not in shas]
+    orphans = [f for f in shas if f not in files]
+    wrong = [f for f in files if f in shas and _sha256_file(d / f) != shas[f]]
+    add("sha256", not (unlisted or orphans or wrong),
+        f"{len(files)} files in {SHA_FILE}; unlisted {unlisted}, listed but "
+        f"absent {orphans}, hash differs {wrong}")
+    if not files or unlisted or wrong:
+        return rows
+
+    rec = stream_record(stream)
+    records = {}
+    for f in files:
+        kind, p = f.split("_")[0], int(f.split("_p")[1].split("_")[0])
+        records[f] = read(stream, p, kind)
+    test_walls = {int(a["wall_seed"]) for f, r in records.items()
+                  if r["kind"] == "test" for a in r["arenas"]}
+
+    env_cfg = None
+    try:
+        env_cfg = _run_env_config(rec)
+    except Exception as exc:                       # reported, not hidden
+        add("run_json", False, f"cannot read the run's env config: {exc}")
+
+    stale = [f for f, r in records.items()
+             if r["source"]["stream_sha256"] != rec.file_sha256]
+    add("stream_unchanged", not stale,
+        f"stream file sha256 {rec.file_sha256[:12]}; sets minted from another "
+        f"stream file: {stale}")
+
+    split = info = None
+    if remint:
+        try:
+            split, info = run_split(stream)
+        except TestsetError as exc:
+            add("remint", False, str(exc))
+
+    test_files = {g for g, x in records.items() if x["kind"] == "test"}
+    for f, r in records.items():
+        arenas = [ArenaSpec.from_json(x) for x in r["arenas"]]
+        m = measure(arenas, rec, env_cfg)
+        tune = r["kind"] == "tune"
+        bad = _problems(r, rec, test_walls if tune else None, m)
+        excl = r["excluded_walls"]["test_sets"] or {}
+        if sorted(r["excluded_walls"]["base_val"]) != sorted(rec.base_val_walls):
+            bad["walls"].append("excluded other validation-arena walls than "
+                                "the run's")
+        if tune:
+            for name, sha in excl.items():
+                if shas.get(name) != sha:
+                    bad["walls"].append(f"excluded the walls of {name} at sha256 "
+                                        f"{sha[:12]}, which is now "
+                                        f"{str(shas.get(name))[:12]}")
+            if set(excl) != test_files:
+                bad["walls"].append("excluded the walls of other test sets than "
+                                    f"the stream has now: {sorted(excl)}")
+
+        def detail(text, cat, bad=bad):
+            return text + "".join(f"; {b}" for b in bad[cat][:5])
+
+        add(f"{f}: training half", not bad["half"], detail(
+            f"min gap to the training half {m['min_place_gap_vs_region']}, to "
+            f"any stream arena {m['min_place_gap_vs_train']} (margin "
+            f"{rec.margin})", "half"))
+        add(f"{f}: walls new", not bad["walls"], detail(
+            f"{m['n_wall_seeds_shared']} of {len(arenas)} wall seeds in the "
+            f"stream ({len(rec.walls)} seeds, initial draw included)"
+            + (f", min Hamming to a stream wall {m['min_wall_hamming_vs_train']}"
+               f"/{m['live_wall_bits']} bits" if env_cfg is not None else "")
+            + (f", {len({a.wall_seed for a in arenas} & test_walls)} in test "
+               "sets" if tune else ""), "walls"))
+        add(f"{f}: goals reserved", not bad["goals"], detail(
+            f"{m['n_goals_not_reserved']} of {len(arenas)} goals outside the "
+            f"{len(rec.reserved_goals)} reserved cells, "
+            f"{m['n_goal_cells_shared']} on cells the stream used", "goals"))
+        add(f"{f}: spacing", not bad["spacing"], detail(
+            f"min gap within the set {m['min_place_gap_within_set']} (margin "
+            f"{rec.margin})", "spacing"))
+        if bad["format"]:
+            add(f"{f}: format", False, "; ".join(bad["format"]))
+        if split is not None:
+            tw = {int(a["wall_seed"]) for name in excl
+                  for a in records.get(name, {}).get("arenas", [])}
+            again = _draw(split, rec, r["protocol_seed"], r["n"],
+                          _extra_walls(rec, tw))
+            same = [a.to_json() for a in again] == r["arenas"]
+            plain = _draw(split, rec, r["protocol_seed"], r["n"])
+            n_plain = sum(a.to_json() != b for a, b in zip(plain, r["arenas"]))
+            add(f"{f}: remint", same,
+                ("make_val_set on the run's world.json gives the same arenas"
+                 if same else "make_val_set now gives different arenas")
+                + ("; equal to eval_all's set (--split "
+                   f"{SPLIT} --val_seed {r['protocol_seed']})" if not n_plain
+                   else f"; {n_plain} arenas differ from eval_all's set, by "
+                        "the extra wall exclusions"))
+        bad_starts = 0
+        for j, a in enumerate(arenas):
+            legal = set(legal_start_cells(a.size, a.goal))
+            for k in range(start_draws // len(arenas) + 1):
+                if start_cell(stream, r["protocol_seed"], PHASES[k % 3], k, j,
+                              k, where=a) not in legal:
+                    bad_starts += 1
+        add(f"{f}: start cells legal", bad_starts == 0,
+            f"{bad_starts} illegal start cells in "
+            f"{len(arenas) * (start_draws // len(arenas) + 1)} draws")
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# CLI: pm testset ...
+# ---------------------------------------------------------------------------
+
+def parse_seeds(text: str) -> list[int]:
+    """``0-7``, ``9001,9002`` or a mix of both."""
+    out: list[int] = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        if sep:
+            out.extend(range(int(lo), int(hi) + 1))
+        else:
+            out.append(int(part))
+    if not out:
+        raise ValueError(f"no protocol seeds in {text!r}")
+    return out
+
+
+def _cmd_mint(args) -> int:
+    kind = "tune" if args.tuning else "test"
+    seeds = (parse_seeds(args.protocol_seeds) if args.protocol_seeds
+             else list(TUNE_SEEDS if args.tuning else TEST_SEEDS))
+    n = args.n if args.n is not None else KIND_N[kind]
+    for p in seeds:
+        res = mint(args.stream, p, n, kind, world_json=args.world_json)
+        r = res["record"]["report"]
+        print(f"{res['status']:9s} {res['path']}  sha256 {res['sha256'][:12]}  "
+              f"gap to training half >= {r['min_place_gap_vs_region']}, to stream "
+              f"arenas >= {r['min_place_gap_vs_train']}, within set >= "
+              f"{r['min_place_gap_within_set']}, wall Hamming >= "
+              f"{r['min_wall_hamming_vs_train']}/{r['live_wall_bits']}")
+    return 0
+
+
+def _cmd_verify(args) -> int:
+    rows = verify(args.stream, remint=not args.no_remint)
+    for name, ok, detail in rows:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+    n_bad = sum(not ok for _, ok, _ in rows)
+    print(f"stream {args.stream}: {len(rows) - n_bad} passed, {n_bad} failed")
+    return 1 if n_bad else 0
+
+
+def _cmd_show(args) -> int:
+    kind = "tune" if args.tuning else kind_of(args.protocol_seed)
+    r = read(args.stream, args.protocol_seed, kind)
+    name = file_name(kind, args.protocol_seed)
+    print(f"{testset_path(args.stream, args.protocol_seed, kind)}  sha256 "
+          f"{sha256_list(args.stream)[name]}")
+    print(f"{r['kind']} set, stream {r['stream']}, protocol seed "
+          f"{r['protocol_seed']}, {r['n']} arenas, split {r['split']}")
+    print(f"report: {json.dumps(r['report'], sort_keys=True)}")
+    n = args.n or r["n"]
+    for j, a in enumerate(r["arenas"][:n]):
+        print(f"  {j:2d} {json.dumps(a, sort_keys=True)}")
+    return 0
+
+
+def register(subparsers) -> None:
+    p = subparsers.add_parser("testset", help="test sets, tuning sets and start "
+                                              "cells (B3)")
+    sub = p.add_subparsers(dest="testset_cmd", metavar="<cmd>", required=True)
+    m = sub.add_parser("mint", help="mint a stream's test or tuning sets")
+    m.add_argument("--stream", type=int, required=True)
+    m.add_argument("--protocol-seeds", default=None,
+                   help=f"e.g. 0-7 or 9001,9002 (default {TEST_SEEDS[0]}-"
+                        f"{TEST_SEEDS[-1]}, or {TUNE_SEEDS} with --tuning)")
+    m.add_argument("--n", type=int, default=None,
+                   help="arenas per set (30 for test sets, 10 for tuning sets)")
+    m.add_argument("--tuning", action="store_true",
+                   help="mint tuning sets (D9) instead of test sets")
+    m.add_argument("--world-json", default=None,
+                   help="the run's world.json (default: the stream sidecar's "
+                        "source_run_dir)")
+    m.set_defaults(func=_cmd_mint)
+    v = sub.add_parser("verify", help="check a stream's sets against §3.2")
+    v.add_argument("--stream", type=int, required=True)
+    v.add_argument("--no-remint", action="store_true",
+                   help="skip drawing each set again from world.json")
+    v.set_defaults(func=_cmd_verify)
+    s = sub.add_parser("show", help="print one set")
+    s.add_argument("--stream", type=int, required=True)
+    s.add_argument("--protocol-seed", type=int, required=True)
+    s.add_argument("--tuning", action="store_true")
+    s.add_argument("--n", type=int, default=None, help="print the first n arenas")
+    s.set_defaults(func=_cmd_show)
+
+
+__all__ = ["FORMAT_VERSION", "KIND_N", "PHASES", "SPLIT", "TEST_SEEDS",
+           "TUNE_SEEDS", "TestsetError", "file_name", "kind_of",
+           "legal_start_cells", "load", "measure", "mint", "read", "register",
+           "run_split", "set_sha256", "sha256_list", "start_cell", "start_draw",
+           "stream_record", "testset_path", "verify"]
