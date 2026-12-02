@@ -125,8 +125,8 @@ From docs/EXPERIMENTS_IDEAL_ENCODER.md and docs/EXPERIMENTS_UNIQUE_RADIUS.md:
 | 0 | E4 baselines: probe, spectrum | `run_probe.sh SET=base`, `run_spectrum.sh E4=...` |
 | 1 | Fit networks directly to E4 (control) | `run_distill.sh`, `$CLS_RUNS/sweeps/learn_e4_distill` |
 | 2 | Contrastive loss at E4's form, radius 4-12 (claim); tanh control; E4-kernel target (bound) | waves `w73_e4_radius`, `w74_tanh_radius`, `w75_e4_kernel` |
-| 3 | Multiplicative network with the best Stage 2 loss | after Stage 1-2 |
-| 4 | Agent runs with the best encoders, seeds 42 and 43, plus att0.5 in this configuration | after Stage 2-3 |
+| 3 | Multiplicative networks with the claim loss | wave `w76_e4_sigma_pi` |
+| 4 | Agent runs with the best encoders, seeds 42 and 43, plus att0.5 in this configuration | branch `le4-agent`, section 4.3 |
 
 ### 4.1 Code
 
@@ -152,12 +152,35 @@ attract 0.5, repel 1, bump 0.25, 4 x 256 GELU, 1024 units).
 - `w73_e4_radius`: output `relu_rank_homeo` at 26.2% with `output_center`, gain 1; radius 4, 6,
   8, 10, 12; seeds 43 and 44.
 - `w74_tanh_radius`: att0.5 itself at radius 6, 8, 10; seed 43.
+- `w73b_e4_radius`: w73 at radius 4.5 and 5, which bracket E4's half-width.
 - `w75_e4_kernel`: w73's form at radius 8 with every pair targeting E4's kernel and
-  cross-environment pairs included; seeds 43 and 44.
+  cross-environment pairs included; seeds 43 and 44. The first pair ran on node3804, whose GPUs
+  fail CUDA initialisation while the job exits 0; resubmitted from `le4_stage2c`. `sweep_ecp`
+  now excludes that node by default (`--exclude`).
+- `w76_e4_sigma_pi`: w73's loss and form with complex products (1024 units, bump 0.10 and
+  0.25), real products (4096, bump 0.10) and att0.5's MLP at bump 0.10, radius 4 and 5; seed 43.
 
-Jobs run from code snapshots `$CLS_RUNS/code/le4_stage0` (649e9b4) and `le4_stage12` (d3c07ab).
+Jobs run from code snapshots `$CLS_RUNS/code/le4_stage0` (649e9b4), `le4_stage12` (d3c07ab),
+`le4_stage3` (d2a8e28) and `le4_distill_cov` (780fe37).
 Waves were submitted with `PYTHONPATH=<snapshot> python -P -m encoder_training.sweep_ecp <wave>`
 so that the job scripts `cd` into the snapshot.
+
+### 4.3 Agent runs
+
+The paper run is commit 78cb61b. Branch `le4-agent` is that commit plus this branch's
+`encoder_training/models.py` and `config.py` (new output form, sigma-pi networks; the diff from
+78cb61b only adds code) and three launcher variables in `hopfield_nav/run_embed_width.sh`: a
+WIDTHS entry `tag=PATH` trains on any encoder checkpoint, `FWHM` sets the input bump, `EXCLUDE`
+(default node3804). Everything else is the paper run's command (`RECIPE=se_b8_lr1_h100 GEN=1
+UPDATES=1000 ALPHA=0.95 MULTISTEP=2 PANORAMA=1.0`), followed by the same held-out job. Gain
+does nothing to a rank output, but the agent sets the Hopfield beta from it, so it stays 100.
+
+    REPO=$CLS_RUNS/code/le4_agent_a17dc2a PREFIX=le4 RECIPE=se_b8_lr1_h100 GEN=1 UPDATES=1000 \
+      ALPHA=0.95 MULTISTEP=2 PANORAMA=1.0 PARTITION=ou_bcs_normal,pi_evelina9 TRAIN_TIME=8:00:00 \
+      [FWHM=0.10] WIDTHS="tag=/path/encoder_final.pt" SUBMIT=1 bash hopfield_nav/run_embed_width.sh
+
+Runs are `$CLS_CKPTS/navigate_le4_<tag>a95m2p_gseh_s<seed>`, held-out results
+`$CLS_RESULTS/embed_width/le4_<tag>a95m2p_gseh_s<seed>`.
 
 ## 5. Results
 
@@ -170,6 +193,8 @@ screen columns (`analysis.learn_e4.screen`) are over random scaffold positions, 
 never trained on. Results in `$CLS_RUNS/sweeps/learn_e4_distill/` and
 `$CLS_RUNS/results/learn_e4/screen_distill.json`.
 
+The complex rows are arms 5-8 of `run_distill.sh` (screens in `screen_b.json`, `screen_c.json`).
+
 | Network | Bump | R^2 train | R^2 held out | Half-width | Similarity at 7.2 / 10.6 / 14.5 cells | Far pairs above 0.25 | Similarity at 792 / 143 cells |
 |---|---|---|---|---|---|---|---|
 | MLP 4 x 256 (att0.5's) | 0.25 | 0.18 | -0.93 | 12.2 | 0.76 / 0.58 / 0.39 | 0.0028 | 0.58 / 0.28 |
@@ -177,6 +202,10 @@ never trained on. Results in `$CLS_RUNS/sweeps/learn_e4_distill/` and
 | MLP 4 x 1024 | 0.25 | 0.82 | -0.93 | 9.9 | 0.67 / 0.46 / 0.27 | 0.0014 | 0.33 / 0.08 |
 | Multiplicative, 4096 products | 0.25 | 0.29 | -0.87 | 9.3 | 0.63 / 0.42 / 0.24 | 0.0029 | 0.67 / 0.52 |
 | Multiplicative, 4096 products | 0.10 | 0.66 | -0.64 | 10.3 | 0.68 / 0.48 / 0.30 | 0.0016 | 0.52 / 0.35 |
+| Complex products, 1024 | 0.25 | 0.38 | -0.89 | 8.5 | 0.60 / 0.37 / 0.20 | 0.0026 | 0.64 / 0.49 |
+| Complex products, 1024 | 0.10 | 0.71 | -0.66 | 9.5 | 0.66 / 0.44 / 0.26 | 0.0016 | 0.55 / 0.35 |
+| Complex products, 1024, lr 1e-3 | 0.10 | 0.82 | -0.58 | 9.1 | 0.63 / 0.40 / 0.22 | 0.0010 | 0.50 / 0.35 |
+| Complex products, 2048 | 0.10 | 0.90 | -0.65 | 9.1 | 0.63 / 0.41 / 0.23 | 0.0011 | 0.49 / 0.31 |
 | E4 | | | | 7.2 | 0.50 / 0.25 / 0.10 | 0.0000 | 0.02 / 0.02 |
 
 - No network reproduces E4 even when given E4's units as the target. The best half-width is
@@ -194,4 +223,11 @@ never trained on. Results in `$CLS_RUNS/sweeps/learn_e4_distill/` and
   harmonic on one module survives a shift that moves only that module.
 - 4096 real product units only just contain E4: one plane wave cos(t1 + t2 + t3) is four real
   three-way products, and E4 has 512 frequencies (cos and sin share eight products, so
-  512 x 8 = 4096). A complex product unit, one plane wave per unit, is the obvious next form.
+  512 x 8 = 4096). A complex product unit is one plane wave when its module tables are
+  harmonics, so 512 complex units contain E4 exactly.
+- Complex units fit the training positions almost exactly and still do not transfer. At 2048
+  units the training code cosine is 0.92 and similarity at 10 cells is 0.29 (E4 0.28); off the
+  patches the cosine is 0.11 and similarity at 10 cells is 0.46. Learning rate 1e-3 and twice
+  the units change nothing. The function class contains E4 and the fit on 10% of positions does
+  not pick it out, so the limit is what 118 patches determine, not what the network can
+  represent. Arms 9-12 test this with 20%, 47% and 70% coverage (section 5.1.1).
