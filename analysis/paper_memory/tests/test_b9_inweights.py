@@ -345,6 +345,69 @@ def test_check_warm_start(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# xi last (--encoded_state_last)
+# ---------------------------------------------------------------------------
+
+def test_xi_last_moves_only_xi_and_the_agent_scales_the_last_columns():
+    from hopfield_nav.config import AgentConfig
+    kw = dict(hidden_size=16, movement_mode="continuous", hopfield_mode="continuous",
+              input_encoded_state=True, input_hopfield_signal=False,
+              input_prev_reward=True, input_prev_action=True,
+              input_prev_displacement=True, input_sensory=True)
+    third = AgentConfig(**kw)
+    last = AgentConfig(**kw, encoded_state_last=True)
+    n3 = [s.name for s in channels.channel_specs(third, 8, 5)]
+    nl = [s.name for s in channels.channel_specs(last, 8, 5)]
+    assert nl == [n for n in n3 if n != "encoded_state"] + ["encoded_state"]
+    scaled_cfg = AgentConfig(**kw, encoded_state_last=True,
+                             encoded_state_unit_var=True, encoded_state_dim=8)
+    dim = compute_input_dim(last, 8, 5)
+    torch.manual_seed(0)
+    plain = NavAgent(last, dim)
+    scaled = NavAgent(scaled_cfg, dim)
+    sd = dict(plain.state_dict())
+    s = torch.linspace(0.5, 4.0, 8)
+    sd["encoded_state_scale"] = s
+    scaled.load_state_dict(sd)
+    x = torch.randn(3, 7, dim)
+    x_ref = x.clone()
+    x_ref[..., -8:] = x[..., -8:] * s
+    with torch.no_grad():
+        _, _, v1, h1 = scaled(x)
+        _, _, v2, h2 = plain(x_ref)
+    assert torch.equal(v1, v2) and torch.equal(h1, h2)
+
+
+def test_the_collector_assembles_xi_last():
+    """The first step's input (before the agent acts) is the same vector with
+    xi moved to the end."""
+    from hopfield_nav.tests.fixtures import make_collector
+    from hopfield_nav.world.env import make_env
+    obs = {}
+    for xi_last in (False, True):
+        cfg = _teacher_cfg("goal", steps=3)
+        cfg.agent.input_encoded_state = True
+        cfg.agent.encoded_state_last = xi_last
+        collector, agent, _ = make_collector(cfg, seed=0)
+        env = make_env(cfg.env, "continuous", seed=5)
+        env.set_goal((7, 2))
+        torch.manual_seed(0)
+        np.random.seed(0)
+        r = collector.collect_rollout(
+            env, agent, [None] * cfg.batch_envs, allow_store=True, h_rnn=None,
+            env_offset=(3, 4), task_mode=True, store_fired_init=None,
+            ends_on_goal=True, freeze_done_state=True, teacher_beta=0.0)
+        lay, _, _ = ct._layout(cfg.agent, EMBED, cfg.env.observation_size)
+        obs[xi_last] = (r.obs[:, 0], lay)
+    (o3, l3), (ol, ll) = obs[False], obs[True]
+    assert set(l3) == set(ll)
+    for name in l3:
+        assert torch.equal(o3[:, slice(*l3[name])], ol[:, slice(*ll[name])]), name
+    assert ll["encoded_state"][1] == ol.shape[1]
+    assert o3[:, slice(*l3["encoded_state"])].abs().sum() > 0
+
+
+# ---------------------------------------------------------------------------
 # B12: the transplant
 # ---------------------------------------------------------------------------
 
