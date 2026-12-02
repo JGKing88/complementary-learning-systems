@@ -1,0 +1,717 @@
+"""B9 and B12: the in-weights agents and their two pretrainings (runbook 4.2).
+
+B9 is Agent-HaSH's controller network without memory, pretrained by
+``train_navigate``'s supervised stages: one arena and one episode per
+lifetime, labels straight at the goal from the first step, the value head on
+PPO's own returns. B12 starts the same agent from Agent-HaSH's trained
+controller (``policy/controller_transplant.py``).
+
+The fast tests run on CPU without a scaffold. One loads Agent-HaSH's s42
+checkpoint from the pool (4.5 MB, no scaffold). The slow tests train a tiny
+model end to end through ``train_navigate`` on CPU.
+"""
+from __future__ import annotations
+
+import copy
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from hopfield_nav.config import TrainConfig
+from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+from hopfield_nav.policy import channels
+from hopfield_nav.policy import controller_transplant as ct
+from hopfield_nav.policy.action_head import action_bounds_from
+from hopfield_nav.policy.agent import NavAgent, compute_input_dim
+from hopfield_nav.rollout import lifetime
+from hopfield_nav.training import inweights
+from hopfield_nav.training.stages import parse_schedule
+from hopfield_nav.updates.ppo import compute_gae
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+S42 = Path("/orcd/pool/003/jackking/cls_runs/agent_ckpts/"
+           "navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt")
+# float32 rounding of a unit vector times 0.95: a few ulps of 0.95 (6e-8).
+LABEL_TOL = 1e-6
+
+
+# ---------------------------------------------------------------------------
+# The teacher's "goal" mode
+# ---------------------------------------------------------------------------
+
+def _teacher_cfg(mode: str, *, steps=40, size=10):
+    from hopfield_nav.tests.fixtures import make_stub_cfg
+    cfg = make_stub_cfg(movement_mode="continuous", input_hopfield_signal=False,
+                        input_prev_reward=True, input_prev_action=True,
+                        input_sensory=True, novelty_reward=0.3, batch_envs=8,
+                        steps_per_rollout=steps)
+    cfg.agent.memory_backend = "none"
+    cfg.env.size = size
+    cfg.env.distal_amp = 1.0
+    cfg.env.goal_radius = 1.0
+    cfg.env.min_action_norm = 0.5
+    cfg.env.max_action_norm = 1.0
+    cfg.teacher_mode = mode
+    cfg.label_speed_frac = 0.9
+    return cfg
+
+
+def _teacher_rollout(mode: str, *, beta: float, noise: float, goal=(7, 2),
+                     seed=0, steps=40):
+    from hopfield_nav.tests.fixtures import make_collector
+    from hopfield_nav.world.env import make_env
+    cfg = _teacher_cfg(mode, steps=steps)
+    collector, agent, _ = make_collector(cfg, seed=0)
+    env = make_env(cfg.env, "continuous", seed=5)
+    env.set_goal(goal)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    r = collector.collect_rollout(
+        env, agent, [None] * cfg.batch_envs, allow_store=True, h_rnn=None,
+        env_offset=(3, 4), task_mode=True, store_fired_init=None,
+        ends_on_goal=True, freeze_done_state=True,
+        teacher_beta=beta, teacher_noise_deg=noise)
+    return cfg, r
+
+
+def test_goal_labels_point_at_the_goal_from_the_first_step():
+    """Student driving (beta 0): every labelled step's label is the unit
+    vector to the goal times 0.95 cells, including step 0 and every step
+    before the row first touches the goal."""
+    cfg, r = _teacher_rollout("goal", beta=0.0, noise=30.0)
+    lab = r.teacher_move_action                    # (B, T, 2)
+    gd = r.goal_disp                               # (B, T, 2), goal - position
+    m = (r.move_label_mask * r.alive_mask) > 0
+    assert m[:, 0].all(), "every row's first step is labelled"
+    norm = gd.norm(dim=-1, keepdim=True)
+    want = 0.95 * gd / norm
+    err = (lab - want).norm(dim=-1)[m]
+    assert float(err.max()) <= LABEL_TOL, float(err.max())
+    length = lab.norm(dim=-1)[m]
+    assert float((length - 0.95).abs().max()) <= LABEL_TOL
+    # Steps before the first touch are labelled at the goal too: the rows
+    # are never "known" on those steps.
+    pre = m & (r.goal_known == 0)
+    assert int(pre.sum()) > 0
+    assert float((lab - want).norm(dim=-1)[pre].max()) <= LABEL_TOL
+    # The speed is lo + label_speed_frac (hi - lo).
+    assert 0.5 + cfg.label_speed_frac * 0.5 == pytest.approx(0.95)
+
+
+def test_search_then_goal_labels_differ_before_the_touch():
+    """The old mode searches before the touch, so the new mode is what puts
+    the labels at the goal (the comparison above is not vacuous)."""
+    _, r = _teacher_rollout("search_then_goal", beta=0.0, noise=30.0)
+    gd = r.goal_disp
+    want = 0.95 * gd / gd.norm(dim=-1, keepdim=True)
+    pre = ((r.move_label_mask * r.alive_mask) > 0) & (r.goal_known == 0)
+    off = (r.teacher_move_action - want).norm(dim=-1)[pre]
+    assert float(off.max()) > 0.1
+
+
+def test_teacher_driving_walks_the_straight_line_and_never_meets_a_wall():
+    """Teacher driving without noise: each step shortens the distance to the
+    goal by exactly 0.95 cells, so no move is clipped by the arena's edge.
+    The arena is an open square [0, size-1]^2 and the goal lies inside it,
+    so the straight segment from any start to the goal stays inside: the
+    teacher has no walls to handle."""
+    _, r = _teacher_rollout("goal", beta=1.0, noise=0.0)
+    d = r.goal_disp.norm(dim=-1)                   # (B, T)
+    alive = r.alive_mask > 0
+    both = alive[:, :-1] & alive[:, 1:]
+    assert int(both.sum()) > 10
+    step = (d[:, :-1] - d[:, 1:])[both]
+    # Positions are float32 of magnitude <= 9: one rounding is 1e-6.
+    assert float((step - 0.95).abs().max()) <= 2e-6, step
+    # Every row arrives once. goal_reached stays set on the frozen steps
+    # after the arrival, so count it on alive steps only. The arrival step
+    # is the first within the goal radius, and its move is not a label.
+    hit = r.goal_reached * r.alive_mask
+    assert (hit.sum(1) == 1).all()
+    t_hit = hit.argmax(1)
+    for b in range(d.shape[0]):
+        t = int(t_hit[b])
+        assert float(d[b, t]) < 1.0 <= float(d[b, :t].min()) if t else True
+        assert r.move_label_mask[b, t] == 0
+
+
+# ---------------------------------------------------------------------------
+# Single-arena episodes, the state reset every episode
+# ---------------------------------------------------------------------------
+
+class _RecordingCollector:
+    def __init__(self, inner):
+        self.inner = inner
+        self.B = inner.B
+        self.cfg = inner.cfg
+        self.device = inner.device
+        self.h_in = []
+
+    def collect_rollout(self, *a, **kw):
+        self.h_in.append(kw.get("h_rnn"))
+        return self.inner.collect_rollout(*a, **kw)
+
+
+def test_each_lifetime_is_one_episode_in_one_arena_from_a_zero_state():
+    from hopfield_nav.tests.fixtures import make_collector
+    from hopfield_nav.world.env import make_env
+    # 20 stream arenas per update, cut into blocks of one: 20 lifetimes.
+    assert lifetime.stream_lifetimes(20, 1, 1) == [[i] for i in range(20)]
+    assert lifetime.block_order(1, 1) == [0]
+    cfg = _teacher_cfg("goal", steps=12)
+    collector, agent, _ = make_collector(cfg, seed=0)
+    rec = _RecordingCollector(collector)
+    for j in range(3):
+        env = make_env(cfg.env, "continuous", seed=10 + j)
+        env.set_goal((2 + j, 7))
+        rs, order = lifetime.run_lifetime(
+            rec, agent, [env], [(3, 4)], n_envs=1, iters=1, epsilon=0.0,
+            teacher_beta=0.0, teacher_noise_deg=30.0, k=1)
+        assert order == [0] and len(rs) == 1
+        r = rs[0]
+        # One episode per row: alive is a prefix, at most one arrival, and
+        # nothing alive after it.
+        alive = r.alive_mask
+        assert torch.equal(alive, torch.cummin(alive, dim=1).values)
+        # goal_reached stays set on the frozen steps after the arrival.
+        g = r.goal_reached * alive
+        assert (g.sum(1) <= 1).all()
+        for b in range(alive.shape[0]):
+            if g[b].any():
+                t = int(g[b].argmax())
+                assert alive[b, t + 1:].sum() == 0
+    # Every lifetime's only trial started from a fresh (zero) state.
+    assert rec.h_in == [None, None, None]
+
+
+def test_the_update_replays_each_episode_from_a_zero_state():
+    """sup_update forwards each packed episode from h = 0: that replay
+    gives the values the collector saw while it ran the episode."""
+    from hopfield_nav.tests.fixtures import make_collector
+    from hopfield_nav.world.env import make_env
+    cfg = _teacher_cfg("goal", steps=12)
+    collector, agent, _ = make_collector(cfg, seed=0)
+    env = make_env(cfg.env, "continuous", seed=3)
+    env.set_goal((6, 6))
+    rs, _ = lifetime.run_lifetime(collector, agent, [env], [(3, 4)], n_envs=1,
+                                  iters=1, epsilon=0.0, teacher_beta=0.0, k=1)
+    p = lifetime.pack(rs, keep_bootstrap=True)
+    with torch.no_grad():
+        _, _, v, _ = agent(p.obs)
+    a = p.alive_mask > 0
+    assert torch.allclose(v[a], p.values[a], atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# The value head's targets: PPO's own returns
+# ---------------------------------------------------------------------------
+
+def test_pack_keeps_the_bootstrap_only_for_one_trial():
+    _, r = _teacher_rollout("goal", beta=0.0, noise=30.0, steps=6)
+    assert lifetime.pack([r]).bootstrap_value.abs().sum() == 0
+    kept = lifetime.pack([r], keep_bootstrap=True)
+    assert torch.equal(kept.bootstrap_value, r.bootstrap_value)
+    with pytest.raises(ValueError, match="one trial"):
+        lifetime.pack([r, r], keep_bootstrap=True)
+
+
+def test_ppo_value_targets_equal_ppo_returns_on_the_episode():
+    """With keep_bootstrap and PPO's lambda, the targets sup_update fits are
+    the returns ppo_update would compute on the same rollout, bit for bit.
+    The default ("mc") differs on rows that ran out of steps."""
+    cfg, r = _teacher_rollout("goal", beta=0.0, noise=30.0, steps=6)
+    gamma, lam = cfg.ppo.gamma, cfg.ppo.gae_lambda
+    assert (gamma, lam) == (0.99, 0.95)
+    _, ppo_ret = compute_gae(r.rewards, r.values, r.bootstrap_value, gamma, lam,
+                             alive=r.alive_mask)
+    p = lifetime.pack([r], keep_bootstrap=True)
+    _, sup_ret = compute_gae(p.rewards, p.values, p.bootstrap_value, gamma, lam,
+                             alive=p.alive_mask)
+    a = r.alive_mask > 0
+    L = p.obs.shape[1]
+    assert torch.equal(sup_ret[a[:, :L]], ppo_ret[a])
+    # Some row ran out of steps, and there the old targets differ.
+    trunc = r.alive_mask[:, -1] > 0
+    assert trunc.any()
+    q = lifetime.pack([r])
+    _, mc_ret = compute_gae(q.rewards, q.values, q.bootstrap_value, gamma, 1.0,
+                            alive=q.alive_mask)
+    assert not torch.equal(mc_ret[trunc], sup_ret[trunc])
+
+
+# ---------------------------------------------------------------------------
+# label_speed_frac in the config and the checkpoint
+# ---------------------------------------------------------------------------
+
+def test_label_speed_frac_and_teacher_mode_in_the_config():
+    from hopfield_nav import train_navigate as tn
+    p = tn.build_parser()
+    args = p.parse_args(["--encoder_checkpoint", "x.pt", "--teacher_mode", "goal",
+                         "--label_speed_frac", "0.9", "--sup_value_targets", "ppo",
+                         "--schedule", "lifetime:3,envs=1,k=1,sup=1,beta=0"])
+    cfg = TrainConfig()
+    tn.apply_args(cfg, args, set(tn.CFG_FIELDS))
+    assert (cfg.teacher_mode, cfg.label_speed_frac, cfg.sup_value_targets) == (
+        "goal", 0.9, "ppo")
+    d = asdict(cfg)                                # what a checkpoint stores
+    assert d["label_speed_frac"] == 0.9 and d["teacher_mode"] == "goal"
+    back = cfg_from_checkpoint(d)
+    assert back.label_speed_frac == 0.9 and back.teacher_mode == "goal"
+    assert back.sup_value_targets == "ppo"
+    # Defaults change no existing run.
+    assert TrainConfig().teacher_mode == "search_then_goal"
+    assert TrainConfig().label_speed_frac == 0.9
+    assert TrainConfig().sup_value_targets == "mc"
+
+
+# ---------------------------------------------------------------------------
+# The trainer's checks
+# ---------------------------------------------------------------------------
+
+class _Fail(Exception):
+    pass
+
+
+def _fail(msg):
+    raise _Fail(msg)
+
+
+def _check(cfg, sched, **kw):
+    inweights.check(cfg, parse_schedule(sched), _fail, **kw)
+
+
+GOOD = "lifetime:3,envs=1,k=1,sup=1,beta=0"
+
+
+def _b9_cfg():
+    cfg = TrainConfig()
+    cfg.teacher_mode, cfg.sup_value_targets = "goal", "ppo"
+    cfg.agent.input_encoded_state = False      # AgentConfig's default is True
+    return cfg
+
+
+def test_check_accepts_the_b9_settings():
+    _check(_b9_cfg(), GOOD)
+
+
+@pytest.mark.parametrize("frac", [0.0, 1.0, -0.1, 1.5])
+def test_check_refuses_a_label_speed_at_the_ends(frac):
+    cfg = _b9_cfg()
+    cfg.label_speed_frac = frac
+    with pytest.raises(_Fail, match="strictly between"):
+        _check(cfg, GOOD)
+
+
+def test_check_refuses_teacher_knobs_without_a_sup_stage():
+    with pytest.raises(_Fail, match="sup=1"):
+        _check(_b9_cfg(), "lifetime:3,envs=1,k=1")
+
+
+@pytest.mark.parametrize("sched", ["lifetime:3,envs=2,k=1,sup=1,beta=0",
+                                   "lifetime:3,envs=1,k=2,sup=1,beta=0",
+                                   "task:3,visits=2,sup=1,beta=0"])
+def test_check_refuses_ppo_targets_on_more_than_one_trial(sched):
+    with pytest.raises(_Fail, match="one arena and one trial"):
+        _check(_b9_cfg(), sched)
+
+
+def test_check_refuses_xi_last_without_xi():
+    cfg = _b9_cfg()
+    cfg.agent.encoded_state_last = True
+    with pytest.raises(_Fail, match="input_encoded_state"):
+        _check(cfg, GOOD)
+
+
+def test_check_warm_start(tmp_path):
+    cfg = _b9_cfg()
+    cfg.warm_start_controller = str(tmp_path / "missing.pt")
+    with pytest.raises(_Fail, match="no such file"):
+        _check(cfg, GOOD)
+    _check(copy.deepcopy(cfg), GOOD, continuing=True)    # its own resume point
+    with pytest.raises(_Fail, match="Pass one"):
+        _check(copy.deepcopy(cfg), GOOD, load_checkpoint="p.pt",
+               typed={"warm_start_controller"})
+    # Inherited from a warm-started parent: the parent's weights hold it.
+    inherited = copy.deepcopy(cfg)
+    _check(inherited, GOOD, load_checkpoint="p.pt", typed=set())
+    assert inherited.warm_start_controller is None
+
+
+# ---------------------------------------------------------------------------
+# B12: the transplant
+# ---------------------------------------------------------------------------
+
+EMBED = 8
+
+
+def _hash_cfg(**agent_kw) -> TrainConfig:
+    """A small TrainConfig shaped like Agent-HaSH's s42 run: polar head,
+    state-dependent std, the two memory readouts, the same other inputs."""
+    cfg = TrainConfig()
+    cfg.encoder_checkpoint = "enc.pt"
+    cfg.env.size, cfg.env.observation_size = 20, 12
+    cfg.env.movement_mode = "continuous"
+    cfg.env.min_action_norm, cfg.env.max_action_norm = 0.5, 1.0
+    cfg.env.continuous_normalize = False
+    a = cfg.agent
+    a.hidden_size, a.rnn_cell, a.rnn_nonlinearity = 16, "rnn", "relu"
+    a.movement_mode = a.hopfield_mode = "continuous"
+    a.action_polar, a.state_dependent_std = True, True
+    a.log_kappa_max = 2.5
+    a.input_hopfield_signal, a.input_hopfield_raw = True, True
+    a.input_hopfield_multistep = [2]
+    a.input_prev_reward = a.input_prev_action = True
+    a.input_prev_displacement = a.input_sensory = True
+    a.input_goal_in_memory = False
+    a.input_encoded_state = False          # AgentConfig's default is True
+    for k, v in agent_kw.items():
+        setattr(a, k, v)
+    return cfg
+
+
+def _in_weights(src: TrainConfig, xi: bool) -> TrainConfig:
+    cfg = copy.deepcopy(src)
+    a = cfg.agent
+    a.memory_backend = "none"
+    a.input_hopfield_signal, a.input_hopfield_raw = False, False
+    a.input_hopfield_multistep = []
+    if xi:
+        a.input_encoded_state = a.encoded_state_unit_var = True
+        a.encoded_state_dim, a.encoded_state_last = EMBED, True
+    return cfg
+
+
+def _build(cfg: TrainConfig, embed=EMBED) -> NavAgent:
+    dim = compute_input_dim(cfg.agent, embed, cfg.env.observation_size)
+    return NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+
+
+def _randomise(agent, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for p in agent.parameters():
+            p.copy_(torch.randn(p.shape, generator=g) * 0.3)
+
+
+def _inputs(src_cfg, tgt_cfg, embed, *, B=3, T=25, seed=1):
+    """Matched inputs: the controller's with its memory readouts at zero, the
+    agent's with any xi."""
+    g = torch.Generator().manual_seed(seed)
+    s_lay, _, s_w = ct._layout(src_cfg.agent, embed, src_cfg.env.observation_size)
+    t_lay, _, t_w = ct._layout(tgt_cfg.agent, embed, tgt_cfg.env.observation_size)
+    xs = torch.randn(B, T, s_w, generator=g)
+    for name, (a, b) in s_lay.items():
+        if ct.is_memory_readout(name):
+            xs[..., a:b] = 0.0
+    xt = torch.randn(B, T, t_w, generator=g) * 3.0      # xi anything
+    for name, (a, b) in t_lay.items():
+        if name in s_lay:
+            sa, sb = s_lay[name]
+            xt[..., a:b] = xs[..., sa:sb]
+    return xs, xt
+
+
+def _outputs(agent, x):
+    with torch.no_grad():
+        dist, store, v, h, f = agent(x, return_features=True)
+    out = {"value": v, "h_next": h, "features": f, "store_logits": store.logits,
+           "mean": dist.mean, "stddev": dist.stddev}
+    for k in ("theta", "kappa", "speed_mu", "speed_nu"):
+        if getattr(dist, k, None) is not None:
+            out[k] = getattr(dist, k)
+    return out
+
+
+def _max_abs_diff(src, tgt, xs, xt):
+    a, b = _outputs(src, xs), _outputs(tgt, xt)
+    assert a.keys() == b.keys()
+    return {k: float((a[k] - b[k]).abs().max()) for k in a}
+
+
+@pytest.mark.parametrize("xi", [False, True])
+def test_transplant_reproduces_the_controller_exactly(xi):
+    src_cfg = _hash_cfg()
+    src = _build(src_cfg)
+    _randomise(src)
+    tgt_cfg = _in_weights(src_cfg, xi)
+    tgt = _build(tgt_cfg)
+    if xi:
+        with torch.no_grad():
+            tgt.encoded_state_scale.copy_(torch.linspace(0.5, 4.0, EMBED))
+    rep = ct.transplant(tgt, tgt_cfg, src_cfg, src.state_dict(), embed_dim=EMBED)
+    xs, xt = _inputs(src_cfg, tgt_cfg, EMBED)
+    d = _max_abs_diff(src, tgt, xs, xt)
+    assert all(v == 0.0 for v in d.values()), d
+    assert [x["channel"] for x in rep["dropped"]] == ["hopfield_signal",
+                                                     "hopfield_multistep_2"]
+    assert sum(x["columns"][1] - x["columns"][0] for x in rep["dropped"]) == 4
+    assert [x["channel"] for x in rep["added_at_zero"]] == (["encoded_state"] if xi else [])
+    w = tgt.state_dict()[ct.INPUT_WEIGHT]
+    if xi:
+        a, b = rep["added_at_zero"][0]["columns"]
+        assert (a, b) == (w.shape[1] - EMBED, w.shape[1])
+        assert torch.equal(w[:, a:b], torch.zeros_like(w[:, a:b]))
+        assert torch.equal(tgt.encoded_state_scale, torch.linspace(0.5, 4.0, EMBED))
+    assert "dropped (its memory readouts" in ct.describe(rep)
+
+
+def _refusal(src_cfg, tgt_cfg, sd=None, match=None):
+    src = _build(src_cfg)
+    _randomise(src)
+    tgt = _build(tgt_cfg)
+    before = {k: v.clone() for k, v in tgt.state_dict().items()}
+    with pytest.raises(ct.TransplantError) as exc:
+        ct.transplant(tgt, tgt_cfg, src_cfg, sd if sd is not None else src.state_dict(),
+                      embed_dim=EMBED)
+    # A refused transplant changes nothing.
+    for k, v in tgt.state_dict().items():
+        assert torch.equal(v, before[k]), k
+    if match:
+        assert any(match in p for p in exc.value.problems), exc.value.problems
+    return exc.value.problems
+
+
+def test_transplant_refuses_a_new_input_channel_other_than_xi():
+    src = _hash_cfg(input_prev_displacement=False)
+    tgt = _in_weights(src, False)
+    tgt.agent.input_prev_displacement = True
+    _refusal(src, tgt, match="channel prev_displacement is an input here")
+
+
+def test_transplant_refuses_dropping_a_channel_that_is_not_a_memory_readout():
+    src = _hash_cfg()
+    tgt = _in_weights(src, False)
+    tgt.agent.input_prev_displacement = False
+    _refusal(src, tgt, match="only memory readouts may go")
+
+
+def test_transplant_refuses_a_different_view_width():
+    src = _hash_cfg()
+    tgt = _in_weights(src, False)
+    tgt.env.observation_size = 16
+    probs = _refusal(src, tgt, match="channel sensory: width 12")
+    assert any("env.observation_size" in p for p in probs)
+
+
+@pytest.mark.parametrize("field,value", [("hidden_size", 32), ("dir_soft", 0.1),
+                                         ("rnn_nonlinearity", "tanh"),
+                                         ("log_kappa_max", 5.0),
+                                         ("init_log_std", -1.0)])
+def test_transplant_refuses_an_agent_setting_outside_the_inputs(field, value):
+    src = _hash_cfg()
+    tgt = _in_weights(src, False)
+    setattr(tgt.agent, field, value)
+    _refusal(src, tgt, match=f"agent.{field}")
+
+
+@pytest.mark.parametrize("field,value", [("max_action_norm", 2.0),
+                                         ("goal_reward", 3.0),
+                                         ("distal_amp", 0.5)])
+def test_transplant_refuses_an_environment_setting(field, value):
+    src = _hash_cfg()
+    tgt = _in_weights(src, False)
+    setattr(tgt.env, field, value)
+    _refusal(src, tgt, match=f"env.{field}")
+
+
+def test_transplant_refuses_a_controller_that_reads_xi():
+    src = _hash_cfg(input_encoded_state=True)
+    tgt = _in_weights(src, True)
+    _refusal(src, tgt, match="already reads xi")
+
+
+def test_transplant_refuses_missing_extra_and_misshapen_tensors():
+    src_cfg = _hash_cfg()
+    tgt_cfg = _in_weights(src_cfg, False)
+    sd = dict(_build(src_cfg).state_dict())
+    sd.pop("value_head.bias")
+    _refusal(src_cfg, tgt_cfg, sd, match="tensor value_head.bias is in the agent")
+    sd = dict(_build(src_cfg).state_dict())
+    sd["extra.weight"] = torch.zeros(2)
+    _refusal(src_cfg, tgt_cfg, sd, match="tensor extra.weight is in the controller")
+    sd = dict(_build(src_cfg).state_dict())
+    sd["value_head.weight"] = torch.zeros(1, 7)
+    _refusal(src_cfg, tgt_cfg, sd, match="tensor value_head.weight: shape")
+    sd = dict(_build(src_cfg).state_dict())
+    sd[ct.INPUT_WEIGHT] = sd[ct.INPUT_WEIGHT][:, :-1]
+    _refusal(src_cfg, tgt_cfg, sd, match="input columns, its config's layout")
+
+
+@pytest.mark.skipif(not S42.exists(), reason="Agent-HaSH's s42 checkpoint is on the pool")
+@pytest.mark.parametrize("xi", [False, True])
+def test_transplant_of_agenthash_s42_is_exact(xi):
+    """The real controller: max abs difference 0 in every output, with the
+    memory readouts at zero and xi anything."""
+    ck = torch.load(S42, map_location="cpu", weights_only=False)
+    src_cfg = cfg_from_checkpoint(ck["config"])
+    embed = 1024
+    names = [s.name for s in channels.channel_specs(src_cfg.agent, embed, 60)]
+    assert names == ["current_reward", "prev_reward", "hopfield_signal",
+                     "hopfield_multistep_2", "prev_action", "prev_displacement",
+                     "sensory"]
+    src = _build(src_cfg, embed)
+    src.load_state_dict(ck["agent_state_dict"], strict=True)
+    tgt_cfg = _in_weights(src_cfg, xi)
+    if xi:
+        tgt_cfg.agent.encoded_state_dim = embed
+    tgt = _build(tgt_cfg, embed)
+    if xi:
+        with torch.no_grad():
+            tgt.encoded_state_scale.copy_(torch.rand(embed) * 5 + 0.1)
+    rep = ct.transplant(tgt, tgt_cfg, src_cfg, ck["agent_state_dict"], embed_dim=embed)
+    assert rep["input_columns"] == {"controller": 70, "agent": 66 + (embed if xi else 0)}
+    assert [(x["channel"], x["columns"]) for x in rep["dropped"]] == [
+        ("hopfield_signal", [2, 4]), ("hopfield_multistep_2", [4, 6])]
+    xs, xt = _inputs(src_cfg, tgt_cfg, embed, B=4, T=60)
+    d = _max_abs_diff(src, tgt, xs, xt)
+    assert all(v == 0.0 for v in d.values()), d
+
+
+# ---------------------------------------------------------------------------
+# End to end (slow, CPU): B9's schedule, B12's warm start, continue
+# ---------------------------------------------------------------------------
+
+def _run(args, env, timeout=900):
+    proc = subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        pytest.fail(f"`{' '.join(args[:1])}` exited {proc.returncode}\n"
+                    f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}")
+    return proc
+
+
+def _b9_args(enc, save, *, xi=False, n=5):
+    from hopfield_nav.tests.golden_task_run import TASK_ARGS
+    args = list(TASK_ARGS)
+    i = args.index("--input_hopfield_multistep")
+    del args[i:i + 2]
+    args.remove("--input_hopfield_raw")
+    args[args.index("--schedule") + 1] = f"lifetime:{n},envs=1,k=1,sup=1,beta=0"
+    out = ["hopfield_nav.train_navigate", "--encoder_checkpoint", str(enc), *args,
+           "--distal_amp", "1.0", "--memory_backend", "none",
+           "--no-input_hopfield_signal", "--n_train_distractors_max", "0",
+           "--input_prev_reward", "--input_prev_action",
+           "--rnn_cell", "rnn", "--rnn_nonlinearity", "relu",
+           "--envs_per_world", "4", "--env_repeats", "1",
+           "--steps_per_rollout", "10", "--eval_every", "1000",
+           "--lifetime_order", "stream",
+           "--teacher_mode", "goal", "--label_speed_frac", "0.9",
+           "--sup_value_targets", "ppo",
+           "--ckpt_every", "0", "--resume_every", "2",
+           "--ckpt_step_targets", "40", "80", "120",
+           "--print_every", "1", "--save_dir", str(save)]
+    if xi:
+        out += ["--input_encoded_state", "--encoded_state_unit_var",
+                "--encoded_state_last"]
+    return out
+
+
+def _ck(path):
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+@pytest.fixture(scope="module")
+def b9_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("b9")
+    env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], env)
+    out = {"root": root}
+    out["ref"] = _run(_b9_args(enc, root / "ref", xi=True), env)
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time())))
+    out["link1"] = _run(_b9_args(enc, root / "link", xi=True)
+                        + ["--exit_before_slurm_end_min", "5"], near)
+    far = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    out["link2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                         str(root / "link" / "resume" / "latest.pt"),
+                         "--schedule", "lifetime:5,envs=1,k=1,sup=1,beta=0"], far)
+    # B12 in miniature: a controller with memory readouts (the golden task
+    # run's, with the in-weights agents' cell), trained for one update.
+    from hopfield_nav.tests.golden_task_run import TASK_ARGS
+    hash_args = ["hopfield_nav.train_navigate", "--encoder_checkpoint", str(enc),
+                 *TASK_ARGS, "--distal_amp", "1.0", "--input_prev_reward",
+                 "--input_prev_action", "--rnn_cell", "rnn",
+                 "--rnn_nonlinearity", "relu", "--save_dir", str(root / "hash")]
+    hash_args[hash_args.index("--schedule") + 1] = "task:1,visits=2"
+    out["hash"] = _run(hash_args, env)
+    out["b12"] = {}
+    for xi in (False, True):
+        a = _b9_args(enc, root / f"b12_{int(xi)}", xi=xi, n=2)
+        a += ["--warm_start_controller", str(root / "hash" / "navigate_final.pt")]
+        out["b12"][xi] = _run(a, env)
+    # A different width (argparse keeps the last --hidden_size).
+    bad = _b9_args(enc, root / "bad", n=2) + [
+        "--hidden_size", "32",
+        "--warm_start_controller", str(root / "hash" / "navigate_final.pt")]
+    out["b12_bad"] = subprocess.run([sys.executable, "-m", *bad], cwd=REPO_ROOT,
+                                    env=env, capture_output=True, text=True,
+                                    timeout=600)
+    return out
+
+
+@pytest.mark.slow
+def test_e2e_b9_config_and_checkpoints_carry_the_teacher(b9_runs):
+    root = b9_runs["root"]
+    out = b9_runs["ref"].stdout
+    assert "Supervised teacher: labels goal, speed 0.9 of the step range; value " \
+           "targets ppo (gamma 0.99, gae_lambda 0.95, bootstrapped at truncation)" in out
+    for p in [root / "ref" / "navigate_final.pt", *sorted((root / "ref").glob("navigate_s*.pt"))]:
+        c = _ck(p)["config"]
+        assert c["label_speed_frac"] == 0.9 and c["teacher_mode"] == "goal", p
+        assert c["sup_value_targets"] == "ppo"
+        assert c["agent"]["encoded_state_last"] is True
+        assert c["agent"]["memory_backend"] == "none"
+        assert not c["agent"]["input_hopfield_signal"]
+        assert c["agent"]["input_hopfield_multistep"] == []
+    assert len(list((root / "ref").glob("navigate_s*.pt"))) >= 2
+
+
+@pytest.mark.slow
+def test_e2e_b9_link_continuation_is_bit_identical(b9_runs):
+    root = b9_runs["root"]
+    assert "LINK_DONE u=1 " in b9_runs["link1"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=5" in b9_runs["link2"].stdout
+    a, b = _ck(root / "ref" / "navigate_final.pt"), _ck(root / "link" / "navigate_final.pt")
+    for k in a["agent_state_dict"]:
+        assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k]), k
+    assert a["cum_env_steps"] == b["cum_env_steps"]
+    for p in sorted((root / "ref").glob("navigate_s*.pt")):
+        x, y = _ck(p), _ck(root / "link" / p.name)
+        assert x["update"] == y["update"]
+        for k in x["agent_state_dict"]:
+            assert torch.equal(x["agent_state_dict"][k], y["agent_state_dict"][k])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("xi", [False, True])
+def test_e2e_b12_warm_start_writes_its_report(b9_runs, xi):
+    import json
+    root = b9_runs["root"]
+    out = b9_runs["b12"][xi].stdout
+    assert "Started from the controller in" in out
+    rep = json.loads((root / f"b12_{int(xi)}" / inweights.REPORT_NAME).read_text())
+    assert [d["channel"] for d in rep["dropped"]] == ["hopfield_signal",
+                                                    "hopfield_multistep_1"]
+    assert [d["channel"] for d in rep["added_at_zero"]] == (["encoded_state"] if xi else [])
+    c = _ck(root / f"b12_{int(xi)}" / "navigate_final.pt")["config"]
+    assert c["warm_start_controller"].endswith("navigate_final.pt")
+
+
+@pytest.mark.slow
+def test_e2e_b12_refuses_a_different_width(b9_runs):
+    bad = b9_runs["b12_bad"]
+    assert bad.returncode != 0
+    text = bad.stdout + bad.stderr
+    assert "cannot start from this controller" in text
+    assert "agent.hidden_size: controller 16, this run 32" in text
