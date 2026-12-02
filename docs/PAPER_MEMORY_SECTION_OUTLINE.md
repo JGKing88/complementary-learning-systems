@@ -1,14 +1,14 @@
 # Paper section outline: why this memory
 
 2026-12-01. The outline of the section, for writing; the full design, runs
-and decisions are in `PAPER_MEMORY_SECTION_PLAN.md`. It assumes wave 1 plus
-the priority-1 grid-code arm. No result here has been run in the paper's
+and decisions are in `PAPER_MEMORY_SECTION_PLAN.md`. It assumes wave 1; the
+grid-code rung appears once the wave 2 priority-1 arm has run. No result here has been run in the paper's
 setting yet: every result is **expected**, and brackets mark numbers or
 outcomes to fill in.
 
 ---
 
-## Why a fast synaptic memory on the grid scaffold?
+## Why a separate memory on the grid scaffold?
 
 ### Opening: the question
 
@@ -16,17 +16,13 @@ outcomes to fill in.
   keeps the locations from earlier mazes. Agent-HaSH does the same with one
   Hebbian write per goal, keyed by a grid-cell scaffold.
 - Is that the right design, or would a more familiar mechanism do as well?
-  There are three standard proposals:
+  There are two standard proposals:
   - slow learning in synapses, as in neocortex;
   - persistent activity in a network trained across many tasks, as in
-    prefrontal meta-reinforcement learning;
-  - a dedicated circuit that holds goals in activity.
-- Our approach: take Agent-HaSH apart one component at a time and give the
-  pieces to these alternatives.
-  - **Step 1:** remove the memory, and let networks with no memory prior
-    store goals however they can.
-  - **Step 2:** keep the scaffold and a separate memory, and vary only how
-    the goal is stored.
+    prefrontal meta-reinforcement learning.
+- Our approach: take Agent-HaSH apart one component at a time, removing the
+  memory and then the scaffold's encoder, and give what remains to these
+  alternatives, which must store goals however they can.
 - Every model trains on exactly the same arenas, and every test arena is
   entirely new: unseen walls and panorama, an unseen goal, and a part of the
   scaffold no model trained in.
@@ -49,8 +45,9 @@ outcomes to fill in.
 | scaffold only | the raw grid code | the encoder and the memory |
 | senses only | the view | the scaffold, the encoder and the memory |
 
-The panorama tells every model which arena it is in, so a failure is about
-keeping goals, not recognising arenas.
+The panorama makes arenas easy to recognise once seen across headings, so a
+failure is mostly about keeping goals; a probe of arena identity in the
+in-context agent's state checks the rest.
 
 **The learners on each rung**
 - **In-weights agents:** Agent-HaSH's controller without its memory, learning
@@ -60,7 +57,8 @@ keeping goals, not recognising arenas.
   point is trained so that learning arenas in sequence interferes less. This
   is the strongest case for learning in weights.
 - **In-context agent:** one recurrent network trained across many lifetimes
-  of arenas, then frozen, so goals can live only in its activity.
+  of arenas, then frozen, so goals can live only in its activity. An aided
+  version, given storage supervision in training, is its upper bound.
 - **Training length:** the in-context agent, the meta-learned agent and
   Agent-HaSH share a training length of 10 arenas. Testing goes to 30.
 
@@ -75,27 +73,28 @@ keeping goals, not recognising arenas.
   short of Agent-HaSH, and it degrades beyond its training length.
 - **In-context agent:** holds goals up to about its training length of 10,
   then declines. The two one-variable tests show whether more arenas or
-  longer stays cause it. Trained by PPO instead, it [never uses a found
-  goal].
+  longer stays cause it. The aided version [holds more / also fails beyond
+  10]. Trained by PPO instead, it [never uses a found goal].
 - **Training curves:** every model's curve flattens within the shared budget,
   so none of these failures comes from too little training.
 
 **Figure 6. Without a memory prior.**
 
-Panels B and C are scored at 10 arenas, the shared training length, so every
-model is inside what it was trained for: they show forgetting and sample
-efficiency only. Panels D and E go beyond 10.
+Panels B and C are scored at 10 arenas, inside the trained N, so they
+separate forgetting and sample efficiency from generalisation in N. Panels D
+and E go beyond 10.
 
-The protocol runs 100 or 200 episodes per arena (a pilot picks the default,
-the shortest at which the in-weights agents still learn each arena), with
+The protocol runs 100 or 200 episodes per arena (the default is 100 if the
+best in-weights agent's plasticity there is at least 0.9 times that at 200),
+with
 10 and 50 added for panel C. Scores come from 20 evaluation episodes per
 seen arena at the end of each block; success after every update is recorded
 too.
 
 Colours: Agent-HaSH black; one hue per continual-learning family, the
 meta-learned agent, and the in-context agent. Line style follows the ladder:
-view only solid, grid code dotted, ξ dashed. Means over seeds, with ±1
-standard error.
+view only solid, grid code dotted (once run), ξ dashed. Means with ±1
+standard error over training seeds.
 
 - **A. Schematic.**
   - Left, the ladder: four stacked rungs, each showing which of scaffold,
@@ -110,7 +109,7 @@ standard error.
     forgotten, as in Cosyne Fig 3.
   - One point per model and rung, with error bars both ways: every in-weights
     method (cloning and PPO), the meta-learned agent, the in-context agent
-    (DAgger and PPO), and Agent-HaSH.
+    (DAgger, aided and PPO), and Agent-HaSH.
   - The best in-weights agent is ringed; it is the one carried into C to F.
   - What to read: only Agent-HaSH sits on the diagonal near the top-right
     corner.
@@ -136,8 +135,10 @@ standard error.
 - **F. Is it training?**
   - x: environment steps of training (log). y: final success at 10 arenas,
     one curve per model, checkpoints as dots.
-  - The shared budget as a vertical line.
-  - What to read: every curve flattens before the line.
+  - Two vertical lines: Agent-HaSH's 16M steps and the alternatives' cap at
+    about 10 times that.
+  - What to read: Agent-HaSH reaches its level within 16M; every other curve
+    flattens before the cap.
 
 ---
 
@@ -232,23 +233,25 @@ lifetimes, with bands.
 | in-weights agents | sample efficiency at test, and forgetting |
 | meta-learned in-weights agent | generalisation beyond its training length |
 | in-context agent | generalisation beyond its training length |
-| activity memory (parked) | capacity beyond its training length; erosion by reading; training cost that grows with each goal |
 | Agent-HaSH | none of these: one write per goal, no training to N, unchanged by reading, works on new arenas anywhere on the scaffold |
 
 **The design needs two things together:**
 - a grid scaffold, which gives position and a metric (earlier section, and the
   ladder's lower rungs);
-- fast synaptic writes, which give one-visit learning that never has to be
-  trained to N (this section).
+- a separate memory written once per goal, which gives one-visit learning
+  that never has to be trained to N (this section). Whether that memory must
+  be synaptic rather than activity is not tested here (part 2, parked).
 
-**Biological reading.** Fast hippocampal plasticity on an entorhinal grid
-scaffold does what neither slow cortical learning nor prefrontal persistent
-activity does in this task.
+**Biological reading.** A separate memory written once per goal on an
+entorhinal grid scaffold, as fast hippocampal plasticity would provide, does
+what neither slow cortical learning nor prefrontal persistent activity does
+in this task.
 
 **Limits, stated plainly**
 - The claim covers these memory classes.
 - The panorama is an idealised cue that makes arenas easy to tell apart.
-- The offline tests remove the agent's own failure modes.
+- At test Agent-HaSH's store is given (an oracle store that snaps to the goal
+  cell); the in-context agent has to learn when and where to keep a goal.
 
 ---
 
@@ -263,18 +266,14 @@ activity does in this task.
 - Forgetting across schedules, which separates fading from overwriting.
 - Results in the trained part of the scaffold: does familiarity with
   positions help?
-- Part 2 in detail: accuracy by distance, confidence on unwritten arenas,
-  capacity beyond 100 arenas with closer spacing (scaffold crowding).
-- Agent-HaSH without the panorama.
+- The in-context agent's aided arm and the arena-identity probe.
 - If run: the arena-diversity test (20 fixed arenas against the stream).
 
 ---
 
 ### What could change the story
 
-- **ξ stops the in-weights agents forgetting.** Then step 1's message becomes
+- **ξ stops the in-weights agents forgetting.** Then the message becomes
   sample efficiency and generalisation, carried by panels C and D.
-- **The fast-weight memory fails on ξ keys (parked).** Then step 2 becomes
-  designed against learned writes.
 - **The in-context agent matches Agent-HaSH at every N and schedule.** That is
   the result that would hurt, and the paper would report it as such.

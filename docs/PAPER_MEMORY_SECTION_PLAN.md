@@ -1,6 +1,6 @@
 # Paper section plan: why this memory
 
-Revision 9, 2026-11-30. One section of the Agent-HaSH paper, written for a
+Revision 10, 2026-12-01. One section of the Agent-HaSH paper, written for a
 neuroscience audience. Decisions are agreed with Jack; background is in
 `GRID_MLP_NAV_PLAN.md` (§7, §7b, §10) and `CONTINUAL_CONTROLS_PLAN.md`.
 
@@ -9,12 +9,15 @@ neuroscience audience. Decisions are agreed with Jack; background is in
 **Question.** After the main results, a reader asks: is Agent-HaSH's memory
 the right solution, or would another memory do as well?
 
-**Claim.** A memory that stores each goal with one synaptic write on scaffold
-keys generalises to new arenas, to new places on the scaffold and to more
-arenas than it was built for, with no training, and learns each goal from one
-visit. The alternatives fail on generalisation, on sample efficiency, or on
-both. The claim covers the memory classes tested here, not every possible
-memory.
+**Claim.** Agent-HaSH's memory prior, a separate memory written once per goal
+on scaffold keys, generalises to new arenas, to new places on the scaffold
+and to more arenas than it was built for, and learns each goal from one
+visit. Networks without that prior (learning in weights, plain or
+meta-learned, or holding goals in activity) fail on generalisation, on sample
+efficiency, or on both. Part 1 shows that a memory prior is needed; whether
+its storage must be synaptic rather than activity in a separate module is
+part 2's question, which is parked. The claim covers the memory classes
+tested here, not every possible memory.
 
 **Two parts.**
 
@@ -36,8 +39,8 @@ which the text names:
 |---|---|
 | in-weights agents | slow learning in synapses, as in neocortex in complementary learning systems |
 | in-context agent | persistent activity in a recurrent network trained across many tasks, as in prefrontal meta-reinforcement learning (Wang et al. 2018) |
-| activity memory | a dedicated working-memory circuit that holds goals in persistent activity |
-| fast-weight memory | fast synaptic plasticity whose inputs and outputs are learned |
+| activity memory (part 2, parked) | a dedicated working-memory circuit that holds goals in persistent activity |
+| fast-weight memory (part 2, parked) | fast synaptic plasticity whose inputs and outputs are learned |
 | Agent-HaSH | fast hippocampal plasticity on an entorhinal grid scaffold |
 
 **Names.** Five models carry over from earlier work, where they had other
@@ -99,8 +102,10 @@ its own it argues by elimination.
   an explore regime (goals off), 1,000 updates of 160 episodes (8 per arena,
   100 steps each): 160k episodes, about 16M environment steps, the
   sample-efficient budget;
-- seeds 43 and 44 are trained with the identical command and code, so every
-  Agent-HaSH result has three seeds.
+- finished 2026-12-01 at u1000 (about 4.4 hours); the final checkpoint is
+  the one used;
+- seeds 43 and 44 are trained with the identical command and code, launched
+  from a snapshot of ffb6596, so every Agent-HaSH result has three seeds.
 
 Every other result in the paper uses the same model, so the paper has one
 Agent-HaSH. Its controller trains with up to 9 other arenas' goals pre-loaded in memory, so
@@ -116,18 +121,18 @@ existing generator flags (`EnvConfig`, `run_nav_p2.sh`):
 | setting | value | flag |
 |---|---|---|
 | generator | on | `--env_generator` |
-| arena | 20 × 20 cells | |
+| arena | 20 × 20 cells | `--size 20` |
 | view | 60 rays, wall resolution 4, panorama at amplitude 1 | `--observation_size 60 --wall_resolution 4 --distal_amp 1.0` |
 | goal radius | 1 | `--goal_radius 1.0` |
 | training region | one half of the scaffold, e.g. the left half | `--place_region rect:0,0,858,1716` |
 | spacing | arenas at least 80 cells apart, where the encoder's patterns stop correlating | `--place_margin 80` |
 | placements | redrawn every update | `--refresh_place 1` |
 | walls and panorama | redrawn every update from the training range of wall seeds; the panorama is drawn from the arena's seed, so a new wall seed gives a new panorama (checked 2026-12-01 on the run: 19,520 training wall seeds gave 19,520 distinct panoramas, cosine between arenas at chance, sd 0.075; the 6 validation arenas' best match to any training panorama is 0.29 to 0.34, the chance maximum over that many) | `--refresh_wall 1`, `--wall_seeds` |
-| goals | redrawn every update; 20% of goal cells reserved for tests | `--refresh_goal 1`, `goal_val_frac 0.2` |
-| arenas per update | 20, for every model (below) | |
+| goals | redrawn every update; 20% of goal cells (80 of 400) reserved for tests, chosen at random from the training seed (below) | `--refresh_goal 1 --goal_val_frac 0.2` |
+| arenas per update | 20, for every model (below) | `--num_worlds 1 --envs_per_world 20` |
 | pre-loaded goals (Agent-HaSH) | 0 to 9 per rollout in the exploit regime, 0 to 10 in the explore regime, so at most 10 goals stored. Drawn by `sample_distractors` from anywhere on the scaffold outside the current arena, test half included: the agent saw test-half patterns as memory content but never navigated there. Accepted and stated in the methods; seeds 43 and 44 keep it identical | `--n_train_distractors_min 0 --n_train_distractors_max 9 --n_train_emp_distractors_min 0 --n_train_emp_distractors_max 10` |
 | exploit/explore assignment | reshuffled every update | `--regime_assignment shuffle` |
-| test arenas | the other half, 80 cells apart, walls from outside the training seed range, goals in the reserved cells | `--split place=ood`, with the held-out wall and goal splits |
+| test arenas | the other half, 80 cells apart; walls from seeds training never used (the same seed range: walls have no separate test range); goals in the training seed's reserved cells | `--split place=ood,wall=held_out,goal=held_out`, minted per training seed (below) |
 | budget | 1,000 updates × 160 episodes (8 per arena) × 100 steps: 160k episodes, about 16M steps, the sample-efficient budget | `--schedule interleave:1000,empty_frac=0.5 --batch_envs 8 --steps_per_rollout 100` |
 
 The Agent-HaSH run uses exactly this spec. It is close to an earlier arm,
@@ -136,9 +141,21 @@ every update), with which d0_base showed no gap on the other half.
 
 **The same arenas for every model.** One seeded stream of arenas, shared by
 all models: update u gives every model the stream's next 20 arenas, in the
-same order. Training seed s uses stream s, so Agent-HaSH's seed 1 and the
-in-context agent's seed 1 train on the same arenas. With the same number of
+same order. Training seed s uses stream s, so Agent-HaSH's seed 42 and the
+in-context agent's seed 42 train on the same arenas. With the same number of
 updates, every model sees identical walls, panoramas, goals and placements.
+Seeds: Agent-HaSH 42, 43 and 44; the in-context and meta-learned agents 42
+and 43; the in-weights agents' pretraining 42.
+
+**Test sets per stream.** Each training seed reserves its own 80 test goal
+cells (a permutation keyed on the seed, `trait_rng(seed, "goal",
+role="split")` in `generate.py`) and leaves its own unused wall seeds. A test
+set built for seed 42 is new only for seed 42: for a seed-43 model about 80%
+of its goals would sit on cells it trained on. So each test set is minted
+from its stream's own split (`--split place=ood,wall=held_out,goal=held_out`,
+with `--val_seed` set to the protocol seed), saved as files that every
+model's code reads, and models compared head to head share a stream: each
+model's seed s is tested on stream s's test sets.
 
 | model | one update uses the stream's next 20 arenas as |
 |---|---|
@@ -180,11 +197,14 @@ training has no returns. What matters is consecutive trials in the new arena.
 - Goal radius 1 (Fig 3 scored at 0.5 to match the old controls; the paper's
   tests use 1). Sampled actions at evaluation.
 
-**The panorama gives every view an arena identity.** Each arena's panorama is
-a fixed random pattern, the same from every cell, so one view tells a model
-which arena it is in. This holds for every model, Agent-HaSH included. It
-removes one excuse from part 1: a model that knows its arena and still loses
-the goal fails at storing, not at recognising.
+**The panorama makes arenas recognisable.** Each arena's panorama is a fixed
+random pattern at absolute directions, the same from every cell. A model that
+has seen an arena's panorama across headings can recognise the arena from a
+later view; one view alone, a 120° cone at one heading, does not identify it
+(a single-heading key was at chance, `GRID_MLP_NAV_PLAN.md` §2.4).
+Recognition is much easier than with near-wall views alone, but it remains a
+possible cause of failure. A linear probe of arena identity from the
+in-context agent's state at the end of each block checks it (§2.7).
 
 **Every test is on fully new environments.** Every test arena, in both parts
 and every figure, is new in all three ways: walls and panorama never seen,
@@ -193,8 +213,8 @@ trained in. Training moves arenas all over the rest of the scaffold, so
 without the held-out region a new arena's positions would usually have been
 visited inside other arenas, and a model that sees the scaffold's position
 code (ξ or the grid code) could lean on that familiarity. At the 80-cell
-spacing, the held-out half holds about 119 arenas (measured for this split,
-2026-09-11): enough for part 1's N of up to 30 and for part 2's main capacity
+spacing, the held-out half holds about 119 arenas (measured on 2026-09-11 for
+the same half-scaffold domain at margin 80, the `ood_place` arm): enough for part 1's N of up to 30 and for part 2's main capacity
 curve to about 100 (§3.7). Testing in the trained region as well is a
 supplement diagnostic (S5, S7): does familiarity with positions help a
 model?
@@ -208,12 +228,14 @@ scaled to unit variance per element.
 
 **Main text and supplement.** Fixed now, before any results:
 - The best in-weights agent: among the behaviour-cloning methods with native
-  pretraining and no ξ, the one with the best final success at 10 arenas on
-  the default schedule (§2.6), under the suite's own configuration rule. It is
+  pretraining and no ξ, the one with the best final success at 10 arenas
+  averaged over the 100- and 200-episode schedules, under the suite's own
+  configuration rule. It is
   the one in-weights agent carried through Figure 6's panels C to F, without
   and with ξ. Every in-weights method appears in panel B.
 - The in-context agent at its best size (from the pilot, §2.5) by the same
-  measure, trained by DAgger; its PPO-trained version appears in panel B.
+  measure, trained by DAgger without storage supervision; its aided and
+  PPO-trained versions appear in panel B.
 - The meta-learned in-weights agent, without and with ξ, in every main
   panel: it is the strongest case for learning in weights.
 - Anything in the supplement moves to the main text if it changes the story,
@@ -249,7 +271,7 @@ memory.
 |---|---|---|
 | in-weights agents | the controller's weights, by gradient steps at test | without ξ; with ξ |
 | meta-learned in-weights agents | the controller's weights, by gradient steps at test, from a meta-learned start | without ξ; with ξ |
-| in-context agent | its activity; weights frozen at test; trained by DAgger (main) and by PPO | without ξ; with ξ |
+| in-context agent | its activity; weights frozen at test; trained by DAgger (main), by DAgger with storage supervision (aided) and by PPO | without ξ; with ξ |
 | Agent-HaSH | its memory's synapses, one Hebbian write per arena | (none) |
 
 Part 1 then crosses where goals live with how the network was prepared:
@@ -307,7 +329,14 @@ agent never sees its labels; they are the oracle's moves and enter only the
 loss. But every oracle move points toward the goal from the first episode in
 an arena, so each gradient step writes the goal into the weights whether or
 not the network reached it. The in-context agent and Agent-HaSH get the goal
-only when they reach it. This favours the in-weights agents (§7, decision 3).
+only when they reach it. This favours the in-weights agents, and is kept as
+the conservative choice (§7, decision 3).
+
+**Agent-HaSH's store is given, not learned.** At test Agent-HaSH stores by
+oracle at the first arrival (`--oracle_store_at_goal --lock_store_after_goal`;
+its store head was frozen in training), and at goal radius 1 the write snaps
+to the true goal cell (`allow_offcell_store` False). The in-context agent has
+to learn both when to keep a goal and where it is. Stated in the methods.
 
 ### 2.4 Inputs
 
@@ -319,10 +348,13 @@ readout:
 
 Previous reward carries the goal reward across a teleport in Agent-HaSH's
 training (it resets only with `reset_state_on_teleport`), but every test
-trial ends at the goal, so at test it never does. The reward channels carry
-the Agent-HaSH run's reward function for every model: goal 2.0, time penalty
-0.05, novelty 0.3 (scaled by cells remaining, capped at 10), wall penalty
-0.1, persistence bonus 0.2. The ξ arms add ξ.
+trial ends at the goal, so at test it never does. The current- and
+previous-reward inputs carry only the goal and time reward, as in the
+Agent-HaSH run: 2.0 at the goal and −0.05 elsewhere (`collector.py` at
+ffb6596). The shaped reward (novelty 0.3 scaled by cells remaining and capped
+at 10, wall penalty 0.1, persistence bonus 0.2) enters only PPO's returns, so
+it applies only to the PPO-trained models; no model gets a novelty input. The
+ξ arms add ξ.
 
 ### 2.5 Training
 
@@ -334,12 +366,13 @@ pretrainings:
 | pretraining | what it answers | runs |
 |---|---|---|
 | native: the suite's behaviour cloning, with the matched network, inputs and environments | "you gave them a prior that suits your model": here the network finds its own solution | every method |
-| from Agent-HaSH's trained controller, memory input zeroed | "they were trained differently": here pretraining is identical | the best in-weights agent |
+| from Agent-HaSH's trained controller, memory input zeroed and, in the ξ arm, ξ's new input weights starting at zero | "they were trained differently": here pretraining is identical | the best in-weights agent |
 
 Test-time learning: behaviour cloning on oracle moves with each method, and
 PPO for naive and EWC. Each method's configuration is reselected under
 sampled evaluation for each schedule, on a separate tuning stream of arenas,
-by the suite's own rule.
+by the suite's own rule, over its existing configuration grid with 2 tuning
+seeds per configuration (counted in §6).
 
 **Meta-learned in-weights agents.** The same inputs and environments as the
 in-weights agents.
@@ -348,9 +381,10 @@ in-weights agents.
   does not disturb earlier tasks. In this task, learning only the head on a
   normally pretrained trunk was harmful: retention 0.043 against a 0.044
   reference, and success on the current arena 0.40 against 0.75
-  (`CONTINUAL_CONTROLS_LOG.md`, 2026-08-31, result P4). The head is the
-  action layer, about 260 weights, and a frozen trunk does not represent a
-  goal it has never seen. With one recurrent layer there is nothing between
+  (`CONTINUAL_CONTROLS_LOG.md`, 2026-08-31, result P4; on the old GRU-128
+  controls, with experience replay in the frozen-trunk arm). There the head
+  was the action layer, about 260 weights, and a frozen trunk does not
+  represent a goal it has never seen. With one recurrent layer there is nothing between
   "head only" and "everything", so the log did not run §5.1.
 - Wave 1 arm: a meta-learned starting point in which every weight learns at
   test, trained first-order. It asks whether a good start alone makes
@@ -361,9 +395,13 @@ in-weights agents.
   arenas, a curriculum from 2 to 10, 10 consecutive trials in each new arena
   then a pass over the earlier ones, 145 trials at 10), with one difference:
   it resets its state every episode and learns by a cloning step after each
-  trial, where the in-context agent carries its state. If it carried its
-  state it would be the in-context agent. Optionally a learning rate per
-  weight (the plastic-network memory's α).
+  trial in the new arena, where the in-context agent carries its state (if
+  it carried its state it would be the in-context agent). The pass over
+  earlier arenas takes no gradient steps: those trials feed only the outer
+  loss, since an update there would be replay, which the test does not have.
+  Labels: the oracle's goal-directed moves, as the in-weights agents get at
+  test (§7, decision 3). Optionally a learning rate per weight (the
+  plastic-network memory's α).
 - Outer loss: the cloning loss on every arena of the lifetime, measured at
   its end, so forgetting is in the loss.
 - At test: plain gradient steps on each new arena (the point of meta-learning
@@ -393,11 +431,17 @@ agent trains on short lifetimes, and the test measures generalisation.
   arena, and to Agent-HaSH's own training, which touches the goal many times
   per rollout; it costs about 1.3 to 1.7 times the time per update. A k = 20
   arm is wave 2, run if the agent fails on long stays (§2.6).
-- No auxiliary goal-vector loss (it imposes goal storage, the prior this
-  baseline must lack).
-- An LSTM (it held more goals than a GRU in the exact-keys test). A pilot at
+- No auxiliary goal-vector loss in the main arm (it imposes goal storage,
+  the prior this baseline must lack). The aided arm adds it (below).
+- A three-layer LSTM. The LSTM held more goals than a GRU in the exact-keys
+  test, and earlier students needed three layers: a one-layer student lagged
+  badly even with decode pretraining (`GRID_MLP_NAV_PLAN.md` §7.6). A pilot at
   hidden 512 and 2048, one seed, picks the size; the main runs use that size
   with two seeds.
+- Batch: each update's 2 lifetimes × 1 or 2 rows (2 to 4 sequences) form one
+  optimizer batch, with 2 passes over it (`sup_epochs 2`); trials are capped
+  at 200 steps. If the training curve is too noisy, rows per lifetime rise
+  (the budget cap allows up to about 16), and actual steps are reported.
 - Trained until its training curve (panel F) has flattened, capped at the
   budget cap (below).
 - PPO arm: the same network at the chosen size, trained by PPO from reward
@@ -407,8 +451,18 @@ agent trains on short lifetimes, and the test measures generalisation.
   a goal they had found (`GRID_MLP_NAV_PLAN.md` §10.13), so DAgger stays the
   main, best-case arm.
 - One-goal pass check: before reading a multi-arena failure as memory, the
-  model must reach a goal it has found reliably and by a near-straight path.
-  Otherwise the failure may be in turning position into direction.
+  model must reach a goal it has found reliably (at least 0.9 of revisits at
+  N = 1) and by a near-straight path (path ratio under 1.5). Otherwise the
+  failure may be in turning position into direction. Pre-registered rule: if
+  the main arm fails the check, its results are not read as memory results,
+  and the aided arm takes the in-context agent's place in the figures,
+  labelled as such.
+- Aided arm (wave 1): the recipe that worked before (`GRID_MLP_NAV_PLAN.md`
+  §7.6): single-arena synthetic pretraining of the grid decode with a
+  displacement head, then the same DAgger lifetimes with the auxiliary
+  goal-vector loss. Reported as "given storage supervision", an upper bound
+  for the in-context agent; with ξ, 2 seeds. If even this arm fails beyond
+  10 arenas, the conclusion is stronger.
 
 **Budget.** Agent-HaSH's run uses about 16M environment steps (1,000
 updates, 160k episodes). The alternatives (the in-context agent, the
@@ -419,6 +473,15 @@ Agent-HaSH's 1,000 updates they cycle through the same arena stream again, so
 they only ever see Agent-HaSH's arenas. Panel F marks Agent-HaSH's 16M,
 which shows the gap in training efficiency directly. Steps used are stated
 in the methods.
+
+**Stopping and gates, as numbers.**
+- A training curve has flattened when final success at 10 arenas changes by
+  less than 0.02 across its last three log-spaced checkpoints. A curve that
+  has not flattened at the cap is reported as such, and its failure is not
+  claimed to be independent of training.
+- The lifetime models' curriculum moves from n to n + 1 arenas when success
+  on revisits of found goals in the training lifetimes reaches 0.9 over the
+  last 200 lifetimes.
 
 **Recipe choices from earlier runs** (lessons, not results):
 1. Train whole lifetimes in protocol order, with the state carried across
@@ -469,10 +532,10 @@ evaluation episodes work the same way (the in-context agent runs them from a
 copy of its current state).
 
 **Schedules.** 10, 50, 100 or 200 store-allowed episodes per arena. The
-default schedule, used by panels B, D, E and F, is set by a pilot: the best
-in-weights agent at 100 and at 200 episodes per arena, 10 arenas. If its
-plasticity at 100 is close to that at 200, the default is 100; otherwise
-200. The default must be long enough for the in-weights agents to learn each
+default schedule, used by panels B, D, E and F, follows from run set 1 (every
+in-weights method at 100 and 200, below): the best in-weights agent is chosen
+by its mean over both (§1), and the default is 100 if its plasticity at 100
+is at least 0.9 times its plasticity at 200; otherwise 200. The default must be long enough for the in-weights agents to learn each
 arena, or panel B would mix not learning with forgetting. Both 100 and 200
 are run for B, D, E and F; the non-default one goes to the supplement.
 
@@ -486,7 +549,13 @@ are run for B, D, E and F; the non-default one goes to the supplement.
 
 The 30-arena runs fit in the held-out half, which holds about 119 arenas at
 the 80-cell spacing. Every test arena is a fully new environment in the
-held-out region (§1).
+held-out region (§1), from its stream's own test sets.
+
+Each trained model runs its stream's test sets with 8 protocol seeds (arena
+order and start cells). Error bars are ±1 standard error over training
+seeds, each the mean of its protocol seeds; with 2 or 3 training seeds they
+are wide, and every caption gives n. For the in-weights agents, whose 8 seeds
+are test-time runs from one pretraining, the error is over those 8.
 
 **The in-context agent's two one-variable tests.** Its long test changes two
 things at once: more arenas (30 against its training 10) and much longer
@@ -512,6 +581,10 @@ whether a failure comes from more arenas or longer stays.
 - Success weighted by path length (SPL), in place of path ratio on successful
   trials, which rewards a model for succeeding only on easy trials.
 - Success on each arena by the order it arrived.
+- Arena identity in the in-context agent's state: a linear probe, trained on
+  held-out lifetimes, decoding which arena the agent is in from its state at
+  the end of each block. If it fails, the in-context agent's failures may be
+  recognition rather than storage.
 - Forgetting curve: success on arena j against the number of arenas learned
   since, from the 30-arena runs (and from the 10-arena runs for every method,
   in the supplement). In one schedule, time and new arenas move together, so this curve
@@ -566,8 +639,9 @@ whether a failure comes from more arenas or longer stays.
   test and generalisation beyond the shared training N.
 - **The in-context agent with ξ matches Agent-HaSH up to 10 arenas but
   not beyond.** Read it through the two one-variable conditions (§2.6): failure
-  under condition 1 is about N, failure under condition 2 is about long
-  stays.
+  under condition 1 is about long stays, failure under condition 2 is about
+  N. In this scenario condition 1 passes by construction, so condition 2
+  decides it.
 - **The in-context agent matches Agent-HaSH at every N, schedule and place.**
   Then a network with no memory prior can do the task, and the claim narrows
   to cost: training (panel F) and the model's reliance on a matched training
@@ -834,8 +908,8 @@ easier near the goal.
 One color per model throughout: Agent-HaSH black, each continual-learning
 family its own hue, the meta-learned in-weights agent and the in-context
 agent their own hues. The ablation ladder by line style: view only solid or
-filled, grid code dotted, ξ dashed or open.
-Means over seeds with ±1 standard error.
+filled, grid code dotted (once the wave 2 priority-1 arm has run), ξ dashed
+or open. Means with ±1 standard error over training seeds (§2.6).
 
 | panel | content | readout |
 |---|---|---|
@@ -846,9 +920,10 @@ Means over seeds with ±1 standard error.
 | E | forgetting curve from the 30-arena runs: success on an arena against arenas learned since; inset, the in-context agent's two one-variable tests as two bars | where goals are lost |
 | F | final success at 10 arenas, default schedule, against environment steps of training (log x), one curve per model, checkpoints as dots, Agent-HaSH's 16M steps and the 10× cap as vertical lines | sample efficiency in training; whether more training would help |
 
-Panels B and C are scored at 10 arenas, the shared training length, so every
-model is inside what it was trained for and they show only forgetting and
-sample efficiency. Panels D and E go beyond 10. For the models in D and E,
+Panels B and C are scored at 10 arenas, inside the trained N of the models
+that have one, so they separate forgetting and sample efficiency from
+generalisation in N. Their stays (100 to 200 episodes per arena) are still
+longer than any model trained with, as §2.6 notes. Panels D and E go beyond 10. For the models in D and E,
 the 10-arena results are the first 10 blocks of their 30-arena runs.
 
 Panel F is a learning curve per model on a shared axis, not a comparison of
@@ -901,12 +976,15 @@ decoder. Source: `NN_CONTROL_PLAN.md` §1.8 and §6.4, on branch
 `worktree-nn-generalization-control` (commit 9050eaf).
 
 **S4. In-context agent in detail.** The pilot sizes; the two one-variable
-test conditions (§2.6); the PPO arm's training curves and full results; the
-k = 20 arm if run.
+test conditions (§2.6); the aided arm in full; the arena-identity probe; the
+PPO arm's training curves and full results; the k = 20 arm if run.
 
 **S5. Part 1 in detail.**
 - Test arenas in the trained region against the held-out region, per model
-  and input arm: does familiarity with scaffold positions help?
+  and input arm: does familiarity with scaffold positions help? Trained-region
+  test arenas are minted with `place=same` and the 80-cell spacing enforced
+  among them (`make_val_set` does not space `same` placements today, so this
+  is a build).
 - Per-arena success matrices for every model and arm, and each method's
   configuration selection.
 - The best in-weights agent with the second pretraining (from Agent-HaSH's
@@ -953,18 +1031,19 @@ the old controls' GRU of width 128.
 
 | item | runs |
 |---|---|
-| Agent-HaSH: the run `navigate_embw_E4a95qp_gseh_s42` (seed 42); seeds 43 and 44 with the identical command and code, about 4 hours each, checkpoints every 25 updates | 2 trainings |
-| pilot for the default schedule: the best in-weights agent at 100 and 200 episodes per arena, 10 arenas (§2.6) | a handful |
+| Agent-HaSH: the run `navigate_embw_E4a95qp_gseh_s42` (seed 42); seeds 43 and 44 with the identical command and code, about 4 hours each, launched from a snapshot of ffb6596 (`scripts/snapshot_code.sh`) so that builds on the branch cannot change them, checkpoints every 25 updates | 2 trainings |
 | Agent-HaSH on the protocol: 30 arenas at 100 and 200 episodes per arena; 10 arenas at 10 and 50 | evaluation |
 | in-weights agents, native pretraining: without and with ξ | 2 pretrainings |
-| every cloning method, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds (panel B; selects the best in-weights agent) | about 280 |
+| every cloning method, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds (panel B; selects the best in-weights agent and the default schedule) | about 280 |
+| configuration reselection per schedule: each method's existing grid at 100 and 200 episodes, 2 tuning seeds per configuration, on a separate tuning stream | count from the suite's grids |
 | best in-weights agent, without and with ξ: 30 arenas at 100 and 200; 10 arenas at 10 and 50; 8 seeds | 64 |
 | best in-weights agent from Agent-HaSH's controller, without and with ξ, 10 arenas, default schedule, 8 seeds | 16 |
 | PPO, naive and EWC, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds | 64 |
-| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ, 2 seeds each; tests with plain steps and the best in-weights method, 30 arenas at 100 and 200, 10 arenas at 10 and 50, 8 seeds | 4 trainings, 128 tests |
-| in-context agent: pilot (LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
+| meta-learned in-weights agent (fully adapting start): meta-training without and with ξ, 2 seeds each; tests with plain steps and the best in-weights method, 30 arenas at 100 and 200, 10 arenas at 10 and 50, 4 protocol seeds per meta-training seed | 4 trainings, 128 tests |
+| in-context agent: pilot (three-layer LSTM, hidden 512 and 2048, one seed, with ξ); then the chosen size, without and with ξ, 2 seeds, trained until flat | 2 + 4 trainings |
+| in-context agent, aided: decode pretraining with a displacement head, then DAgger with the auxiliary goal-vector loss; chosen size, with ξ, 2 seeds, trained until flat | 1 pretraining + 2 trainings |
 | in-context agent by PPO: the chosen size, without and with ξ, 2 seeds, to the budget cap | 4 trainings |
-| in-context agent on the protocol: 30 arenas at 100 and 200; 10 arenas at 10 and 50; its training structure to 30 arenas | evaluation |
+| in-context agent on the protocol: 30 arenas at 100 and 200; 10 arenas at 10 and 50; its training structure to 30 arenas; the aided arm at 10 arenas on both schedules; the arena-identity probe | evaluation |
 | in-context agent by PPO on the protocol: 10 arenas at 100 and 200 episodes per arena (panel B) | evaluation |
 | training-curve evaluations: 3+ log-spaced checkpoints per model and seed, 10 arenas, 100 and 200 episodes per arena | evaluation |
 
@@ -976,16 +1055,19 @@ the old controls' GRU of width 128.
 
 The rest of part 2 is parked.
 
-**Estimated cost:** about 1,100 to 3,800 GPU-hours, most likely 1,700 to
-2,900, or 1.5 to 2 weeks on 8 GPUs, now that part 2's training (about 100 to
-450) has moved to wave 2. Training with k = 10 trials per new
-arena adds about 100 to 300 to the in-context and meta-learned agents. The 100-episode schedule adds about 100
-to 370 (its runs cost about half the 200-episode ones), and the 30-arena runs
-with the full per-update record cost about 2 to 7 hours each. Training N = 10 roughly doubles the
-in-context and meta-learned agents' cost per update against N = 6; the
-in-context agent's PPO arm (about 200 to 350) and the meta-learned agent's
-second seeds (about 100 to 300) are included. The in-weights runs step one episode at a time
-and leave most of a GPU idle, so pack several per GPU.
+**Estimated cost:** about 1,200 to 4,000 GPU-hours, most likely 1,800 to
+3,000, or 1.5 to 2 weeks on 8 GPUs. Roughly:
+- Agent-HaSH seeds 43 and 44: about 10;
+- the in-weights agents' 10-arena runs (every method at 100 and 200, PPO, the
+  Agent-HaSH-controller arm) and configuration reselection: about 250 to 900,
+  less with several runs per GPU (they step one episode at a time);
+- the 30-arena runs (Agent-HaSH, the best in-weights agent, the meta-learned
+  and in-context agents, at 100 and 200, with the full per-update record):
+  about 150 to 450;
+- the in-context agent's training (pilot, main arms, aided arm, PPO), with
+  k = 10 lifetimes and up to the 10× cap: about 400 to 1,500;
+- the meta-learned agent's meta-training and tests: about 300 to 900;
+- training-curve evaluations and the short schedules: about 100 to 250.
 
 ### Wave 2: priority 1 first, then triggered items
 
@@ -996,7 +1078,7 @@ and leave most of a GPU idle, so pack several per GPU.
 | **part 2 in full (§3):** fast-weight and activity memories on ξ keys at 1,024 neurons (N_train 6 and 12, curriculum with 2 seeds) and on view keys (curriculum, one seed); the Hebbian memory in the use regime; Figure 7 | parked (2026-12-01): designed, not planned to run |
 | random-projection arm for the best in-weights agent | ξ helps the in-weights agents |
 | two-layer trunk arm of the meta-learned in-weights agents | the fully adapting arm shows promise |
-| in-context agent with k = 20 | it fails on long stays (one-variable condition 2) |
+| in-context agent with k = 20 | it fails on long stays (one-variable condition 1) |
 | neuron sweep, 256 to 2,048, all three memories on ξ keys | the activity memory comes close to the synaptic memories at 1,024 |
 | learned memories on view keys, more arms and seeds | the fast-weight memory looks promising on view keys |
 | exact-keys room control (S6) | the activity memory fails in part 2 |
@@ -1009,7 +1091,7 @@ exact-keys room control and the learned memories inside the agent (S1).
 ### Not run
 
 PPO for CLEAR and XdG + SI (they need V-trace and a value head per method);
-the in-context agent as a GRU, at three layers or at other sizes; 50-arena
+the in-context agent as a GRU, at one layer or at other sizes; 50-arena
 runs; learned memories on grid keys; N_train = 3; the
 lookup-table and plastic-network memory reruns.
 
@@ -1027,15 +1109,16 @@ lookup-table and plastic-network memory reruns.
 | ξ for the in-weights agents: arenas on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | the full ξ table is about 12 GB; parallel workers cannot each load it |
 | PPO path with a value head in the continual-learning controls' code, for naive and EWC | |
 | schedules counted in episodes; scoring by 20 held-out episodes after each block; per-update series; tuning stream per schedule | §2.6 |
-| meta-learning loop for the fully adapting start, first-order | reuses the continual-learning controls' code |
+| meta-learning loop for the fully adapting start, first-order, with update-free passes over earlier arenas | reuses the continual-learning controls' code |
 | in-context agent lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | `rollout/lifetime.py` protocol order |
 | in-context agent on the protocol: held-out episodes from state copies; the two one-variable conditions | |
-| `run_agenthash_heldout.sh` on the new Agent-HaSH, with the held-out flags from main | it hardcodes d0_base and lacks `--heldout_eval_steps` on this branch |
+| the held-out protocol script: at ffb6596 `run_agenthash_heldout.sh` already takes the checkpoint and passes `--heldout_eval_steps`, but it uses `--env_seed`, which ignores `--split` (`agenthash.py`), at goal radius 0.5 with 5 arenas; it must read the per-stream test sets from the held-out half at goal radius 1 | |
+| test sets minted per training stream (`--split place=ood,wall=held_out,goal=held_out`, `--val_seed` = protocol seed), saved as files every model's code reads | §1 |
+| aided arm: decode pretraining and displacement head for the in-context agent | `analysis/idea3/pretrain_decode.py`, §7.6 of `GRID_MLP_NAV_PLAN.md` |
+| arena-identity probe on the in-context agent's block-end states | §2.7 |
 
 **Part 2**
 
-| item | notes |
-|---|---|
 Wave 1, for the keys experiment:
 
 | item | notes |
@@ -1059,11 +1142,12 @@ Parked, for the rest of part 2:
 1. Decided 2026-12-01: Agent-HaSH is the run `navigate_embw_E4a95qp_gseh_s42`
    (§1), with seeds 43 and 44 to match; its pre-loaded goals came from the
    whole scaffold, accepted and stated in the methods.
-2. Decided 2026-12-01: the reward channels carry that run's reward function
-   (§2.4); the alternatives train up to about 10 times its 16M steps (§2.5).
-3. The in-weights agents' labels: keep the oracle's goal-directed labels from
-   the first episode (conservative), or give search labels before the find,
-   as the in-context agent's teacher does.
+2. Decided 2026-12-01: the reward inputs carry that run's goal and time
+   reward, and its shaped reward enters only PPO returns (§2.4); the
+   alternatives train up to about 10 times its 16M steps (§2.5).
+3. Decided 2026-12-01: the in-weights agents keep the oracle's goal-directed
+   labels from the first episode (conservative), and the meta-learned agent's
+   inner loop uses the same labels.
 4. S1 and the wave 2 items: decide when their triggers are read.
 5. S8, the plastic-network memory as a separate module: keep (rerun) or drop,
    now that its question is asked in part 1.
