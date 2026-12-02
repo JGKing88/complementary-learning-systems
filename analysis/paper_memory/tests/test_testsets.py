@@ -144,38 +144,67 @@ def test_minted_sets_pass_every_check(store):
 
 
 def test_sets_are_make_val_set_on_the_runs_world_json(store):
-    """The code's own split machinery, as eval_all --split ... --val_seed p,
-    with the run's validation walls also excluded."""
+    """The code's own split machinery, as eval_all --split ... --val_seed v
+    with v = val_seed(stream, kind, p), with the run's validation walls also
+    excluded."""
     _mint_all()
     split = _world_split(store)
     rec = ts.stream_record(SEED)
     stricter = dataclasses.replace(split, used={
         **split.used, "wall": set(split.used["wall"]) | set(rec.base_val_walls)})
     levels = parse_levels(ts.SPLIT)
-    moved = 0
     for p in ts.TEST_SEEDS:
+        v = ts.val_seed(SEED, "test", p)
+        assert ts.read(SEED, p)["val_seed"] == v
         got = ts.load(SEED, p)
-        want = make_val_set(stricter, 30, levels, p)
+        want = make_val_set(stricter, 30, levels, v)
         assert [(a.wall_seed, a.size, a.offset, a.goal) for a in got] == \
             [(s.wall_seed, s.size, s.offset, s.goal) for s in want]
         assert all((a.wall_resolution, a.distal_amp) == (2, 1.0) for a in got)
         # Against eval_all's plain draw only the walls can move, and only from
         # the first draw that hit a validation arena's wall.
-        plain = make_val_set(split, 30, levels, p)
+        plain = make_val_set(split, 30, levels, v)
         assert [a.offset for a in got] == [s.offset for s in plain]
         assert [a.goal for a in got] == [s.goal for s in plain]
         diff = [i for i, (a, s) in enumerate(zip(got, plain))
                 if a.wall_seed != s.wall_seed]
         if diff:
-            moved += 1
             assert plain[diff[0]].wall_seed in rec.base_val_walls
         # A 10-arena run's first 10 are what a 10-arena draw gives.
-        ten = make_val_set(stricter, 10, levels, p)
+        ten = make_val_set(stricter, 10, levels, v)
         assert [(a.wall_seed, a.offset, a.goal) for a in ts.load(SEED, p, n=10)] \
             == [(s.wall_seed, s.offset, s.goal) for s in ten]
-    # The narrow seed range makes the plain draw hit a validation wall, so the
-    # exclusion is exercised here (it never moved a draw on the real runs).
-    assert moved > 0
+
+
+def test_extra_wall_exclusions_move_only_walls(store):
+    """The validation-arena and test-set exclusions take the excluded seeds
+    out of the wall draw and leave places and goals alone."""
+    split = _world_split(store)
+    rec = ts.stream_record(SEED)
+    v = ts.val_seed(SEED, "test", 0)
+    plain = ts._draw(split, rec, v, 30)
+    banned = {plain[0].wall_seed, plain[11].wall_seed, plain[29].wall_seed}
+    forced = ts._draw(split, rec, v, 30, banned)
+    assert not banned & {a.wall_seed for a in forced}
+    assert [a.offset for a in forced] == [a.offset for a in plain]
+    assert [a.goal for a in forced] == [a.goal for a in plain]
+    # Excluding seeds the plain draw never produced changes nothing.
+    unused = sorted(set(range(400)) - rec.walls - {a.wall_seed for a in plain})
+    assert ts._draw(split, rec, v, 30, unused[:20]) == plain
+
+
+def test_val_seed_rule_is_pinned_and_keyed_on_stream_and_kind():
+    import hashlib
+    key = "pm.testset.val_seed.v1|42|test|0".encode()
+    assert ts.val_seed(42, "test", 0) == int.from_bytes(
+        hashlib.blake2b(key, digest_size=4).digest(), "big") == 3361596856
+    assert ts.val_seed(43, "test", 0) == 3728065023
+    assert ts.val_seed(42, "tune", 9001) == 2682224782
+    seeds = {ts.val_seed(s, "test", p) for s in (42, 43, 44) for p in range(8)}
+    seeds |= {ts.val_seed(s, "tune", p) for s in (42, 43, 44) for p in (9001, 9002)}
+    assert len(seeds) == 30 and all(0 <= x < 2 ** 32 for x in seeds)
+    with pytest.raises(ValueError, match="tune set"):
+        ts.val_seed(42, "test", 9001)
 
 
 def test_tuning_walls_avoid_every_test_set(store):
@@ -191,7 +220,8 @@ def test_tuning_walls_avoid_every_test_set(store):
         assert not walls & test_walls and not walls & rec.walls
         # Without the exclusion the narrow seed range makes collisions likely,
         # so the check above has power.
-        plain = make_val_set(split, 10, parse_levels(ts.SPLIT), p)
+        plain = make_val_set(split, 10, parse_levels(ts.SPLIT),
+                             ts.val_seed(SEED, "tune", p))
         plain_hits += len({s.wall_seed for s in plain} & test_walls)
         # The place and goal draws are the same as without the exclusion.
         assert [a.offset for a in tune] == [s.offset for s in plain]
@@ -390,17 +420,41 @@ def test_start_cell_is_pinned():
     """The definition is frozen: changing any of these values moves every start
     of every protocol run, so a change here needs a new tag and a new contract."""
     import hashlib
-    key = "pm.start_cell.v1\x1f42\x1f0\x1fstore\x1f1\x1f0\x1f0".encode()
+    key = "pm.start_cell.v2\x1f42\x1f0\x1fstore\x1f1\x1f0\x1f0".encode()
     want = int.from_bytes(hashlib.blake2b(key, digest_size=16).digest(), "big")
     assert ts.start_draw(42, 0, "store", 1, 0, 0) == want == \
-        191334808752305424543722089506425087772
+        204513739338793231275263713351100481611
+    assert ts.GOAL_RADIUS == 1.0
     spec = _spec((5, 5))
     cells = ts.legal_start_cells(20, (5, 5))
-    assert len(cells) == 399 and (5, 5) not in cells
+    assert len(cells) == 395
     assert cells[:3] == ((0, 0), (0, 1), (0, 2))
     assert [ts.start_cell(42, 0, ph, 1, 0, 0, where=spec) for ph in ts.PHASES] \
-        == [(5, 6), (7, 19), (11, 1)]
-    assert ts.start_cell(43, 7, "blockend", 100, 29, 19, where=spec) == (1, 18)
+        == [(12, 1), (11, 5), (12, 0)]
+    assert ts.start_cell(43, 7, "blockend", 100, 29, 19, where=spec) == (11, 14)
+
+
+def test_starts_clear_the_goal_radius():
+    """Radius 1 leaves out the goal and its 4 neighbours, radius 0.5 only the
+    goal (the old rule); the rule is the env's own at-goal test."""
+    from hopfield_nav.world.env import _at_goal_l2
+    near = {(5, 5), (4, 5), (6, 5), (5, 4), (5, 6)}
+    r1 = set(ts.legal_start_cells(20, (5, 5), 1.0))
+    assert len(r1) == 395 and not r1 & near
+    assert {(4, 4), (6, 6), (4, 6), (6, 4)} <= r1          # diagonals are 1.41 away
+    assert set(ts.legal_start_cells(20, (5, 5), 0.5)) == \
+        {(x, y) for x in range(20) for y in range(20)} - {(5, 5)}
+    corner = set(ts.legal_start_cells(20, (0, 0), 1.0))
+    assert len(corner) == 397 and not corner & {(0, 0), (1, 0), (0, 1)}
+    assert len(ts.legal_start_cells(20, (5, 5), 1.5)) == 391
+    for r in (0.5, 1.0, 1.5, 2.0):
+        for g in ((0, 0), (19, 7), (9, 10)):
+            legal = set(ts.legal_start_cells(20, g, r))
+            for x in range(20):
+                for y in range(20):
+                    assert ((x, y) in legal) == (not _at_goal_l2((x, y), g, r))
+    with pytest.raises(ValueError, match="covers every cell"):
+        ts.legal_start_cells(3, (1, 1), 5.0)
 
 
 def test_start_cell_is_deterministic_and_stateless():
@@ -435,42 +489,58 @@ def test_start_cell_changes_when_any_key_changes():
                 k[pos] = b[pos] + 1
             assert ts.start_draw(*k) != ts.start_draw(*b)
             same_cell += ts.start_cell(*k, where=spec) == ts.start_cell(*b, where=spec)
-        # Independent draws over 399 cells agree 1 time in 399.
+        # Independent draws over 395 cells agree 1 time in 395.
         assert same_cell <= 6, (pos, same_cell)
 
 
-@pytest.mark.parametrize("goal", [(0, 0), (19, 7), (9, 10)])
-def test_start_cell_is_legal_and_uniform(goal):
+@pytest.mark.parametrize("goal,n_legal", [((0, 0), 397), ((19, 7), 396),
+                                          ((9, 10), 395)])
+def test_start_cell_is_legal_and_uniform(goal, n_legal):
+    """Every start clears the goal radius, and the starts are uniform over the
+    cells that do (chi-square over 60,000 draws)."""
     from scipy.stats import chisquare
     spec = _spec(goal)
     legal = ts.legal_start_cells(20, goal)
+    assert len(legal) == n_legal
     index = {c: i for i, c in enumerate(legal)}
     counts = np.zeros(len(legal), dtype=np.int64)
     for u in range(1, 201):
         for j in range(30):
             for e in range(10):
                 c = ts.start_cell(43, 2, "blockend", u, j, e, where=spec)
-                assert c in index, c
+                assert (c[0] - goal[0]) ** 2 + (c[1] - goal[1]) ** 2 > 1.0
                 counts[index[c]] += 1
     assert counts.sum() == 60_000 and counts.min() > 0
     assert chisquare(counts).pvalue > 1e-3
 
 
 def test_start_cell_reads_the_arena_from_its_set(store):
-    from hopfield_nav.world.env import make_env
+    from hopfield_nav.world.env import at_goal, make_env
     ts.mint(SEED, 0, 30, "test")
     arenas = ts.load(SEED, 0)
     cfg = store["cfg"]
+    env_cfg = dataclasses.replace(cfg.env, goal_radius=1.0)
     for j in (0, 13, 29):
         a = arenas[j]
-        env = make_env(a.env_config(cfg.env), cfg.agent.movement_mode, a.wall_seed)
+        env = make_env(a.env_config(env_cfg), cfg.agent.movement_mode, a.wall_seed)
         env.set_goal(a.goal)
         for e in range(5):
             via_file = ts.start_cell(SEED, 0, "update_eval", 7, j, e)
             assert via_file == ts.start_cell(SEED, 0, "update_eval", 7, j, e, where=a)
             assert via_file == ts.start_cell(SEED, 0, "update_eval", 7, j, e,
                                              where=env)
-            assert via_file != a.goal and 0 <= min(via_file) <= max(via_file) < a.size
+            assert 0 <= min(via_file) <= max(via_file) < a.size
+            # Placed there, the env is not at its goal: no step-0 success.
+            env.set_position(via_file)
+            assert not at_goal(env)
+    # The radius comes from the env when there is one.
+    a = arenas[0]
+    env.goal_radius = 0.5
+    env.set_goal(a.goal)
+    assert ts.start_cell(SEED, 0, "store", 3, 0, 1, where=env) == \
+        ts.start_cell(SEED, 0, "store", 3, 0, 1, where=a, goal_radius=0.5)
+    with pytest.raises(ValueError, match="contradicts"):
+        ts.start_cell(SEED, 0, "store", 3, 0, 1, where=env, goal_radius=1.0)
     with pytest.raises(ValueError, match="past the 30"):
         ts.start_cell(SEED, 0, "update_eval", 7, 30, 0)
 
@@ -498,7 +568,8 @@ B2_STREAMS = Path("/orcd/pool/003/jackking/cls_runs/smoke/pm_build/B2/streams")
 
 @pytest.mark.slow
 def test_real_stream_42_set_is_eval_alls_set():
-    """The minted set equals eval_all's ``eval_specs`` on the run's world.json."""
+    """The minted set equals eval_all's ``eval_specs`` on the run's world.json
+    at the set's derived val seed."""
     from hopfield_nav.evaluation.checkpoint_io import eval_specs
     src = B2_STREAMS / "stream_42.jsonl.gz"
     if not src.exists():
@@ -513,6 +584,7 @@ def test_real_stream_42_set_is_eval_alls_set():
     assert rep["n_wall_seeds_shared"] == rep["n_goals_not_reserved"] == 0
     rec = ts.stream_record(42)
     world = WorldSpec.read(Path(rec.meta["source_run_dir"]) / "world.json")
-    want = eval_specs(world, parse_levels(ts.SPLIT), n_envs=30, seed=5)
+    want = eval_specs(world, parse_levels(ts.SPLIT), n_envs=30,
+                      seed=ts.val_seed(42, "test", 5))
     assert [(a.wall_seed, a.offset, a.goal) for a in ts.load(42, 5)] == \
         [(s.wall_seed, s.offset, s.goal) for s in want]
