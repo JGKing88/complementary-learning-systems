@@ -224,6 +224,32 @@ def trial_outcomes(rollouts: list[RolloutBatch], order: list[int]) -> dict:
             "known": known, "gap": gap, "first": first}
 
 
+FIRST, FOLLOW_UP, RETURN = 0, 1, 2
+
+
+def trial_kinds(order) -> np.ndarray:
+    """The kind of each trial of a lifetime, from its arena order alone.
+
+    ``FIRST``: the first trial in an arena. ``FOLLOW_UP``: a trial in the same
+    arena as the trial before it (in ``block_order``, the 2nd to kth trials
+    in the arena just found). ``RETURN``: a trial in an arena seen before,
+    after a trial in another arena (in ``block_order``, the pass over the
+    earlier arenas).
+    """
+    order = [int(j) for j in np.asarray(order).ravel()]
+    kinds = np.empty(len(order), dtype=np.int64)
+    seen: set[int] = set()
+    for t, j in enumerate(order):
+        if j not in seen:
+            kinds[t] = FIRST
+            seen.add(j)
+        elif order[t - 1] == j:
+            kinds[t] = FOLLOW_UP
+        else:
+            kinds[t] = RETURN
+    return kinds
+
+
 def summarise(outcomes: list[dict]) -> dict[str, float]:
     """Pooled lifetime statistics, for logs and evals.
 
@@ -251,6 +277,6 @@ def summarise(outcomes: list[dict]) -> dict[str, float]:
     }
 
 
-__all__ = ["OPTIONAL_TIME_FIELDS", "block_order", "pack", "pad_common",
-           "protocol_order", "run_lifetime", "stream_lifetimes", "summarise",
-           "trial_outcomes"]
+__all__ = ["FIRST", "FOLLOW_UP", "OPTIONAL_TIME_FIELDS", "RETURN", "block_order",
+           "pack", "pad_common", "protocol_order", "run_lifetime",
+           "stream_lifetimes", "summarise", "trial_kinds", "trial_outcomes"]

@@ -9,6 +9,8 @@ whether it was cut by a schedule end or by a link exit near the Slurm end time.
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +24,7 @@ import torch
 from hopfield_nav.config import AgentConfig
 from hopfield_nav.policy import xi_scale
 from hopfield_nav.policy.agent import NavAgent, compute_input_dim
+from hopfield_nav.rollout import lifetime
 from hopfield_nav.rollout.lifetime import block_order, stream_lifetimes
 from hopfield_nav.training import link
 from hopfield_nav.training import step_targets as st
@@ -111,14 +114,16 @@ def test_k_refuses_bad_stages(bad):
 
 def _block(rows, n_known, n_hit, trials=20):
     """A lifetime block of ``rows`` rows, each with ``n_known`` known trials
-    of which ``n_hit`` reached the goal."""
+    of which ``n_hit`` reached the goal. Its order visits a new arena every
+    trial, so no trial is a follow-up or a return and the split stays 0; the
+    split has its own test below."""
     known = np.zeros((rows, trials), dtype=bool)
     reached = np.zeros((rows, trials), dtype=bool)
     known[:, :n_known] = True
     reached[:, :n_hit] = True
     # Reached-but-unknown trials (searches that found the goal) must not count.
     reached[:, n_known:n_known + 3] = True
-    return {"known": known, "reached": reached}
+    return {"known": known, "reached": reached, "order": np.arange(trials)}
 
 
 def _update(n_known, n_hit, blocks=2, rows=8):
@@ -129,8 +134,63 @@ def _update(n_known, n_hit, blocks=2, rows=8):
 def test_gate_counts_rows_not_blocks():
     g = LifetimeGate(0.9, 200, 2)
     g.observe([_block(8, 10, 7)], n_max=10, update=1)
-    assert g.state_dict()["counts"] == [[10, 7]] * 8
+    assert g.state_dict()["counts"] == [[10, 7, 0, 0, 0, 0]] * 8
     assert "window=8/200 rows" in g.describe()
+
+
+def test_trial_kinds_on_the_block_order():
+    order = block_order(3, 3)          # [0,0,0, 1,1,1,0, 2,2,2,0,1]
+    F, U, R = lifetime.FIRST, lifetime.FOLLOW_UP, lifetime.RETURN
+    assert lifetime.trial_kinds(order).tolist() == [F, U, U, F, U, U, R,
+                                                    F, U, U, R, R]
+    # Another order: a return right after a return, and a repeat that is a
+    # follow-up even though the arena was found long before.
+    assert lifetime.trial_kinds([0, 1, 0, 1, 1]).tolist() == [F, F, R, R, U]
+
+
+def test_gate_splits_known_success_into_follow_up_and_return_trials():
+    """Constructed on block_order(3, 3). Row 0 reaches every goal; row 1
+    reaches its follow-ups but no return; row 2 never finds arena 2's goal.
+    The pooled rate (what the gate moves on) is unchanged by the split."""
+    order = block_order(3, 3)          # [0,0,0, 1,1,1,0, 2,2,2,0,1]
+    reached = np.array([
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0],
+        [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1],
+    ], dtype=bool)
+    # known: the row reached this arena's goal on an earlier trial.
+    known = np.zeros_like(reached)
+    for b in range(3):
+        found = set()
+        for t, j in enumerate(order):
+            known[b, t] = j in found
+            if reached[b, t]:
+                found.add(j)
+    g = LifetimeGate(0.9, 10, 3)
+    g.observe([{"known": known, "reached": reached, "order": order}],
+              n_max=10, update=7)
+    counts = g.state_dict()["counts"]
+    # Row 0: follow-ups 6 known 6 hit; returns 3 known 3 hit; 9 known in all.
+    assert counts[0] == [9, 9, 6, 6, 3, 3]
+    # Row 1: follow-ups 6 of 6; returns 0 of 3.
+    assert counts[1] == [9, 6, 6, 6, 3, 0]
+    # Row 2: arena 0 found at t0 (t1 hit, t2 miss), arena 1 at t3 (t4 miss,
+    # t5 hit), arena 2 never; returns to 0 at t6 and t10 hit, to 1 at t11 hit.
+    assert counts[2] == [7, 5, 4, 2, 3, 3]
+    assert g.rate() == pytest.approx(20 / 25)
+    assert g.rate_follow() == pytest.approx(14 / 16)
+    assert g.rate_return() == pytest.approx(6 / 9)
+    assert g.history == [{"update": 7, "n": 3, "rows": 3, "known": 25, "hit": 20,
+                          "known_follow": 16, "hit_follow": 14,
+                          "known_return": 9, "hit_return": 6}]
+    assert "(follow-up 0.875, return 0.667)" in g.describe()
+    # Saved with the gate and restored exactly.
+    h = LifetimeGate(0.9, 10, 3)
+    h.load_state_dict(g.state_dict())
+    assert h.state_dict() == g.state_dict()
+    old = dict(g.state_dict(), fields=["known", "hit"])
+    with pytest.raises(ValueError, match="follow-up and return"):
+        LifetimeGate(0.9, 10, 3).load_state_dict(old)
 
 
 def test_gate_window_of_200_fills_in_12_5_updates():
@@ -248,7 +308,7 @@ def test_step_target_parsing_and_names():
 
 def test_each_step_target_is_saved_once_even_when_one_update_crosses_two():
     targets = st.parse_targets(["100", "200", "300", "1000"])
-    # Cumulative steps after each update; the third update jumps 150 -> 350
+    # Cumulative steps after each update; the third update jumps from 150 to 350
     # across both 200 and 300, and two updates land exactly on a target.
     cum = [0, 100, 150, 350, 900, 1000, 1200]
     saved, written = [], []
@@ -278,16 +338,16 @@ def test_unit_var_scale_uses_only_the_training_region():
     assert info["box"] == (0, 20, 0, 40) and info["n_cells"] == 800
     scaled = phi[:20].reshape(-1, d) * scale.numpy()
     assert np.allclose(scaled.std(0), 1.0, atol=1e-4)
-    # The whole scaffold when the region is "anywhere".
-    _, info_any = xi_scale.unit_var_scale(phi, "anywhere")
-    assert info_any["n_cells"] == npos * npos
+    # "anywhere" would include the held-out half, so it is refused (N2).
+    with pytest.raises(ValueError, match="training region only"):
+        xi_scale.unit_var_scale(phi, "anywhere")
 
 
 def test_unit_var_scale_floors_a_nearly_silent_element():
     rng = np.random.default_rng(1)
     phi = rng.normal(0, 1, (10, 10, 4)).astype(np.float32)
     phi[..., 3] = 0.0
-    scale, info = xi_scale.unit_var_scale(phi, "anywhere")
+    scale, info = xi_scale.unit_var_scale(phi, "rect:0,0,10,10")
     assert info["n_floored"] == 1
     med = np.median(phi.reshape(-1, 4).std(0))
     assert float(scale[3]) == pytest.approx(1.0 / (xi_scale.STD_FLOOR * med), rel=1e-5)
@@ -405,6 +465,7 @@ def _train_args(enc, schedule, save):
             "--lifetime_order", "stream", "--lifetime_gate", "0.0",
             "--lifetime_gate_window", "2", "--lifetime_gate_start", "1",
             "--ckpt_step_targets", "40", "80", "120", "160", "400",
+            "--place_region", "rect:0,0,20,40",
             "--print_every", "1", "--save_dir", str(save)]
 
 
@@ -484,38 +545,74 @@ def _no_scontrol(*a, **kw):
     raise AssertionError("scontrol must not be called")
 
 
+NOW = 1_800_000_000.0
+
+
+def _scontrol(end_text):
+    def fake(cmd, **kw):
+        return SimpleNamespace(stdout=(
+            "JobId=5 JobName=x\n   RunTime=00:01:00 TimeLimit=05:30:00\n"
+            f"   StartTime=2026-12-02T10:00:00 EndTime={end_text} Deadline=N/A\n"))
+    return fake
+
+
 def test_due_fires_on_the_cadence_and_never_at_zero():
     assert [u for u in range(1, 11) if link.due(u, 3)] == [3, 6, 9]
     assert not any(link.due(u, 0) for u in range(1, 11))
     assert not any(link.due(u, None) for u in range(1, 11))
 
 
-def test_slurm_end_time_prefers_the_env_var():
-    end, src = link.slurm_end_time(
-        {"SLURM_JOB_END_TIME": "1800000000", "SLURM_JOB_ID": "5"}, run=_no_scontrol)
-    assert end == 1800000000.0 and src == "SLURM_JOB_END_TIME"
+def test_link_end_time_takes_a_future_env_var():
+    end, src = link.link_end_time(
+        {"SLURM_JOB_END_TIME": str(NOW + 600), "SLURM_JOB_ID": "5"},
+        run=_no_scontrol, now=NOW)
+    assert end == NOW + 600 and src == "SLURM_JOB_END_TIME"
 
 
-def test_slurm_end_time_asks_scontrol_without_the_env_var():
+def test_link_end_time_asks_scontrol_without_the_env_var():
     calls = []
+    fake = _scontrol("2027-01-15T15:30:00")
 
-    def fake(cmd, **kw):
+    def spy(cmd, **kw):
         calls.append(cmd)
-        return SimpleNamespace(stdout=(
-            "JobId=5 JobName=x\n   RunTime=00:01:00 TimeLimit=05:30:00\n"
-            "   StartTime=2026-12-02T10:00:00 EndTime=2026-12-02T15:30:00 "
-            "Deadline=N/A\n"))
-    end, src = link.slurm_end_time({"SLURM_JOB_ID": "5"}, run=fake)
+        return fake(cmd, **kw)
+    end, src = link.link_end_time({"SLURM_JOB_ID": "5"}, run=spy, now=NOW)
     assert calls == [["scontrol", "show", "job", "5"]]
-    assert end == time.mktime(time.strptime("2026-12-02T15:30:00", "%Y-%m-%dT%H:%M:%S"))
+    assert end == time.mktime(time.strptime("2027-01-15T15:30:00", "%Y-%m-%dT%H:%M:%S"))
     assert "scontrol" in src
 
 
-def test_slurm_end_time_is_none_outside_slurm_or_when_unknown():
-    assert link.slurm_end_time({}, run=_no_scontrol)[0] is None
-    unknown = lambda cmd, **kw: SimpleNamespace(stdout="EndTime=Unknown Deadline=N/A")
-    assert link.slurm_end_time({"SLURM_JOB_ID": "5"}, run=unknown)[0] is None
-    assert link.slurm_end_time({"SLURM_JOB_END_TIME": "soon"}, run=_no_scontrol)[0] is None
+@pytest.mark.parametrize("raw", ["0", str(NOW - 1), str(NOW), "nan", "inf", "-inf",
+                                 "soon"])
+def test_link_end_time_refuses_an_unusable_env_var_inside_slurm(raw):
+    """0, past, now, NaN, inf, garbage: none is a finite time in the future.
+    Inside a Slurm job with nothing better from scontrol, that fails hard."""
+    with pytest.raises(link.LinkEndTimeError, match="no end time in the future"):
+        link.link_end_time({"SLURM_JOB_END_TIME": raw}, run=_no_scontrol, now=NOW)
+    with pytest.raises(link.LinkEndTimeError):
+        link.link_end_time({"SLURM_JOB_END_TIME": raw, "SLURM_JOB_ID": "5"},
+                           run=_scontrol("Unknown"), now=NOW)
+    # A usable scontrol EndTime rescues a bad env var.
+    end, _ = link.link_end_time({"SLURM_JOB_END_TIME": raw, "SLURM_JOB_ID": "5"},
+                                run=_scontrol("2027-01-15T15:30:00"), now=NOW)
+    assert end > NOW
+
+
+def test_link_end_time_missing_inside_slurm_fails_hard():
+    for fake in (_scontrol("Unknown"), _scontrol("2020-01-01T00:00:00"),
+                 lambda cmd, **kw: SimpleNamespace(stdout="")):
+        with pytest.raises(link.LinkEndTimeError):
+            link.link_end_time({"SLURM_JOB_ID": "5"}, run=fake, now=NOW)
+
+    def broken(cmd, **kw):
+        raise FileNotFoundError("scontrol")
+    with pytest.raises(link.LinkEndTimeError, match="scontrol show job 5 failed"):
+        link.link_end_time({"SLURM_JOB_ID": "5"}, run=broken, now=NOW)
+
+
+def test_link_end_time_outside_slurm_is_inactive():
+    end, why = link.link_end_time({}, run=_no_scontrol, now=NOW)
+    assert end is None and "not in a Slurm job" in why
 
 
 def test_atomic_torch_save_leaves_no_temp(tmp_path):
@@ -526,6 +623,24 @@ def test_atomic_torch_save_leaves_no_temp(tmp_path):
     link.atomic_torch_save({"x": 1}, str(p))
     assert torch.load(p) == {"x": 1}
     assert [f.name for f in d.iterdir()] == ["a.pt"]
+
+
+def test_atomic_torch_save_writes_the_bytes_of_a_direct_save(tmp_path):
+    """torch.save names the zip's entries after the file's base name, so the
+    atomic path must keep it (N5): same entry names, same bytes."""
+    import zipfile
+    obj = {"agent_state_dict": {"w": torch.arange(12.0).reshape(3, 4)},
+           "update": 5, "cum_env_steps": 1234}
+    (tmp_path / "direct").mkdir()
+    (tmp_path / "atomic").mkdir()
+    direct = tmp_path / "direct" / "navigate_u5.pt"
+    atomic = tmp_path / "atomic" / "navigate_u5.pt"
+    torch.save(obj, direct)
+    link.atomic_torch_save(obj, str(atomic))
+    names = zipfile.ZipFile(direct).namelist()
+    assert names == zipfile.ZipFile(atomic).namelist()
+    assert names[0].startswith("navigate_u5/")
+    assert direct.read_bytes() == atomic.read_bytes()
 
 
 def test_atomic_torch_save_keeps_the_old_file_when_a_write_dies(tmp_path, monkeypatch):
@@ -541,6 +656,10 @@ def test_atomic_torch_save_keeps_the_old_file_when_a_write_dies(tmp_path, monkey
         link.atomic_torch_save({"x": 2}, str(p))
     monkeypatch.undo()
     assert torch.load(p) == {"x": 1}
+    # The next save goes through the leftover temporary directory.
+    link.atomic_torch_save({"x": 3}, str(p))
+    assert torch.load(p) == {"x": 3}
+    assert not (tmp_path / ".a.pt.partial").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +673,21 @@ def _set(args, flag, value):
     i = len(args) - 1 - args[::-1].index(flag)
     args[i + 1] = value
     return args
+
+
+def _values(args, flag, *values):
+    """Replace the values of the first ``flag`` in ``args`` with ``values``."""
+    args = list(args)
+    i = args.index(flag) + 1
+    j = i
+    while j < len(args) and not args[j].startswith("--"):
+        j += 1
+    return args[:i] + list(values) + args[j:]
+
+
+def _refused(args, env):
+    return subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=600)
 
 
 @pytest.fixture(scope="module")
@@ -576,8 +710,9 @@ def b13_link_runs(tmp_path_factory):
 
     out = {"root": root}
     out["ref"] = _run(off_args(root / "ref"), env)
-    # A link whose job is already at its end: it stops after u1.
-    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time())))
+    # A link whose job ends in a minute, inside the 5 minute margin: it stops
+    # after u1.
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
     out["link1"] = _run(off_args(root / "link") + ["--exit_before_slurm_end_min", "5"],
                         near)
     out["link1_files"] = sorted(p.name for p in (root / "link").iterdir())
@@ -587,11 +722,28 @@ def b13_link_runs(tmp_path_factory):
                          "--schedule", sched], far)
     out["gate"] = _run(_train_args(enc, sched, root / "gate")
                        + ["--stop_at_gate_n", "2"], env)
-    bad = subprocess.run([sys.executable, "-m", *_set(_train_args(enc, sched, root / "bad"),
-                                                      "--ckpt_every", "0")],
-                         cwd=REPO_ROOT, env=env, capture_output=True, text=True,
-                         timeout=600)
-    out["bad"] = bad
+    out["tgt"] = _run(_values(_train_args(enc, sched, root / "tgt"),
+                              "--ckpt_step_targets", "40", "80")
+                      + ["--stop_at_last_step_target"], env)
+    # N3: a job that died after the stop wrote the resume point and before
+    # navigate_final.pt. Its next link resumes from that point.
+    for name in ("gate", "tgt"):
+        final = root / name / "navigate_final.pt"
+        shutil.copy(final, root / f"{name}_final_first.pt")
+        final.unlink()
+        out[f"{name}_resumed"] = _run(
+            ["hopfield_nav.train_navigate", "--continue_from",
+             str(root / name / "resume" / "latest.pt")], env)
+    out["bad"] = _refused(_set(_train_args(enc, sched, root / "bad"),
+                               "--ckpt_every", "0"), env)
+    # N4: inside a Slurm job (the env var is set) with no usable end time.
+    out["bad_end"] = _refused(
+        _train_args(enc, sched, root / "bad_end") + ["--exit_before_slurm_end_min", "5"],
+        dict(env, SLURM_JOB_END_TIME="0", SLURM_JOB_ID=""))
+    # N2: xi's scale over a region that is not a rect.
+    out["bad_region"] = _refused(
+        _set(_train_args(enc, sched, root / "bad_region"), "--place_region", "anywhere"),
+        env)
     return out
 
 
@@ -607,7 +759,7 @@ def test_e2e_ckpt_every_0_keeps_evals_targets_and_the_resume_point(b13_link_runs
     assert _ck(ref / "resume" / "latest.pt")["update"] == 4   # --resume_every 2
     assert "TRAINING_DONE reason=schedule_end u=5" in r["ref"].stdout
     assert (ref / "navigate_final.pt").exists()
-    assert not list(ref.rglob("*.tmp"))
+    assert not list(ref.rglob("*.partial"))
     # The gate counts rows: 2 blocks of 2 rows per update.
     assert "u1 lifetime gate: arenas=1 | n=2 window=0/2 rows" in r["ref"].stdout
 
@@ -628,7 +780,7 @@ def test_e2e_link_exit_writes_the_resume_point_and_exits_0(b13_link_runs):
     # No final eval and no final checkpoint: the run is not finished.
     assert "after_navigate" not in out
     assert "navigate_final.pt" not in r["link1_files"]
-    assert not [f for f in r["link1_files"] if f.endswith(".tmp")]
+    assert not [f for f in r["link1_files"] if f.endswith(".partial")]
     assert "TRAINING_DONE reason=schedule_end u=5" in r["link2"].stdout
 
 
@@ -660,8 +812,126 @@ def test_e2e_link_continuation_matches_the_uninterrupted_run(b13_link_runs):
 @pytest.mark.slow
 def test_e2e_stop_at_gate_n_after_one_full_window(b13_link_runs):
     out = b13_link_runs["gate"].stdout
-    # The gate moves 1 -> 2 at u1; u2's 4 rows fill the window of 2 at n=2.
+    # The gate moves from 1 to 2 at u1; u2's 4 rows fill the window of 2 at n=2.
     assert "MOVED 1 -> 2" in out
     assert "stopping at u2: the curriculum gate reached 2 arenas" in out
     assert "TRAINING_DONE reason=gate_held_2 u=2" in out
-    assert (b13_link_runs["root"] / "gate" / "navigate_final.pt").exists()
+    assert (b13_link_runs["root"] / "gate_final_first.pt").exists()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name,reason,stop_line", [
+    ("tgt", "last_step_target",
+     "already stopped: cum_env_steps={} at u2 reached the last step target 80"),
+    ("gate", "gate_held_2",
+     "already stopped: the curriculum gate at u2 held 2 arenas for a full window"),
+])
+def test_e2e_a_stopped_run_resumed_runs_no_further_update(b13_link_runs, name, reason,
+                                                          stop_line):
+    """N3: the stop wrote the resume point at u2, then the job died before
+    navigate_final.pt. The resumed segment writes the final checkpoint from
+    u2's weights and trains no update 3."""
+    r, root = b13_link_runs, b13_link_runs["root"]
+    first, again = r[name].stdout, r[f"{name}_resumed"].stdout
+    assert "stopping at u2:" in first
+    assert f"TRAINING_DONE reason={reason} u=2" in first
+    resume = _ck(root / name / "resume" / "latest.pt")
+    assert resume["update"] == 2
+    assert stop_line.format(resume["cum_env_steps"]) in again, again[-3000:]
+    assert f"TRAINING_DONE reason={reason} u=2 " in again
+    assert "u3(" not in again and "u3 " not in again
+    assert not (root / name / "navigate_u3.pt").exists()
+    a = _ck(root / f"{name}_final_first.pt")["agent_state_dict"]
+    b = _ck(root / name / "navigate_final.pt")["agent_state_dict"]
+    assert a.keys() == b.keys()
+    for k in a:
+        assert torch.equal(a[k], b[k]), k
+
+
+@pytest.mark.slow
+def test_e2e_link_exit_without_a_usable_end_time_inside_slurm_exits_2(b13_link_runs):
+    bad = b13_link_runs["bad_end"]
+    assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
+    assert "no end time in the future" in bad.stderr
+    assert "SLURM_JOB_END_TIME='0'" in bad.stderr
+
+
+@pytest.mark.slow
+def test_e2e_unit_var_refuses_a_region_that_is_not_a_rect(b13_link_runs):
+    bad = b13_link_runs["bad_region"]
+    assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
+    assert "--place_region must be rect:X0,Y0,W,H" in bad.stderr
+    assert "'anywhere'" in bad.stderr
+
+
+# ---------------------------------------------------------------------------
+# End to end: --lifetime_order stream with --arena_stream (slow, CPU)
+# ---------------------------------------------------------------------------
+
+GEN_ARGS = ["--env_generator", "--wall_seeds", "0,10000000", "--place_margin", "1",
+            "--goal_val_frac", "0.2", "--refresh_place", "1", "--refresh_wall", "1",
+            "--refresh_goal", "1", "--wall_resolution", "1"]
+
+
+def _stream_args(enc, schedule, save):
+    """``_train_args`` on a 132 x 132 scaffold, whose left half holds the
+    generator's 4 train and 2 validation arenas of size 4 (the 12 x 12 one
+    of lambdas 3 and 4 does not)."""
+    a = _values(_train_args(enc, schedule, save), "--lambdas", "11", "12")
+    return _set(a, "--place_region", "rect:0,0,66,132") + GEN_ARGS
+
+
+@pytest.fixture(scope="module")
+def b13_stream_runs(tmp_path_factory):
+    """A drawn run of 3 updates, its stream, and a 5 update run on that stream,
+    so updates 4 and 5 read lines 1 and 2 again."""
+    from analysis.paper_memory.stream import export, stream_path
+    root = tmp_path_factory.mktemp("b13_stream")
+    env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "11", "12", "--seed", "0", "--out", str(enc)],
+         env)
+    sched = "lifetime:{},envs=2,k=2,sup=1,beta=0"
+    _run(_stream_args(enc, sched.format(3), root / "drawn"), env)
+    export(7, root / "streams", run_dir=root / "drawn", n_updates=3)
+    path = stream_path(7, root / "streams")
+    run = _run(_stream_args(enc, sched.format(5), root / "streamed")
+               + ["--arena_stream", str(path)], env)
+    return root, path, run
+
+
+_STREAM_LINE = re.compile(r"u(\d+) stream lifetimes: line=(\d+) n=(\d+) "
+                          r"envs=(\S+) (\S+) hashes=(\w+),(\w+)")
+
+
+@pytest.mark.slow
+def test_e2e_stream_lifetimes_are_the_stream_s_blocks_in_index_order(b13_stream_runs):
+    """Item 6: with 4 envs and envs=2, the two lifetimes of each update take
+    envs [0, n) and [2, 2 + n), and their arenas are the first n of
+    ``Stream.lifetimes(u, 2)``'s two blocks, past the stream's last line too."""
+    from analysis.paper_memory.stream import Stream
+    from hopfield_nav.world.arena_stream import (ARENA_HASHES_NAME, read_hash_log,
+                                                 specs_hash)
+    root, path, run = b13_stream_runs
+    stream = Stream.load(7, path)
+    assert len(stream) == 3
+    found = {int(m.group(1)): m for m in _STREAM_LINE.finditer(run.stdout)}
+    assert sorted(found) == [1, 2, 3, 4, 5], run.stdout[-3000:]
+    for u, m in found.items():
+        line, n = int(m.group(2)), int(m.group(3))
+        assert line == stream.line(u) == (u - 1) % 3 + 1
+        envs = [[int(e) for e in m.group(g).split(",")] for g in (4, 5)]
+        assert envs == [list(range(0, n)), list(range(2, 2 + n))], u
+        blocks = stream.lifetimes(u, 2)
+        assert [m.group(6), m.group(7)] == [specs_hash(b[:n]) for b in blocks], u
+    # The gate starts at 1 arena and moves to 2 after u1.
+    assert found[1].group(3) == "1" and found[5].group(3) == "2"
+    log = read_hash_log(root / "streamed" / ARENA_HASHES_NAME)
+    assert sorted(log) == [1, 2, 3, 4, 5]
+    for u in log:
+        assert log[u]["hash"] == stream.update_hash(u)
+        assert log[u]["content"] == stream.content_digest(u)
