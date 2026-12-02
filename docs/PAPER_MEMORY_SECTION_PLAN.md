@@ -87,25 +87,38 @@ keys that separate arenas, a direction read from the memory's geometry) also
 comes from those sections. This section opens by pointing back to them; on
 its own it argues by elimination.
 
-**Agent-HaSH.** The run `navigate_embw_E4a95qp_gseh_s42` (decided
-2026-12-01), trained on the shared environments below:
-- run directory `/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95qp_gseh_s42/`,
-  with the full config and command line in `run.json` and the arenas and
-  held-out split in `world.json`; training log
-  `/orcd/pool/003/jackking/cls_runs/logs/nav_p2_31196692.out`;
-- code: branch `worktree-embedding-paper-section`, commit ffb6596; every
-  build in §6 goes on top of that branch;
+**Agent-HaSH.** The run `navigate_embw_E4a95m2p_gseh` (decided 2026-12-02),
+trained on the shared environments below:
+- run directories `/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/`
+  and `navigate_embw_E4a95m2p_gseh_s43/`, each with the full config and
+  command line in `run.json` and the arenas and held-out split in
+  `world.json`; training logs
+  `/orcd/pool/003/jackking/cls_runs/logs/nav_p2_31281722.out` (seed 42) and
+  `nav_p2_31281725.out` (seed 43);
+- code: branch `worktree-embedding-paper-section`, commit 78cb61b; every
+  build in §6 goes on top of that branch. Its training code is the same as
+  ffb6596's: the two commits between them add docs and a launcher option;
 - encoder: the ideal threshold encoder E4 (r 7.5, threshold 0.64, 1,024
   units, gain 100);
-- controller: a vanilla ReLU RNN of width 1024 with the polar action head;
+- controller: a vanilla ReLU RNN of width 1024 with the polar action head. It
+  reads the memory twice each step, as q after one recall step and q after
+  two (`--input_hopfield_multistep 2`), 2 numbers each. The recall is linear,
+  so two steps equal one step at a larger step size
+  (`docs/EXPERIMENTS_EMBED_WIDTH.md` §4.3, on the embedding-paper-section
+  branch): on E4, q after two steps is 2 to 3 times longer 10 to 14 cells
+  from the goal, with about one cell less range;
 - recipe: d0_base-style interleave of an exploit regime (goal pre-loaded) and
   an explore regime (goals off), 1,000 updates of 160 episodes (8 per arena,
   100 steps each): 160k episodes, about 16M environment steps, the
   sample-efficient budget;
-- finished 2026-12-01 at u1000 (about 4.4 hours); the final checkpoint is
-  the one used;
-- seeds 43 and 44 are trained with the identical command and code, launched
-  from a snapshot of ffb6596, so every Agent-HaSH result has three seeds.
+- seeds 42 and 43 finished 2026-12-02 at u1000 (about 4.7 hours each),
+  with the identical command apart from the seed; the final checkpoints are
+  the ones used. Seed 44 trains with the same command and code, launched from
+  a snapshot of 78cb61b, so every Agent-HaSH result has three seeds;
+- it replaces `navigate_embw_E4a95qp_gseh` (decided 2026-12-01), whose config
+  differs only in lacking the two-step channel. Seed 42's `world.json` is
+  byte-identical in the two runs, so the arena stream, the panorama check and
+  the test sets carry over unchanged.
 
 Every other result in the paper uses the same model, so the paper has one
 Agent-HaSH. Its controller trains with up to 9 other arenas' goals pre-loaded in memory, so
@@ -342,8 +355,8 @@ to learn both when to keep a goal and where it is. Stated in the methods.
 
 ### 2.4 Inputs
 
-Every part 1 model gets Agent-HaSH's controller inputs, minus the memory
-readout:
+Every part 1 model gets Agent-HaSH's controller inputs, minus the two memory
+readouts (q after one and after two recall steps):
 - the view (§1);
 - current reward, which carries the at-goal signal at test;
 - previous reward, previous action, previous displacement.
@@ -353,7 +366,7 @@ training (it resets only with `reset_state_on_teleport`), but every test
 trial ends at the goal, so at test it never does. The current- and
 previous-reward inputs carry only the goal and time reward, as in the
 Agent-HaSH run: 2.0 at the goal and −0.05 elsewhere (`collector.py` at
-ffb6596). The shaped reward (novelty 0.3 scaled by cells remaining and capped
+78cb61b). The shaped reward (novelty 0.3 scaled by cells remaining and capped
 at 10, wall penalty 0.1, persistence bonus 0.2) enters only PPO's returns, so
 it applies only to the PPO-trained models; no model gets a novelty input. The
 ξ arms add ξ.
@@ -368,7 +381,7 @@ pretrainings:
 | pretraining | what it answers | runs |
 |---|---|---|
 | native: the suite's behaviour cloning, with the matched network, inputs and environments | "you gave them a prior that suits your model": here the network finds its own solution | every method |
-| from Agent-HaSH's trained controller, memory input zeroed and, in the ξ arm, ξ's new input weights starting at zero | "they were trained differently": here pretraining is identical | the best in-weights agent |
+| from Agent-HaSH's trained controller, both memory inputs zeroed and, in the ξ arm, ξ's new input weights starting at zero | "they were trained differently": here pretraining is identical | the best in-weights agent |
 
 Test-time learning: behaviour cloning on oracle moves with each method, and
 PPO for naive and EWC. Each method's configuration is reselected under
@@ -668,8 +681,8 @@ confirm what is known: with metric keys a fast-weight memory should match the
 Hebbian memory, and holding many goals in activity is known to be hard. Any
 memory that maps positions to a goal would work with the rest of Agent-HaSH;
 what is special is the scaffold keys plus a single write. (Agent-HaSH's memory
-is a one-step linear associative memory, not an attractor that relaxes to the
-goal: `docs/MEMORY_MECHANISM.md`.) The section is part 1. Two pieces live
+is a linear associative memory, read after one and two recall steps, not an
+attractor that relaxes to the goal: `docs/MEMORY_MECHANISM.md`.) The section is part 1. Two pieces live
 elsewhere:
 - Agent-HaSH's own memory capacity and scaffold crowding go to the main
   Agent-HaSH results (§8), from the Hebbian capacity test that stays in wave
@@ -1042,7 +1055,7 @@ the old controls' GRU of width 128.
 
 | item | runs |
 |---|---|
-| Agent-HaSH: the run `navigate_embw_E4a95qp_gseh_s42` (seed 42); seeds 43 and 44 with the identical command and code, about 4 hours each, launched from a snapshot of ffb6596 (`scripts/snapshot_code.sh`) so that builds on the branch cannot change them, checkpoints every 25 updates | 2 trainings |
+| Agent-HaSH: the run `navigate_embw_E4a95m2p_gseh`, seeds 42 and 43 trained (2026-12-02); seed 44 with the identical command and code, about 5 hours, launched from a snapshot of 78cb61b (`scripts/snapshot_code.sh`) so that builds on the branch cannot change it, checkpoints every 25 updates | 1 training |
 | Agent-HaSH on the protocol: 30 arenas at 100 and 200 episodes per arena; 10 arenas at 10 and 50 | evaluation |
 | in-weights agents, native pretraining: without and with ξ | 2 pretrainings |
 | every cloning method, without and with ξ, 10 arenas, 100 and 200 episodes per arena, 8 seeds (panel B; selects the best in-weights agent and the default schedule) | about 280 |
@@ -1068,7 +1081,7 @@ The rest of part 2 is parked.
 
 **Estimated cost:** about 1,250 to 4,150 GPU-hours, most likely 1,850 to
 3,100, or 1.5 to 2 weeks on 8 GPUs. Roughly:
-- Agent-HaSH seeds 43 and 44: about 10;
+- Agent-HaSH seed 44: about 5;
 - the in-weights agents' 10-arena runs (every method at 100 and 200, PPO, the
   Agent-HaSH-controller arm) and configuration reselection: about 250 to 900,
   less with several runs per GPU (they step one episode at a time);
@@ -1117,7 +1130,7 @@ lookup-table and plastic-network memory reruns.
 | 8 rows per lifetime (16 sequences per update) | in-context and meta-learned agents |
 | checkpoints saved at the shared step targets (1, 2, 4, 8, 16, 32, 64, 128, 160M) | every model's training |
 | alternatives' training past 1,000 updates cycles the same arena stream | in-context, in-weights and meta-learned training |
-| Agent-HaSH seeds 43 and 44: the run's command and code (ffb6596) unchanged | |
+| Agent-HaSH seed 44: the run's command and code (78cb61b) unchanged | |
 | in-weights agents rebuilt as Agent-HaSH's controller: network, polar head with step bounds, current-reward and previous-displacement channels | the existing continual-learning controls' code lacks both channels and bounds |
 | ξ for the in-weights agents: arenas on the full scaffold (lambdas 11/12/13), per-arena ξ tables precomputed | the full ξ table is about 12 GB; parallel workers cannot each load it |
 | PPO path with a value head in the continual-learning controls' code, for naive and EWC | |
@@ -1125,7 +1138,7 @@ lookup-table and plastic-network memory reruns.
 | meta-learning loop for the fully adapting start, first-order, with update-free passes over earlier arenas | reuses the continual-learning controls' code |
 | in-context agent lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | `rollout/lifetime.py` protocol order |
 | in-context agent on the protocol: held-out episodes from state copies; the two one-variable conditions | |
-| the held-out protocol script: at ffb6596 `run_agenthash_heldout.sh` already takes the checkpoint and passes `--heldout_eval_steps`, but it uses `--env_seed`, which ignores `--split` (`agenthash.py`), at goal radius 0.5 with 5 arenas; it must read the per-stream test sets from the held-out half at goal radius 1 | |
+| the held-out protocol script: at 78cb61b `run_agenthash_heldout.sh` already takes the checkpoint and passes `--heldout_eval_steps`, but it uses `--env_seed`, which ignores `--split` (`agenthash.py`), at goal radius 0.5 with 5 arenas; it must read the per-stream test sets from the held-out half at goal radius 1 | |
 | test sets minted per training stream (`--split place=ood,wall=held_out,goal=held_out`, `--val_seed` = protocol seed), saved as files every model's code reads | §1 |
 | aided arm: decode pretraining and displacement head for the in-context agent | `analysis/idea3/pretrain_decode.py`, §7.6 of `GRID_MLP_NAV_PLAN.md` |
 | arena-identity probe on the in-context agent's block-end states | §2.7 |
@@ -1152,9 +1165,11 @@ Parked, for the rest of part 2:
 
 ## 7. Open decisions
 
-1. Decided 2026-12-01: Agent-HaSH is the run `navigate_embw_E4a95qp_gseh_s42`
-   (§1), with seeds 43 and 44 to match; its pre-loaded goals came from the
-   whole scaffold, accepted and stated in the methods.
+1. Decided 2026-12-02: Agent-HaSH is the run `navigate_embw_E4a95m2p_gseh`
+   (§1), seeds 42 and 43 trained and seed 44 to match. It replaces
+   `navigate_embw_E4a95qp_gseh` (decided 2026-12-01), which lacks the
+   two-step q channel. Its pre-loaded goals came from the whole scaffold,
+   accepted and stated in the methods.
 2. Decided 2026-12-01: the reward inputs carry that run's goal and time
    reward, and its shaped reward enters only PPO returns (§2.4); the
    alternatives train up to about 10 times its 16M steps (§2.5).
