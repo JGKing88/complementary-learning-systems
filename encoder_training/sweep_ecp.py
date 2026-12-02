@@ -2653,6 +2653,16 @@ WAVES["w76_e4_sigma_pi"] = {
             for r in (4, 5)},
     "seed": [43],
 }
+# W77 -- the far field under the claim loss. w73/w73b match E4's near curve at radius 4.5 but keep
+# one-module revivals (0.6-0.75) and 0.3% far pairs above 0.25. Within-patch pairs never reach
+# those displacements; the coding-rate term is the only term that acts across patches. UNIQUE_RADIUS
+# w19: rate 0.3 -> 10 lowered the alias ceiling 0.985 -> 0.833 and narrowed the near field, so
+# radius 6 is here to win the width back.
+WAVES["w77_e4_rate"] = {
+    "arm": {f"e4form_r{r:g}_rate{lam:g}": {**_ATT05, **E4_FORM, "radius": float(r), "rate_lambda": lam}
+            for lam in (1.0, 2.0, 4.0) for r in (4.5, 6)},
+    "seed": [43],
+}
 
 
 def _flatten(cfg: dict) -> dict:
