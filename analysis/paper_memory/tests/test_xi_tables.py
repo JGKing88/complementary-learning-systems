@@ -300,6 +300,46 @@ def test_atomic_write(sets, monkeypatch):
                           xt.arena_table(_field(), sets["test"][0]))
 
 
+def test_source_settings_reads_the_run(tmp_path, monkeypatch):
+    """The run records run_manifest.file_digest (the first megabyte's sha256);
+    the source check compares that, and the table records both digests."""
+    import dataclasses
+
+    import run_manifest
+    from hopfield_nav.config import TrainConfig
+
+    enc = tmp_path / "encoder_final.pt"
+    enc.write_bytes(bytes(range(256)) * 6000)            # 1.5 MB
+    cfg = TrainConfig()
+    cfg.encoder_checkpoint, cfg.encoder_gain = str(enc), xt.ENCODER_GAIN
+    cfg.vectorhash.lambdas = [11, 12, 13]
+    cfg.vectorhash.static_vectorhash = True
+    run = {"config": dataclasses.asdict(cfg),
+           "encoder": {"path": str(enc), "sha256": run_manifest.file_digest(enc),
+                       "encoder_type": "ideal_threshold", "out_dim": 1024}}
+    rj = tmp_path / "run.json"
+    rj.write_text(json.dumps(run))
+    monkeypatch.setattr(xt, "ENCODER_PATH", str(enc))
+    monkeypatch.setattr(xt, "config_run_json", lambda seed=42: rj)
+    src = xt.source_settings()
+    whole = hashlib.sha256(enc.read_bytes()).hexdigest()
+    assert src["encoder"]["sha256"] == whole
+    assert src["encoder"]["first_mb_sha256"] == run["encoder"]["sha256"] != whole
+    assert src["scaffold"]["Npos"] == 11 * 12 * 13
+    assert src["scaffold"]["fwhm_ratio"] == cfg.fwhm_ratio
+    # The encoder file changed since the run: refused.
+    enc.write_bytes(b"x" + enc.read_bytes()[1:])
+    with pytest.raises(xt.XiTableError, match="first megabyte"):
+        xt.source_settings()
+    # Another encoder, gain or aliasing than the contract's: refused.
+    for field, value in (("encoder_gain", 5.0), ("encoder_checkpoint", "/other.pt")):
+        run2 = json.loads(json.dumps(run))
+        run2["config"][field] = value
+        rj.write_text(json.dumps(run2))
+        with pytest.raises(xt.XiTableError):
+            xt.source_settings()
+
+
 def test_check(sets):
     src = _source()
     xt.build(STREAM, "test", 0, field=_field(), source=src)
