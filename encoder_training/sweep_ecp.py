@@ -2636,6 +2636,23 @@ WAVES["w75_e4_kernel"] = {
                               "exclude_cross_env_pairs": False}},
     "seed": [43, 44],
 }
+# W76 -- Stage 3: the claim loss (w73's) with a multiplicative network. Every MLP and distilled
+# fit keeps one-module revival aliases (k(792) 0.5-0.8); E4 has none because each of its units
+# sums plane waves that use all three modules. A complex sigma-pi unit is one such wave when its
+# per-module tables are harmonics. Bump 0.10 keeps the high module harmonics (|j|^2 = 36 at
+# 0.28 instead of 3e-4). mlp256_f10 separates the bump from the network. Radius 4 and 5 bracket
+# E4's half-width for the MLP (w73/w73b); the slope may differ for these networks.
+_SP = {"spc1024": dict(encoder_type="sigma_pi_complex", hidden_dim=1024),
+       "sp4096": dict(encoder_type="sigma_pi", hidden_dim=4096),
+       "mlp256": dict()}
+WAVES["w76_e4_sigma_pi"] = {
+    "arm": {f"{net}_f{int(f * 100)}_r{r:g}": {**_ATT05, **E4_FORM, **_SP[net],
+                                               "fwhm_ratio": f, "radius": float(r)}
+            for net, f in (("spc1024", 0.10), ("spc1024", 0.25), ("sp4096", 0.10),
+                           ("mlp256", 0.10))
+            for r in (4, 5)},
+    "seed": [43],
+}
 
 
 def _flatten(cfg: dict) -> dict:
