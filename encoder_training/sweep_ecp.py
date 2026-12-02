@@ -2748,6 +2748,10 @@ def main() -> None:
                         "partition is GPU-limited and a run uses ~6%% of one)")
     p.add_argument("--partition", default=SLURM["partition"],
                    help="Slurm partition list, e.g. pi_evelina9,ou_bcs_normal")
+    p.add_argument("--exclude", default="node3804",
+                   help="nodes to keep jobs off. node3804's GPUs fail CUDA init (device=1, "
+                        "num_gpus=1) and the job still exits 0, so a run there looks COMPLETED "
+                        "after a few seconds with a traceback in train.log")
     p.add_argument("--time", default=SLURM["time"],
                    help="wall clock. The default suits an arm at ~17 "
                         "epochs/min; uniformity runs at ~11 and needs more. A "
@@ -2832,6 +2836,7 @@ def main() -> None:
 #SBATCH --gres={SLURM["gres"]}
 #SBATCH --mem={SLURM["mem"]}
 #SBATCH --partition={args.partition}
+#SBATCH --exclude={args.exclude}
 #SBATCH --output={sweep_dir}/slurm/slurm-%j_g{g:03d}.out
 
 module load miniforge/24.3.0-0
