@@ -78,6 +78,14 @@ fi
 Q_ONLY=${Q_ONLY:-0}
 Q_ENV=""; Q_TAG=""
 if [ "$Q_ONLY" = "1" ]; then Q_ENV="INPUT_HOPFIELD_MULTISTEP=none "; Q_TAG=q; fi
+# MULTISTEP gives the recall depths of the extra q channels, in place of
+# d0_base's depth 1 (a copy of q). MULTISTEP=2 feeds q after one step (the
+# signal slot) and q after two steps; the run name gets "m2".
+MULTISTEP=${MULTISTEP:-}
+if [ -n "$MULTISTEP" ]; then
+  if [ "$Q_ONLY" = "1" ]; then echo "ERROR: Q_ONLY and MULTISTEP are alternatives" >&2; exit 1; fi
+  Q_ENV="INPUT_HOPFIELD_MULTISTEP='$MULTISTEP' "; Q_TAG=m$(echo "$MULTISTEP" | tr -d ' ')
+fi
 RECIPE=${RECIPE:-d0_base}
 GEN=${GEN:-0}
 EVAL_PARTITION=${EVAL_PARTITION:-$PARTITION}
