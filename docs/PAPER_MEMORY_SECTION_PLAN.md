@@ -174,9 +174,13 @@ role="split")` in `generate.py`) and leaves its own unused wall seeds. A test
 set built for seed 42 is new only for seed 42: for a seed-43 model about 80%
 of its goals would sit on cells it trained on. So each test set is minted
 from its stream's own split (`--split place=ood,wall=held_out,goal=held_out`,
-with `--val_seed` set to the protocol seed), saved as files that every
-model's code reads, and models compared head to head share a stream: each
-model's seed s is tested on stream s's test sets.
+with the val seed derived from the stream and the protocol seed, so that
+each training seed's test sets are drawn independently), saved as files that
+every model's code reads, and models compared head to head share a stream:
+each model's seed s is tested on stream s's test sets. With the bare protocol
+seed as the val seed, streams 42 and 43 drew the same walls at the same
+protocol seed, which would make error bars over training seeds understate
+test-set variance (changed 2026-12-02, before any run used the sets).
 
 | model | one update uses the stream's next 20 arenas as |
 |---|---|
@@ -210,7 +214,7 @@ procedure".
 |---|---|---|
 | Agent-HaSH's training | exploit regime: the goal is pre-loaded (no store in training); a goal touch teleports the agent to a random cell of the same arena, its controller state carried (`--no-reset_state_on_teleport`). Explore regime: goals off | more navigation in the same rollout, up to 100 steps |
 | the in-context agent's and the meta-learned in-weights agents' training | the trial ends | k consecutive trials in the new arena, then a pass over the earlier arenas (§2.5) |
-| every test | the trial ends on arrival (`evaluation/protocols.py`, ENDS_ON_ARRIVAL) | the next trial starts at a random cell |
+| every test | the trial ends on arrival (`evaluation/protocols.py`, ENDS_ON_ARRIVAL) | the next trial starts at a random cell outside the goal radius (a start inside it would succeed at step 0) |
 
 For the in-context agent, teleporting and starting a new trial in the same
 arena are the same experience: its state carries either way, and supervised
@@ -1178,7 +1182,7 @@ keys; N_train = 3; the lookup-table and plastic-network memory reruns.
 | in-context agent lifetimes with k consecutive trials per new arena, then a pass over the earlier ones | `rollout/lifetime.py` protocol order |
 | in-context agent on the protocol: held-out episodes from state copies; the two one-variable conditions | |
 | the held-out protocol script: at 78cb61b `run_agenthash_heldout.sh` already takes the checkpoint and passes `--heldout_eval_steps`, but it uses `--env_seed`, which ignores `--split` (`agenthash.py`), at goal radius 0.5 with 5 arenas; it must read the per-stream test sets from the held-out half at goal radius 1 | |
-| test sets minted per training stream (`--split place=ood,wall=held_out,goal=held_out`, `--val_seed` = protocol seed), saved as files every model's code reads | §1 |
+| test sets minted per training stream (`--split place=ood,wall=held_out,goal=held_out`, val seed derived from stream and protocol seed), saved as files every model's code reads | §1 |
 | aided arm: decode pretraining and displacement head for the in-context agent | `analysis/idea3/pretrain_decode.py`, §7.6 of `GRID_MLP_NAV_PLAN.md` |
 | arena-identity probe on the in-context agent's block-end states | §2.7 |
 

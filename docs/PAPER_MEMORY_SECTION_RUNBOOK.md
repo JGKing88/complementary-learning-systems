@@ -85,6 +85,21 @@ everything to main, and started wave 1 the same day.
 
 Listed in §12; approved and applied to the plan (revision 11) on 2026-12-02.
 
+### 0.4 Decisions made while building, for Jack at R1
+
+Small choices the plan and runbook did not settle, made by the orchestrator
+before any result existed, so that no choice could follow a result. Each
+applies to every model alike. Jack can reverse any of them at R1; the cost of
+doing so is noted.
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-02 | seed 44 relaunched from a detached worktree on the pool after a first launch from a snapshot | D12: a snapshot of 78cb61b records no sha in `run.json` | none |
+| 12-02 | the stream holds no exploit/explore regimes; its sidecar keeps the refresher's initial draw, which no update trained on | only Agent-HaSH's own training used regimes; test sets must still exclude the initial draw's walls | none |
+| 12-02 | the per-update arena check also hashes the built walls and panorama, not only the spec fields | a loader that built different walls from the same seed would otherwise pass | none |
+| 12-02 | start cells exclude cells within the goal radius (at radius 1, the goal and its 4 neighbours) | a start inside the radius succeeds at step 0 and gives SPL a zero-length path; at Fig 3's radius 0.5 the rule equals the old one | re-mint nothing; rerun any protocol run made before the change |
+| 12-02 | the test and tuning sets' val seed is derived from the stream, the kind and the protocol seed, not the bare protocol seed | with the bare seed, streams 42 and 43 shared walls at the same protocol seed, so error bars over training seeds would understate test-set variance | re-mint the sets (seconds) and rerun protocol runs made before |
+
 ---
 
 ## 1. Threads and order
@@ -209,8 +224,9 @@ depends on it.
 stream and protocol seed: 30 arenas in the held-out half at the 80-cell
 spacing, walls from wall seeds the stream never used, and goals in the
 stream's reserved cells (`--split place=ood,wall=held_out,goal=held_out`,
-with `--val_seed` set to the protocol seed). Runs with 10 arenas use the
-first 10.
+with the val seed derived from the stream, the kind and the protocol seed,
+so that streams do not share walls). Runs with 10 arenas use the first 10.
+Minting needs no scaffold and takes about 1.5 s per set.
 
 Tuning sets (D9) are minted the same way, with protocol seeds 9001 and 9002,
 10 arenas, and wall seeds disjoint from every test set of that stream.
@@ -220,7 +236,9 @@ Every episode's start cell comes from one function,
 counter-based random generator keyed on those values, where `phase` is the
 store-allowed episode, the per-update evaluation or the block-end
 evaluation. Every model in a comparison then starts each episode at the same
-cell.
+cell. It draws uniformly over the arena's cells outside the goal radius (at
+radius 1, every cell but the goal and its 4 neighbours; at radius 0.5, every
+cell but the goal, the old protocol's rule).
 
 Acceptance:
 - no test or tuning arena lies in the training half;
