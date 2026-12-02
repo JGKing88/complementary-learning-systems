@@ -206,6 +206,14 @@ def test_batched_and_unbatched_evaluation_agree(model):
         assert diff < 1e-4, key
 
 
+def test_a_model_turns_cudnn_tf32_off_and_the_run_records_it():
+    """With TF32 a row's actions depend on its batch by 1e-3 (job 31391811)."""
+    torch.backends.cudnn.allow_tf32 = True
+    d = AgentHashAdapter(fake_model()).describe()
+    assert torch.backends.cudnn.allow_tf32 is False
+    assert d["cudnn_allow_tf32"] is False and d["cuda_matmul_allow_tf32"] is False
+
+
 def test_records_fit_the_store_schemas(model):
     arenas = arenas_for(model, 3, goal_radius=2.5)
     rec = _run(AgentHashAdapter(model), arenas, schedule=4, E=3)
