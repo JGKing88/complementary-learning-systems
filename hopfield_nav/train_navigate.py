@@ -61,6 +61,8 @@ from .rollout import lifetime
 from .training.refresh import Cadence, Refresher
 from .training.refresh import ARENA_HASHES_NAME, StreamRefresher, stream_from_config
 from .training import resume as resume_io
+from .training import step_targets as step_targets_io
+from .training.lifetime_gate import LifetimeGate
 from .memory import backend as memory_backend
 from .training.stages import (
     Knobs, ScheduleError, Stage, format_schedule, parse_schedule, resolve,
@@ -406,6 +408,27 @@ def run_navigate(
     synth = (Synth(cfg, device) if getattr(cfg, "synth_rehearsal_steps", 0) > 0
              else None)
 
+    # B13: the curriculum gate on arenas per lifetime, and the checkpoints at
+    # environment-step targets. Both carry state that --continue_from restores
+    # exactly: the gate's n and window, and which targets are already saved.
+    gate = None
+    if getattr(cfg, "lifetime_gate", None) is not None:
+        gate = LifetimeGate(cfg.lifetime_gate, cfg.lifetime_gate_window,
+                            cfg.lifetime_gate_start)
+        if (resume_state or {}).get("lifetime_gate") is not None:
+            gate.load_state_dict(resume_state["lifetime_gate"])
+        print(f"Lifetime gate: {gate.describe()}", flush=True)
+    step_targets = [int(t) for t in (getattr(cfg, "ckpt_step_targets", None) or [])]
+    step_targets_saved = [int(t) for t in
+                          (resume_state or {}).get("step_targets_saved", [])]
+    stop_at_cap = bool(step_targets) and bool(
+        getattr(cfg, "stop_at_last_step_target", False))
+    if step_targets:
+        print("Step-target checkpoints: "
+              + " ".join(step_targets_io.label(t) for t in step_targets)
+              + (f" (the run stops at {step_targets_io.label(max(step_targets))})"
+                 if stop_at_cap else ""), flush=True)
+
     for update in range(start_update + 1, n_updates_total + 1):
         stage, local_update = stage_at(stages, update)
 
@@ -566,18 +589,27 @@ def run_navigate(
         t_beta = float(knobs.beta) if is_sup else None
         if is_lifetime:
             cfg.hopfield.novelty_reward = knobs.novelty
+            # B13: arenas per lifetime from the curriculum gate (the stage's
+            # `envs` is its ceiling), and with lifetime_order "stream" the
+            # update's train envs in index order, in disjoint blocks.
+            n_life = gate.arenas(knobs.envs) if gate is not None else knobs.envs
+            stream = getattr(cfg, "lifetime_order", "random") == "stream"
             for w_idx, world in enumerate(worlds):
                 collector = RolloutCollector(world.field, cfg, embed_dim, device)
-                for _rep in range(n_reps):
-                    # Which arenas, and in which order they are introduced,
-                    # re-drawn per lifetime from the run's own RNG.
-                    pick = np.random.permutation(len(world.envs))[:knobs.envs]
+                blocks = (lifetime.stream_lifetimes(len(world.envs), knobs.envs,
+                                                    n_life) if stream else None)
+                for _rep in range(len(blocks) if stream else n_reps):
+                    # Which arenas, and in which order they are introduced:
+                    # re-drawn per lifetime from the run's own RNG, or under
+                    # "stream" the next block of envs in index order.
+                    pick = (blocks[_rep] if stream else
+                            np.random.permutation(len(world.envs))[:n_life])
                     _rs, _order = lifetime.run_lifetime(
                         collector, agent, [world.envs[k] for k in pick],
-                        [world.offsets[k] for k in pick], n_envs=knobs.envs,
+                        [world.offsets[k] for k in pick], n_envs=n_life,
                         iters=knobs.iters, epsilon=0.0 if is_sup else knobs.eps,
                         update_idx=update, teacher_beta=t_beta,
-                        teacher_noise_deg=cfg.teacher_noise_deg)
+                        teacher_noise_deg=cfg.teacher_noise_deg, k=knobs.k)
                     rollouts.extend(_rs)
                     pre_flags.extend([False] * len(_rs))
                     lifetime_packed.append(lifetime.pack(_rs))
@@ -663,6 +695,7 @@ def run_navigate(
             else int(r.rewards.numel())
             for r in rollouts)
         cum_episodes += n_episodes_now
+        cum_before = cum_env_steps
         cum_env_steps += n_env_steps_now
 
         t_roll_acc += time.time() - t_roll0
@@ -692,7 +725,8 @@ def run_navigate(
         if is_sup:
             losses = sup_update(agent, ppo_rollouts, cfg.ppo, optimizer,
                                 epochs=cfg.sup_epochs,
-                                n_minibatches=cfg.ppo.n_minibatches)
+                                n_minibatches=cfg.ppo.n_minibatches,
+                                accum_chunks=int(getattr(cfg, "sup_accum_chunks", 1) or 1))
             losses["beta"] = t_beta
         else:
             losses = ppo_update(agent, ppo_rollouts, cfg.ppo, optimizer,
@@ -746,6 +780,20 @@ def run_navigate(
             n_cells=float(cfg.env.size * cfg.env.size))
             if is_task else {})
         lt_now = lifetime.summarise(lifetime_out) if is_lifetime else {}
+        if gate is not None and is_lifetime:
+            # B13: logged every update, so the curriculum can be read off
+            # the log. A move takes effect from the next update.
+            _n_was = gate.n
+            _moved = gate.observe(lifetime_out, n_max=knobs.envs, update=update,
+                                  cum_env_steps=cum_env_steps)
+            _mem = (f" | gpu_peak alloc={torch.cuda.max_memory_allocated() / 2**30:.1f}GB"
+                    f" reserved={torch.cuda.max_memory_reserved() / 2**30:.1f}GB"
+                    if device.type == "cuda" else "")
+            print(f"  u{update} lifetime gate: arenas={n_life} | "
+                  + gate.describe()
+                  + (f" | MOVED {_n_was} -> {gate.n}" if _moved else "")
+                  + f" | steps={n_env_steps_now}" + _mem,
+                  flush=True)
 
         if use_wandb:
             import wandb
@@ -785,6 +833,12 @@ def run_navigate(
             for k, v in lt_now.items():
                 if v == v:
                     log[f"train/lifetime/{k}"] = v
+            if gate is not None and is_lifetime:
+                log["train/lifetime_gate/arenas"] = n_life
+                log["train/lifetime_gate/n_next"] = gate.n
+                _gr = gate.rate()
+                if _gr == _gr:
+                    log["train/lifetime_gate/known_reached"] = _gr
             for k, v in task_now.items():
                 if v == v:  # skip NaN
                     log[f"train/task/{k}"] = v
@@ -857,7 +911,14 @@ def run_navigate(
         # checkpoints, and `analysis.trajectories` -- whose rows are one
         # checkpoint each -- had nothing to draw. `--ckpt_every` defaults to
         # `--eval_every`, so an existing command line is unchanged.
-        if update % max(ckpt_every, 1) == 0:
+        # B13: the step targets this update reached, and whether it reached
+        # the last one with the stop on. Without --ckpt_step_targets both are
+        # empty or False, and the block below runs as it always has.
+        crossed = step_targets_io.crossed(step_targets, cum_before,
+                                          cum_env_steps, step_targets_saved)
+        stop_now = stop_at_cap and cum_env_steps >= max(step_targets)
+        periodic = update % max(ckpt_every, 1) == 0 or stop_now
+        if periodic or crossed:
             # Rewrite `world.json` first, so the summary this checkpoint carries
             # names the file as it now stands. The `used` union grows with every
             # refresh tick, and it is what a later `make_val_set` excludes
@@ -866,14 +927,28 @@ def run_navigate(
             if record_world is not None:
                 ckpt_world = record_world()
             os.makedirs(cfg.save_dir, exist_ok=True)
-            torch.save({
+            ckpt_payload = {
                 "agent_state_dict": agent.state_dict(),
                 "config": ckpt_config,
                 "world_spec": ckpt_world,
                 "update": update,
                 "cum_episodes": cum_episodes,
                 "cum_env_steps": cum_env_steps,
-            }, os.path.join(cfg.save_dir, f"navigate_u{update}.pt"))
+            }
+            if gate is not None:
+                ckpt_payload["lifetime_gate"] = gate.state_dict()
+            for _t in crossed:
+                _name = step_targets_io.filename(_t)
+                torch.save({**ckpt_payload, "step_target": _t},
+                           os.path.join(cfg.save_dir, _name))
+                run_manifest.record_checkpoint(cfg.save_dir, _name, update)
+                step_targets_saved.append(_t)
+                print(f"  step target {step_targets_io.label(_t)} reached at "
+                      f"u{update} (cum_env_steps={cum_env_steps}): {_name}",
+                      flush=True)
+        if periodic:
+            torch.save(ckpt_payload,
+                       os.path.join(cfg.save_dir, f"navigate_u{update}.pt"))
             run_manifest.record_checkpoint(
                 cfg.save_dir, f"navigate_u{update}.pt", update)
             # The rolling resume point, beside the fork point rather than inside
@@ -894,7 +969,17 @@ def run_navigate(
                                   "dist_rng": (dist_rng.get_state()
                                                if dist_rng is not None else None),
                                   "env_rng": resume_io.env_rng_states(
-                                      worlds, eval_world)})
+                                      worlds, eval_world),
+                                  # B13; absent without its flags.
+                                  **({"lifetime_gate": gate.state_dict()}
+                                     if gate is not None else {}),
+                                  **({"step_targets_saved": list(step_targets_saved)}
+                                     if step_targets else {})})
+        if stop_now:
+            print(f"  stopping at u{update}: cum_env_steps={cum_env_steps} "
+                  f"reached the last step target "
+                  f"{step_targets_io.label(max(step_targets))}", flush=True)
+            break
 
     do_eval(cfg, agent, eval_world, device, "after_navigate", use_wandb,
             max_steps=eval_max_steps)
@@ -932,6 +1017,10 @@ def train_navigate(
     encoder, enc_cfg, encoder_gain = load_encoder(
         cfg.encoder_checkpoint, str(device), cfg.encoder_gain)
     embed_dim = enc_cfg.out_dim
+    if getattr(cfg.agent, "encoded_state_unit_var", False):
+        # B13: the agent's xi-scale buffer is sized from the config, so a
+        # checkpoint's config alone rebuilds it.
+        cfg.agent.encoded_state_dim = int(embed_dim)
     validate_config(enc_cfg, cfg.vectorhash.lambdas, encoder_gain, cfg.fwhm_ratio)
     cfg.encoder_gain = encoder_gain
     if cfg.hopfield.beta is None:
@@ -979,6 +1068,15 @@ def train_navigate(
     agent = build_agent(cfg, input_dim, action_bounds=action_bounds_from(cfg.env),
                         specs=channels.channel_specs(cfg.agent, embed_dim,
                                                      cfg.env.observation_size)).to(device)
+    if getattr(cfg.agent, "encoded_state_unit_var", False):
+        # B13: xi's fixed per-element scale, from the scaffold over the
+        # training region (policy/xi_scale.py). A fork or a continuation
+        # replaces it just below with the one its checkpoint carries.
+        from .policy import xi_scale
+        _xi, _xi_info = xi_scale.unit_var_scale(field.encoded_Phi, cfg.place_region)
+        with torch.no_grad():
+            agent.encoded_state_scale.copy_(_xi.to(device))
+        print(xi_scale.describe(_xi_info), flush=True)
 
     if load_checkpoint is not None:
         ck = torch.load(load_checkpoint, map_location=device, weights_only=False)
@@ -2012,7 +2110,63 @@ def build_parser() -> argparse.ArgumentParser:
                    help="GAE lambda (PPOConfig default 0.95).")
     p.add_argument("--vf_coef", type=float, default=None,
                    help="Value-loss weight (PPOConfig default 0.5).")
+    _add_b13_args(p)
     return p
+
+
+# B13 (paper memory wave 1): the in-context agent's lifetimes, xi at unit
+# variance and step-target checkpoints. Every flag defaults to off.
+CFG_FIELDS.update({
+    "encoded_state_unit_var": ("agent.encoded_state_unit_var",),
+    "ckpt_step_targets": ("ckpt_step_targets",),
+    "stop_at_last_step_target": ("stop_at_last_step_target",),
+    "lifetime_order": ("lifetime_order",),
+    "lifetime_gate": ("lifetime_gate",),
+    "lifetime_gate_window": ("lifetime_gate_window",),
+    "lifetime_gate_start": ("lifetime_gate_start",),
+    "sup_accum_chunks": ("sup_accum_chunks",),
+})
+
+
+def _add_b13_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("paper memory B13: lifetimes, xi scale, step targets")
+    g.add_argument("--encoded_state_unit_var", action=argparse.BooleanOptionalAction,
+                   default=False,
+                   help="Scale the xi input (--input_encoded_state) to unit variance "
+                        "per element, by a scale computed once from the scaffold's "
+                        "codes over --place_region and saved in the checkpoint "
+                        "(policy/xi_scale.py). Never a batch statistic.")
+    g.add_argument("--ckpt_step_targets", type=step_targets_io.parse_target,
+                   nargs="+", default=None,
+                   help="Save navigate_s<label>.pt the first time cum_env_steps "
+                        "reaches each of these, e.g. 1M 2M 4M 8M 16M 32M 64M 128M "
+                        "160M. Any stage.")
+    g.add_argument("--stop_at_last_step_target", action=argparse.BooleanOptionalAction,
+                   default=False,
+                   help="End the run at the update that reaches the largest "
+                        "--ckpt_step_targets (the budget cap).")
+    g.add_argument("--lifetime_order", choices=("random", "stream"), default="random",
+                   help="Lifetime stages: 'random' (default) draws each lifetime's "
+                        "arenas from a fresh permutation, so two lifetimes may "
+                        "share; 'stream' takes the update's train envs in index "
+                        "order in disjoint blocks of the stage's envs (20 envs, "
+                        "envs=10: arenas 0-9 and 10-19).")
+    g.add_argument("--lifetime_gate", type=float, default=None,
+                   help="Curriculum gate on arenas per lifetime: start at "
+                        "--lifetime_gate_start and move n -> n + 1 (up to the "
+                        "stage's envs) when revisit success on found goals over "
+                        "the last --lifetime_gate_window lifetimes at n reaches "
+                        "this. Off by default.")
+    g.add_argument("--lifetime_gate_window", type=int, default=200,
+                   help="Lifetimes the gate pools (one lifetime = one block of "
+                        "arenas with all its rows).")
+    g.add_argument("--lifetime_gate_start", type=int, default=2,
+                   help="Arenas per lifetime when the gate starts.")
+    g.add_argument("--sup_accum_chunks", type=int, default=1,
+                   help="sup=1 stages: run each minibatch's sequences in this many "
+                        "chunks, accumulating gradients into one optimizer step "
+                        "(runbook gate G2, when whole-lifetime backpropagation "
+                        "does not fit in GPU memory). 1 = off.")
 
 
 def main():
@@ -2108,13 +2262,17 @@ def main():
         p.error("--synth_rehearsal_steps needs --memory_backend none, "
                 "--input_grid_code and --aux_disp_weight > 0")
     if any(st.sup for st in stages):
-        # The teacher's labels need idea 3's carried state and the
-        # displacement head (GRID_MLP_NAV_PLAN §7.6).
+        # The teacher's labels need idea 3's carried state (GRID_MLP_NAV_PLAN
+        # §7.6). Supervised task stages also need the displacement head; B13
+        # lifts that for lifetime stages, whose main arm in the paper has
+        # neither the auxiliary loss nor the grid code (plan section 2.5).
         if not memory_backend.is_none(cfg):
             p.error("sup=1 stages are idea 3's (--memory_backend none)")
-        if cfg.agent.aux_disp_weight <= 0:
-            p.error("sup=1 stages need --aux_disp_weight > 0 (the displacement "
-                    "head carries the dense goal signal)")
+        if cfg.agent.aux_disp_weight <= 0 and any(
+                st.sup and st.kind == "task" for st in stages):
+            p.error("sup=1 task stages need --aux_disp_weight > 0 (the "
+                    "displacement head carries the dense goal signal)")
+    _check_b13(cfg, stages, p.error)
     trainable4 = bool(getattr(cfg.agent, "trainable_memory", False))
     if trainable4 and getattr(cfg.agent, "recurrent_memory_checkpoint", ""):
         p.error("--trainable_memory and --recurrent_memory_checkpoint are two arms; "
@@ -2171,6 +2329,51 @@ _CONTINUE_RECIPE = frozenset({"synth_rehearsal_iters", "synth_rehearsal_tbptt",
                               "synth_rehearsal_prefind",
                               "synth_rehearsal_pursue_known"})
 _CONTINUE_ALLOWED = frozenset({"continue_from", "device", "schedule"}) | _CONTINUE_RECIPE
+
+
+def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
+    """Refuse B13 settings that would be silently ignored or cannot run."""
+    if cfg.ckpt_step_targets:
+        try:
+            cfg.ckpt_step_targets = step_targets_io.parse_targets(cfg.ckpt_step_targets)
+        except ValueError as exc:
+            fail(f"--ckpt_step_targets: {exc}")
+    if cfg.stop_at_last_step_target and not cfg.ckpt_step_targets:
+        fail("--stop_at_last_step_target stops at the largest --ckpt_step_targets; "
+             "give the targets")
+    if cfg.agent.encoded_state_unit_var and not cfg.agent.input_encoded_state:
+        fail("--encoded_state_unit_var scales xi, so it needs --input_encoded_state")
+    life = [st for st in stages if st.kind == "lifetime"]
+    if cfg.lifetime_order != "random" or cfg.lifetime_gate is not None:
+        if not life:
+            fail("--lifetime_order stream and --lifetime_gate act on lifetime "
+                 "stages; the schedule has none")
+        unset = [format_schedule([st]) for st in life if st.envs is None]
+        if unset:
+            fail("--lifetime_order stream and --lifetime_gate read a lifetime "
+                 f"stage's envs as its block size and ceiling; give envs= in {unset}")
+    if cfg.lifetime_order == "stream":
+        bad = [st.envs for st in life if cfg.envs_per_world % st.envs]
+        if bad:
+            fail(f"--lifetime_order stream cuts --envs_per_world "
+                 f"{cfg.envs_per_world} into disjoint blocks of envs; envs={bad[0]} "
+                 "does not divide it")
+        if max(int(getattr(cfg, "env_repeats", 1) or 1), 1) != 1:
+            fail("--lifetime_order stream runs each block of envs once per "
+                 "update; --env_repeats must be 1")
+    if cfg.lifetime_gate is not None:
+        if not 0.0 <= cfg.lifetime_gate <= 1.0:
+            fail(f"--lifetime_gate {cfg.lifetime_gate} is a success rate in [0, 1]")
+        if cfg.lifetime_gate_window < 1:
+            fail("--lifetime_gate_window must be at least 1")
+        if not 1 <= cfg.lifetime_gate_start <= min(st.envs for st in life):
+            fail(f"--lifetime_gate_start {cfg.lifetime_gate_start} must be between "
+                 f"1 and the smallest lifetime stage's envs")
+    if cfg.sup_accum_chunks < 1:
+        fail("--sup_accum_chunks must be at least 1")
+    if cfg.sup_accum_chunks > 1 and not any(st.sup for st in stages):
+        fail("--sup_accum_chunks splits the supervised update; the schedule has "
+             "no sup=1 stage")
 
 
 # Sentinel defaults for the schedule comparison below. `resolve` overwrites a

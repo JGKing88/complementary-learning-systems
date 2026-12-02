@@ -44,11 +44,48 @@ def protocol_order(n_envs: int, iters: int) -> list[int]:
     return order
 
 
+def block_order(n_envs: int, k: int) -> list[int]:
+    """Arena index of each trial when block i is ``k`` consecutive trials in
+    the new arena i, then one trial in each earlier arena 0..i-1, in order.
+
+    ``n_envs * k + n_envs * (n_envs - 1) / 2`` trials: 145 at 10 arenas and
+    k = 10, where arena 0 gets 19 trials and arena 9 gets 10 (B13, paper
+    memory plan section 2.5).
+    """
+    order: list[int] = []
+    for i in range(int(n_envs)):
+        order.extend([i] * int(k))
+        order.extend(range(i))
+    return order
+
+
+def stream_lifetimes(n_train_envs: int, block: int, n_envs: int) -> list[list[int]]:
+    """Env indices of each lifetime under ``lifetime_order == "stream"``.
+
+    The update's train envs, in index order, are cut into consecutive disjoint
+    blocks of ``block`` (the stage's ``envs``); each lifetime takes the first
+    ``n_envs`` of its block, so while a curriculum is below ``block`` arenas
+    the rest of each block goes unused. 20 envs, block 10, n_envs 10 give
+    [0..9] and [10..19].
+    """
+    if block < 1 or n_train_envs % block:
+        raise ValueError(f"stream lifetimes cut {n_train_envs} train envs into "
+                         f"blocks of {block}; it must divide them")
+    if not 1 <= n_envs <= block:
+        raise ValueError(f"a lifetime of {n_envs} arenas does not fit a block "
+                         f"of {block}")
+    return [list(range(s, s + n_envs)) for s in range(0, n_train_envs, block)]
+
+
 def run_lifetime(collector, agent, envs, offsets, *, n_envs: int, iters: int,
                  epsilon: float, update_idx: int = 0, h0=None,
-                 teacher_beta: float | None = None, teacher_noise_deg: float = 30.0):
+                 teacher_beta: float | None = None, teacher_noise_deg: float = 30.0,
+                 k: int | None = None):
     """Run one lifetime per row over ``envs[:n_envs]``; returns
     ``(rollouts, order)``, one rollout per trial.
+
+    The trial order is ``protocol_order(n_envs, iters)``, or with ``k`` given,
+    ``block_order(n_envs, k)``.
 
     The collector reads novelty off its own config, so the caller sets
     ``cfg.hopfield.novelty_reward`` before calling, as the composer does for
@@ -58,7 +95,7 @@ def run_lifetime(collector, agent, envs, offsets, *, n_envs: int, iters: int,
         raise ValueError(f"a lifetime of {n_envs} arenas needs as many envs, "
                          f"got {len(envs)}")
     B = collector.B
-    order = protocol_order(n_envs, iters)
+    order = block_order(n_envs, k) if k else protocol_order(n_envs, iters)
     fired = [None] * n_envs
     h = h0
     rollouts = []
@@ -214,4 +251,6 @@ def summarise(outcomes: list[dict]) -> dict[str, float]:
     }
 
 
-__all__ = ["OPTIONAL_TIME_FIELDS", "pack", "pad_common", "protocol_order", "run_lifetime", "summarise", "trial_outcomes"]
+__all__ = ["OPTIONAL_TIME_FIELDS", "block_order", "pack", "pad_common",
+           "protocol_order", "run_lifetime", "stream_lifetimes", "summarise",
+           "trial_outcomes"]

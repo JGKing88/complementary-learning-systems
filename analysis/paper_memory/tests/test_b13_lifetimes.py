@@ -1,0 +1,443 @@
+"""B13: the in-context agent's lifetimes, curriculum gate, xi scale and
+step-target checkpoints (runbook section 4.4).
+
+The fast tests run on CPU without a scaffold. The one slow test trains a tiny
+model end to end through ``train_navigate`` and checks that a continued run
+reproduces the uninterrupted one bit for bit, the gate's state included.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from hopfield_nav.config import AgentConfig
+from hopfield_nav.policy import xi_scale
+from hopfield_nav.policy.agent import NavAgent, compute_input_dim
+from hopfield_nav.rollout.lifetime import block_order, stream_lifetimes
+from hopfield_nav.training import step_targets as st
+from hopfield_nav.training.lifetime_gate import LifetimeGate
+from hopfield_nav.training.stages import (
+    Knobs, ScheduleError, format_schedule, parse_schedule, resolve,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+# ---------------------------------------------------------------------------
+# Block order
+# ---------------------------------------------------------------------------
+
+def test_block_order_k10_n10_is_145_trials_in_the_stated_order():
+    order = block_order(10, 10)
+    assert len(order) == 145
+    want = []
+    for i in range(10):
+        want += [i] * 10          # k consecutive trials in the new arena
+        want += list(range(i))    # then one trial in each earlier arena, in order
+    assert order == want
+    # The plan's counts: arena 0 gets 19 trials, arena 9 gets 10.
+    counts = np.bincount(order, minlength=10)
+    assert counts.tolist() == [19, 18, 17, 16, 15, 14, 13, 12, 11, 10]
+    # Spot checks against the definition.
+    assert order[:10] == [0] * 10
+    assert order[10:21] == [1] * 10 + [0]
+    assert order[-19:] == [9] * 10 + list(range(9))
+
+
+@pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (3, 1), (5, 4)])
+def test_block_order_length(n, k):
+    assert len(block_order(n, k)) == n * k + n * (n - 1) // 2
+
+
+# ---------------------------------------------------------------------------
+# Stream-order lifetimes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("n", range(2, 11))
+def test_stream_lifetimes_are_disjoint_and_in_index_order(n):
+    lives = stream_lifetimes(20, 10, n)
+    assert lives == [list(range(0, n)), list(range(10, 10 + n))]
+    a, b = map(set, lives)
+    assert not a & b
+    for life in lives:
+        assert life == sorted(life)
+        assert all(0 <= e < 20 for e in life)
+
+
+def test_stream_lifetimes_refuse_what_does_not_fit():
+    with pytest.raises(ValueError):
+        stream_lifetimes(20, 7, 5)       # 7 does not divide 20
+    with pytest.raises(ValueError):
+        stream_lifetimes(20, 10, 11)     # more arenas than a block
+    with pytest.raises(ValueError):
+        stream_lifetimes(20, 10, 0)
+
+
+# ---------------------------------------------------------------------------
+# The schedule key
+# ---------------------------------------------------------------------------
+
+def test_k_parses_round_trips_and_resolves():
+    stages = parse_schedule("lifetime:700,envs=10,k=10,sup=1,beta=0")
+    assert stages[0].k == 10 and stages[0].envs == 10
+    assert parse_schedule(format_schedule(stages)) == stages
+    knobs = resolve(stages[0], 1, Knobs(lr=1, empty_frac=0, novelty=0, eps=0,
+                                        dist_min=0, dist_max=0, emp_dist_min=0,
+                                        emp_dist_max=0))
+    assert knobs.k == 10 and knobs.envs == 10 and knobs.sup
+
+
+@pytest.mark.parametrize("bad", ["lifetime:5,envs=3,k=2,iters=2",
+                                 "task:5,k=2", "lifetime:5,k=0"])
+def test_k_refuses_bad_stages(bad):
+    with pytest.raises(ScheduleError):
+        parse_schedule(bad)
+
+
+# ---------------------------------------------------------------------------
+# The curriculum gate
+# ---------------------------------------------------------------------------
+
+def _life(n_known, n_hit, rows=8, trials=20):
+    """A lifetime outcome with ``n_known`` known trials, ``n_hit`` reached."""
+    known = np.zeros((rows, trials), dtype=bool)
+    reached = np.zeros((rows, trials), dtype=bool)
+    flat_k, flat_r = known.reshape(-1), reached.reshape(-1)
+    flat_k[:n_known] = True
+    flat_r[:n_hit] = True
+    # Reached-but-unknown trials (searches that found the goal) must not count.
+    flat_r[n_known:n_known + 5] = True
+    return {"known": known, "reached": reached}
+
+
+def test_gate_waits_for_a_full_window_even_at_perfect_success():
+    g = LifetimeGate(0.9, 200, 2)
+    for u in range(99):
+        assert not g.observe([_life(10, 10), _life(10, 10)], n_max=10, update=u + 1)
+    assert g.n == 2
+    # Lifetimes 199 and 200: the window is full now.
+    assert g.observe([_life(10, 10), _life(10, 10)], n_max=10, update=100)
+    assert g.n == 3
+
+
+def test_gate_counts_lifetimes_not_rows():
+    g = LifetimeGate(0.9, 4, 2)
+    g.observe([_life(10, 10, rows=8)], n_max=10, update=1)
+    assert g.state_dict()["counts"] == [[10, 10]]
+
+
+@pytest.mark.parametrize("hit,moves", [(9, True), (8, False)])
+def test_gate_moves_only_at_or_above_the_threshold(hit, moves):
+    # Success exactly 0.9 moves; 0.8 does not, however long it runs.
+    g = LifetimeGate(0.9, 200, 2)
+    moved = [g.observe([_life(10, hit)], n_max=10, update=u) for u in range(1, 401)]
+    assert any(moved) == moves
+    if moves:
+        # The 200th lifetime, and 200 more at the new n (the window restarts).
+        assert [i for i, m in enumerate(moved) if m] == [199, 399]
+        assert g.n == 4
+    else:
+        assert g.n == 2
+
+
+def test_gate_pools_the_last_200_lifetimes():
+    """200 lifetimes at 0.5, then lifetimes at 1.0: the pooled rate over the
+    last 200 reaches 0.9 when 160 of them are new, not before."""
+    g = LifetimeGate(0.9, 200, 2)
+    for u in range(200):
+        assert not g.observe([_life(10, 5)], n_max=10, update=u)
+    for j in range(1, 161):
+        moved = g.observe([_life(10, 10)], n_max=10, update=200 + j)
+        assert moved == (j == 160), j
+    assert g.n == 3
+
+
+def test_gate_starts_a_new_window_after_a_move_and_stops_at_the_ceiling():
+    g = LifetimeGate(0.9, 2, 9)
+    assert g.observe([_life(4, 4), _life(4, 4)], n_max=10, update=1)
+    assert g.n == 10 and g.state_dict()["counts"] == []
+    # Still perfect, but already at the stage's envs.
+    for u in range(2, 10):
+        assert not g.observe([_life(4, 4), _life(4, 4)], n_max=10, update=u)
+    assert g.n == 10
+    assert g.arenas(10) == 10 and g.arenas(6) == 6
+    assert [m["update"] for m in g.moves] == [1]
+
+
+def test_gate_never_moves_on_a_window_without_known_trials():
+    g = LifetimeGate(0.0, 2, 2)
+    for u in range(1, 20):
+        assert not g.observe([_life(0, 0), _life(0, 0)], n_max=10, update=u)
+    assert g.rate() != g.rate()       # NaN
+
+
+def test_gate_state_round_trips_exactly():
+    a = LifetimeGate(0.9, 5, 2)
+    rng = np.random.default_rng(0)
+    for u in range(1, 30):
+        k = int(rng.integers(1, 20))
+        a.observe([_life(k, int(rng.integers(0, k + 1)))], n_max=10, update=u)
+    b = LifetimeGate(0.9, 5, 2)
+    b.load_state_dict(a.state_dict())
+    assert b.state_dict() == a.state_dict()
+    for u in range(30, 60):
+        o = [_life(10, 10)]
+        assert a.observe(o, n_max=10, update=u) == b.observe(o, n_max=10, update=u)
+    assert b.state_dict() == a.state_dict()
+    with pytest.raises(ValueError):
+        LifetimeGate(0.8, 5, 2).load_state_dict(a.state_dict())
+
+
+# ---------------------------------------------------------------------------
+# Step targets
+# ---------------------------------------------------------------------------
+
+def test_step_target_parsing_and_names():
+    wave1 = ["1M", "2M", "4M", "8M", "16M", "32M", "64M", "128M", "160M"]
+    ts = st.parse_targets(wave1)
+    assert ts == [n * 10 ** 6 for n in (1, 2, 4, 8, 16, 32, 64, 128, 160)]
+    assert [st.label(t) for t in ts] == wave1
+    assert st.filename(16_000_000) == "navigate_s16M.pt"
+    assert st.parse_target("500K") == 500_000 and st.label(500_000) == "500K"
+    assert st.parse_target("1.5M") == 1_500_000 and st.label(1_500_000) == "1500K"
+    assert st.parse_target("1234") == 1234 and st.label(1234) == "1234"
+    with pytest.raises(ValueError):
+        st.parse_targets(["1M", "1000K"])
+    with pytest.raises(ValueError):
+        st.parse_target("lots")
+
+
+def test_each_step_target_is_saved_once_even_when_one_update_crosses_two():
+    targets = st.parse_targets(["100", "200", "300", "1000"])
+    # Cumulative steps after each update; the third update jumps 150 -> 350
+    # across both 200 and 300, and two updates land exactly on a target.
+    cum = [0, 100, 150, 350, 900, 1000, 1200]
+    saved, written = [], []
+    for before, after in zip(cum[:-1], cum[1:]):
+        for t in st.crossed(targets, before, after, saved):
+            written.append((after, t))
+            saved.append(t)
+    assert written == [(100, 100), (350, 200), (350, 300), (1000, 1000)]
+    assert sorted(saved) == targets and len(set(saved)) == len(saved)
+    # A replayed update (a continuation from an earlier resume point) does not
+    # write a target again once it is recorded as saved.
+    assert st.crossed(targets, 150, 350, saved) == []
+
+
+# ---------------------------------------------------------------------------
+# xi at unit variance
+# ---------------------------------------------------------------------------
+
+def test_unit_var_scale_uses_only_the_training_region():
+    rng = np.random.default_rng(0)
+    npos, d = 40, 6
+    phi = np.zeros((npos, npos, d), dtype=np.float32)
+    sd = np.array([0.03, 0.5, 2.0, 1.0, 0.1, 0.03], dtype=np.float32)
+    phi[:20] = rng.normal(0, 1, (20, npos, d)) * sd     # the training half
+    phi[20:] = rng.normal(0, 1, (20, npos, d)) * 50.0   # the held-out half
+    scale, info = xi_scale.unit_var_scale(phi, "rect:0,0,20,40")
+    assert info["box"] == (0, 20, 0, 40) and info["n_cells"] == 800
+    scaled = phi[:20].reshape(-1, d) * scale.numpy()
+    assert np.allclose(scaled.std(0), 1.0, atol=1e-4)
+    # The whole scaffold when the region is "anywhere".
+    _, info_any = xi_scale.unit_var_scale(phi, "anywhere")
+    assert info_any["n_cells"] == npos * npos
+
+
+def test_unit_var_scale_floors_a_nearly_silent_element():
+    rng = np.random.default_rng(1)
+    phi = rng.normal(0, 1, (10, 10, 4)).astype(np.float32)
+    phi[..., 3] = 0.0
+    scale, info = xi_scale.unit_var_scale(phi, "anywhere")
+    assert info["n_floored"] == 1
+    med = np.median(phi.reshape(-1, 4).std(0))
+    assert float(scale[3]) == pytest.approx(1.0 / (xi_scale.STD_FLOOR * med), rel=1e-5)
+
+
+def _agent(unit_var: bool, d=8, sensory=5):
+    cfg = AgentConfig(hidden_size=16, movement_mode="continuous",
+                      hopfield_mode="continuous", input_encoded_state=True,
+                      input_hopfield_signal=False, input_prev_reward=True,
+                      input_prev_action=True, input_sensory=True,
+                      encoded_state_unit_var=unit_var,
+                      encoded_state_dim=d if unit_var else 0)
+    return NavAgent(cfg, compute_input_dim(cfg, d, sensory)), cfg
+
+
+def test_the_agent_scales_xi_and_only_xi():
+    torch.manual_seed(0)
+    plain, _ = _agent(False)
+    scaled, _ = _agent(True)
+    assert "encoded_state_scale" not in plain.state_dict()
+    sd = dict(plain.state_dict())
+    s = torch.linspace(0.5, 4.0, 8)
+    sd["encoded_state_scale"] = s
+    scaled.load_state_dict(sd)
+    x = torch.randn(3, 7, compute_input_dim(scaled.cfg, 8, 5))
+    # xi sits after current_reward and prev_reward: columns 2..9.
+    x_ref = x.clone()
+    x_ref[..., 2:10] = x[..., 2:10] * s
+    with torch.no_grad():
+        _, _, v_scaled, h_scaled = scaled(x)
+        _, _, v_ref, h_ref = plain(x_ref)
+    assert torch.allclose(v_scaled, v_ref, atol=1e-6)
+    assert torch.allclose(h_scaled, h_ref, atol=1e-6)
+
+
+def test_the_agent_refuses_unit_var_without_xi():
+    cfg = AgentConfig(hidden_size=16, input_encoded_state=False,
+                      encoded_state_unit_var=True, encoded_state_dim=8)
+    with pytest.raises(ValueError, match="encoded_state_unit_var"):
+        NavAgent(cfg, 20)
+
+
+@pytest.mark.parametrize("disp_w", [0.0, 1.0])
+def test_accumulated_sup_update_takes_the_same_step(disp_w):
+    """Two chunks of 4 rows accumulate to the 8-row minibatch's own step, with
+    and without the displacement loss (weight 0 is the B13 setting)."""
+    from hopfield_nav.memory import backend as mb
+    from hopfield_nav.tests.fixtures import make_collector, make_stub_cfg
+    from hopfield_nav.updates.sup import sup_update
+    from hopfield_nav.world.env import make_env
+    cfg = make_stub_cfg(movement_mode="continuous", input_hopfield_signal=False,
+                        input_prev_reward=True, input_prev_action=True,
+                        input_sensory=True, novelty_reward=0.3, batch_envs=8,
+                        steps_per_rollout=30)
+    cfg.agent.memory_backend = "none"
+    cfg.agent.input_grid_code = True
+    cfg.agent.grid_code_dim = mb.grid_code_dim(cfg)
+    cfg.agent.grid_lambdas = list(cfg.vectorhash.lambdas)
+    cfg.env.distal_amp = 1.0
+    cfg.env.goal_radius = 1.0
+    cfg.agent.aux_disp_weight = disp_w
+    collector, agent, _ = make_collector(cfg, seed=0)
+    env = make_env(cfg.env, "continuous", seed=5)
+    env.set_goal((2, 3))
+    torch.manual_seed(0)
+    np.random.seed(0)
+    r = collector.collect_rollout(
+        env, agent, [None] * cfg.batch_envs, allow_store=True, h_rnn=None,
+        env_offset=(3, 4), task_mode=True, store_fired_init=None,
+        teacher_beta=1.0, teacher_noise_deg=0.0)
+    init = {k: v.clone() for k, v in agent.state_dict().items()}
+    agent.train()
+    outs, params = [], []
+    for chunks in (1, 2):
+        agent.load_state_dict(init)
+        opt = torch.optim.SGD(agent.parameters(), lr=0.1)
+        torch.manual_seed(1)
+        outs.append(sup_update(agent, [r], cfg.ppo, opt, epochs=1,
+                               n_minibatches=1, accum_chunks=chunks))
+        params.append({k: v.detach().clone() for k, v in agent.named_parameters()})
+    for k in params[0]:
+        assert torch.allclose(params[0][k], params[1][k], atol=1e-6, rtol=1e-5), k
+    for key in ("act_nll", "disp_loss", "value_loss", "grad_norm",
+                "dir_err_known_deg", "dir_err_search_deg"):
+        assert outs[1][key] == pytest.approx(outs[0][key], rel=1e-5, abs=1e-6), key
+    assert outs[1]["accum_chunks"] == 2.0
+
+
+# ---------------------------------------------------------------------------
+# End to end: stream lifetimes, k, the gate, xi scale, step targets, continue
+# ---------------------------------------------------------------------------
+
+def _run(args, env, timeout=900):
+    proc = subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        pytest.fail(f"`{' '.join(args[:1])}` exited {proc.returncode}\n"
+                    f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}")
+    return proc
+
+
+def _train_args(enc, schedule, save):
+    from hopfield_nav.tests.golden_task_run import TASK_ARGS
+    args = list(TASK_ARGS)
+    i = args.index("--input_hopfield_multistep")
+    del args[i:i + 2]
+    args.remove("--input_hopfield_raw")
+    args[args.index("--schedule") + 1] = schedule
+    return ["hopfield_nav.train_navigate", "--encoder_checkpoint", str(enc), *args,
+            "--distal_amp", "1.0", "--memory_backend", "none",
+            "--no-input_hopfield_signal", "--n_train_distractors_max", "0",
+            "--envs_per_world", "4", "--env_repeats", "1",
+            "--steps_per_rollout", "10", "--eval_every", "1000", "--ckpt_every", "1",
+            "--input_encoded_state", "--encoded_state_unit_var",
+            "--lifetime_order", "stream", "--lifetime_gate", "0.0",
+            "--lifetime_gate_window", "2", "--lifetime_gate_start", "1",
+            "--ckpt_step_targets", "40", "80", "120", "160", "400",
+            "--print_every", "1", "--save_dir", str(save)]
+
+
+@pytest.fixture(scope="module")
+def b13_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("b13")
+    env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], env)
+    sched = "lifetime:{},envs=2,k=2,sup=1,beta=0"
+    ref = _run(_train_args(enc, sched.format(5), root / "ref"), env)
+    _run(_train_args(enc, sched.format(3), root / "seg"), env)
+    cont = _run(["hopfield_nav.train_navigate", "--continue_from",
+                 str(root / "seg" / "resume" / "latest.pt"),
+                 "--schedule", sched.format(5)], env)
+    return root, ref, cont
+
+
+def _ck(path):
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+@pytest.mark.slow
+def test_e2e_gate_moves_and_lifetimes_follow_it(b13_runs):
+    root, ref, _ = b13_runs
+    out = ref.stdout
+    assert "MOVED 1 -> 2" in out, out[-3000:]
+    assert "u1 lifetime gate: arenas=1" in out
+    # Supervised lifetimes ran with no displacement loss and no grid code.
+    ck = _ck(root / "ref" / "navigate_u5.pt")
+    assert ck["config"]["agent"]["aux_disp_weight"] == 0.0
+    assert not ck["config"]["agent"]["input_grid_code"]
+    assert ck["lifetime_gate"]["n"] == 2
+    assert "encoded_state_scale" in ck["agent_state_dict"]
+    assert "xi unit-variance scale over cells" in out
+
+
+@pytest.mark.slow
+def test_e2e_step_targets_are_written_once_each(b13_runs):
+    root, ref, _ = b13_runs
+    out = ref.stdout
+    for lab in ("40", "80", "120", "160"):
+        assert out.count(f"step target {lab} reached") == 1, lab
+        ck = _ck(root / "ref" / f"navigate_s{lab}.pt")
+        assert ck["step_target"] == int(lab)
+        assert ck["cum_env_steps"] >= int(lab)
+
+
+@pytest.mark.slow
+def test_e2e_continuation_matches_uninterrupted_weights_and_gate(b13_runs):
+    root, _, cont = b13_runs
+    assert "Lifetime gate: n=" in cont.stdout
+    for u in (4, 5):
+        a = _ck(root / "ref" / f"navigate_u{u}.pt")
+        b = _ck(root / "seg" / f"navigate_u{u}.pt")
+        assert a["lifetime_gate"] == b["lifetime_gate"], u
+        assert a["cum_env_steps"] == b["cum_env_steps"]
+        for k in a["agent_state_dict"]:
+            assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k]), (u, k)
+    # The step targets the second segment crossed match the reference's.
+    for p in sorted((root / "ref").glob("navigate_s*.pt")):
+        a, b = _ck(p), _ck(root / "seg" / p.name)
+        assert a["update"] == b["update"]
+        for k in a["agent_state_dict"]:
+            assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k])

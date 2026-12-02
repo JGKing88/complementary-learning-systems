@@ -118,6 +118,25 @@ class NavAgent(nn.Module):
         self.aux_disp_weight = float(getattr(cfg, "aux_disp_weight", 0.0))
         self.goal_disp_head = (
             nn.Linear(cfg.hidden_size, 2) if self.aux_disp_weight > 0 else None)
+        # B13: xi at unit variance (AgentConfig.encoded_state_unit_var,
+        # policy/xi_scale.py). A buffer, so checkpoints carry the scale; ones
+        # until the trainer fills it. Absent otherwise, so every other
+        # state_dict is unchanged.
+        self._xi_slice = None
+        if getattr(cfg, "encoded_state_unit_var", False):
+            dim = int(getattr(cfg, "encoded_state_dim", 0) or 0)
+            if not cfg.input_encoded_state or dim <= 0:
+                raise ValueError("encoded_state_unit_var needs input_encoded_state "
+                                 "and encoded_state_dim (set from the encoder)")
+            # The slice from the one layout definition; channels before xi do
+            # not depend on the view's width.
+            start = 0
+            for spec in channels.channel_specs(cfg, dim):
+                if spec.name == "encoded_state":
+                    break
+                start += spec.width
+            self._xi_slice = (start, start + dim)
+            self.register_buffer("encoded_state_scale", torch.ones(dim))
 
     def forward(
         self,
@@ -136,6 +155,10 @@ class NavAgent(nn.Module):
         Returns (move_dist, store_dist, values, h_next) or, with
         return_features=True, (move_dist, store_dist, values, h_next, features).
         """
+        if self._xi_slice is not None:
+            a, b = self._xi_slice
+            x = torch.cat([x[..., :a], x[..., a:b] * self.encoded_state_scale,
+                           x[..., b:]], dim=-1)
         features, h_next = self.rnn(x, h)  # (B, T, hidden)
         if self.head_mlp is not None:
             # The step's own input rides along, so the MLP compares the
