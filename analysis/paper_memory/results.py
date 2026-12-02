@@ -28,7 +28,7 @@ SCALARS = ("P", "ACC", "forgetting", "spl_own", "spl_final")
 VECTORS = ("success_by_arrival", "success_vs_n")
 ID_COLUMNS = ("run_id", "thread", "model", "method", "arm", "seed", "stream",
               "protocol_seed", "schedule", "n_arenas", "checkpoint", "training_id",
-              "grid")
+              "grid", "final")
 
 
 def index_sha256() -> str:
@@ -83,11 +83,13 @@ def summary(run_id: str) -> dict:
 
 
 def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
-          **filters):
+          tuning: bool = False, **filters):
     """Tidy rows for a figure: one row per run, metric and position.
 
-    Only complete, validated protocol runs with a summary; with ``nonpaper``,
-    smoke and regression runs of that shape too. Scalars (P, ACC, forgetting,
+    Only complete, validated protocol runs with a summary, and only test-set
+    runs (final True, no grid point): a tuning run is in the table only with
+    ``tuning=True``, which drops that filter. With ``nonpaper``, smoke and
+    regression runs of that shape too. Scalars (P, ACC, forgetting,
     spl_own, spl_final) have position NA; ``success_by_arrival`` has position
     j = 1..K (arrival order) and ``success_vs_n`` position N = 1..K. ``n`` is
     the arena count. Other keyword filters go to ``runs``.
@@ -105,14 +107,22 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     """
     import pandas as pd
 
+    if not tuning and {"final", "grid"} & set(filters):
+        raise ValueError("table() reads only test-set runs (final True, no grid "
+                         "point); pass tuning=True to filter on final or grid")
     kinds = ["protocol", *store.NONPAPER_KINDS] if nonpaper else "protocol"
     sel = {"kind": kinds, "status": "complete", "valid": True,
            "has_summary": True, **filters}
+    if not tuning:
+        sel["final"] = True
     for col, v in (("model", model), ("arm", arm), ("schedule", schedule),
                    ("n_arenas", n)):
         if v is not None:
             sel[col] = v
     idx = runs(nonpaper=nonpaper, **sel)
+    index_sha = idx.attrs.get("index_sha256")
+    if not tuning:
+        idx = idx[idx["grid"].isna()].reset_index(drop=True)
     rows = []
     for rec in idx.to_dict("records"):
         s = summary(rec["run_id"])
@@ -124,5 +134,5 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
                 rows.append({**ident, "metric": metric, "position": i + 1, "value": v})
     out = pd.DataFrame(rows, columns=[*ID_COLUMNS, "metric", "position", "value"])
     out["position"] = out["position"].astype("Int64")
-    out.attrs["index_sha256"] = idx.attrs.get("index_sha256")
+    out.attrs["index_sha256"] = index_sha
     return out
