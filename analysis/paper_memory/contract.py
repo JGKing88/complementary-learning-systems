@@ -15,19 +15,26 @@ not only the first.
 
 Kinds and what ``check`` reads
 ------------------------------
+Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
+``grid-aided`` (the in-context agent's aided arm and its labelled fallback);
+Agent-HaSH has ``noxi`` only.
+
 Trainer kinds (``iw-pretrain``, ``meta-train``, ``ictx-train``,
 ``ictx-ppo-train``) take a TrainConfig, as the dataclass or as the mapping
-``asdict`` makes. They are checked against the environment, reward-input and
-input groups, and the budget's ``ckpt_step_targets``; kinds whose
-``returns`` flag is set in the contract (``iw-pretrain``, ``ictx-ppo-train``)
-also against the PPO-return group.
+``asdict`` makes. Every one is checked against the environment, reward-input,
+input, arm, memory, auxiliary-loss, input-dropout, policy-head and network
+groups, the arena source (``arena_stream`` and the generator flags) and the
+budget (``ckpt_step_targets`` and ``stop_at_last_step_target``). Where the
+kind's learner is not PPO (cloning, DAgger) the head's initial spread and the
+label speed are checked too; where its ``returns`` flag is set
+(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is.
 
 Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
 ``ictx-protocol``) take the protocol run's config, a mapping with these keys:
 
     goal_radius        1.0
     sampled            True
-    store_cap          200    steps, store-allowed episode
+    store_cap          200    steps, store-allowed episode (k10pass: every trial)
     eval_cap           100    steps, per-update and block-end evaluation
     blockend_episodes  20
     ends_on_arrival    True
@@ -37,11 +44,15 @@ Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
     stream             the stream whose test set is used (= the training seed)
     testset_hash       a sha256 listed in the registry for that stream
     final              True for a test set, False for a tuning set
-    train_config       the TrainConfig of the model under test; checked against
-                       the environment, reward-input and input groups
+    train_config       the TrainConfig of the model under test
+    train_kind         iw, meta and ictx: the training kind that made the model
+                       (ictx: "ictx-train" or "ictx-ppo-train"); train_config
+                       must pass that kind's whole check
     learner            "cloning" or "ppo" (iw and meta); "ppo" adds the
                        PPO-return group, checked on train_config
     oracle_store_at_goal, lock_store_after_goal   True (agenthash-protocol only)
+    trials_per_new_arena 10, pass_over_earlier, carry_state,
+    blockend_from_state_copies True                (schedule "k10pass" only)
 
 Test-set hashes
 ---------------
@@ -68,7 +79,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "0177069240eaf3cbd61752dfeef025ff21e504a66ce8e7ac88f7c9bb14f977a0"
+CONTRACT_V1_SHA256 = "81cd4ef7028eb1a4bc67c46d6679b435db974a172ccb75dc682e4dbc3030e28e"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -76,7 +87,7 @@ CONTRACT_PATH = HERE / "contract_v1.json"
 CONTRACT_NAME = "contract_v1.json"
 HASH_NAME = "contract_v1.sha256"
 
-ARMS = ("noxi", "xi")
+ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
 _FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 
@@ -419,14 +430,36 @@ def _same(expected: Any, actual: Any) -> bool:
     return type(expected) is type(actual) and expected == actual
 
 
-def _check_fields(group: str, frozen: Mapping, cfg: Mapping) -> list[Mismatch]:
+class _OneOf(tuple):
+    def __repr__(self) -> str:
+        return f"one of {list(self)!r}"
+
+
+def _frozen(want: Any) -> Any:
+    """A contract value, with {"one_of": [...]} read as the set of values it allows."""
+    if isinstance(want, Mapping) and set(want) == {"one_of"}:
+        return _OneOf(want["one_of"])
+    return want
+
+
+def _matches(want: Any, got: Any) -> bool:
+    if isinstance(want, _OneOf):
+        return any(_same(w, got) for w in want)
+    return _same(want, got)
+
+
+def _check_fields(group: str, frozen: Mapping, cfg: Mapping,
+                  skip: frozenset | set = frozenset()) -> list[Mismatch]:
     out = []
     for name, want in frozen.items():
+        if name in skip:
+            continue
+        want = _frozen(want)
         hits = _lookup(cfg, name)
         if not hits:
             out.append(Mismatch(group, name, want, _MISSING))
         for path, got in hits:
-            if not _same(want, got):
+            if not _matches(want, got):
                 out.append(Mismatch(group, path, want, got))
     return out
 
@@ -451,9 +484,7 @@ def _steps(v: Any) -> int:
 def _check_budget(budget: Mapping, cfg: Mapping) -> list[Mismatch]:
     key, want = budget["config_key"], list(budget["step_targets"])
     hits = _lookup(cfg, key)
-    if not hits:
-        return [Mismatch("budget", key, want, _MISSING)]
-    out = []
+    out = [] if hits else [Mismatch("budget", key, want, _MISSING)]
     for path, got in hits:
         raw = got.split(",") if isinstance(got, str) else got
         try:
@@ -463,38 +494,98 @@ def _check_budget(budget: Mapping, cfg: Mapping) -> list[Mismatch]:
             continue
         if steps != want:
             out.append(Mismatch("budget", path, want, got))
-    return out
+    return out + _check_fields("budget", budget["config"], cfg)
 
 
-def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping,
-                  returns: bool) -> list[Mismatch]:
-    """The groups every config of ``model`` meets, read from a TrainConfig."""
+def _check_arenas(arenas: Mapping, cfg: Mapping) -> list[Mismatch]:
+    """A training's arena source: a stream file (B2) and the generator flags."""
+    key = arenas["stream_key"]
+    want = "a stream file from `pm stream export`"
+    hits = _lookup(cfg, key)
+    out = [] if hits else [Mismatch("arena source", key, want, _MISSING)]
+    for path, got in hits:
+        if not (isinstance(got, str) and got.strip()):
+            out.append(Mismatch("arena source", path, want, got))
+    return out + _check_fields("arena source", arenas["generator"], cfg)
+
+
+def _check_xi_scaled(inp: Mapping, spec: Mapping, arm: str, cfg: Mapping) -> list[Mismatch]:
+    """An arm that leaves xi open (grid-aided) must still scale xi to unit
+    variance if it feeds it. Arms that fix xi check the scale in their own group."""
+    xi, unit = inp["xi_key"], inp["xi_unit_var_key"]
+    if xi in spec["config"] or not any(v is True for _, v in _lookup(cfg, xi)):
+        return []
+    return _check_fields(f"inputs ({arm} arm feeds xi)", {unit: True}, cfg)
+
+
+def _check_labels(labels: Mapping, cfg: Mapping) -> list[Mismatch]:
+    """The cloning labels' speed, once a config field carries it (B9)."""
+    key = labels["config_key"]
+    if not _lookup(cfg, key):
+        return []
+    return _check_fields("labels", {key: labels["speed_frac"]}, cfg)
+
+
+def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
+                  returns: bool, learner: str) -> list[Mismatch]:
+    """The groups every config of ``model`` meets, read from a TrainConfig.
+
+    ``learner`` is how the model was trained (cloning, dagger or ppo): the
+    head's initial spread and the label speed are frozen only where it is not
+    ppo. ``returns`` adds the PPO-return group.
+    """
     cfg = _with_defaults(cfg)
-    inp = c["inputs"]
+    inp, spec = c["inputs"], c["arms"][arm]
+    allows = set(spec["allows"])
+    net = c["models"][model]["network"]
+    mem = c["models"][model]["memory"]
     out = _check_fields("environment", c["environment"]["config"], cfg)
     out += _check_fields("reward_inputs", c["reward_inputs"]["config"], cfg)
     out += _check_fields("inputs", inp["all_models"], cfg)
-    out += _check_fields(f"inputs ({arm} arm)", inp["arms"][arm], cfg)
-    out += _check_fields("forbidden inputs", inp["forbidden"], cfg)
-    mem = c["models"][model]["memory"]
+    out += _check_fields(f"inputs ({arm} arm)", spec["config"], cfg)
+    out += _check_xi_scaled(inp, spec, arm, cfg)
+    out += _check_fields("forbidden inputs", inp["forbidden"], cfg, skip=allows)
     out += _check_fields(f"memory readout ({model})", inp["memory"][mem], cfg)
+    out += _check_fields("aux_losses", c["aux_losses"]["config"], cfg, skip=allows)
+    out += _check_fields("input_dropouts", c["input_dropouts"]["config"], cfg)
+    out += _check_fields("policy_head", c["policy_head"]["config"], cfg)
+    out += _check_fields(f"network ({net})", c["networks"][net], cfg)
+    if learner != "ppo":
+        out += _check_fields("policy_init", c["policy_init"]["config"], cfg)
+        out += _check_labels(c["labels"], cfg)
     if returns:
         out += _check_fields("ppo_returns", c["ppo_returns"]["config"], cfg)
     return out
 
 
-def _check_protocol(c: Mapping, model: str, arm: str, cfg: Mapping) -> list[Mismatch]:
-    ev = c["evaluation"]
+def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[Mismatch]:
+    spec = c["kinds"][kind]
+    out = _model_groups(c, spec["model"], arm, cfg, returns=bool(spec["returns"]),
+                        learner=spec["learner"])
+    full = _with_defaults(cfg)
+    out += _check_arenas(c["environment"]["arenas"], full)
+    out += _check_budget(c["budget"], full)
+    return out
+
+
+def _check_keys(group: str, frozen: Mapping, cfg: Mapping) -> list[Mismatch]:
+    """Keys of a protocol run's config, read at its top level."""
     out = []
-    for name, want in ev["protocol"].items():
+    for name, want in frozen.items():
+        if name == "about":
+            continue
         got = cfg.get(name, _MISSING)
         if got is _MISSING or not _same(want, got):
-            out.append(Mismatch("evaluation", name, want, got))
+            out.append(Mismatch(group, name, want, got))
+    return out
+
+
+def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
+                    cfg: Mapping) -> list[Mismatch]:
+    ev = c["evaluation"]
+    out = _check_keys("evaluation", ev["protocol"], cfg)
     if model == "agenthash":
-        for name, want in ev["agenthash"].items():
-            got = cfg.get(name, _MISSING)
-            if got is _MISSING or not _same(want, got):
-                out.append(Mismatch("evaluation (agenthash)", name, want, got))
+        out += _check_keys("evaluation (agenthash)", ev["agenthash"], cfg)
     n = cfg.get("n_arenas", _MISSING)
     n_ok = isinstance(n, int) and not isinstance(n, bool)
     if not n_ok or n not in ev["arena_counts"]:
@@ -504,6 +595,8 @@ def _check_protocol(c: Mapping, model: str, arm: str, cfg: Mapping) -> list[Mism
     sch = cfg.get("schedule", _MISSING)
     if not any(_same(s, sch) for s in schedules):
         out.append(Mismatch("evaluation", "schedule", schedules, sch))
+    if model == "ictx" and _same("k10pass", sch):
+        out += _check_keys("evaluation (k10pass)", ev["k10pass"], cfg)
 
     # Test data: the set must be registered for this stream, and only a run
     # registered as final may read a test set.
@@ -528,13 +621,27 @@ def _check_protocol(c: Mapping, model: str, arm: str, cfg: Mapping) -> list[Mism
     if model in ("iw", "meta") and learner not in ("cloning", "ppo"):
         out.append(Mismatch("protocol", "learner", ["cloning", "ppo"],
                             cfg.get("learner", _MISSING)))
+    # The model under test: Agent-HaSH's own run is checked by the model
+    # groups; every other model's training config passes its training kind's
+    # whole check, so a model trained outside the contract cannot be tested.
+    train_kinds = c["kinds"][kind]["train_kinds"]
+    tk = cfg.get("train_kind", _MISSING)
+    if train_kinds and tk not in train_kinds:
+        out.append(Mismatch("protocol", "train_kind", train_kinds, tk))
     tc = cfg.get("train_config", _MISSING)
     if tc is _MISSING:
         out.append(Mismatch("protocol", "train_config",
                             "the TrainConfig of the model under test", _MISSING))
-    else:
-        out += _model_groups(c, model, arm, _as_mapping(tc),
-                             returns=(learner == "ppo"))
+        return out
+    tc = _as_mapping(tc)
+    if not train_kinds:
+        out += _model_groups(c, model, arm, tc, returns=(learner == "ppo"),
+                             learner=c["models"][model]["trained_by"])
+    elif tk in train_kinds:
+        out += _training_mismatches(c, tk, arm, tc)
+        if learner == "ppo" and not c["kinds"][tk]["returns"]:
+            out += _check_fields("ppo_returns", c["ppo_returns"]["config"],
+                                 _with_defaults(tc))
     return out
 
 
@@ -551,10 +658,8 @@ def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:
                              f"{c['models'][model]['arms']}"])
     cfg = _as_mapping(config)
     if spec["stage"] == "train":
-        out = _model_groups(c, model, arm, cfg, returns=bool(spec.get("returns")))
-        out += _check_budget(c["budget"], _with_defaults(cfg))
-        return out
-    return _check_protocol(c, model, arm, cfg)
+        return _training_mismatches(c, kind, arm, cfg)
+    return _check_protocol(c, kind, model, arm, cfg)
 
 
 def check(kind: str, arm: str, config: Any) -> str:

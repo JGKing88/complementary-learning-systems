@@ -14,11 +14,16 @@ The record (fixtures_b4b5.REACHED), 4 block-end episodes per arena:
 
 SPL: optimal length 2 everywhere; path length 2 on block 0 (ratio 1), 4
 elsewhere (ratio 1/2), except block 2 arena 2 episode 0 at path 1 (ratio
-min(1, 2/max(1, 2)) = 1). Reached episodes contribute their ratio:
-    block 0:  3 x 1                      = 3
-    block 1:  2 x 1/2 + 4 x 1/2          = 3
-    block 2:  1 x 1/2 + 2 x 1/2 + (1 + 1/2 + 1/2) = 3.5
-    SPL = 9.5 / 24 (6 arena-blocks x 4 episodes)
+2 / max(1, 2) = 1). A reached episode contributes its ratio, a missed one 0,
+and s[k, j] is the mean over the 4 episodes:
+    s[0, 0] = 3 x 1 / 4                    = 3/4
+    s[1, 0] = 2 x 1/2 / 4                  = 1/4
+    s[1, 1] = 4 x 1/2 / 4                  = 1/2
+    s[2, 0] = 1 x 1/2 / 4                  = 1/8
+    s[2, 1] = 2 x 1/2 / 4                  = 1/4
+    s[2, 2] = (1 + 1/2 + 1/2) / 4          = 1/2
+    spl_own   = (3/4 + 1/2 + 1/2) / 3      = 7/12
+    spl_final = (1/8 + 1/4 + 1/2) / 3      = 7/24
 """
 from __future__ import annotations
 
@@ -51,7 +56,11 @@ def test_scores_match_hand_computed_values():
     assert s["P"] == pytest.approx(5 / 6, **EXACT)
     assert s["ACC"] == pytest.approx(1 / 2, **EXACT)
     assert s["forgetting"] == pytest.approx(1 / 3, **EXACT)
-    assert s["SPL"] == pytest.approx(9.5 / 24, **EXACT)
+    assert s["spl_own"] == pytest.approx(7 / 12, **EXACT)
+    assert s["spl_final"] == pytest.approx(7 / 24, **EXACT)
+    assert "SPL" not in s
+    assert s["spl_by_block"] == [[0.75, None, None], [0.25, 0.5, None],
+                                 [0.125, 0.25, 0.5]]
     assert s["success_by_arrival"] == pytest.approx([1 / 4, 2 / 4, 3 / 4], **EXACT)
     assert s["success_vs_n"] == pytest.approx([3 / 4, 3 / 4, 1 / 2], **EXACT)
     assert s["a"] == [[0.75, None, None], [0.5, 1.0, None], [0.25, 0.5, 0.75]]
@@ -64,13 +73,16 @@ def test_entries_before_arrival_never_count():
     r["path_len"][0, 2] = np.nan
     s = score.scores(r["reached"], r["path_len"], r["optimal_len"])
     assert s["P"] == pytest.approx(5 / 6, **EXACT)
-    assert s["SPL"] == pytest.approx(9.5 / 24, **EXACT)
+    assert s["spl_own"] == pytest.approx(7 / 12, **EXACT)
+    assert s["spl_final"] == pytest.approx(7 / 24, **EXACT)
+    assert s["spl_by_block"][0] == [0.75, None, None]
 
 
 def test_a_start_inside_the_goal_counts_one():
     reached = np.ones((1, 1, 2), bool)
     zero = np.zeros((1, 1, 2), np.float32)
-    assert score.scores(reached, zero, zero)["SPL"] == 1.0
+    s = score.scores(reached, zero, zero)
+    assert (s["spl_own"], s["spl_final"], s["spl_by_block"]) == (1.0, 1.0, [[1.0]])
 
 
 def test_pm_score_writes_the_summary_into_a_read_only_run(capsys):
@@ -94,3 +106,20 @@ def test_only_complete_protocol_runs_are_scored():
     store.plan_run("T2-iw-pre-noxi-s42", "training", {"config": {}})
     with pytest.raises(store.StoreError, match="only protocol runs"):
         score.score("T2-iw-pre-noxi-s42")
+    store.plan_run("smoke--T2-iw-pre-noxi-s42", "smoke", {"config": {}})
+    with pytest.raises(store.StoreError, match="only protocol runs"):
+        score.score("smoke--T2-iw-pre-noxi-s42")
+
+
+def test_smoke_and_regression_protocol_runs_are_scored_too():
+    """The regression test compares scores and G1's smoke run goes through the
+    scorer; their kinds keep them out of the index, not out of pm score."""
+    rids = ("smoke--T2-iw-noxi-s42@final--3x2--p9001",
+            "regression--T1-agenthash-noxi-s42@final--3x2--p0")
+    for rid in rids:
+        complete_protocol_run(rid)
+    assert cli.main(["score", "--all"]) == 0
+    for rid in rids:
+        s = json.loads((store.run_path(rid) / store.SUMMARY).read_text())
+        assert s["spl_final"] == pytest.approx(7 / 24, **EXACT)
+        assert store.validate(rid).valid
