@@ -184,8 +184,14 @@ generator flags and seed, and writes `streams/stream_s.jsonl.gz`: one line per
 update, holding that update's 20 arena specs (placement offset, wall seed,
 goal cell, regime). Every model reads its arenas from this file and nothing
 else.
-- Update u of 1,000 or more reads line u mod 1,000, the cycling rule of the
-  plan's §2.5.
+- Lines are numbered 1 to 1,000, like the updates. Update u past 1,000 reads
+  line ((u − 1) mod 1,000) + 1, the cycling rule of the plan's §2.5.
+- The stream holds only what each update trained on. The refresher's
+  initial draw is never trained on (cadence 1 redraws before update 1's
+  rollouts) but is in `world.json`'s used set, so the stream's sidecar keeps
+  it, and test sets exclude its wall seeds too. Arena regimes (exploit or
+  explore) come from the training RNG and are not in the stream; only
+  Agent-HaSH's own training used them.
 - Lifetimes take the update's 20 arenas in file order: two disjoint
   lifetimes of 10.
 - Acceptance: line 1,000 equals the last update's specs in the `world.json`
