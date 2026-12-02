@@ -748,10 +748,23 @@ def test_e2e_b9_link_continuation_is_bit_identical(b9_runs):
     a, b = _ck(root / "ref" / "navigate_final.pt"), _ck(root / "link" / "navigate_final.pt")
     for k in a["agent_state_dict"]:
         assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k]), k
-    assert a["cum_env_steps"] == b["cum_env_steps"]
-    for p in sorted((root / "ref").glob("navigate_s*.pt")):
+    # navigate_final.pt carries no counters; the resume point (u4 in both,
+    # --resume_every 2) carries them and the optimizer.
+    a, b = _ck(root / "ref" / "resume" / "latest.pt"), _ck(root / "link" / "resume" / "latest.pt")
+    assert a["update"] == b["update"] == 4
+    for key in ("cum_env_steps", "cum_episodes", "step_targets_saved"):
+        assert a[key] == b[key], key
+    sa, sb = a["optimizer_state_dict"]["state"], b["optimizer_state_dict"]["state"]
+    assert sa.keys() == sb.keys()
+    for i in sa:
+        for k in sa[i]:
+            assert torch.equal(sa[i][k], sb[i][k]), (i, k)
+    targets = sorted((root / "ref").glob("navigate_s*.pt"))
+    assert len(targets) >= 2
+    for p in targets:
         x, y = _ck(p), _ck(root / "link" / p.name)
         assert x["update"] == y["update"]
+        assert x["cum_env_steps"] == y["cum_env_steps"]
         for k in x["agent_state_dict"]:
             assert torch.equal(x["agent_state_dict"][k], y["agent_state_dict"][k])
 
