@@ -386,6 +386,19 @@ class AgentConfig:
     # dynamics on real inputs in a way synthetic rehearsal (no views) cannot
     # constrain (§7.6).
     freeze_view_input: bool = False
+    # --- B13 (paper memory wave 1): xi at unit variance ---------------------
+    # Scale the encoded-state input (xi, `input_encoded_state`) to unit
+    # variance per element before the trunk reads it. The scale is computed
+    # once at the start of a fresh run from the scaffold's codes over the
+    # training region (`policy/xi_scale.py`), held fixed, and saved as the
+    # agent buffer `encoded_state_scale`, so every checkpoint carries it and
+    # no batch statistic is ever used. The agent applies it in `forward`, so
+    # the collector, the evaluators and the protocol all feed raw xi and get
+    # the same scaled input. `encoded_state_dim` is xi's width, filled in at
+    # startup from the encoder, so an agent rebuilt from a checkpoint's
+    # config has the buffer's shape.
+    encoded_state_unit_var: bool = False
+    encoded_state_dim: int = 0
 
 
 @dataclass
@@ -691,6 +704,35 @@ class TrainConfig:
     log_std_anneal_start_update: int = 0    # window over which movement_log_std is driven to its target
     log_std_anneal_end_update: int = 0
     log_std_anneal_target: float | None = None
+    # --- B13 (paper memory wave 1): lifetimes and step-target checkpoints ---
+    # Checkpoints at environment-step targets, for any stage: the first time
+    # cum_env_steps reaches a target the trainer writes navigate_s<label>.pt
+    # (16M -> navigate_s16M.pt). Empty = none. With stop_at_last_step_target
+    # the run ends at the update that reaches the largest target (the budget
+    # cap).
+    ckpt_step_targets: list[int] = field(default_factory=list)
+    stop_at_last_step_target: bool = False
+    # Lifetime stages: which train envs form each lifetime. "random" draws a
+    # fresh permutation per lifetime (two lifetimes may share arenas);
+    # "stream" takes the update's train envs in index order, cut into
+    # consecutive disjoint blocks of the stage's `envs` (20 envs and envs=10
+    # give arenas 0-9 and 10-19).
+    lifetime_order: str = "random"
+    # The curriculum gate on arenas per lifetime (None = off). It starts at
+    # lifetime_gate_start arenas and moves from n to n + 1, up to the stage's
+    # `envs`, when revisit success on found goals (lifetime.summarise's
+    # known_reached, pooled) over the last lifetime_gate_window lifetimes at
+    # the current n reaches this value. One lifetime is one block of arenas
+    # with all its rows. Its state rides in every checkpoint and the resume
+    # point (training/lifetime_gate.py).
+    lifetime_gate: float | None = None
+    lifetime_gate_window: int = 200
+    lifetime_gate_start: int = 2
+    # Supervised updates: split each minibatch's sequences into this many
+    # chunks and accumulate their gradients into its one optimizer step (the
+    # same step up to summation order), when backpropagation through whole
+    # lifetimes does not fit in GPU memory (runbook gate G2). 1 = off.
+    sup_accum_chunks: int = 1
 
 
 @dataclass

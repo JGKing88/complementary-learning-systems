@@ -48,7 +48,7 @@ INTERLEAVE_DEFAULT_FRACTION = 0.5
 STAGE_KEYS = (
     "lr", "empty_frac", "anneal", "novelty", "eps",
     "dist_min", "dist_max", "emp_dist_min", "emp_dist_max",
-    "visits", "envs", "iters", "sup", "beta",
+    "visits", "envs", "iters", "sup", "beta", "k",
 )
 
 
@@ -88,6 +88,10 @@ class Stage:
     # block (the continual protocol's iterations per block).
     envs: int | None = None
     iters: int | None = None
+    # `lifetime` only (B13, paper memory wave 1): block i is `k` consecutive
+    # trials in arena i, then one trial in each earlier arena 0..i-1. Replaces
+    # `iters`, so the two are exclusive.
+    k: int | None = None
     # `task` / `lifetime`, idea 3 (GRID_MLP_NAV_PLAN §7.6): sup=1 trains by
     # the supervised update on the collector teacher's labels instead of PPO;
     # beta is the share of moves the teacher makes, `a` or `a->b` (linear over
@@ -115,6 +119,7 @@ class Knobs:
     visits: int = 1
     envs: int = 2
     iters: int = 1
+    k: int | None = None
     sup: bool = False
     beta: float = 0.0
 
@@ -270,6 +275,7 @@ def _parse_stage(text: str) -> Stage:
         visits=_num("visits", int),
         envs=_num("envs", int),
         iters=_num("iters", int),
+        k=_num("k", int),
         sup=_num("sup", int),
     )
     if "beta" in kwargs:
@@ -283,7 +289,7 @@ def _parse_stage(text: str) -> Stage:
         raise ScheduleError(f"stage {text!r}: sup is 0 or 1, got {stage.sup}")
     if stage.beta_start is not None and not stage.sup:
         raise ScheduleError(f"stage {text!r}: beta needs sup=1")
-    for key in ("envs", "iters"):
+    for key in ("envs", "iters", "k"):
         v = getattr(stage, key)
         if v is not None:
             if kind != "lifetime":
@@ -292,6 +298,10 @@ def _parse_stage(text: str) -> Stage:
             if v < 1:
                 raise ScheduleError(
                     f"stage {text!r}: {key} must be at least 1, got {v}")
+    if stage.k is not None and stage.iters is not None:
+        raise ScheduleError(
+            f"stage {text!r}: k (k trials in the new arena, then one pass over "
+            f"the earlier ones) replaces iters; give one of them")
     if stage.visits is not None:
         if kind != "task":
             raise ScheduleError(
@@ -342,7 +352,7 @@ def format_schedule(stages: list[Stage]) -> str:
             parts.append(f"anneal={s.anneal}")
         for key in ("lr", "novelty", "eps",
                     "dist_min", "dist_max", "emp_dist_min", "emp_dist_max",
-                    "visits", "envs", "iters", "sup"):
+                    "visits", "envs", "iters", "k", "sup"):
             v = getattr(s, key)
             if v is not None:
                 parts.append(f"{key}={v:g}")
@@ -402,7 +412,7 @@ def resolve(stage: Stage, local_update: int, defaults: Knobs) -> Knobs:
     knobs = replace(defaults, empty_frac=empty_fraction_at(stage, local_update))
     for field in ("lr", "novelty", "eps",
                   "dist_min", "dist_max", "emp_dist_min", "emp_dist_max",
-                  "visits", "envs", "iters"):
+                  "visits", "envs", "iters", "k"):
         v = getattr(stage, field)
         if v is not None:
             setattr(knobs, field, v)
