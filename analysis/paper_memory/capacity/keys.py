@@ -12,11 +12,17 @@ config (``run.json``), never from command-line defaults.
   ``GridEnv.obs_at(cell, psi)`` on the env the arena spec builds with the run's
   env config (60 rays over a 120 degree cone, wall resolution 4, panorama
   weight ``distal_amp`` 1.0), placed by each ray's absolute direction on the
-  180-slot canvas of ``hopfield_nav.memory.plastic.canvas`` (the canvas the
-  plan's view keys name, also ``analysis/idea4/gpu_views.GpuPool.canvas``).
-  The key is the canvas's value half, zero in the slots the cone does not
-  cover; the mask half is left out because it is the same for every arena
-  and would only add a common term to every read.
+  180-slot canvas of ``hopfield_nav.memory.plastic.canvas``. The key is the
+  canvas's value half (180 numbers), zero in the slots the cone does not
+  cover.
+- ``view_mask``: the plan's view key (plan §3.4): the whole canvas, values and
+  the mask of the directions the cone covers (360 numbers), as
+  ``plastic.canvas`` returns it and as ``analysis/idea4/gpu_views.GpuPool.canvas``
+  builds it (a torch port of ``raycast_codes`` plus ``plastic.canvas``). The
+  mask half is the same for every arena; it adds to every read a term that
+  grows with the overlap of the read's cone and the stored cone, so a read
+  whose values overlap no stored view is still not empty unless the cones
+  are disjoint. ``view`` drops it to show the values alone; both are scored.
 - ``grid``: the smoothed grid code the encoder reads,
   ``hopfield_nav.memory.grid_code.SmoothedGridCode(lambdas, fwhm_ratio,
   Npos).at(gx, gy)`` (434 numbers at lambdas 11, 12, 13), bit-identical to the
@@ -40,7 +46,8 @@ from hopfield_nav.memory.plastic import canvas
 from hopfield_nav.world.env import PANORAMA_BINS
 from hopfield_nav.world.generate import build_envs
 
-KEYS = ("xi", "view", "grid")
+KEYS = ("xi", "view", "view_mask", "grid")
+VIEW_KEYS = ("view", "view_mask")
 ENV_CACHE = 1024          # envs kept; each holds a 384 KB cardinal-view table
 
 
@@ -64,8 +71,19 @@ def store_value(field, arrival, goal, offset, allow_offcell: bool) -> np.ndarray
 
 
 def view_canvas(views: np.ndarray, psi: np.ndarray) -> np.ndarray:
-    """(B, n) views cast at headings (B,) -> (B, PANORAMA_BINS) canvas values."""
-    return canvas(views, psi)[:, :PANORAMA_BINS]
+    """(B, n) views cast at headings (B,) -> (B, 2 * PANORAMA_BINS) canvas,
+    values then mask (``plastic.canvas``)."""
+    return canvas(views, psi)
+
+
+def view_key(name: str, full_canvas: np.ndarray) -> np.ndarray:
+    """A view key from a whole canvas: ``view`` is the value half,
+    ``view_mask`` the canvas."""
+    if name == "view":
+        return full_canvas[:, :PANORAMA_BINS]
+    if name == "view_mask":
+        return full_canvas
+    raise ValueError(f"{name!r} is not a view key; view keys are {VIEW_KEYS}")
 
 
 class KeyMaker:
@@ -100,7 +118,10 @@ class KeyMaker:
         c = np.asarray(cells, dtype=np.int64).reshape(-1, 2)
         return self.grid_code.at(c[:, 0] + spec.offset[0], c[:, 1] + spec.offset[1])
 
-    def view(self, spec, cells, psi) -> np.ndarray:
+    def canvas(self, spec, cells, psi) -> np.ndarray:
+        """The whole canvas (values, mask) of the views at ``cells`` facing
+        ``psi`` in the arena's env. It depends on the walls and panorama, not
+        on where the arena sits on the scaffold."""
         env = self.env(spec)
         c = np.asarray(cells, dtype=np.int64).reshape(-1, 2)
         psi = np.asarray(psi, dtype=np.float64).reshape(-1)
@@ -108,18 +129,26 @@ class KeyMaker:
                           for (x, y), p in zip(c, psi)])
         return view_canvas(views, psi)
 
+    def view(self, spec, cells, psi) -> np.ndarray:
+        return view_key("view", self.canvas(spec, cells, psi))
+
+    def view_mask(self, spec, cells, psi) -> np.ndarray:
+        return view_key("view_mask", self.canvas(spec, cells, psi))
+
     def key(self, name: str, spec, cells, psi) -> np.ndarray:
         if name == "xi":
             return self.xi(spec, cells)
         if name == "grid":
             return self.grid(spec, cells)
-        if name == "view":
-            return self.view(spec, cells, psi)
+        if name in VIEW_KEYS:
+            return view_key(name, self.canvas(spec, cells, psi))
         raise ValueError(f"unknown key {name!r}; keys are {KEYS}")
 
     def key_dim(self, name: str) -> int:
         return {"xi": int(self.field.encoded_Phi.shape[-1]),
-                "grid": int(self.grid_code.Ng), "view": PANORAMA_BINS}[name]
+                "grid": int(self.grid_code.Ng), "view": PANORAMA_BINS,
+                "view_mask": 2 * PANORAMA_BINS}[name]
 
 
-__all__ = ["KEYS", "KeyMaker", "store_value", "view_canvas", "write_cell"]
+__all__ = ["KEYS", "KeyMaker", "VIEW_KEYS", "store_value", "view_canvas",
+           "view_key", "write_cell"]

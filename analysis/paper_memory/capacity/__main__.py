@@ -5,8 +5,12 @@
     parity --stream 42        build the scaffold and check parity only
     table --stream 42         print the result files
 
-``run`` refuses to write curves unless ``HebbianKV`` with xi keys reproduces
-Agent-HaSH's ``Hopfield`` exactly (largest absolute difference 0).
+``run`` writes no curve unless the parity record passes for the running
+commit and device (``run.check_parity``; the gate is in ``run.run_curve``, so
+it holds however the curves are run): ``HebbianKV`` with xi keys reproduces
+Agent-HaSH's ``Hopfield`` exactly (every difference finite and 0), the hetero
+path agrees within its stated tolerance, and the grid key is the code the
+encoder reads.
 """
 from __future__ import annotations
 
@@ -42,24 +46,22 @@ def cmd_parity(args) -> int:
     bad = 0
     for s, ctx in ctxs.items():
         rep = R.run_parity(ctx, s, log=_log)
-        bad += rep["max_abs_diff"] != 0.0
+        bad += bool(rep["failures"])
     return 1 if bad else 0
 
 
 def cmd_run(args) -> int:
     ctxs = _context(args)
     for s, ctx in ctxs.items():
-        rep = R.run_parity(ctx, s, log=_log)
-        if rep["max_abs_diff"] != 0.0:
-            _log(f"s{s}: HebbianKV(auto) differs from Hopfield by "
-                 f"{rep['max_abs_diff']:g}; no curve is written")
-            return 1
-    for s, ctx in ctxs.items():
         t0 = time.time()
-        R.run_all(ctx, s, families=args.families, keys=args.keys,
-                  n_values=args.N, lifetimes=args.lifetimes,
-                  max_lifetimes=args.max_lifetimes, se_target=args.se_target,
-                  reads=args.reads, log=_log)
+        try:
+            R.run_all(ctx, s, families=args.families, keys=args.keys,
+                      n_values=args.N, lifetimes=args.lifetimes,
+                      max_lifetimes=args.max_lifetimes, se_target=args.se_target,
+                      reads=args.reads, log=_log)
+        except R.ParityError as e:
+            _log(f"s{s}: no curve is written: {e}")
+            return 1
         _log(f"s{s}: every curve in {time.time() - t0:.0f} s")
     return 0
 

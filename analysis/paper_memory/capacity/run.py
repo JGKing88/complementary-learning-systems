@@ -23,18 +23,32 @@ set (30 arenas, N up to 30), the lattice set (119 arenas, N up to 100) or the
 crowd set at each spacing (exactly N arenas). The test and lattice families
 take a random N of the set; the crowd family takes all N.
 
-**Scores**, per key and recall step (one and two steps for xi, one for view and
-grid; ``memory.py``): the angle between q and the true direction to the goal,
+**Scores**, per key and recall step (one and two steps for xi, one for view,
+view_mask and grid; ``memory.py``; so keys compare fairly only at q1): the angle between q and the true direction to the goal,
 the fraction of reads within 45 degrees (chance 0.25), the median angle error,
 both by distance from the goal and the 45-degree fraction by write position
 (oldest first), and the size of q and of the read ``||W k||``. A read whose key
 overlaps no stored key (``W k = 0``, possible for view keys) has no direction:
-it counts as a miss at 180 degrees. Standard errors: over lifetimes, and over
+it counts as a miss at 180 degrees, and each step's ``nonempty`` block scores
+the reads that are not empty alone. Standard errors: over lifetimes, and over
 the 8 protocol seeds' arena sets (the mean of each set's lifetimes, so arenas
 shared between lifetimes are not counted as independent). The median's are
 bootstrap standard errors over lifetimes and over sets. Lifetimes start at 64
 and double until both standard errors of every 45-degree fraction are below
 0.02, up to 512.
+
+**View keys once per lifetime.** A view key depends on the arena's walls,
+panorama, cell and heading, not on where the arena sits, so a crowd lifetime
+ray-casts its views once and every spacing reuses them (``eval_lifetime``'s
+``canvases``; the reuse is refused unless the arenas' walls and goals match).
+
+**Parity gate.** ``run_curve`` writes nothing unless ``parity.json`` passes
+``check_parity`` for the running commit and device: every exact difference of
+``HebbianKV(auto=True)`` against ``Hopfield`` (W, the state and q after each
+step, the read's norm) finite and exactly 0, the hetero path within its stated
+tolerance (``memory.parity_hetero``), and the encoder on the grid key within
+``GRID_KEY_TOL`` of ``encoded_Phi``. ``run_all`` runs ``run_parity`` first.
+Every result file holds a copy of the parity record it was gated on.
 
 **Files**: ``paths.capacity_dir()/s<stream>/<key>_<source>_N<N>.json``,
 ``source`` one of ``testset``, ``lattice``, ``crowd_s<spacing>``, written
@@ -56,7 +70,7 @@ from hopfield_nav.world import domains as dom
 from .. import testsets
 from ..stream import git_sha
 from . import arenas as A
-from .keys import KEYS, KeyMaker, store_value, write_cell
+from .keys import KEYS, VIEW_KEYS, KeyMaker, store_value, view_key, write_cell
 from .memory import (HebbianKV, fingerprint, kv_read, new_xi_memory, parity,
                      q_steps, xi_read)
 
@@ -77,6 +91,16 @@ HIST_BINS = 3600                                   # 0.05 degree bins for the me
 BOOTSTRAP = 200
 LIFETIME_TAG = "pm.capacity.lifetime.v1"
 SEARCH = {"wander_min": 5, "wander_max": 60, "noise": 0.3, "max_steps": 60}
+PARITY_FILE = "parity.json"
+# The encoder applied to a batch of read cells against encoded_Phi, which
+# precompute_encoded_phi built in its own batches: float32 GPU matmuls of other
+# shapes may sum in another order. The real scaffold gave 0 on an A100 (job
+# 31391896); the bound is for other GPUs.
+GRID_KEY_TOL = 1e-5
+
+
+class ParityError(RuntimeError):
+    """No result is written: the parity record is missing, stale or failing."""
 
 
 # ---------------------------------------------------------------------------
@@ -292,12 +316,22 @@ def store_values(ctx: Context, arenas, draw: Draw) -> list:
             for t, a in enumerate(arenas)]
 
 
-def write_memory(ctx: Context, key: str, arenas, draw: Draw, values=None):
+def write_keys(ctx: Context, key: str, arenas, draw: Draw) -> np.ndarray:
+    """(N, key_dim) keys of the N stores: read at ``write_cell`` with the
+    heading the search arrived with."""
+    allow = bool(ctx.cfg.env.allow_offcell_store)
+    return np.concatenate([
+        ctx.keys.key(key, a, [write_cell(draw.arrival[t], a.goal, allow)],
+                     [draw.arrival_psi[t]]) for t, a in enumerate(arenas)])
+
+
+def write_memory(ctx: Context, key: str, arenas, draw: Draw, values=None,
+                 keys_w=None):
     """A fresh memory holding the lifetime's N stores, oldest first.
 
-    xi: Agent-HaSH's ``Hopfield``, ``input_memory(value)``. view and grid:
-    ``HebbianKV.write(value, key)`` with the key read at ``write_cell`` and
-    the heading the search arrived with.
+    xi: Agent-HaSH's ``Hopfield``, ``input_memory(value)``. view, view_mask and
+    grid: ``HebbianKV.write(value, key)`` with the key from ``write_keys``
+    (or ``keys_w``, the same keys computed by the caller).
     """
     cfg, km = ctx.cfg, ctx.keys
     values = store_values(ctx, arenas, draw) if values is None else values
@@ -307,19 +341,41 @@ def write_memory(ctx: Context, key: str, arenas, draw: Draw, values=None):
         for v in values:
             mem.input_memory(torch.from_numpy(v).float())
         return mem
-    allow = bool(cfg.env.allow_offcell_store)
+    keys_w = write_keys(ctx, key, arenas, draw) if keys_w is None else keys_w
     mem = HebbianKV(D, km.key_dim(key), beta=cfg.hopfield.beta,
                     alpha=cfg.hopfield.alpha, device=ctx.device)
-    for t, a in enumerate(arenas):
-        wc = write_cell(draw.arrival[t], a.goal, allow)
-        k = km.key(key, a, [wc], [draw.arrival_psi[t]])[0]
-        mem.write(torch.from_numpy(values[t]), torch.from_numpy(np.ascontiguousarray(k)))
+    for t in range(len(arenas)):
+        mem.write(torch.from_numpy(values[t]),
+                  torch.from_numpy(np.ascontiguousarray(keys_w[t])))
     return mem
 
 
-def eval_lifetime(ctx: Context, arenas, draw: Draw, keys=KEYS) -> dict:
+def _view_canvases(ctx: Context, arenas, draw: Draw, canvases: dict) -> dict:
+    """The lifetime's whole canvases (write and read), ray-cast once and kept
+    in ``canvases`` for every placement of the same arenas."""
+    allow = bool(ctx.cfg.env.allow_offcell_store)
+    sig = (draw.index, tuple(a.wall_seed for a in arenas),
+           tuple(tuple(a.goal) for a in arenas),
+           tuple((a.size, a.wall_resolution, a.distal_amp) for a in arenas))
+    if canvases.get("sig") not in (None, sig):
+        raise RuntimeError("view canvases reused across different arenas")
+    if "read" not in canvases:
+        km = ctx.keys
+        canvases["write"] = np.concatenate([
+            km.canvas(a, [write_cell(draw.arrival[t], a.goal, allow)],
+                      [draw.arrival_psi[t]]) for t, a in enumerate(arenas)])
+        canvases["read"] = np.concatenate([km.canvas(a, draw.cells[t], draw.psi[t])
+                                           for t, a in enumerate(arenas)])
+        canvases["sig"] = sig
+    return canvases
+
+
+def eval_lifetime(ctx: Context, arenas, draw: Draw, keys=KEYS,
+                  canvases: dict | None = None) -> dict:
     """Write the lifetime's N arenas (``arenas`` in write order), read them all.
 
+    ``canvases``: a dict the caller keeps across placements of the same arenas
+    (the crowd's spacings), so view keys are ray-cast once per lifetime.
     Returns ``{key: {"err": {step: (N, R)}, "q_norm": {step: (N, R)},
     "read_norm": (N, R), "empty": (N, R)}}`` and ``"dist"`` (N, R).
     """
@@ -332,15 +388,24 @@ def eval_lifetime(ctx: Context, arenas, draw: Draw, keys=KEYS) -> dict:
     emb = np.concatenate([km.xi(a, draw.cells[t]) for t, a in enumerate(arenas)])
     values = store_values(ctx, arenas, draw)
     out = {"dist": np.linalg.norm(true, axis=-1)}
+    if any(k in VIEW_KEYS for k in keys):
+        canvases = _view_canvases(ctx, arenas, draw,
+                                  {} if canvases is None else canvases)
     for key in keys:
-        mem = write_memory(ctx, key, arenas, draw, values)
+        if key in VIEW_KEYS:
+            kw = view_key(key, canvases["write"])
+            kr = view_key(key, canvases["read"])
+        elif key != "xi":
+            kw = write_keys(ctx, key, arenas, draw)
+            kr = np.concatenate([km.key(key, a, draw.cells[t], draw.psi[t])
+                                 for t, a in enumerate(arenas)])
+        mem = write_memory(ctx, key, arenas, draw, values,
+                           None if key == "xi" else kw)
         fp = fingerprint(mem.W)
         if key == "xi":
             res = xi_read(field, cfg, mem, emb, pos, (0, 0), ctx.device)
             empty = np.zeros(len(pos), dtype=bool)
         else:
-            kr = np.concatenate([km.key(key, a, draw.cells[t], draw.psi[t])
-                                 for t, a in enumerate(arenas)])
             res = kv_read(field, cfg, mem, emb, kr, pos, (0, 0))
             empty = res["empty"]
         if fingerprint(mem.W) != fp:
@@ -392,9 +457,31 @@ def _mean_se(x: np.ndarray, groups: np.ndarray) -> dict:
             "lifetime_sd": float(x.std(ddof=1)) if len(x) > 1 else None}
 
 
+def _nonempty(errs: list, empties: list, groups: np.ndarray) -> dict:
+    """The 45-degree fraction and median over the reads that are not empty.
+    The lifetime mean and its SEs use the lifetimes with a non-empty read."""
+    keep = [~np.asarray(m, dtype=bool) for m in empties]
+    n = int(sum(k.sum() for k in keep))
+    total = int(sum(k.size for k in keep))
+    out = {"n_reads": n, "frac_of_reads": n / total if total else None,
+           "frac45": None, "frac45_pooled": None, "median_err_deg": None,
+           "n_lifetimes": int(sum(bool(k.any()) for k in keep))}
+    if n == 0:
+        return out
+    pooled = np.concatenate([e[k] for e, k in zip(errs, keep)])
+    rows = [i for i, k in enumerate(keep) if k.any()]
+    frac = np.array([(errs[i][keep[i]] < 45.0).mean() for i in rows])
+    out["frac45"] = _mean_se(frac, np.asarray(groups)[rows])
+    out["frac45_pooled"] = float((pooled < 45.0).mean())
+    out["median_err_deg"] = float(np.median(pooled))
+    return out
+
+
 def score_step(errs: list, dists: list, qn: list, groups: np.ndarray,
-               seed: int) -> dict:
-    """Scores of one key and recall step over lifetimes (lists of (N, R))."""
+               seed: int, empties: list | None = None) -> dict:
+    """Scores of one key and recall step over lifetimes (lists of (N, R)).
+    ``empties`` marks the empty reads, which count as misses at 180 degrees
+    in every score but ``nonempty``."""
     frac = np.array([(e < 45.0).mean() for e in errs])
     meanerr = np.array([e.mean() for e in errs])
     hists = np.stack([_hist(e) for e in errs])
@@ -424,6 +511,9 @@ def score_step(errs: list, dists: list, qn: list, groups: np.ndarray,
                       "median_err_deg": float(np.median(all_e[near])) if near.any() else None},
         "q_norm": {"median": float(np.median(all_q)), "mean": float(all_q.mean())},
         "lifetime_frac45": frac.round(5).tolist(),
+        "nonempty": _nonempty(errs, empties if empties is not None
+                              else [np.zeros(e.shape, dtype=bool) for e in errs],
+                              groups),
     }
 
 
@@ -437,7 +527,8 @@ def score_key(results: list, key: str, steps, seed: int) -> dict:
             continue
         out[f"q{s}"] = score_step([r["out"][key]["err"][s] for r in results], dists,
                                   [r["out"][key]["q_norm"][s] for r in results],
-                                  groups, seed + 10 * s)
+                                  groups, seed + 10 * s,
+                                  [r["out"][key]["empty"] for r in results])
     rn = np.concatenate([r["out"][key]["read_norm"].ravel() for r in results])
     em = np.concatenate([r["out"][key]["empty"].ravel() for r in results])
     out["read_norm"] = {"median": float(np.median(rn)), "mean": float(rn.mean())}
@@ -449,7 +540,8 @@ def worst_se(scores: dict) -> float:
     """The largest standard error of any 45-degree fraction in ``scores``."""
     se = []
     for v in scores.values():
-        if isinstance(v, dict) and "frac45" in v:
+        if isinstance(v, dict) and isinstance(v.get("frac45"), dict) \
+                and "se_lifetime" in v["frac45"]:
             se += [v["frac45"]["se_lifetime"] or 0.0, v["frac45"]["se_cluster"] or 0.0]
     return max(se) if se else float("inf")
 
@@ -465,6 +557,9 @@ def key_definition(key: str) -> str:
         "view": "GridEnv.obs_at(cell, psi) on the arena's env with the run's env "
                 "config, placed on memory.plastic.canvas by absolute direction; "
                 "the 180 canvas values (unseen slots 0), mask half left out",
+        "view_mask": "plan section 3.4's view key: GridEnv.obs_at(cell, psi) on "
+                     "memory.plastic.canvas, values and mask (360 numbers), as "
+                     "analysis/idea4/gpu_views.GpuPool.canvas builds it",
         "grid": "memory.grid_code.SmoothedGridCode(lambdas, fwhm_ratio, Npos).at: "
                 "the smoothed grid code the encoder reads",
     }[key]
@@ -485,14 +580,21 @@ def memory_settings(ctx: Context, key: str) -> dict:
                     multistep=list(cfg.agent.input_hopfield_multistep or []))
     return dict(common, cls="analysis.paper_memory.capacity.memory.HebbianKV",
                 auto=False, key_normalized=True, zero_diag=False,
+                key_dim=ctx.keys.key_dim(key),
                 readout="HebbianKV.step, signal.project_to_signal", q_steps=[1])
 
 
 def run_curve(ctx: Context, stream: int, family: str, N: int,
               spacings=(None,), keys=KEYS, lifetimes: int = LIFETIMES,
               max_lifetimes: int = MAX_LIFETIMES, se_target: float = SE_TARGET,
-              reads: int = READS_PER_ARENA, log=print) -> list:
-    """Every (key, spacing) file of one (family, N). Returns the paths."""
+              reads: int = READS_PER_ARENA, log=print, parity_rec=None) -> list:
+    """Every (key, spacing) file of one (family, N). Returns the paths.
+
+    Refuses (``ParityError``) unless the parity record passes ``check_parity``:
+    ``parity_rec`` if given, else ``parity.json``.
+    """
+    parity_rec = (require_parity(ctx, stream) if parity_rec is None
+                  else check_parity(parity_rec, ctx))
     if lifetimes % N_PROTOCOL or max_lifetimes % N_PROTOCOL:
         raise ValueError(f"lifetime counts must be multiples of {N_PROTOCOL}")
     cfg = ctx.cfg
@@ -518,9 +620,10 @@ def run_curve(ctx: Context, stream: int, family: str, N: int,
             base = sets[(p, spacings[0])][0]
             draw = draw_lifetime(stream, family, N, i, [a.goal for a in base],
                                  size, radius, reads)
+            canvases = {}                    # view keys: once per lifetime
             for s in spacings:
                 arenas = [sets[(p, s)][0][int(j)] for j in draw.order]
-                out = eval_lifetime(ctx, arenas, draw, keys)
+                out = eval_lifetime(ctx, arenas, draw, keys, canvases)
                 results[s].append({"index": i, "protocol_seed": p, "out": out})
         scored = {s: {k: score_key(results[s], k, steps,
                                    dom.stable_hash(stream, family, N, s, k) % 2**31)
@@ -571,6 +674,7 @@ def run_curve(ctx: Context, stream: int, family: str, N: int,
                 "arena_sets": {sets[(p, s)][1]: sets[(p, s)][2]
                                for p in A.PROTOCOL_SEEDS},
                 "scores": scored[s][k],
+                "parity": parity_rec,
                 "lifetimes": {"protocol_seed": [r["protocol_seed"] for r in results[s]]},
                 "seconds_all_spacings_and_keys": round(seconds, 1),
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -582,6 +686,10 @@ def run_curve(ctx: Context, stream: int, family: str, N: int,
             msg = " ".join(f"q{st} frac45 {sc[f'q{st}']['frac45']['mean']:.3f} "
                            f"med {sc[f'q{st}']['median_err_deg']['value']:.1f}"
                            for st in steps if sc.get(f"q{st}"))
+            if sc["empty_frac"] > 0:
+                ne = sc["q1"]["nonempty"]
+                msg += (f" | empty {sc['empty_frac']:.3f}, non-empty frac45 "
+                        f"{ne['frac45_pooled'] if ne['n_reads'] else float('nan'):.3f}")
             log(f"  s{stream} {k:4s} {source_name(family, s):10s} N={N:3d} "
                 f"L={len(results[s])}: {msg}  -> {path.name}")
     log(f"  {family} N={N}: {seconds:.0f} s")
@@ -615,17 +723,94 @@ def run_parity(ctx: Context, stream: int, log=print, encoder=None) -> dict:
         np.abs(xi_from_grid - emb).max())
     rep.update({"stream": int(stream), "arena_set": {name: sha},
                 "git_sha": ctx.info["git_sha"], "device": str(ctx.device),
+                "device_name": device_name(ctx.device),
+                "grid_key_tol": GRID_KEY_TOL,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-    A.write_atomic(A.stream_dir(stream) / "parity.json", A.dumps(rep))
-    log(f"  s{stream} parity: HebbianKV(auto) vs Hopfield max abs diff "
-        f"{rep['max_abs_diff']:g} (W {rep['W_max_abs_diff']:g}, q {rep['q']}); "
-        f"encoder(grid key) vs encoded_Phi {rep['grid_key_encoder_vs_encoded_Phi_max_abs_diff']:.3g}")
+    rep["failures"] = parity_failures(rep)
+    A.write_atomic(A.stream_dir(stream) / PARITY_FILE, A.dumps(rep))
+    h = rep["hetero_xi"]
+    log(f"  s{stream} parity: HebbianKV(auto) vs Hopfield {rep['exact']}; hetero "
+        f"q1 max abs diff {h['q1_max_abs_diff']:.3g} (allclose {h['allclose']}); "
+        f"encoder(grid key) vs encoded_Phi "
+        f"{rep['grid_key_encoder_vs_encoded_Phi_max_abs_diff']:.3g}; failures "
+        f"{rep['failures'] or 'none'}")
     return rep
+
+
+def device_name(device) -> str:
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return torch.cuda.get_device_name(dev)
+    return dev.type
+
+
+def _exact_zero(v) -> bool:
+    return isinstance(v, (int, float)) and math.isfinite(v) and v == 0.0
+
+
+def parity_failures(rep: dict) -> list[str]:
+    """Every way a parity record fails. Exact entries must be finite and 0
+    (``max()`` over floats would let a NaN after the first through, so each is
+    tested), the hetero path within its tolerance, the grid key within
+    ``GRID_KEY_TOL``."""
+    bad = []
+    exact = rep.get("exact") or {}
+    need = {"W", "read_norm"} | {f"{p}_{s}" for p in ("state", "q")
+                                 for s in rep.get("steps") or []}
+    if not rep.get("steps") or not need <= set(exact):
+        bad.append(f"exact entries missing: {sorted(need - set(exact))}")
+    for name, v in sorted(exact.items()):
+        if not _exact_zero(v):
+            bad.append(f"HebbianKV(auto) vs Hopfield {name}: {v}")
+    h = rep.get("hetero_xi") or {}
+    if h.get("allclose") is not True or not all(
+            isinstance(h.get(f), (int, float)) and math.isfinite(h[f])
+            for f in ("q1_max_abs_diff", "W_max_abs_diff", "read_norm_max_abs_diff")):
+        bad.append(f"hetero path not within rtol {h.get('rtol')} atol "
+                   f"{h.get('atol')}: q1 max abs diff {h.get('q1_max_abs_diff')}")
+    g = rep.get("grid_key_encoder_vs_encoded_Phi_max_abs_diff")
+    if not (isinstance(g, (int, float)) and math.isfinite(g) and g <= GRID_KEY_TOL):
+        bad.append(f"encoder(grid key) vs encoded_Phi {g} > {GRID_KEY_TOL}")
+    return bad
+
+
+def check_parity(rep: dict, ctx: Context) -> dict:
+    """``rep`` if it passes for the running commit and device, else
+    ``ParityError``."""
+    sha = ctx.info.get("git_sha")
+    if not sha:
+        raise ParityError("the running code has no git sha; parity cannot be "
+                          "tied to it")
+    if rep.get("git_sha") != sha:
+        raise ParityError(f"parity was checked at {rep.get('git_sha')}, the code "
+                          f"is {sha}")
+    if (rep.get("device"), rep.get("device_name")) != (str(ctx.device),
+                                                       device_name(ctx.device)):
+        raise ParityError(f"parity was checked on {rep.get('device')} "
+                          f"({rep.get('device_name')}), this run is on "
+                          f"{ctx.device} ({device_name(ctx.device)})")
+    bad = parity_failures(rep)
+    if bad:
+        raise ParityError("parity fails:\n    " + "\n    ".join(bad))
+    return rep
+
+
+def require_parity(ctx: Context, stream: int) -> dict:
+    """``parity.json`` of ``stream``, checked by ``check_parity``."""
+    path = A.stream_dir(stream) / PARITY_FILE
+    if not path.exists():
+        raise ParityError(f"no {path}; run run_parity first")
+    with open(path) as f:
+        return check_parity(json.load(f), ctx)
 
 
 def run_all(ctx: Context, stream: int, families=FAMILIES, keys=KEYS, n_values=None,
             lifetimes=LIFETIMES, max_lifetimes=MAX_LIFETIMES, se_target=SE_TARGET,
-            reads=READS_PER_ARENA, log=print) -> list:
+            reads=READS_PER_ARENA, log=print, encoder=None) -> list:
+    """``run_parity``, then every curve, each gated on the parity record
+    (``ParityError`` before any result is written if it fails)."""
+    run_parity(ctx, stream, log=log, encoder=encoder)
+    parity_rec = require_parity(ctx, stream)
     written = []
     for family in families:
         if family == "crowd":
@@ -638,7 +823,8 @@ def run_all(ctx: Context, stream: int, families=FAMILIES, keys=KEYS, n_values=No
             spacings = (None,)
         for N in ns:
             written += run_curve(ctx, stream, family, N, spacings, keys, lifetimes,
-                                 max_lifetimes, se_target, reads, log)
+                                 max_lifetimes, se_target, reads, log,
+                                 parity_rec=parity_rec)
     return written
 
 
@@ -652,8 +838,12 @@ def table(stream: int, log=print) -> None:
     order = {k: i for i, k in enumerate(KEYS)}
     rows.sort(key=lambda r: (r["family"], r.get("spacing") or 0, r["N"],
                              order.get(r["key"], 9)))
-    log(f"{'source':11s} {'N':>4s} {'key':5s} {'L':>4s}  {'frac45 q1':>18s} "
-        f"{'median q1':>12s}  {'frac45 q2':>18s} {'median q2':>12s}  file")
+    log("Keys compare fairly only at q1: view, view_mask and grid have no "
+        "two-step readout. +- is the larger of the lifetime and set SEs; "
+        "'non-empty' scores q1 over reads with W k != 0.")
+    log(f"{'source':11s} {'N':>4s} {'key':9s} {'L':>4s} {'SE<.02':>6s}  "
+        f"{'frac45 q1':>18s} {'median q1':>12s}  {'frac45 q2':>18s} "
+        f"{'median q2':>12s}  {'empty':>6s} {'non-empty f45':>13s}  file")
     for r in rows:
         sc = r["scores"]
 
@@ -665,11 +855,17 @@ def table(stream: int, log=print) -> None:
             se = max(f["se_lifetime"] or 0, f["se_cluster"] or 0)
             sem = max(m["se_bootstrap_lifetime"], m["se_bootstrap_cluster"])
             return f"{f['mean']:8.3f} +- {se:.3f}  {m['value']:6.1f} +- {sem:4.1f}"
-        log(f"{r['source']:11s} {r['N']:4d} {r['key']:5s} {r['n_lifetimes']:4d}  "
-            f"{cell('q1')}  {cell('q2')}  {r['key']}_{r['source']}_N{r['N']}.json")
+        ne = sc["q1"].get("nonempty") or {}
+        nef = ne.get("frac45_pooled")
+        log(f"{r['source']:11s} {r['N']:4d} {r['key']:9s} {r['n_lifetimes']:4d} "
+            f"{'yes' if r['se_target_met'] else 'no':>6s}  {cell('q1')}  {cell('q2')}  "
+            f"{sc.get('empty_frac', 0.0):6.3f} "
+            f"{('%.3f' % nef) if nef is not None else '-':>13s}  "
+            f"{r['key']}_{r['source']}_N{r['N']}.json")
 
 
-__all__ = ["Context", "Draw", "FAMILIES", "N_VALUES", "angle_error",
-           "arena_set", "build_context", "draw_lifetime", "eval_lifetime",
-           "result_path", "run_all", "run_curve", "run_parity", "score_key",
-           "store_values", "table", "write_memory"]
+__all__ = ["Context", "Draw", "FAMILIES", "N_VALUES", "ParityError", "angle_error",
+           "arena_set", "build_context", "check_parity", "draw_lifetime",
+           "eval_lifetime", "parity_failures", "require_parity", "result_path",
+           "run_all", "run_curve", "run_parity", "score_key", "store_values",
+           "table", "write_keys", "write_memory"]
