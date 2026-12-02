@@ -22,12 +22,16 @@ Agent-HaSH has ``noxi`` only.
 Trainer kinds (``iw-pretrain``, ``meta-train``, ``ictx-train``,
 ``ictx-ppo-train``) take a TrainConfig, as the dataclass or as the mapping
 ``asdict`` makes. Every one is checked against the environment, reward-input,
-input, arm, memory, auxiliary-loss, input-dropout, policy-head and network
-groups, the arena source (``arena_stream`` and the generator flags) and the
-budget (``ckpt_step_targets`` and ``stop_at_last_step_target``). Where the
-kind's learner is not PPO (cloning, DAgger) the head's initial spread and the
-label speed are checked too; where its ``returns`` flag is set
-(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is.
+input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
+network groups, the kind's own entries (``lifetime_order`` for the in-context
+kinds), the arena source (``arena_stream``, ``place_region`` and the other
+generator flags) and the budget (``ckpt_step_targets`` and
+``stop_at_last_step_target``). Where the arm feeds xi, or the memory is
+Agent-HaSH's, the encoder must be E4 by path and by the file's sha256. Where
+the kind's learner is not PPO (cloning, DAgger) the head's initial spread and
+the label speed are checked too; where its ``returns`` flag is set
+(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is. With
+``run_model`` (the model the run id names), the kind's model must equal it.
 
 Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
 ``ictx-protocol``) take the protocol run's config, a mapping with these keys:
@@ -43,6 +47,9 @@ Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
     schedule           10, 50, 100 or 200 (episodes per arena); "k10pass" for ictx
     stream             the stream whose test set is used (= the training seed)
     testset_hash       a sha256 listed in the registry for that stream
+    testset_file       the set file the run reads: the registered file, hashing
+                       to testset_hash, listed the same in git's registry copy
+                       and in B3's sha256.json
     final              True for a test set, False for a tuning set
     train_config       the TrainConfig of the model under test
     train_kind         iw, meta and ictx: the training kind that made the model
@@ -70,6 +77,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import sys
 from collections.abc import Mapping
@@ -79,7 +87,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "81cd4ef7028eb1a4bc67c46d6679b435db974a172ccb75dc682e4dbc3030e28e"
+CONTRACT_V1_SHA256 = "9cdcfabaa12fff00b6f9667e18abe9ef736e2224f69ea2dfc9f6d84f3c0aa8e1"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -107,8 +115,11 @@ class Mismatch:
     key: str
     expected: Any
     actual: Any
+    note: str | None = None         # said instead of "key = actual, contract says ..."
 
     def __str__(self) -> str:
+        if self.note is not None:
+            return f"{self.group}: {self.note}"
         if self.actual is _MISSING:
             return f"{self.group}: {self.key} is missing (contract: {self.expected!r})"
         return (f"{self.group}: {self.key} = {self.actual!r}, "
@@ -303,13 +314,33 @@ def registry_problems() -> list[str]:
             problems.append(f"registry lists sha256 {e.get('sha256')} twice")
         seen.add(key)
         shas.add(e.get("sha256"))
-        f = paths.testsets_dir(int(e["stream"])) / str(e["file"])
-        if not f.exists():
-            problems.append(f"registered test set {f} does not exist")
-        elif file_sha256(f) != e.get("sha256"):
-            problems.append(f"{f} has sha256 {file_sha256(f)}, registered as "
-                            f"{e.get('sha256')}")
+        problems += _set_file_problems(e)
     return problems
+
+
+def sha_list(stream: int) -> dict:
+    """B3's {file name: sha256} beside a stream's sets; {} if there is none."""
+    p = paths.testsets_dir(int(stream)) / load()["test_data"]["sha_list"]
+    return dict(json.loads(p.read_text())) if p.exists() else {}
+
+
+def _set_file_problems(e: Mapping) -> list[str]:
+    """A registered set's file must exist, hash to its entry, and be listed
+    with the same sha256 in B3's sha256.json beside it."""
+    stream, name = int(e["stream"]), str(e["file"])
+    f = paths.testsets_dir(stream) / name
+    out = []
+    if not f.exists():
+        out.append(f"registered test set {f} does not exist")
+    else:
+        got = file_sha256(f)
+        if got != e.get("sha256"):
+            out.append(f"{f} has sha256 {got}, registered as {e.get('sha256')}")
+    listed = sha_list(stream).get(name)
+    if listed != e.get("sha256"):
+        out.append(f"{f.parent / load()['test_data']['sha_list']} lists {name} as "
+                   f"{listed}, registered as {e.get('sha256')}")
+    return out
 
 
 def register_testsets(stream: int, files: list[Path] | None = None) -> list[dict]:
@@ -518,6 +549,41 @@ def _check_xi_scaled(inp: Mapping, spec: Mapping, arm: str, cfg: Mapping) -> lis
     return _check_fields(f"inputs ({arm} arm feeds xi)", {unit: True}, cfg)
 
 
+_SHA_CACHE: dict[tuple, str] = {}
+
+
+def _cached_sha256(path: str) -> str | None:
+    """A file's sha256, cached on (path, size, mtime); None if it is not a file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    if key not in _SHA_CACHE:
+        _SHA_CACHE[key] = file_sha256(Path(path))
+    return _SHA_CACHE[key]
+
+
+def _check_encoder(enc: Mapping, cfg: Mapping, why: str) -> list[Mismatch]:
+    """The encoder whose code is xi (or Agent-HaSH's memory key): E4, by path
+    and by the file's sha256, at its own gain."""
+    group = f"xi encoder ({why})"
+    key, suffix = enc["config_key"], enc["path_suffix"]
+    want = f".../{suffix}"
+    hits = _lookup(cfg, key)
+    out = [] if hits else [Mismatch(group, key, want, _MISSING)]
+    for path, got in hits:
+        if not (isinstance(got, str) and (got == suffix or got.endswith("/" + suffix))):
+            out.append(Mismatch(group, path, want, got))
+            continue
+        sha = _cached_sha256(got)
+        if sha != enc["sha256"]:
+            out.append(Mismatch(group, path, enc["sha256"], sha, note=(
+                f"{path} = {got!r} is not a readable file" if sha is None else
+                f"{path} = {got!r} has sha256 {sha}, E4's is {enc['sha256']}")))
+    return out + _check_fields(group, {enc["gain_key"]: enc["gain"]}, cfg)
+
+
 def _check_labels(labels: Mapping, cfg: Mapping) -> list[Mismatch]:
     """The cloning labels' speed, once a config field carries it (B9)."""
     key = labels["config_key"]
@@ -548,8 +614,14 @@ def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
     out += _check_fields(f"memory readout ({model})", inp["memory"][mem], cfg)
     out += _check_fields("aux_losses", c["aux_losses"]["config"], cfg, skip=allows)
     out += _check_fields("input_dropouts", c["input_dropouts"]["config"], cfg)
+    out += _check_fields("oracles", c["oracles"]["config"], cfg)
     out += _check_fields("policy_head", c["policy_head"]["config"], cfg)
     out += _check_fields(f"network ({net})", c["networks"][net], cfg)
+    xi = inp["xi_key"]
+    if spec["config"].get(xi) is True or any(v is True for _, v in _lookup(cfg, xi)):
+        out += _check_encoder(c["xi_encoder"], cfg, f"{arm} arm")
+    elif mem == "agenthash":
+        out += _check_encoder(c["xi_encoder"], cfg, "Agent-HaSH's memory")
     if learner != "ppo":
         out += _check_fields("policy_init", c["policy_init"]["config"], cfg)
         out += _check_labels(c["labels"], cfg)
@@ -563,6 +635,7 @@ def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[
     out = _model_groups(c, spec["model"], arm, cfg, returns=bool(spec["returns"]),
                         learner=spec["learner"])
     full = _with_defaults(cfg)
+    out += _check_fields(f"kind ({kind})", spec.get("config", {}), full)
     out += _check_arenas(c["environment"]["arenas"], full)
     out += _check_budget(c["budget"], full)
     return out
@@ -577,6 +650,30 @@ def _check_keys(group: str, frozen: Mapping, cfg: Mapping) -> list[Mismatch]:
         got = cfg.get(name, _MISSING)
         if got is _MISSING or not _same(want, got):
             out.append(Mismatch(group, name, want, got))
+    return out
+
+
+def _check_testset_file(td: Mapping, entry: Mapping, sha: str,
+                        cfg: Mapping) -> list[Mismatch]:
+    """The file a protocol run reads: the registered file for its sha256, in
+    git's registry copy as in the store's, and in B3's sha256.json."""
+    key = td["file_key"]
+    want = paths.testsets_dir(int(entry["stream"])) / entry["file"]
+    got = cfg.get(key, _MISSING)
+    out = []
+    if not isinstance(got, (str, Path)) or Path(got).resolve() != want.resolve():
+        out.append(Mismatch("test_data", key, str(want), got))
+    elif (h := _cached_sha256(str(got))) != sha:
+        out.append(Mismatch("test_data", key, sha, h, note=(
+            f"{key} {got} has sha256 {h}, the run names {sha}")))
+    repo = {e.get("sha256"): e for e in load_registry(repo_registry_path())
+            .get("entries", [])}
+    if repo.get(sha) != entry:
+        out.append(Mismatch("test_data", "testset_hash", sha, sha, note=(
+            f"git's registry {repo_registry_path()} does not hold the store's "
+            f"entry for {sha} ({entry['file']})")))
+    out += [Mismatch("test_data", "testset_hash", sha, sha, note=p)
+            for p in _set_file_problems(entry)]
     return out
 
 
@@ -616,6 +713,7 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
         if n_ok and n > entry["n"]:
             out.append(Mismatch("test_data", "n_arenas",
                                 f"at most {entry['n']} ({entry['file']})", n))
+        out += _check_testset_file(c["test_data"], entry, sha, cfg)
 
     learner = cfg.get("learner")
     if model in ("iw", "meta") and learner not in ("cloning", "ppo"):
@@ -662,8 +760,12 @@ def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:
     return _check_protocol(c, kind, model, arm, cfg)
 
 
-def check(kind: str, arm: str, config: Any) -> str:
+def check(kind: str, arm: str, config: Any, run_model: str | None = None) -> str:
     """Raise ContractError listing every mismatch; return the contract's sha256.
+
+    ``run_model`` is the model the run id names (``store.model_family``: the
+    first token of its model part); when given it must be the kind's model, so
+    an ictx kind cannot check a run whose id names iw.
 
     Also refuses if the store's installed copy exists and differs from the
     frozen file. A store without one is reported by ``verify`` and
@@ -672,6 +774,10 @@ def check(kind: str, arm: str, config: Any) -> str:
     sha = sha256()
     inst = installed_path()
     problems = _installed_problems() if inst.exists() else []
+    kinds = load()["kinds"]
+    if run_model is not None and kind in kinds and kinds[kind]["model"] != run_model:
+        problems.append(f"kind {kind} is a {kinds[kind]['model']} kind, but the "
+                        f"run id names model {run_model}")
     problems += [str(m) for m in mismatches(kind, arm, config)]
     if problems:
         raise ContractError(problems, f"contract v{VERSION} check for {kind} "

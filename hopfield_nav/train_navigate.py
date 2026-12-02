@@ -117,10 +117,22 @@ def _pm_run(cfg: TrainConfig):
 
 
 def _pm_beat(cfg: TrainConfig, update: int, env_steps: int) -> None:
-    """Heartbeat from the update loop; the hook writes at most every 2 minutes."""
+    """Heartbeat from the update loop; the hook writes at most every 2 minutes
+    from here, and its own thread writes when an update outlasts that."""
     pm = _pm_run(cfg)
     if pm is not None:
         pm.beat(update, env_steps)
+
+
+def _pm_link_done(cfg: TrainConfig) -> None:
+    """`train_navigate` returned and the hook is still open: only the run's
+    real end (the TRAINING_DONE path) calls ``pm.finish()``, so this was a
+    chained link that ended before its Slurm time limit (B13's LINK_DONE).
+    The run stays running and writable, with a heartbeat whose state is
+    link_done, and the next link's ``pm.start`` picks it up."""
+    pm = _pm_run(cfg)
+    if pm is not None and pm.open:
+        pm.link_done()
 
 
 def run_navigate(
@@ -2339,10 +2351,18 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
                         "--continue_from.")
 
 
-def main():
+def build_run(argv: list[str] | None = None):
+    """The run a command line describes, checked as `main` checks it, without
+    starting it: (cfg, stages, args, resume_ck).
+
+    A launcher plans a results-store run (``--pm_run_dir``) with
+    ``asdict(build_run(argv)[0])``: the config the first link's hook compares
+    with the planned one.
+    """
     p = build_parser()
-    args = p.parse_args()
-    explicit = _explicit_dests(p, sys.argv[1:])
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = p.parse_args(argv)
+    explicit = _explicit_dests(p, argv)
 
     if args.union_cov_trials:
         print("  WARNING: --union_cov_trials is ignored since 2026-08-06. "
@@ -2486,7 +2506,11 @@ def main():
 
     if resume_ck is not None:
         _check_schedule_extends(resume_ck, stages, cfg, p.error)
+    return cfg, stages, args, resume_ck
 
+
+def main(argv: list[str] | None = None):
+    cfg, stages, args, resume_ck = build_run(argv)
     try:
         train_navigate(cfg, stages, load_checkpoint=args.load_checkpoint,
                        resume_ck=resume_ck)
@@ -2499,6 +2523,7 @@ def main():
             pm.fail(f"{type(exc).__name__}: {exc}",
                     status="killed" if isinstance(exc, KeyboardInterrupt) else "failed")
         raise
+    _pm_link_done(cfg)
 
 
 # The flags that describe *this segment* rather than the run, and so may be

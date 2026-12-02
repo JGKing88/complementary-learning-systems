@@ -14,7 +14,7 @@
       "docs/PAPER_MEMORY_SECTION_PLAN.md 1, 2.4, 2.5, 2.6, 2.7"
     ]
   },
-  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config.",
+  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
   "environment": {
     "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
     "config": {
@@ -79,12 +79,22 @@
     }
   },
   "policy_head": {
-    "about": "Agent-HaSH's action head, for every model: the polar head (heading and speed as separate distributions), a state-dependent spread, and the heading concentration capped at log kappa 2.5 for the whole run (no ramp of the cap). The step bounds are in the environment group.",
+    "about": "Agent-HaSH's action head, for every model, at seed 42's values: the polar head (heading and speed as separate distributions), a state-dependent spread, the heading concentration capped at log kappa 2.5 for the whole run (no ramp of the cap), and the head's other bounds and speed initialisation. dir_soft is 0.05, train_navigate's command-line default; TrainConfig's own default is 0.01, so a config without the field fails. The step bounds are in the environment group.",
     "config": {
       "action_polar": true,
       "state_dependent_std": true,
       "log_kappa_max": 2.5,
-      "log_kappa_max_end": null
+      "log_kappa_max_end": null,
+      "log_kappa_min": -1.0,
+      "log_std_min": -2.5,
+      "log_std_max": 0.5,
+      "log_std_anneal_target": null,
+      "dir_soft": 0.05,
+      "init_speed_mu": 0.5,
+      "init_speed_nu": 3.0,
+      "speed_nu_min": 2.0,
+      "speed_nu_max": 200.0,
+      "speed_mu_eps": 0.05
     }
   },
   "policy_init": {
@@ -96,18 +106,35 @@
     }
   },
   "networks": {
-    "about": "The recurrent trunk. The in-weights and meta-learned agents use Agent-HaSH's controller network, a vanilla ReLU RNN of one layer and width 1024 (plan 2.5). The in-context agent uses a three-layer GRU (D5) at width 512 or 2048; its pilot picks one (runbook 4.4).",
+    "about": "The recurrent trunk. The in-weights and meta-learned agents use Agent-HaSH's controller network, a vanilla ReLU RNN of one layer and width 1024 (plan 2.5). The in-context agent uses a three-layer GRU (D5) at width 512 or 2048; its pilot picks one (runbook 4.4). Dropout is 0 in both, seed 42's value; in the GRU it is the dropout between its 3 layers.",
     "controller": {
       "rnn_cell": "rnn",
       "rnn_nonlinearity": "relu",
       "num_rnn_layers": 1,
-      "hidden_size": 1024
+      "hidden_size": 1024,
+      "dropout": 0.0
     },
     "gru3": {
       "rnn_cell": "gru",
       "num_rnn_layers": 3,
-      "hidden_size": {"one_of": [512, 2048]}
+      "hidden_size": {"one_of": [512, 2048]},
+      "dropout": 0.0
     }
+  },
+  "oracles": {
+    "about": "No model is ever given an oracle in place of its memory recall or its actions.",
+    "config": {
+      "hopfield_oracle": false,
+      "action_oracle": false
+    }
+  },
+  "xi_encoder": {
+    "about": "xi is the code of Agent-HaSH's own encoder, E4: every arm that feeds xi, and Agent-HaSH's memory, read encoder_checkpoint at a path ending in path_suffix whose file hashes to sha256. encoder_gain may be null, which takes the checkpoint's stored gain (100 for E4), or 100.",
+    "config_key": "encoder_checkpoint",
+    "path_suffix": "E4_r7.5_t0.64_n1024/encoder_final.pt",
+    "sha256": "20cf07e9f9f6b63fe8f60fe3adaac47bee5db87a254ff228b38c88ad37e4504e",
+    "gain_key": "encoder_gain",
+    "gain": {"one_of": [null, 100.0]}
   },
   "input_dropouts": {
     "about": "Training-time input dropouts at Agent-HaSH's values, which are TrainConfig's defaults, for every model.",
@@ -120,15 +147,16 @@
     }
   },
   "aux_losses": {
-    "about": "Auxiliary losses that impose a memory (goal vector, displacement, visited cells) are off for every arm except where the arm's 'allows' lists them: the aided arms may use the goal-vector loss and the displacement head (plan 2.5, D6).",
+    "about": "Auxiliary losses that impose a memory (goal vector, displacement, visited cells, the store head's BCE) are off for every arm except where the arm's 'allows' lists them: the aided arms may use the goal-vector loss and the displacement head (plan 2.5, D6).",
     "config": {
       "aux_goal_weight": 0.0,
       "aux_disp_weight": 0.0,
-      "aux_visited_weight": 0.0
+      "aux_visited_weight": 0.0,
+      "store_bc_weight": 0.0
     }
   },
   "inputs": {
-    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout.",
+    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout. Agent-HaSH's input_q_magnitude is false: the field did not exist at 78cb61b, so seed 42's run.json lacks it and ran without that channel, which is TrainConfig's default.",
     "all_models": {
       "input_sensory": true,
       "input_prev_reward": true,
@@ -157,7 +185,8 @@
         "memory_backend": "hopfield",
         "input_hopfield_signal": true,
         "input_hopfield_raw": true,
-        "input_hopfield_multistep": [2]
+        "input_hopfield_multistep": [2],
+        "input_q_magnitude": false
       }
     }
   },
@@ -200,8 +229,8 @@
     "iw-protocol": {"model": "iw", "stage": "protocol", "train_kinds": ["iw-pretrain"]},
     "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
     "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
-    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false},
-    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true},
+    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "config": {"lifetime_order": "stream"}},
+    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true, "config": {"lifetime_order": "stream"}},
     "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train"]}
   },
   "evaluation": {
@@ -231,8 +260,10 @@
     "arena_counts": [10, 30]
   },
   "test_data": {
-    "about": "Test and tuning sets are minted after this version is frozen (B3). Their sha256 hashes join through the registry file named here, which lives in the store's contract directory and, as a copy, beside this file in git; register_testsets() only adds entries, and `pm contract check` requires the two copies to match and every listed file to hash to its entry. A run may read a test set only if it is registered as final; a tuning run reads only tuning sets.",
+    "about": "Test and tuning sets are minted after this version is frozen (B3). Their sha256 hashes join through the registry file named here, which lives in the store's contract directory and, as a copy, beside this file in git; register_testsets() only adds entries, and `pm contract check` requires the two copies to match and every listed file to hash to its entry and to the sha256 that B3's sha_list records beside it. check() hashes the file a protocol run reads, which its config names as testset_file, and requires it to be the registered file for that sha256, listed the same in both registry copies and in sha256.json. A run may read a test set only if it is registered as final; a tuning run reads only tuning sets.",
     "registry": "testsets_v1.json",
+    "sha_list": "sha256.json",
+    "file_key": "testset_file",
     "files": {
       "test": "test_p{protocol_seed}_n{n}.json",
       "tune": "tune_p{protocol_seed}_n{n}.json"
