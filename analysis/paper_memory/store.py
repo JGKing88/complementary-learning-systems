@@ -2,7 +2,7 @@
 and the index (runbook §6 and §9).
 
     scripts/pm validate <run_id> | --all
-    scripts/pm index                        # rebuild index/runs.csv from the manifests
+    scripts/pm index [--nonpaper]           # rebuild index/runs.csv from the manifests
 
 One directory per run, ``runs/<run_id>/``, holding ``manifest.json`` and, by
 kind, ``heartbeat.json``, ``ckpts/``, ``blockend.npz``, ``per_update.npz``,
@@ -14,10 +14,18 @@ Run ids are deterministic, so the same run cannot go out twice under two names:
     protocol   {training id}@{ckpt}--{n}x{schedule}--p{seed}    T2-iw-ewc-noxi-s42@final--10x200--p3
                ... optionally --g{grid point}, for tuning runs  T2-iw-ewc-noxi-s42@final--10x200--p9001--g07
     probe      {training id}@{ckpt}--probe-{name}
+    smoke      smoke--{any id above}                            smoke--T2-iw-noxi-s42@final--2x10--p9001
+    regression regression--{any id above}                       regression--T1-agenthash-noxi-s42@final--5x200--p0
 
-The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``); the arm is
-``noxi`` or ``xi``; the schedule is store-allowed episodes per arena or a named
-schedule (``k10pass``).
+The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``) but no token of
+an arm name; the arm is ``noxi``, ``xi``, ``xi-aided`` or ``grid-aided``; the
+schedule is store-allowed episodes per arena or a named schedule (``k10pass``).
+
+Smoke runs and the Fig 3 regression are not contract runs and not paper
+results. Their kinds keep them out of ``pm index`` and the loader unless asked
+for (``pm index --nonpaper``, ``results.runs(nonpaper=True)``). The id after
+the prefix gives the run's shape (training, protocol or probe), which decides
+its records, as it does for a paper run.
 
 A manifest's status moves planned -> running -> complete, failed or killed.
 Failed and killed take a reason. A failed or killed run may be planned or run
@@ -51,7 +59,9 @@ import numpy as np
 from . import contract, paths
 
 SCHEMA = 1
-KINDS = ("training", "protocol", "probe")
+PAPER_KINDS = ("training", "protocol", "probe")
+NONPAPER_KINDS = ("smoke", "regression")
+KINDS = PAPER_KINDS + NONPAPER_KINDS
 STATUSES = ("planned", "running", "complete", "failed", "killed")
 ARMS = contract.ARMS
 HEARTBEAT_EVERY_S = 120.0
@@ -97,7 +107,11 @@ def now_iso() -> str:
 _TOKEN = r"[a-z0-9]+"
 _MODEL = rf"{_TOKEN}(?:-{_TOKEN})*"
 _INT = r"(?:0|[1-9][0-9]*)"
-_TRAINING = rf"(?P<thread>T{_INT})-(?P<model>{_MODEL})-(?P<arm>noxi|xi)-s(?P<seed>{_INT})"
+# Longest first, so "xi-aided" is not read as "xi". A model token may not be
+# any token of an arm name, which keeps every id to one reading.
+_ARM = "|".join(re.escape(a) for a in sorted(ARMS, key=len, reverse=True))
+ARM_TOKENS = frozenset(t for a in ARMS for t in a.split("-"))
+_TRAINING = rf"(?P<thread>T{_INT})-(?P<model>{_MODEL})-(?P<arm>{_ARM})-s(?P<seed>{_INT})"
 _AT = r"@(?P<ckpt>[A-Za-z0-9]+)"
 TRAINING_RE = re.compile(rf"^{_TRAINING}$")
 PROTOCOL_RE = re.compile(
@@ -110,6 +124,7 @@ PROBE_RE = re.compile(rf"^{_TRAINING}{_AT}--probe-(?P<probe>{_MODEL})$")
 class RunId:
     run_id: str
     kind: str
+    shape: str          # training, protocol or probe: what the run produces
     thread: str
     model: str
     arm: str
@@ -125,20 +140,26 @@ class RunId:
 
 def parse_run_id(run_id: str) -> RunId:
     """Split a run id into its parts; StoreError if it fits no grammar."""
-    for kind, rx in (("training", TRAINING_RE), ("protocol", PROTOCOL_RE),
-                     ("probe", PROBE_RE)):
-        m = rx.match(run_id)
+    kind, inner = None, run_id
+    for k in NONPAPER_KINDS:
+        if run_id.startswith(f"{k}--"):
+            kind, inner = k, run_id[len(k) + 2:]
+    for shape, rx in (("training", TRAINING_RE), ("protocol", PROTOCOL_RE),
+                      ("probe", PROBE_RE)):
+        m = rx.match(inner)
         if m is None:
             continue
         g = m.groupdict()
-        bad = [t for t in g["model"].split("-") if t in ARMS]
+        bad = [t for t in g["model"].split("-") if t in ARM_TOKENS]
         if bad:
             raise StoreError(f"run id {run_id!r}: the model part {g['model']!r} holds "
-                             f"an arm name {bad}, which makes the id ambiguous")
+                             f"{bad}, a token of an arm name, which makes the id "
+                             "ambiguous to read")
         training = f"{g['thread']}-{g['model']}-{g['arm']}-s{g['seed']}"
         sch = g.get("schedule")
         return RunId(
-            run_id=run_id, kind=kind, thread=g["thread"], model=g["model"],
+            run_id=run_id, kind=kind or shape, shape=shape, thread=g["thread"],
+            model=g["model"],
             arm=g["arm"], seed=int(g["seed"]), training_id=training,
             checkpoint=g.get("ckpt"),
             n_arenas=int(g["n"]) if g.get("n") else None,
@@ -148,7 +169,8 @@ def parse_run_id(run_id: str) -> RunId:
     raise StoreError(
         f"run id {run_id!r} fits none of: {{thread}}-{{model}}-{{arm}}-s{{seed}}; "
         "{training id}@{ckpt}--{n}x{schedule}--p{seed}[--g{grid}]; "
-        "{training id}@{ckpt}--probe-{name}")
+        "{training id}@{ckpt}--probe-{name}; any of them after smoke-- or "
+        "regression--")
 
 
 def validate_run_id(run_id: str, kind: str | None = None) -> RunId:
@@ -156,6 +178,11 @@ def validate_run_id(run_id: str, kind: str | None = None) -> RunId:
     if kind is not None and rid.kind != kind:
         raise StoreError(f"run id {run_id!r} is a {rid.kind} id, not a {kind} id")
     return rid
+
+
+def shape_of(m: Mapping) -> str:
+    """A manifest's shape (training, protocol or probe), from its run id."""
+    return parse_run_id(m["run_id"]).shape
 
 
 def training_id(thread: str, model: str, arm: str, seed: int) -> str:
@@ -357,9 +384,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
     ckind = fields.get("contract_kind")
     if ckind is not None:
         stage = contract.load()["kinds"].get(ckind, {}).get("stage")
-        want = {"training": "train", "protocol": "protocol"}.get(kind)
+        want = {"training": "train", "protocol": "protocol"}.get(rid.shape)
         if stage != want:
-            raise StoreError(f"contract kind {ckind!r} is not a {kind} kind")
+            raise StoreError(f"contract kind {ckind!r} is not a {rid.shape} kind")
         contract.check(ckind, rid.arm, config)
 
     d = paths.run_dir(run_id)
@@ -790,8 +817,9 @@ def write_record(run: str | os.PathLike, name: str, arrays: Mapping[str, np.ndar
     if name not in RECORDS:
         raise StoreError(f"{name} is not a record ({sorted(RECORDS)})")
     m = read_manifest(run)
-    if m["kind"] != "protocol":
-        raise StoreError(f"{m['run_id']} is a {m['kind']} run; records are for protocol runs")
+    if shape_of(m) != "protocol":
+        raise StoreError(f"{m['run_id']} is a {shape_of(m)} run; records are for "
+                         "protocol runs")
     if m["status"] == "complete":
         raise StoreError(f"{m['run_id']} is complete; its records never change")
     dims = record_dims(m)
@@ -873,7 +901,7 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
             contract.check(c["kind"], m["arm"], m["config"])
         except contract.ContractError as exc:
             problems += exc.problems
-    if m["kind"] == "protocol" and c.get("kind") is not None:
+    if rid.shape == "protocol" and c.get("kind") is not None:
         cfg_sha = m["config"].get("testset_hash") if isinstance(m["config"], Mapping) else None
         if not m["testset_hash"] or contract.testset_entry(m["testset_hash"]) is None:
             problems.append(f"testset_hash {m['testset_hash']} is not in the registry")
@@ -897,16 +925,20 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
     problems = _manifest_problems(d, m)
     if problems and any(p.startswith("manifest lacks") for p in problems):
         return Verdict(d.name, False, problems)
+    try:
+        shape = shape_of(m)
+    except StoreError:
+        shape = None                    # _manifest_problems has named the bad id
     complete = m["status"] == "complete"
     if complete:
         if not m["ended"]:
             problems.append("complete without an end time")
-        if m["kind"] == "training" and m["env_steps"] is None:
+        if shape == "training" and m["env_steps"] is None:
             problems.append("complete training without environment steps")
         w = writable_paths(d)
         if w:
             problems.append(f"complete but writable: {w[:3]}{' ...' if len(w) > 3 else ''}")
-    if m["kind"] == "protocol" and complete:
+    if shape == "protocol" and complete:
         dims = record_dims(m)
         for name in (BLOCKEND, PER_UPDATE):
             p = d / name
@@ -955,12 +987,20 @@ def index_path() -> Path:
     return paths.index_dir() / "runs.csv"
 
 
+def _kind_from_name(name: str) -> str | None:
+    """smoke or regression from a run directory's name, else None."""
+    for k in NONPAPER_KINDS:
+        if name.startswith(f"{k}--"):
+            return k
+    return None
+
+
 def _index_row(d: Path) -> dict:
     try:
         m = read_manifest(d)
     except (StoreError, json.JSONDecodeError) as exc:
-        return {"run_id": d.name, "status": "unreadable", "reason": str(exc),
-                "valid": False}
+        return {"run_id": d.name, "kind": _kind_from_name(d.name),
+                "status": "unreadable", "reason": str(exc), "valid": False}
     v = m.get("validation") or {}
     code = m.get("code") or {}
     c = m.get("contract") or {}
@@ -980,11 +1020,17 @@ def _index_row(d: Path) -> dict:
     return row
 
 
-def build_index():
-    """The index as a DataFrame, one row per run directory, nothing dropped."""
+def build_index(nonpaper: bool = False):
+    """The index as a DataFrame, one row per run directory.
+
+    Failed, killed and unreadable runs stay in. Smoke and regression runs are
+    left out unless ``nonpaper``, so a table of paper results never counts them.
+    """
     import pandas as pd
 
     rows = [_index_row(d) for d in all_runs()]
+    if not nonpaper:
+        rows = [r for r in rows if r.get("kind") not in NONPAPER_KINDS]
     df = pd.DataFrame(rows, columns=list(INDEX_COLUMNS))
     # Nullable integers, so a column with gaps is not written as 42.0.
     for c in INDEX_INT_COLUMNS:
@@ -992,8 +1038,9 @@ def build_index():
     return df
 
 
-def write_index() -> Path:
-    df = build_index()
+def write_index(nonpaper: bool = False, df=None) -> Path:
+    if df is None:
+        df = build_index(nonpaper)
     path = index_path()
     _atomic(path, lambda f: f.write(df.to_csv(index=False).encode()))
     return path
@@ -1018,10 +1065,11 @@ def _cmd_validate(args) -> int:
 
 
 def _cmd_index(args) -> int:
-    path = write_index()
-    df = build_index()
+    df = build_index(nonpaper=args.nonpaper)
+    path = write_index(df=df)
     counts = df.groupby(["status", "valid"], dropna=False).size()
-    print(f"wrote {path}: {len(df)} runs")
+    left_out = "" if args.nonpaper else " (smoke and regression runs left out)"
+    print(f"wrote {path}: {len(df)} runs{left_out}")
     for (status, valid), n in counts.items():
         print(f"  {status:<10} valid={valid}  {n}")
     return 0
@@ -1036,4 +1084,6 @@ def register(subparsers) -> None:
                    help="report only; do not record the verdict in the manifest")
     v.set_defaults(func=_cmd_validate)
     i = subparsers.add_parser("index", help="rebuild index/runs.csv from the manifests")
+    i.add_argument("--nonpaper", action="store_true",
+                   help="also index smoke and regression runs (left out by default)")
     i.set_defaults(func=_cmd_index)

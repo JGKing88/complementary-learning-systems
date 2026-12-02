@@ -32,17 +32,44 @@ def agenthash_config() -> dict:
     return json.loads((DATA / "agenthash_s42_config.json").read_text())
 
 
-def iw_config(arm: str = "noxi") -> dict:
-    """Agent-HaSH's config with the memory off, as the in-weights agent's
-    trainer would have it, plus B13's two fields at the top level."""
+STREAM = "/pm/streams/stream_42.jsonl.gz"
+
+
+def train_config(model: str = "iw", arm: str = "noxi") -> dict:
+    """A training config that passes the contract for ``model`` and ``arm``.
+
+    Agent-HaSH's config with the memory off, plus the fields later builds add:
+    B2's arena_stream and B13's ckpt_step_targets and stop_at_last_step_target
+    at the top level, B13's encoded_state_unit_var in the agent block. The
+    in-context agent gets its three-layer GRU at width 512; the aided arms use
+    what they are allowed (the auxiliary losses, and the grid code for
+    grid-aided)."""
     cfg = copy.deepcopy(agenthash_config())
     ag = cfg["agent"]
+    xi = arm in ("xi", "xi-aided")
     ag.update(memory_backend="none", input_hopfield_signal=False,
-              input_hopfield_multistep=[], input_encoded_state=(arm == "xi"))
-    if arm == "xi":
-        cfg["encoded_state_unit_var"] = True
+              input_hopfield_multistep=[], input_encoded_state=xi)
+    if xi:
+        ag["encoded_state_unit_var"] = True
+    if model == "ictx":
+        ag.update(rnn_cell="gru", num_rnn_layers=3, hidden_size=512)
+    if arm in ("xi-aided", "grid-aided"):
+        ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0)
+    if arm == "grid-aided":
+        ag["input_grid_code"] = True
+    cfg["arena_stream"] = STREAM
     cfg["ckpt_step_targets"] = list(STEP_TARGETS)
+    cfg["stop_at_last_step_target"] = True
     return cfg
+
+
+def iw_config(arm: str = "noxi") -> dict:
+    return train_config("iw", arm)
+
+
+TRAIN_KINDS = {"iw": "iw-pretrain", "meta": "meta-train", "ictx": "ictx-train"}
+K10PASS = {"trials_per_new_arena": 10, "pass_over_earlier": True, "carry_state": True,
+           "blockend_from_state_copies": True}
 
 
 def mint_fake_testset(stream: int = 42, kind: str = "test", seed: int = 0,
@@ -74,6 +101,10 @@ def protocol_config(model: str, train_config: dict, testset_hash: str, **over) -
         c.update(oracle_store_at_goal=True, lock_store_after_goal=True)
     if model in ("iw", "meta"):
         c["learner"] = "cloning"
+    if model in TRAIN_KINDS:
+        c["train_kind"] = TRAIN_KINDS[model]
+    if over.get("schedule") == "k10pass":
+        c.update(K10PASS)
     c.update(over)
     return c
 
@@ -122,10 +153,13 @@ def synthetic_per_update(K: int = 3, schedule: int = 2) -> dict[str, np.ndarray]
 
 
 def complete_protocol_run(run_id: str = "T2-iw-ewc-noxi-s42@final--3x2--p0") -> str:
-    """A complete, non-contract protocol run with both records written."""
+    """A complete, non-contract protocol-shaped run with both records written.
+    The run id may be a smoke or regression id."""
     contract.install()
-    store.plan_run(run_id, "protocol", {"config": {"blockend_episodes": 4},
-                                         "model": "iw", "method": "ewc"})
+    rid = store.parse_run_id(run_id)
+    store.plan_run(run_id, rid.kind, {"config": {"blockend_episodes": 4},
+                                       "model": rid.model.split("-")[0],
+                                       "method": "ewc"})
     store.write_record(run_id, store.BLOCKEND, synthetic_blockend())
     store.write_record(run_id, store.PER_UPDATE, synthetic_per_update())
     store.set_status(run_id, "running", job="101")
