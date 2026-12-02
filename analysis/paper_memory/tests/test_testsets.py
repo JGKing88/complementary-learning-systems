@@ -281,6 +281,28 @@ def test_mint_is_idempotent_and_never_changes_a_set(store):
         ts.mint(SEED, 2, 30, "test")
 
 
+def test_a_stream_in_another_file_format_keeps_the_sets(store):
+    """Sets record the stream's arenas, not its bytes: a stream written again
+    with an extra field on every line (as B2's format version 2 adds) leaves
+    every set file and hash as it was."""
+    import gzip
+    first = ts.mint(SEED, 4, 30, "test")
+    path = pm_stream.stream_path(SEED)
+    old_sha = ts._sha256_file(path)
+    rows = [json.loads(t) for t in gzip.open(path, "rt")]
+    with gzip.open(path, "wt") as f:
+        f.writelines(json.dumps(dict(r, content="x" * 64)) + "\n" for r in rows)
+    meta_file = Path(str(path).replace(".jsonl.gz", ".meta.json"))
+    meta = json.loads(meta_file.read_text())
+    meta["file_sha256"] = ts._sha256_file(path)
+    meta_file.write_text(json.dumps(meta))
+    assert ts.stream_record(SEED).file_sha256 != old_sha
+    again = ts.mint(SEED, 4, 30, "test")
+    assert again["status"] == "unchanged" and again["sha256"] == first["sha256"]
+    rows = dict((n, ok) for n, ok, _ in ts.verify(SEED))
+    assert rows["stream_unchanged"] and rows["test_p4_n30.json: remint"]
+
+
 def test_load_refuses_a_changed_or_unlisted_file(store):
     ts.mint(SEED, 1, 30, "test")
     path = ts.testset_path(SEED, 1)
