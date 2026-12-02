@@ -138,6 +138,10 @@ DEFERRED_UPWARD_IMPORTS: set[tuple[str, str]] = {
     # stack -- an import-time dependency of every training job, including the
     # headless sbatch ones that never draw anything.
     ("hopfield_nav.train_rnn", "analysis.continual.plotting"),
+    # train_navigate --pm_run_dir hands heartbeats and manifest status to the
+    # paper memory results store (build B5). Only that flag loads it, so a run
+    # without the flag never imports analysis/.
+    ("hopfield_nav.train_navigate", "analysis.paper_memory.store"),
 }
 
 
