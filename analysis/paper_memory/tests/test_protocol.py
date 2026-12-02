@@ -1,0 +1,399 @@
+"""B6: the protocol driver and the Agent-HaSH adapter, on CPU with a tiny
+stand-in model (``fake_agenthash``). The real checkpoint's runs (the Fig 3
+regression, the scratch contract run) are GPU jobs; see the B6 report."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import stat
+
+import numpy as np
+import pytest
+import torch
+
+from analysis.paper_memory import contract, paths, protocol as P, results, score, store
+from analysis.paper_memory.agenthash_adapter import AgentHashAdapter, sample_actions
+from analysis.paper_memory.tests.fake_agenthash import (RandomWalkAdapter, fake_cfg,
+                                                        fake_model, fake_specs)
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    agenthash_config, registered_testset, repo_contract)
+
+KEYS = P.Keys(stream=42, protocol_seed=0)
+
+
+@pytest.fixture(autouse=True)
+def _writable_store():
+    yield
+    for dirpath, _dirs, _files in os.walk(paths.root()):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
+
+
+@pytest.fixture(scope="module")
+def model():
+    return fake_model()
+
+
+def arenas_for(model, n=3, goal_radius=1.0):
+    return P.build_arenas(fake_specs(n), model.cfg.env, "continuous", goal_radius)
+
+
+def records_equal(a, b, float_tol=None):
+    for name in ("per_update", "blockend"):
+        for k, x in a[name].items():
+            y = b[name][k]
+            if x.dtype.kind == "f" and float_tol is not None:
+                np.testing.assert_allclose(x, y, rtol=0, atol=float_tol, err_msg=f"{name}.{k}")
+            else:
+                assert np.array_equal(x, y, equal_nan=x.dtype.kind == "f"), f"{name}.{k}"
+
+
+# ---------------------------------------------------------------------------
+# Keys, lengths, arenas
+# ---------------------------------------------------------------------------
+
+def test_episode_rng_is_keyed_on_the_whole_key():
+    draw = lambda *k: P.episode_rng(*k).random(4)
+    base = (42, 0, "update_eval", 7, 3, 0)
+    assert np.array_equal(draw(*base), draw(*base))
+    for i, v in enumerate((43, 1, "blockend", 8, 4, 1)):
+        other = list(base)
+        other[i] = v
+        assert not np.array_equal(draw(*base), draw(*other)), i
+    with pytest.raises(ValueError):
+        P.episode_rng(42, 0, "train", 1, 0, 0)
+
+
+def test_optimal_len_is_the_straight_line_to_the_goal_disc():
+    assert P.optimal_len((0, 0), (3, 4), 1.0, "continuous") == pytest.approx(4.0)
+    assert P.optimal_len((0, 0), (3, 4), 0.5, "continuous") == pytest.approx(4.5)
+    assert P.optimal_len((3, 5), (3, 4), 1.0, "continuous") == 0.0
+
+
+def test_built_arenas_carry_their_specs_walls_and_goal(model):
+    from hopfield_nav.world.arena_stream import spec_content_digest
+
+    specs = fake_specs(3)
+    arenas = P.build_arenas(specs, model.cfg.env, "continuous", 1.0)
+    for a, s in zip(arenas, specs):
+        assert a.goal == s.goal and a.offset == s.offset and a.goal_radius == 1.0
+        assert a.record()["content_digest"] == spec_content_digest([s])
+    env = arenas[0].new_env()
+    env.set_position((1, 1))
+    env.step(np.array([0.7, 0.0]))
+    assert tuple(arenas[0].env._continuous_pos) != tuple(env._continuous_pos)
+
+
+def test_fig3_arenas_are_the_jobs_arenas():
+    """Goals and offsets printed in logs/cosyne_hash_31281724.out."""
+    cfg = fake_cfg()
+    real = __import__("hopfield_nav.evaluation.checkpoint_io",
+                      fromlist=["cfg_from_checkpoint"]).cfg_from_checkpoint(agenthash_config())
+    real.env.goal_radius = 0.5
+    log = {1: ([(8, 2), (11, 3), (5, 9), (8, 6), (5, 19)],
+               [(280, 239), (0, 783), (98, 1395), (1150, 114), (1292, 861)]),
+           8: ([(19, 0), (9, 15), (8, 19), (9, 9), (11, 18)],
+               [(586, 321), (583, 858), (156, 1369), (1314, 133), (1376, 841)])}
+    for seed, (goals, offsets) in log.items():
+        specs = P.fig3_arena_specs(real, seed)
+        assert [s.goal for s in specs] == goals
+        assert [s.offset for s in specs] == offsets
+        arenas = P.build_arenas(specs, real.env, "continuous", 0.5)
+        assert all(a.goal_radius == 0.5 for a in arenas)
+    del cfg
+
+
+# ---------------------------------------------------------------------------
+# The adapter's step against agent_step
+# ---------------------------------------------------------------------------
+
+def _random_obs(arenas, rng):
+    from hopfield_nav.world.env import at_goal
+
+    obs = []
+    for a in arenas:
+        env = a.new_env()
+        env.set_position((int(rng.randint(8)), int(rng.randint(8))))
+        for _ in range(3):
+            env.step(rng.uniform(-1, 1, 2))
+        obs.append(P.Obs(env=env, arena=a, t=0, at_goal=bool(at_goal(env)),
+                         reward=float(env.reward()), rng=None, mode=P.EVAL, key=()))
+    return obs
+
+
+def test_policy_input_is_agent_steps_input(model):
+    """One row: bit for bit what evaluation.metrics.agent_step feeds the policy.
+    Rows of a batch in different arenas: the same to float32 rounding."""
+    from hopfield_nav.evaluation.metrics import agent_step
+
+    arenas = arenas_for(model, 4)
+    ad = AgentHashAdapter(model)
+    rng = np.random.RandomState(0)
+    for n_mem in (0, 1, 3):
+        while ad.memory.num_memories < n_mem:
+            a = arenas[ad.memory.num_memories]
+            ad.memory.input_memory(ad.store_pattern(a.goal, a))
+        obs = _random_obs(arenas, rng)
+        pr = torch.full((4, 1), -0.05)
+        pa = torch.tensor(rng.uniform(-1, 1, (4, 2)), dtype=torch.float32)
+        xb, _ = ad.policy_input(obs, pr, pa)
+        for i, a in enumerate(arenas):
+            x1, _ = ad.policy_input([obs[i]], pr[i:i + 1], pa[i:i + 1])
+            ref = agent_step(model.agent, copy.copy(obs[i].env), a.offset, model.vh,
+                             ad.memory, None, model.cfg, torch.device("cpu"),
+                             deterministic=True, goal_local=a.goal, goal_in_memory=False,
+                             prev_reward=pr[i:i + 1], prev_action=pa[i:i + 1])["policy_input"]
+            assert torch.equal(x1, ref), (n_mem, i)
+            torch.testing.assert_close(xb[i:i + 1], ref, rtol=0, atol=1e-5)
+
+
+def test_per_row_offsets_equal_one_lookup_per_row(model):
+    vh = model.vh
+    pos = np.array([[0, 0], [3, 5], [7, 7]], dtype=np.int32)
+    offs = [(2, 2), (14, 2), (26, 14)]
+    off = (np.array([o[0] for o in offs]), np.array([o[1] for o in offs]))
+    emb = vh.get_encoded_state(pos, off)
+    W = vh.gram_schmidt_projection(pos, off)
+    for i, o in enumerate(offs):
+        assert np.array_equal(emb[i], vh.get_encoded_state(pos[i:i + 1], o)[0])
+        np.testing.assert_allclose(W[i], vh.gram_schmidt_projection(pos[i:i + 1], o)[0],
+                                   rtol=0, atol=1e-6)
+
+
+def test_actions_come_only_from_the_episode_stream(model):
+    from hopfield_nav.policy.polar_head import PolarMove
+
+    ad = AgentHashAdapter(model)
+    obs = _random_obs(arenas_for(model, 3), np.random.RandomState(1))
+    x, _ = ad.policy_input(obs, torch.zeros(3, 1), torch.zeros(3, 2))
+    dist = model.agent.forward(x, None)[0]
+    assert isinstance(dist, PolarMove)
+    a = sample_actions(dist, [P.episode_rng(42, 0, "store", 1, j, 0) for j in range(3)])
+    torch.manual_seed(123)
+    b = sample_actions(dist, [P.episode_rng(42, 0, "store", 1, j, 0) for j in range(3)])
+    assert np.array_equal(a, b) and a.dtype == np.float32
+    lo, hi = model.cfg.env.min_action_norm, model.cfg.env.max_action_norm
+    assert np.all((np.linalg.norm(a, axis=1) >= lo - 1e-5) & (np.linalg.norm(a, axis=1) <= hi + 1e-5))
+
+
+# ---------------------------------------------------------------------------
+# The protocol
+# ---------------------------------------------------------------------------
+
+def _run(adapter, arenas, batched=True, schedule=3, E=3, log=None):
+    return P.run_protocol(adapter, arenas, schedule=schedule, keys=KEYS,
+                          blockend_episodes=E, batched=batched, action_log=log)
+
+
+def test_batched_and_unbatched_evaluation_agree(model):
+    """Same reached, steps, start cells and actions per episode; floats to rounding.
+    A goal radius of 2.5 lets the random controller arrive, so stores happen."""
+    arenas = arenas_for(model, 3, goal_radius=2.5)
+    logs = [P.ActionLog(), P.ActionLog()]
+    a = _run(AgentHashAdapter(model), arenas, True, schedule=4, E=4, log=logs[0])
+    b = _run(AgentHashAdapter(model), arenas, False, schedule=4, E=4, log=logs[1])
+    assert a["n_stored"] > 0 and a["per_update"]["eval_reached"].any()
+    records_equal(a, b, float_tol=1e-4)
+    for name in ("per_update", "blockend"):
+        for k in ("eval_reached", "eval_steps", "reached", "steps", "store_steps"):
+            if k in a[name]:
+                assert np.array_equal(a[name][k], b[name][k])
+    la, lb = logs[0].by_key(), logs[1].by_key()
+    assert set(la) == set(lb)
+    for key in la:
+        assert [(t, taken) for t, _, taken in la[key]] == [(t, taken) for t, _, taken in lb[key]]
+        diff = max(float(np.abs(x[1] - y[1]).max()) for x, y in zip(la[key], lb[key]))
+        assert diff < 1e-4, key
+
+
+def test_records_fit_the_store_schemas(model):
+    arenas = arenas_for(model, 3, goal_radius=2.5)
+    rec = _run(AgentHashAdapter(model), arenas, schedule=4, E=3)
+    assert store.record_problems(store.PER_UPDATE, rec["per_update"], K=3, T=12,
+                                 store_cap=200, eval_cap=100, schedule=4) == []
+    assert store.record_problems(store.BLOCKEND, rec["blockend"], K=3, E=3,
+                                 eval_cap=100) == []
+    pu, be = rec["per_update"], rec["blockend"]
+    assert list(pu["block"]) == [0] * 4 + [1] * 4 + [2] * 4
+    assert list(be["arena_ids"]) == [0, 1, 2]
+    reached = pu["eval_reached"]
+    assert np.all(pu["eval_steps"][reached] < 100)
+    assert np.all(pu["eval_steps"][~reached & (pu["eval_steps"] >= 0)] == 100)
+    assert np.all(pu["eval_optimal_len"][pu["eval_steps"] >= 0] > 0)
+
+
+def test_the_store_fires_once_per_arena_at_the_first_arrival(model):
+    arenas = arenas_for(model, 3, goal_radius=2.5)
+    ad = AgentHashAdapter(model)
+    rec = _run(ad, arenas, schedule=6, E=2)
+    pu = rec["per_update"]
+    for k in range(3):
+        rows = np.flatnonzero(pu["block"] == k)
+        hits = rows[pu["store_reached"][rows]]
+        stored = rows[pu["store_stored"][rows]]
+        assert list(stored) == list(hits[:1]), k
+    assert ad.memory.num_memories == rec["n_stored"] == int(pu["store_stored"].sum())
+    assert sorted(k for k, v in ad.stored.items() if v) == [
+        k for k in range(3) if pu["store_stored"][pu["block"] == k].any()]
+
+
+def test_start_cells_follow_start_cell(model):
+    from analysis.paper_memory import testsets
+
+    arenas = arenas_for(model, 2)
+    rec = _run(RandomWalkAdapter(), arenas, schedule=2, E=3)
+    pu, be = rec["per_update"], rec["blockend"]
+    for t in range(1, 5):
+        k = (t - 1) // 2
+        assert tuple(pu["store_start_cell"][t - 1]) == testsets.start_cell(
+            42, 0, "store", t, k, 0, where=arenas[k].env)
+        for j in range(k + 1):
+            assert tuple(pu["eval_start_cell"][t - 1, j]) == testsets.start_cell(
+                42, 0, "update_eval", t, j, 0, where=arenas[j].env)
+    for k in range(2):
+        for j in range(k + 1):
+            for e in range(3):
+                assert tuple(be["start_cell"][k, j, e]) == testsets.start_cell(
+                    42, 0, "blockend", 2 * (k + 1), j, e, where=arenas[j].env)
+
+
+def test_two_adapters_get_the_same_arenas_and_start_cells(model):
+    arenas = arenas_for(model, 3)
+    a = _run(AgentHashAdapter(model), arenas, schedule=3, E=3)
+    b = _run(RandomWalkAdapter(), arenas, schedule=3, E=3)
+    for name, k in (("per_update", "store_start_cell"), ("per_update", "eval_start_cell"),
+                    ("per_update", "eval_optimal_len"), ("blockend", "start_cell"),
+                    ("blockend", "optimal_len"), ("blockend", "arena_ids")):
+        assert np.array_equal(a[name][k], b[name][k], equal_nan=a[name][k].dtype.kind == "f")
+
+
+class StoresWhileEvaluated(AgentHashAdapter):
+    """Broken on purpose: writes the goal of the arena it was evaluated in, in
+    both the batched and the one-at-a-time path, and does not report it."""
+
+    def begin_eval_batch(self, arenas, starts):
+        super().begin_eval_batch(arenas, starts)
+        self._eval_arena = arenas[0]
+
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        a = self._eval_arena
+        self.memory.input_memory(self.store_pattern(a.goal, a))
+
+    def end_episode(self, mode, result):
+        a = self._episode_arena
+        stored = super().end_episode(mode, result)
+        if mode == P.EVAL:
+            self.memory.input_memory(self.store_pattern(a.goal, a))
+        return stored
+
+
+class LearnsWhileEvaluated(AgentHashAdapter):
+    """Broken on purpose: nudges a controller weight during evaluation."""
+
+    def _learn(self):
+        with torch.no_grad():
+            self.model.agent.value_head.bias.add_(1e-3)
+
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        self._learn()
+
+    def end_episode(self, mode, result):
+        stored = super().end_episode(mode, result)
+        if mode == P.EVAL:
+            self._learn()
+        return stored
+
+
+@pytest.mark.parametrize("broken", [StoresWhileEvaluated, LearnsWhileEvaluated])
+def test_the_fingerprint_check_fails_an_adapter_that_changes_in_evaluation(broken):
+    m = fake_model()
+    with pytest.raises(P.FingerprintChanged, match="fingerprint changed"):
+        _run(broken(m), arenas_for(m, 2), schedule=2, E=2)
+    with pytest.raises(P.FingerprintChanged):
+        _run(broken(fake_model()), arenas_for(m, 2), batched=False, schedule=2, E=2)
+
+
+def test_the_fingerprint_moves_with_a_store_and_only_then(model):
+    ad = AgentHashAdapter(model)
+    a = arenas_for(model, 1)[0]
+    f0 = ad.fingerprint()
+    assert ad.fingerprint() == f0
+    ad.memory.input_memory(ad.store_pattern(a.goal, a))
+    assert ad.fingerprint() != f0
+
+
+# ---------------------------------------------------------------------------
+# Runs in the store
+# ---------------------------------------------------------------------------
+
+def _plain_config(checkpoint, n=3, schedule=3):
+    return {"stream": 42, "protocol_seed": 0, "n_arenas": n, "schedule": schedule,
+            "store_cap": 200, "eval_cap": 100, "blockend_episodes": 3,
+            "goal_radius": 2.5, "checkpoint": str(checkpoint)}
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_execute_writes_a_run_the_validator_scorer_and_loader_accept(model, tmp_path):
+    contract.install()
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    rid = "T1-agenthash-fake-noxi-s42@final--3x3--p0"
+    m = P.execute(rid, AgentHashAdapter(model), arenas_for(model, 3, 2.5),
+                  _plain_config(ck), contract_kind=None, model="agenthash",
+                  note="test, not a contract run")
+    assert m["status"] == "complete" and m["env_steps"] > 0
+    d = paths.run_dir(rid)
+    assert (d / "heartbeat.json").exists()
+    arenas = json.loads((d / "arenas.json").read_text())["arenas"]
+    assert [a["index"] for a in arenas] == [0, 1, 2]
+    v = store.validate(rid)
+    assert v.valid, v.problems
+    s = score.score(rid)
+    assert 0.0 <= s["ACC"] <= 1.0
+    store.write_index()
+    assert results.runs(run_id=rid)["status"].tolist() == ["complete"]
+    assert results.blockend(rid)["reached"].shape == (3, 3, 3)
+    assert results.per_update(rid)["block"].shape == (9,)
+    assert results.summary(rid)["run_id"] == rid
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_failing_adapter_leaves_a_failed_run_with_its_reason(tmp_path):
+    contract.install()
+    m = fake_model()
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    rid = "T1-agenthash-broken-noxi-s42@final--2x2--p0"
+    with pytest.raises(P.FingerprintChanged):
+        P.execute(rid, StoresWhileEvaluated(m), arenas_for(m, 2), _plain_config(ck, 2, 2),
+                  contract_kind=None, model="agenthash")
+    man = store.read_manifest(rid)
+    assert man["status"] == "failed" and "fingerprint changed" in man["reason"]
+    assert not (paths.run_dir(rid) / store.BLOCKEND).exists()
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_the_contract_config_passes_the_contract(tmp_path):
+    from analysis.paper_memory import testsets
+
+    sha = registered_testset(stream=42, kind="test", seed=0, n=30)
+    shafile = paths.testsets_dir(42) / testsets.SHA_FILE
+    shafile.write_text(json.dumps({"test_p0_n30.json": sha}))
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    cfg = P.protocol_config(stream=42, protocol_seed=0, n_arenas=10, schedule=10,
+                            train_config=agenthash_config(), checkpoint=str(ck),
+                            adapter={"name": "agenthash", "config_keys": {
+                                "oracle_store_at_goal": True,
+                                "lock_store_after_goal": True}})
+    assert cfg["testset_hash"] == sha and cfg["final"] is True
+    assert contract.check("agenthash-protocol", "noxi", cfg) == contract.CONTRACT_V1_SHA256
+    store.canonical_json(cfg)
+    reg = P.protocol_config(stream=42, protocol_seed=3, n_arenas=5, schedule=200,
+                            train_config=agenthash_config(), checkpoint=str(ck),
+                            adapter={"name": "agenthash"}, regression="fig3")
+    assert reg["goal_radius"] == 0.5 and reg["testset_hash"] is None
+    with pytest.raises(contract.ContractError):
+        contract.check("agenthash-protocol", "noxi", reg)
