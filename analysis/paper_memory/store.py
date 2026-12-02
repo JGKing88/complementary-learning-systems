@@ -1,0 +1,1039 @@
+"""The results store: run ids, manifests, records, heartbeats, the validator
+and the index (runbook §6 and §9).
+
+    scripts/pm validate <run_id> | --all
+    scripts/pm index                        # rebuild index/runs.csv from the manifests
+
+One directory per run, ``runs/<run_id>/``, holding ``manifest.json`` and, by
+kind, ``heartbeat.json``, ``ckpts/``, ``blockend.npz``, ``per_update.npz``,
+``summary.json`` (only ``pm score`` writes it) and a ``log`` symlink.
+
+Run ids are deterministic, so the same run cannot go out twice under two names:
+
+    training   {thread}-{model}-{arm}-s{seed}                   T4-ictx-gru2048-xi-s42
+    protocol   {training id}@{ckpt}--{n}x{schedule}--p{seed}    T2-iw-ewc-noxi-s42@final--10x200--p3
+               ... optionally --g{grid point}, for tuning runs  T2-iw-ewc-noxi-s42@final--10x200--p9001--g07
+    probe      {training id}@{ckpt}--probe-{name}
+
+The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``); the arm is
+``noxi`` or ``xi``; the schedule is store-allowed episodes per arena or a named
+schedule (``k10pass``).
+
+A manifest's status moves planned -> running -> complete, failed or killed.
+Failed and killed take a reason. A failed or killed run may be planned or run
+again (a rerun after an infrastructure failure reuses its id and config);
+a complete run never changes, and its directory is made read-only. Every
+file is written under a temporary name and renamed.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import contract, paths
+
+SCHEMA = 1
+KINDS = ("training", "protocol", "probe")
+STATUSES = ("planned", "running", "complete", "failed", "killed")
+ARMS = contract.ARMS
+HEARTBEAT_EVERY_S = 120.0
+
+MANIFEST = "manifest.json"
+HEARTBEAT = "heartbeat.json"
+BLOCKEND = "blockend.npz"
+PER_UPDATE = "per_update.npz"
+SUMMARY = "summary.json"
+
+# Which status may follow which. "running" may follow itself: each segment of
+# a chained training starts again from "running", since a link that ends at
+# its time limit leaves the status where it was.
+TRANSITIONS: dict[str, frozenset[str]] = {
+    "planned": frozenset({"running", "failed", "killed"}),
+    "running": frozenset({"running", "complete", "failed", "killed"}),
+    "failed": frozenset({"planned", "running"}),
+    "killed": frozenset({"planned", "running"}),
+    "complete": frozenset(),
+}
+
+# What plan_run accepts in `fields`, beside the run id and kind.
+PLAN_FIELDS = frozenset({
+    "thread", "model", "arm", "method", "seed", "stream", "protocol_seed",
+    "schedule", "n_arenas", "checkpoint", "training_id", "grid", "probe",
+    "config", "code", "parent_checkpoint", "testset_hash", "final",
+    "contract_kind", "note",
+})
+
+
+class StoreError(Exception):
+    """A run id, manifest, record or status change the store refuses."""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# Run ids
+# ---------------------------------------------------------------------------
+
+_TOKEN = r"[a-z0-9]+"
+_MODEL = rf"{_TOKEN}(?:-{_TOKEN})*"
+_INT = r"(?:0|[1-9][0-9]*)"
+_TRAINING = rf"(?P<thread>T{_INT})-(?P<model>{_MODEL})-(?P<arm>noxi|xi)-s(?P<seed>{_INT})"
+_AT = r"@(?P<ckpt>[A-Za-z0-9]+)"
+TRAINING_RE = re.compile(rf"^{_TRAINING}$")
+PROTOCOL_RE = re.compile(
+    rf"^{_TRAINING}{_AT}--(?P<n>[1-9][0-9]*)x(?P<schedule>[1-9][0-9]*|[a-z][a-z0-9]*)"
+    rf"--p(?P<pseed>{_INT})(?:--g(?P<grid>{_TOKEN}))?$")
+PROBE_RE = re.compile(rf"^{_TRAINING}{_AT}--probe-(?P<probe>{_MODEL})$")
+
+
+@dataclass(frozen=True)
+class RunId:
+    run_id: str
+    kind: str
+    thread: str
+    model: str
+    arm: str
+    seed: int
+    training_id: str
+    checkpoint: str | None = None
+    n_arenas: int | None = None
+    schedule: int | str | None = None
+    protocol_seed: int | None = None
+    grid: str | None = None
+    probe: str | None = None
+
+
+def parse_run_id(run_id: str) -> RunId:
+    """Split a run id into its parts; StoreError if it fits no grammar."""
+    for kind, rx in (("training", TRAINING_RE), ("protocol", PROTOCOL_RE),
+                     ("probe", PROBE_RE)):
+        m = rx.match(run_id)
+        if m is None:
+            continue
+        g = m.groupdict()
+        bad = [t for t in g["model"].split("-") if t in ARMS]
+        if bad:
+            raise StoreError(f"run id {run_id!r}: the model part {g['model']!r} holds "
+                             f"an arm name {bad}, which makes the id ambiguous")
+        training = f"{g['thread']}-{g['model']}-{g['arm']}-s{g['seed']}"
+        sch = g.get("schedule")
+        return RunId(
+            run_id=run_id, kind=kind, thread=g["thread"], model=g["model"],
+            arm=g["arm"], seed=int(g["seed"]), training_id=training,
+            checkpoint=g.get("ckpt"),
+            n_arenas=int(g["n"]) if g.get("n") else None,
+            schedule=(int(sch) if sch and sch.isdigit() else sch),
+            protocol_seed=int(g["pseed"]) if g.get("pseed") else None,
+            grid=g.get("grid"), probe=g.get("probe"))
+    raise StoreError(
+        f"run id {run_id!r} fits none of: {{thread}}-{{model}}-{{arm}}-s{{seed}}; "
+        "{training id}@{ckpt}--{n}x{schedule}--p{seed}[--g{grid}]; "
+        "{training id}@{ckpt}--probe-{name}")
+
+
+def validate_run_id(run_id: str, kind: str | None = None) -> RunId:
+    rid = parse_run_id(run_id)
+    if kind is not None and rid.kind != kind:
+        raise StoreError(f"run id {run_id!r} is a {rid.kind} id, not a {kind} id")
+    return rid
+
+
+def training_id(thread: str, model: str, arm: str, seed: int) -> str:
+    return validate_run_id(f"{thread}-{model}-{arm}-s{seed}", "training").run_id
+
+
+def protocol_id(training: str, ckpt: str, n_arenas: int, schedule: int | str,
+                protocol_seed: int, grid: str | None = None) -> str:
+    rid = f"{training}@{ckpt}--{n_arenas}x{schedule}--p{protocol_seed}"
+    return validate_run_id(rid + (f"--g{grid}" if grid else ""), "protocol").run_id
+
+
+# ---------------------------------------------------------------------------
+# Hashing and atomic writes
+# ---------------------------------------------------------------------------
+
+def canonical_json(obj: Any) -> str:
+    """JSON with sorted keys and no spaces: the form every hash is taken of."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        obj = dataclasses.asdict(obj)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False)
+
+
+def config_hash(config: Any) -> str:
+    return hashlib.sha256(canonical_json(config).encode()).hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic(path: Path, write) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o664)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    _atomic(path, lambda f: f.write(data))
+
+
+def atomic_write_json(path: Path, obj: Any) -> None:
+    text = json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    atomic_write_bytes(path, text.encode())
+
+
+def atomic_write_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    _atomic(path, lambda f: np.savez_compressed(f, **arrays))
+
+
+# ---------------------------------------------------------------------------
+# Run directories and read-only
+# ---------------------------------------------------------------------------
+
+def run_path(run: str | os.PathLike) -> Path:
+    """A run's directory, from its id or from the directory itself."""
+    s = os.fspath(run)
+    return Path(s) if os.sep in s else paths.run_dir(s)
+
+
+_WRITE = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+
+
+def make_readonly(run_dir: Path) -> None:
+    """Remove every write bit under ``run_dir``, the directory itself last.
+    Symlinks (the ``log``) are left alone."""
+    for dirpath, _dirs, files in os.walk(run_dir, topdown=False):
+        for name in files:
+            p = os.path.join(dirpath, name)
+            if not os.path.islink(p):
+                os.chmod(p, os.stat(p).st_mode & ~_WRITE)
+        os.chmod(dirpath, os.stat(dirpath).st_mode & ~_WRITE)
+
+
+def writable_paths(run_dir: Path) -> list[str]:
+    """Files and directories under ``run_dir`` that still carry a write bit."""
+    out = []
+    for dirpath, _dirs, files in os.walk(run_dir):
+        if os.stat(dirpath).st_mode & _WRITE:
+            out.append(dirpath)
+        for name in files:
+            p = os.path.join(dirpath, name)
+            if not os.path.islink(p) and os.stat(p).st_mode & _WRITE:
+                out.append(p)
+    return out
+
+
+def write_into_run(run: str | os.PathLike, name: str, write) -> Path:
+    """Write ``name`` into a run directory, read-only or not.
+
+    For the store's two sanctioned writers into a complete run: the validator's
+    verdict in the manifest and ``pm score``'s summary.json. The directory gets
+    its owner's write bit for the rename and loses it again after.
+    """
+    d = run_path(run)
+    mode = os.stat(d).st_mode
+    locked = not (mode & stat.S_IWUSR)
+    if locked:
+        os.chmod(d, mode | stat.S_IWUSR)
+    try:
+        write(d / name)
+        if locked:
+            os.chmod(d / name, os.stat(d / name).st_mode & ~_WRITE)
+    finally:
+        if locked:
+            os.chmod(d, mode)
+    return d / name
+
+
+def link_log(run: str | os.PathLike, log_path: str | os.PathLike) -> Path:
+    """Point the run's ``log`` symlink at a Slurm log (atomically)."""
+    d = run_path(run)
+    tmp = d / f".log.{os.getpid()}.tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    os.symlink(os.fspath(log_path), tmp)
+    os.replace(tmp, d / "log")
+    return d / "log"
+
+
+# ---------------------------------------------------------------------------
+# Manifests
+# ---------------------------------------------------------------------------
+
+def manifest_path(run: str | os.PathLike) -> Path:
+    return run_path(run) / MANIFEST
+
+
+def read_manifest(run: str | os.PathLike) -> dict:
+    p = manifest_path(run)
+    if not p.exists():
+        raise StoreError(f"{p} does not exist (plan the run first: store.plan_run)")
+    return json.loads(p.read_text())
+
+
+def _check_fields_agree(rid: RunId, fields: Mapping) -> list[str]:
+    problems = []
+    parsed = {"thread": rid.thread, "arm": rid.arm, "seed": rid.seed,
+              "training_id": rid.training_id, "checkpoint": rid.checkpoint,
+              "n_arenas": rid.n_arenas, "schedule": rid.schedule,
+              "protocol_seed": rid.protocol_seed, "grid": rid.grid,
+              "probe": rid.probe}
+    for k, v in parsed.items():
+        if k in fields and fields[k] is not None and fields[k] != v:
+            problems.append(f"{k} = {fields[k]!r}, but the run id says {v!r}")
+    model = fields.get("model")
+    if model is not None and not (rid.model == model or rid.model.startswith(f"{model}-")):
+        problems.append(f"model = {model!r}, but the run id's model part is {rid.model!r}")
+    return problems
+
+
+def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
+    """Write the planned manifest of ``run_id`` and return it.
+
+    ``fields`` holds the manifest's identity (see PLAN_FIELDS); ``config`` is
+    required. Parts the run id already says (thread, arm, seed and, for
+    protocol runs, checkpoint, arena count, schedule, protocol seed) are filled
+    from it, and must agree with it where given. With ``contract_kind`` the
+    config must pass ``contract.check``: a TrainConfig mapping for a training,
+    the protocol config for a protocol run.
+
+    Refuses an id that exists as complete, or exists with a different config
+    hash. Planning a planned run again is a no-op; planning a failed or killed
+    run again (a rerun after an infrastructure failure) sets it back to
+    planned and logs that in its history; a running run is refused.
+    """
+    if kind not in KINDS:
+        raise StoreError(f"kind {kind!r} is not one of {KINDS}")
+    rid = validate_run_id(run_id, kind)
+    fields = dict(fields)
+    unknown = set(fields) - PLAN_FIELDS
+    if unknown:
+        raise StoreError(f"plan_run: unknown fields {sorted(unknown)}")
+    if "config" not in fields:
+        raise StoreError("plan_run: fields must include the run's config")
+    problems = _check_fields_agree(rid, fields)
+    if problems:
+        raise StoreError(f"plan_run {run_id}: " + "; ".join(problems))
+    config = fields["config"]
+    if dataclasses.is_dataclass(config) and not isinstance(config, type):
+        config = dataclasses.asdict(config)
+    chash = config_hash(config)
+    ckind = fields.get("contract_kind")
+    if ckind is not None:
+        stage = contract.load()["kinds"].get(ckind, {}).get("stage")
+        want = {"training": "train", "protocol": "protocol"}.get(kind)
+        if stage != want:
+            raise StoreError(f"contract kind {ckind!r} is not a {kind} kind")
+        contract.check(ckind, rid.arm, config)
+
+    d = paths.run_dir(run_id)
+    if (d / MANIFEST).exists():
+        old = read_manifest(run_id)
+        if old["status"] == "complete":
+            raise StoreError(f"{run_id} exists as complete; a complete run is never redone")
+        if old["config_hash"] != chash:
+            raise StoreError(f"{run_id} exists with config hash {old['config_hash']}, "
+                             f"not {chash}; a different config needs a different id")
+        new_sha = (fields.get("code") or {}).get("sha")
+        old_sha = (old.get("code") or {}).get("sha")
+        if new_sha and old_sha and new_sha != old_sha:
+            raise StoreError(f"{run_id} ran code {old_sha}; a rerun reuses its code, "
+                             f"not {new_sha}")
+        if old["status"] == "planned":
+            return old
+        if old["status"] == "running":
+            raise StoreError(f"{run_id} is running; mark it failed or killed first")
+        return set_status(run_id, "planned",
+                          reason=f"planned again after {old['status']}: {old.get('reason')}")
+
+    m = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "kind": kind,
+        "thread": rid.thread,
+        "model": fields.get("model", rid.model),
+        "arm": rid.arm,
+        "method": fields.get("method"),
+        "seed": rid.seed,
+        "stream": int(fields.get("stream", rid.seed)),
+        "training_id": rid.training_id,
+        "checkpoint": rid.checkpoint,
+        "n_arenas": rid.n_arenas,
+        "schedule": rid.schedule,
+        "protocol_seed": rid.protocol_seed,
+        "grid": rid.grid,
+        "probe": rid.probe,
+        "config": config,
+        "config_hash": chash,
+        "contract": {"version": contract.VERSION, "sha256": contract.sha256(),
+                     "kind": ckind},
+        "code": dict(fields.get("code") or {"sha": None, "snapshot": None}),
+        "parent_checkpoint": fields.get("parent_checkpoint"),
+        "testset_hash": fields.get("testset_hash"),
+        "final": bool(fields.get("final", False)),
+        "note": fields.get("note"),
+        "slurm_jobs": [],
+        "host": None,
+        "gpu": None,
+        "created": now_iso(),
+        "started": None,
+        "ended": None,
+        "env_steps": None,
+        "status": "planned",
+        "reason": None,
+        "history": [{"status": "planned", "time": now_iso(), "reason": None,
+                     "job": None, "env_steps": None}],
+        "validation": None,
+    }
+    d.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(d / MANIFEST, m)
+    return m
+
+
+def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
+               env_steps: int | None = None, job: str | None = None,
+               host: str | None = None, gpu: str | None = None) -> dict:
+    """Move a run to ``status`` and return the new manifest.
+
+    Refuses a move TRANSITIONS does not allow, and failed or killed without a
+    reason. Running records the Slurm job (one per segment), host and GPU and
+    the first start; complete, failed and killed record the end. Complete
+    makes the directory read-only.
+    """
+    if status not in STATUSES:
+        raise StoreError(f"status {status!r} is not one of {STATUSES}")
+    d = run_path(run)
+    m = read_manifest(d)
+    old = m["status"]
+    if status not in TRANSITIONS[old]:
+        raise StoreError(f"{m['run_id']}: {old} -> {status} is not allowed"
+                         + ("; a complete run never changes" if old == "complete" else ""))
+    if status in ("failed", "killed") and not reason:
+        raise StoreError(f"{m['run_id']}: {status} needs a reason")
+    t = now_iso()
+    if status == "running":
+        m["started"] = m["started"] or t
+        m["ended"] = None
+        if job and job not in m["slurm_jobs"]:
+            m["slurm_jobs"].append(str(job))
+        m["host"] = host or m["host"]
+        m["gpu"] = gpu or m["gpu"]
+    elif status in ("complete", "failed", "killed"):
+        m["ended"] = t
+    if env_steps is not None:
+        m["env_steps"] = int(env_steps)
+    m["status"], m["reason"] = status, reason
+    m["history"].append({"status": status, "time": t, "reason": reason,
+                         "job": str(job) if job else None,
+                         "env_steps": None if env_steps is None else int(env_steps)})
+    atomic_write_json(d / MANIFEST, m)
+    if status == "complete":
+        make_readonly(d)
+    return m
+
+
+# ---------------------------------------------------------------------------
+# Heartbeats
+# ---------------------------------------------------------------------------
+
+class _GPU:
+    """GPU memory and utilisation, when torch is already loaded and has a GPU.
+
+    Memory comes from torch. Utilisation comes from torch (which needs pynvml,
+    not installed in the cls env), else from nvidia-smi, else is None; a
+    failed nvidia-smi is not retried.
+    """
+
+    def __init__(self):
+        self._smi = True
+
+    @staticmethod
+    def _torch():
+        torch = sys.modules.get("torch")
+        if torch is None or not torch.cuda.is_available():
+            return None
+        return torch
+
+    def name(self) -> str | None:
+        torch = self._torch()
+        return None if torch is None else torch.cuda.get_device_name()
+
+    def stats(self) -> dict:
+        torch = self._torch()
+        if torch is None:
+            return {}
+        gb = 2.0 ** 30
+        return {"gpu_mem_gb": round(torch.cuda.memory_allocated() / gb, 3),
+                "gpu_mem_max_gb": round(torch.cuda.max_memory_allocated() / gb, 3),
+                "gpu_mem_reserved_gb": round(torch.cuda.memory_reserved() / gb, 3),
+                "gpu_util": self._util(torch)}
+
+    def _util(self, torch) -> float | None:
+        try:
+            return float(torch.cuda.utilization())
+        except (ImportError, RuntimeError, AttributeError, ValueError):
+            pass
+        if not self._smi:
+            return None
+        try:
+            dev = torch.cuda.current_device()
+            uuid = getattr(torch.cuda.get_device_properties(dev), "uuid", None)
+            ident = f"GPU-{uuid}" if uuid is not None else str(dev)
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu",
+                 "--format=csv,noheader,nounits", "-i", ident],
+                capture_output=True, text=True, timeout=5, check=True)
+            return float(r.stdout.strip().splitlines()[0])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            self._smi = False
+            return None
+
+
+class Heartbeat:
+    """Writes ``heartbeat.json`` in a run directory, at most every ``every_s``.
+
+    ``beat`` is cheap to call every update: it remembers the latest numbers
+    and writes only when ``every_s`` has passed since the last write (or with
+    ``force``). The first beat always writes. Steps per second are measured
+    between writes.
+    """
+
+    def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S,
+                 clock=time.time):
+        self.path = Path(run_dir) / HEARTBEAT
+        self.every_s = float(every_s)
+        self._clock = clock
+        self._last_t: float | None = None
+        # (time, env steps) the next rate is measured from: the last write
+        # that had a step count, or the first beat that did.
+        self._ref: tuple[float, int] | None = None
+        self._gpu = _GPU()
+        self.latest: dict[str, Any] = {}
+
+    def beat(self, *, update: int | None = None, episode: int | None = None,
+             env_steps: int | None = None, force: bool = False, **extra) -> bool:
+        for k, v in (("update", update), ("episode", episode), ("env_steps", env_steps)):
+            if v is not None:
+                self.latest[k] = int(v)
+        self.latest.update(extra)
+        t = self._clock()
+        steps = self.latest.get("env_steps")
+        if steps is not None and self._ref is None:
+            self._ref = (t, steps)
+        if not force and self._last_t is not None and t - self._last_t < self.every_s:
+            return False
+        sps = None
+        if steps is not None and self._ref is not None and t > self._ref[0]:
+            sps = round((steps - self._ref[1]) / (t - self._ref[0]), 3)
+        rec = {"time": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds"),
+               "unix": t, "host": socket.gethostname(), "pid": os.getpid(),
+               "job": os.environ.get("SLURM_JOB_ID"),
+               "update": None, "episode": None, "env_steps": None,
+               **self.latest, "steps_per_s": sps, **self._gpu.stats()}
+        atomic_write_json(self.path, rec)
+        self._last_t = t
+        if steps is not None:
+            self._ref = (t, steps)
+        return True
+
+
+class TrainingHook:
+    """What ``train_navigate --pm_run_dir DIR`` does with the store (B5).
+
+    ``start`` checks the contract when the manifest names a contract kind,
+    then moves the run to running; ``beat`` is called every update and writes
+    a heartbeat at most every two minutes; ``finish`` marks it complete with
+    its environment steps; ``fail`` marks it failed (or killed) with a reason.
+    One hook per run directory per process, so the update loop and the start
+    and end of a run share the latest numbers.
+    """
+
+    _by_dir: dict[str, "TrainingHook"] = {}
+
+    @classmethod
+    def for_dir(cls, run_dir: str | os.PathLike) -> "TrainingHook":
+        key = str(Path(run_dir).resolve())
+        if key not in cls._by_dir:
+            cls._by_dir[key] = cls(run_dir)
+        return cls._by_dir[key]
+
+    def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S):
+        self.run_dir = Path(run_dir)
+        self.heartbeat = Heartbeat(self.run_dir, every_s)
+        self.update: int | None = None
+        self.env_steps: int | None = None
+
+    def start(self, config: Any = None) -> None:
+        m = read_manifest(self.run_dir)
+        ckind = (m.get("contract") or {}).get("kind")
+        if ckind is not None:
+            if config is None:
+                raise StoreError(f"{m['run_id']} is under contract kind {ckind}; "
+                                 "start() needs the run's config to check it")
+            contract.check(ckind, m["arm"], config)
+        set_status(self.run_dir, "running", job=os.environ.get("SLURM_JOB_ID"),
+                   host=socket.gethostname(), gpu=self.heartbeat._gpu.name())
+        self.heartbeat.beat(force=True)
+
+    def beat(self, update: int, env_steps: int) -> None:
+        self.update, self.env_steps = int(update), int(env_steps)
+        self.heartbeat.beat(update=update, env_steps=env_steps)
+
+    def finish(self) -> None:
+        self.heartbeat.beat(force=True)
+        set_status(self.run_dir, "complete", env_steps=self.env_steps)
+
+    def fail(self, reason: str, status: str = "failed") -> None:
+        """Record a failure, unless there is no manifest to record it in or the
+        run already ended (the caller re-raises the original error either way)."""
+        if not manifest_path(self.run_dir).exists():
+            return
+        if read_manifest(self.run_dir)["status"] not in ("planned", "running"):
+            return
+        set_status(self.run_dir, status, reason=reason[:2000], env_steps=self.env_steps)
+
+
+# ---------------------------------------------------------------------------
+# Record schemas: blockend.npz and per_update.npz
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Field:
+    """One array of a record. ``dims`` are symbols: K arenas (arrival order),
+    E block-end episodes, T updates, 2 a cell's (x, y). ``fill`` is the value
+    an entry holds before its arena has arrived (block-end: arena j > block
+    k; per-update: arena j > the update's block); None for arrays with no
+    such entries."""
+    name: str
+    dtype: str
+    dims: tuple[str, ...]
+    fill: Any = None
+
+
+NAN = float("nan")
+
+BLOCKEND_FIELDS: tuple[Field, ...] = (
+    Field("reached", "bool", ("K", "K", "E"), False),
+    Field("steps", "int32", ("K", "K", "E"), -1),
+    Field("path_len", "float32", ("K", "K", "E"), NAN),
+    Field("optimal_len", "float32", ("K", "K", "E"), NAN),
+    Field("start_cell", "int32", ("K", "K", "E", "2"), -1),
+    Field("arena_ids", "int32", ("K",)),
+)
+
+PER_UPDATE_FIELDS: tuple[Field, ...] = (
+    Field("block", "int32", ("T",)),
+    Field("store_reached", "bool", ("T",)),
+    Field("store_steps", "int32", ("T",)),
+    Field("store_stored", "bool", ("T",)),
+    Field("store_start_cell", "int32", ("T", "2")),
+    Field("eval_reached", "bool", ("T", "K"), False),
+    Field("eval_steps", "int32", ("T", "K"), -1),
+    Field("eval_path_len", "float32", ("T", "K"), NAN),
+    Field("eval_optimal_len", "float32", ("T", "K"), NAN),
+    Field("eval_start_cell", "int32", ("T", "K", "2"), -1),
+)
+
+RECORDS: dict[str, tuple[Field, ...]] = {BLOCKEND: BLOCKEND_FIELDS,
+                                         PER_UPDATE: PER_UPDATE_FIELDS}
+
+
+def empty_record(name: str, K: int, E: int | None = None, T: int | None = None
+                 ) -> dict[str, np.ndarray]:
+    """Arrays of the right dtypes and shapes, every entry at its fill value
+    (or 0), for a writer to fill in."""
+    dims = {"K": K, "E": E, "T": T, "2": 2}
+    out = {}
+    for f in RECORDS[name]:
+        shape = tuple(dims[d] for d in f.dims)
+        out[f.name] = np.full(shape, 0 if f.fill is None else f.fill, dtype=f.dtype)
+    return out
+
+
+def _is_fill(a: np.ndarray, fill: Any) -> np.ndarray:
+    if isinstance(fill, float) and math.isnan(fill):
+        return np.isnan(a)
+    return a == fill
+
+
+def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
+                    E: int | None = None, T: int | None = None,
+                    store_cap: int | None = None, eval_cap: int | None = None,
+                    schedule: int | None = None) -> list[str]:
+    """Everything wrong with a record against its schema; [] if nothing.
+
+    Checks names, dtypes and shapes, then that entries before an arena's
+    arrival hold the fill value, that arrived entries are in range (steps
+    within the cap, lengths finite and non-negative, cells non-negative), and
+    for per_update that blocks run 0..K-1 in order, ``schedule`` updates each.
+    """
+    fields = RECORDS[name]
+    problems = []
+    want = {f.name for f in fields}
+    got = set(arrays)
+    if want - got:
+        problems.append(f"{name}: missing arrays {sorted(want - got)}")
+    if got - want:
+        problems.append(f"{name}: unexpected arrays {sorted(got - want)}")
+    dims = {"K": K, "E": E, "T": T, "2": 2}
+    for f in fields:
+        if f.name not in arrays:
+            continue
+        a = np.asarray(arrays[f.name])
+        if a.dtype != np.dtype(f.dtype):
+            problems.append(f"{name}: {f.name} has dtype {a.dtype}, schema says {f.dtype}")
+        if a.ndim != len(f.dims):
+            problems.append(f"{name}: {f.name} has {a.ndim} dims, schema says {f.dims}")
+            continue
+        for ax, (d, n) in enumerate(zip(f.dims, a.shape)):
+            if dims[d] is None:
+                dims[d] = n
+            elif dims[d] != n:
+                problems.append(f"{name}: {f.name} axis {ax} ({d}) is {n}, expected {dims[d]}")
+    if problems:
+        return problems
+    K = dims["K"]
+    if name == BLOCKEND:
+        kk = np.arange(K)
+        arrived = kk[None, :] <= kk[:, None]                        # [k, j]: j <= k
+        cap = eval_cap
+        ids = arrays["arena_ids"]
+        if len(set(ids.tolist())) != K or (ids < 0).any():
+            problems.append(f"{name}: arena_ids must be K distinct non-negative ids")
+    else:
+        block = arrays["block"]
+        if (block < 0).any() or (block >= K).any() or (np.diff(block) < 0).any():
+            problems.append(f"{name}: block must run from 0 to K-1 in order")
+            return problems
+        if not np.array_equal(np.unique(block), np.arange(K)):
+            problems.append(f"{name}: every block 0..K-1 must appear")
+        if schedule is not None and not (np.bincount(block, minlength=K) == schedule).all():
+            problems.append(f"{name}: every block must hold {schedule} updates")
+        arrived = np.arange(K)[None, :] <= block[:, None]           # [t, j]
+        cap = eval_cap
+        s = arrays["store_steps"]
+        if (s < 0).any() or (store_cap is not None and (s > store_cap).any()):
+            problems.append(f"{name}: store_steps outside [0, {store_cap}]")
+        if (arrays["store_start_cell"] < 0).any():
+            problems.append(f"{name}: store_start_cell has negative cells")
+    for f in fields:
+        a = np.asarray(arrays[f.name])
+        if f.fill is None:
+            continue
+        mask = arrived.reshape(arrived.shape + (1,) * (a.ndim - 2))
+        mask = np.broadcast_to(mask, a.shape)
+        if not _is_fill(a[~mask], f.fill).all():
+            problems.append(f"{name}: {f.name} must hold {f.fill!r} before an arena arrives")
+        v = a[mask]
+        if f.name.endswith("steps") and ((v < 0).any() or (cap is not None and (v > cap).any())):
+            problems.append(f"{name}: {f.name} outside [0, {cap}] for arrived arenas")
+        if f.name.endswith("len") and (~np.isfinite(v) | (v < 0)).any():
+            problems.append(f"{name}: {f.name} must be finite and >= 0 for arrived arenas")
+        if f.name.endswith("start_cell") and (v < 0).any():
+            problems.append(f"{name}: {f.name} has negative cells for arrived arenas")
+    return problems
+
+
+def record_dims(m: Mapping) -> dict:
+    """K, E, T, caps and schedule for a protocol run, from its manifest."""
+    ev = contract.load()["evaluation"]["protocol"]
+    cfg = m.get("config") or {}
+    sch = m.get("schedule")
+    K = m.get("n_arenas")
+    return {"K": K,
+            "E": cfg.get("blockend_episodes", ev["blockend_episodes"]),
+            "T": K * sch if isinstance(sch, int) and K else None,
+            "store_cap": cfg.get("store_cap", ev["store_cap"]),
+            "eval_cap": cfg.get("eval_cap", ev["eval_cap"]),
+            "schedule": sch if isinstance(sch, int) else None}
+
+
+def write_record(run: str | os.PathLike, name: str, arrays: Mapping[str, np.ndarray]) -> Path:
+    """Check a record against its schema and the run's manifest, then write it.
+    Refuses a run that is not a protocol run or is already complete."""
+    if name not in RECORDS:
+        raise StoreError(f"{name} is not a record ({sorted(RECORDS)})")
+    m = read_manifest(run)
+    if m["kind"] != "protocol":
+        raise StoreError(f"{m['run_id']} is a {m['kind']} run; records are for protocol runs")
+    if m["status"] == "complete":
+        raise StoreError(f"{m['run_id']} is complete; its records never change")
+    dims = record_dims(m)
+    if name == BLOCKEND:
+        dims["T"] = None
+    problems = record_problems(name, arrays, **dims)
+    if problems:
+        raise StoreError(f"{m['run_id']}: {name} refused:\n  " + "\n  ".join(problems))
+    path = run_path(run) / name
+    atomic_write_npz(path, {k: np.asarray(v) for k, v in arrays.items()})
+    return path
+
+
+def load_record(run: str | os.PathLike, name: str) -> dict[str, np.ndarray]:
+    with np.load(run_path(run) / name, allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
+
+
+# ---------------------------------------------------------------------------
+# The validator
+# ---------------------------------------------------------------------------
+
+REQUIRED_KEYS = ("schema", "run_id", "kind", "thread", "model", "arm", "method",
+                 "seed", "stream", "training_id", "checkpoint", "n_arenas",
+                 "schedule", "protocol_seed", "config", "config_hash", "contract",
+                 "code", "parent_checkpoint", "testset_hash", "final", "slurm_jobs",
+                 "host", "gpu", "started", "ended", "env_steps", "status", "reason",
+                 "history", "validation")
+
+
+@dataclass
+class Verdict:
+    run_id: str
+    valid: bool
+    problems: list[str]
+
+    def __str__(self) -> str:
+        if self.valid:
+            return f"valid    {self.run_id}"
+        return f"INVALID  {self.run_id}\n" + "\n".join(f"    - {p}" for p in self.problems)
+
+
+def _manifest_problems(d: Path, m: Mapping) -> list[str]:
+    problems = [f"manifest lacks {k}" for k in REQUIRED_KEYS if k not in m]
+    if problems:
+        return problems
+    if m["schema"] != SCHEMA:
+        problems.append(f"schema {m['schema']}, store is at {SCHEMA}")
+    if m["run_id"] != d.name:
+        problems.append(f"run_id {m['run_id']!r} is not the directory's name {d.name!r}")
+    if m["kind"] not in KINDS:
+        problems.append(f"kind {m['kind']!r} is not one of {KINDS}")
+        return problems
+    try:
+        rid = validate_run_id(m["run_id"], m["kind"])
+    except StoreError as exc:
+        return problems + [str(exc)]
+    problems += _check_fields_agree(rid, m)
+    if m["status"] not in STATUSES:
+        problems.append(f"status {m['status']!r} is not one of {STATUSES}")
+    if m["status"] in ("failed", "killed") and not m["reason"]:
+        problems.append(f"status {m['status']} without a reason")
+    if not m["history"] or m["history"][-1]["status"] != m["status"]:
+        problems.append("history does not end at the current status")
+    if config_hash(m["config"]) != m["config_hash"]:
+        problems.append(f"config hashes to {config_hash(m['config'])}, manifest says "
+                        f"{m['config_hash']}")
+    c = m["contract"] or {}
+    try:
+        sha = contract.sha256()
+    except contract.ContractError as exc:
+        return problems + [str(exc)]
+    if c.get("sha256") != sha:
+        problems.append(f"planned under contract {c.get('sha256')}, the frozen one is {sha}")
+    if not contract.installed_path().exists():
+        problems.append(f"the store has no contract ({contract.installed_path()})")
+    if c.get("kind") is not None:
+        try:
+            contract.check(c["kind"], m["arm"], m["config"])
+        except contract.ContractError as exc:
+            problems += exc.problems
+    if m["kind"] == "protocol" and c.get("kind") is not None:
+        cfg_sha = m["config"].get("testset_hash") if isinstance(m["config"], Mapping) else None
+        if not m["testset_hash"] or contract.testset_entry(m["testset_hash"]) is None:
+            problems.append(f"testset_hash {m['testset_hash']} is not in the registry")
+        elif m["testset_hash"] != cfg_sha:
+            problems.append("testset_hash differs from the config's")
+    return problems
+
+
+def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
+    """Check a run against its manifest, the contract and the record schemas.
+
+    With ``write``, a run that has ended (complete, failed, killed) gets the
+    verdict in its manifest; a planned or running run is checked but not
+    written to, since its trainer or driver may be writing the manifest.
+    """
+    d = run_path(run)
+    try:
+        m = read_manifest(d)
+    except (StoreError, json.JSONDecodeError) as exc:
+        return Verdict(d.name, False, [f"manifest unreadable: {exc}"])
+    problems = _manifest_problems(d, m)
+    if problems and any(p.startswith("manifest lacks") for p in problems):
+        return Verdict(d.name, False, problems)
+    complete = m["status"] == "complete"
+    if complete:
+        if not m["ended"]:
+            problems.append("complete without an end time")
+        if m["kind"] == "training" and m["env_steps"] is None:
+            problems.append("complete training without environment steps")
+        w = writable_paths(d)
+        if w:
+            problems.append(f"complete but writable: {w[:3]}{' ...' if len(w) > 3 else ''}")
+    if m["kind"] == "protocol" and complete:
+        dims = record_dims(m)
+        for name in (BLOCKEND, PER_UPDATE):
+            p = d / name
+            if not p.exists():
+                problems.append(f"complete protocol run without {name}")
+                continue
+            kw = dict(dims, T=None) if name == BLOCKEND else dims
+            problems += record_problems(name, load_record(d, name), **kw)
+        s = d / SUMMARY
+        if s.exists() and (d / BLOCKEND).exists():
+            from . import score as score_mod
+            problems += score_mod.summary_problems(d)
+    elif (d / SUMMARY).exists():
+        problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
+    verdict = Verdict(m["run_id"], not problems, problems)
+    if write and m["status"] in ("complete", "failed", "killed"):
+        m["validation"] = {"verdict": "valid" if verdict.valid else "invalid",
+                           "time": now_iso(), "problems": problems,
+                           "contract_sha256": contract.CONTRACT_V1_SHA256}
+        write_into_run(d, MANIFEST, lambda p: atomic_write_json(p, m))
+    return verdict
+
+
+def all_runs() -> list[Path]:
+    d = paths.runs_dir()
+    return sorted(p for p in d.iterdir() if p.is_dir()) if d.exists() else []
+
+
+# ---------------------------------------------------------------------------
+# The index
+# ---------------------------------------------------------------------------
+
+INDEX_COLUMNS = (
+    "run_id", "kind", "status", "reason", "valid", "thread", "model", "method",
+    "arm", "seed", "stream", "protocol_seed", "schedule", "n_arenas", "checkpoint",
+    "training_id", "grid", "probe", "final", "contract_kind", "contract_sha256",
+    "config_hash", "code_sha", "snapshot", "testset_hash", "parent_checkpoint",
+    "env_steps", "created", "started", "ended", "slurm_jobs", "host", "gpu",
+    "validated", "has_summary",
+)
+INDEX_INT_COLUMNS = ("seed", "stream", "protocol_seed", "n_arenas", "env_steps")
+INDEX_BOOL_COLUMNS = ("valid", "final", "has_summary")
+
+
+def index_path() -> Path:
+    return paths.index_dir() / "runs.csv"
+
+
+def _index_row(d: Path) -> dict:
+    try:
+        m = read_manifest(d)
+    except (StoreError, json.JSONDecodeError) as exc:
+        return {"run_id": d.name, "status": "unreadable", "reason": str(exc),
+                "valid": False}
+    v = m.get("validation") or {}
+    code = m.get("code") or {}
+    c = m.get("contract") or {}
+    row = {k: m.get(k) for k in INDEX_COLUMNS if k in m}
+    row.update({
+        "valid": {"valid": True, "invalid": False}.get(v.get("verdict")),
+        "validated": v.get("time"),
+        "contract_kind": c.get("kind"),
+        "contract_sha256": c.get("sha256"),
+        "code_sha": code.get("sha"),
+        "snapshot": code.get("snapshot"),
+        "slurm_jobs": " ".join(m.get("slurm_jobs") or []),
+        # Text, since it may be a name ("k10pass"); never 200.0.
+        "schedule": None if m.get("schedule") is None else str(m["schedule"]),
+        "has_summary": (d / SUMMARY).exists(),
+    })
+    return row
+
+
+def build_index():
+    """The index as a DataFrame, one row per run directory, nothing dropped."""
+    import pandas as pd
+
+    rows = [_index_row(d) for d in all_runs()]
+    df = pd.DataFrame(rows, columns=list(INDEX_COLUMNS))
+    # Nullable integers, so a column with gaps is not written as 42.0.
+    for c in INDEX_INT_COLUMNS:
+        df[c] = df[c].astype("Int64")
+    return df
+
+
+def write_index() -> Path:
+    df = build_index()
+    path = index_path()
+    _atomic(path, lambda f: f.write(df.to_csv(index=False).encode()))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# pm validate, pm index
+# ---------------------------------------------------------------------------
+
+def _cmd_validate(args) -> int:
+    if args.all == bool(args.run_id):
+        print("pm validate: give a run id or --all", file=sys.stderr)
+        return 2
+    runs = all_runs() if args.all else [run_path(args.run_id)]
+    bad = 0
+    for d in runs:
+        v = validate(d, write=not args.no_write)
+        bad += not v.valid
+        print(v)
+    print(f"{len(runs) - bad} valid, {bad} invalid")
+    return 1 if bad else 0
+
+
+def _cmd_index(args) -> int:
+    path = write_index()
+    df = build_index()
+    counts = df.groupby(["status", "valid"], dropna=False).size()
+    print(f"wrote {path}: {len(df)} runs")
+    for (status, valid), n in counts.items():
+        print(f"  {status:<10} valid={valid}  {n}")
+    return 0
+
+
+def register(subparsers) -> None:
+    v = subparsers.add_parser("validate", help="check runs against their manifests, "
+                              "the contract and the record schemas")
+    v.add_argument("run_id", nargs="?")
+    v.add_argument("--all", action="store_true")
+    v.add_argument("--no-write", action="store_true",
+                   help="report only; do not record the verdict in the manifest")
+    v.set_defaults(func=_cmd_validate)
+    i = subparsers.add_parser("index", help="rebuild index/runs.csv from the manifests")
+    i.set_defaults(func=_cmd_index)
