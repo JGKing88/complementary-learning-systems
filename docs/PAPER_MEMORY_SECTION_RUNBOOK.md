@@ -240,7 +240,8 @@ spacing, walls from wall seeds the stream never used, and goals in the
 stream's reserved cells (`--split place=ood,wall=held_out,goal=held_out`,
 with the val seed derived from the stream, the kind and the protocol seed,
 so that streams do not share walls). Runs with 10 arenas use the first 10.
-Minting needs no scaffold and takes about 1.5 s per set.
+Minting needs no scaffold. One `pm testset mint` command takes about a
+minute, mostly reloading the stream and its 20,020 wall codes.
 
 Tuning sets (D9) are minted the same way, with protocol seeds 9001 and 9002,
 10 arenas, and wall seeds disjoint from every test set of that stream.
@@ -536,6 +537,13 @@ runs).
 state, N from 1 to about 100 in the held-out half, from T0's test sets. A few
 GPU-minutes. Its results go to the keys experiment and the main Agent-HaSH
 section (plan §8), not to Figure 6.
+
+Room: `make_val_set`'s random greedy packing fills the held-out half after
+67 to 76 arenas at the 80-cell spacing (B3, `smoke/pm_build/B3/capacity.txt`),
+against about 119 for a regular lattice. The 30-arena test sets fit easily,
+but a capacity curve to about 100 needs its own arenas: a lattice packing of
+the held-out half at 80 cells, built for this test, or the closer-spacing
+crowding curve. The builder of B19 decides which and reports it.
 
 ---
 
