@@ -33,9 +33,11 @@ files.
   generated arenas, 100-step sample-efficient recipe) scores 0.962 and 0.974,
   with near-full success on interior goals and its losses on wall and corner
   goals. Its paths are about four steps longer than the anchor's.
-- Feeding the policy a second q channel, read after two recall steps, makes
-  that configuration learn at the anchor's pace (16 steps to a stored goal at
-  update 200, against 44 to 47 with one q). Those runs are in progress.
+- Feeding the policy a second q channel, read after two recall steps, fixes
+  that. With the panorama it scores 0.974 and 0.999 (0.999 on the first seed
+  without its one never-found corner arena), path ratio 1.58 and 1.46; without
+  the panorama 0.992 and 0.995, path ratio 1.39 and 1.42. Both match or beat
+  the anchor (0.989, 0.992, path 1.51, 1.56) and learn at its pace.
 - Every held-out number here uses goal radius 0.5, the Cosyne controls'
   criterion. The agents train at radius 1.0.
 
@@ -361,7 +363,22 @@ everything else as in 8.2. Runs `embw_E4a95m2p_gseh` (panorama) and
 | Two channels, no panorama | 45, 71 | 17, 22 | 17.8, 20.3 |
 | Anchor, 100-step | 39, 23 | 16, 17 | |
 
-Final curves and held-out scores are to be added.
+Final results (in-training numbers are the mean of the last four
+evaluations):
+
+| Run | Seed | In-training steps | ACC | P | Path ratio |
+|---|---|---|---|---|---|
+| Two channels, panorama | 42 | 15.1 | 0.974 +- 0.025 | 0.975 | 1.58 |
+| Two channels, panorama | 43 | 16.7 | 0.999 +- 0.001 | 0.997 | 1.46 |
+| Two channels, no panorama | 42 | 15.4 | 0.992 +- 0.003 | 0.993 | 1.39 |
+| Two channels, no panorama | 43 | 13.6 | 0.995 +- 0.003 | 0.998 | 1.42 |
+| Single q, panorama (8.2) | 42, 43 | 18.9, 18.8 | 0.962, 0.974 | 0.953, 0.975 | 1.74, 1.96 |
+| Anchor, 100-step | 42, 43 | 14.7, 16.0 | 0.989, 0.992 | 0.994, 0.991 | 1.51, 1.56 |
+
+The panorama seed 42 never found one corner goal, (19, 0), in the
+store-allowed episodes, so that arena failed throughout. Without it the run
+scores 0.999. All four two-channel runs took 4.6 to 5.1 hours on the lab
+partitions.
 
 ## 9. Where the remaining failures are
 
@@ -373,6 +390,10 @@ interior. Held-out failure rate by goal position:
 |---|---|---|---|---|
 | Preferred, seed 42 | 50.0% | 7.5% | 2.4% | 0.1% |
 | Preferred, seed 43 | 22.8% | 4.4% | 2.5% | 0.4% |
+| Two channels, panorama, seed 42 | 50.0% | 0.4% | 0.1% | 0.0% |
+| Two channels, panorama, seed 43 | 3.0% | 0.2% | 0.1% | 0.0% |
+| Two channels, no panorama, seed 42 | 7.5% | 1.7% | 0.4% | 0.0% |
+| Two channels, no panorama, seed 43 | 6.8% | 0.2% | 0.0% | 0.0% |
 | Anchor, 100-step | 8.9% | 0.8% | 0.8% | 0.0% |
 | Anchor, 200-step | 2.1% | 1.4% | 0.4% | 0.0% |
 | Test, 100-step | 4.0% | 2.0% | 1.2% | 0.0% |
@@ -409,11 +430,8 @@ test this and has not been done.
 
 ## 11. Open items
 
-- Preferred configuration with two q channels, one after one recall step and
-  one after two (`MULTISTEP=2`), with and without the panorama. Submitted
-  2026-12-01 about 21:10: `embw_E4a95m2p_gseh_s42/43` (training jobs 31281722,
-  31281725) and `embw_E4a95m2_gseh_s42/43` (31281727, 31281729), 6-hour limit,
-  either partition.
+- Whether the panorama makes corner goals harder to find: with two
+  channels, the one dead arena is again a panorama agent's corner goal.
 - Rescore key agents at goal radius 1.0.
 - The original sample-efficient checkpoints (on d0_base's encoder) have not
   been scored on the held-out protocol. On their own probe they are within a
