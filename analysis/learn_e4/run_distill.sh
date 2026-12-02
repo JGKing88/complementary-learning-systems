@@ -12,6 +12,9 @@
 #   4 sp4096_f10    the same at bump 0.10
 #   5-8 spc*        complex product units (one plane wave per unit): 1024 at bump 0.10 and 0.25,
 #                   2048 at 0.10, 1024 at 0.10 with lr 1e-3
+#   9-12 coverage   is 10% coverage the limit? spc2048_f10 trained on 20%, 47% (252 small
+#                   patches) and 70% of the scaffold, and the 4 x 1024 MLP on 47%; all scored
+#                   on positions in no patch
 set -euo pipefail
 
 PY=/home/jackking/.conda/envs/cls/bin/python
@@ -29,6 +32,10 @@ ARMS=(
     "spc1024_f25|--encoder_type sigma_pi_complex --hidden_dim 1024 --fwhm_ratio 0.25"
     "spc2048_f10|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10"
     "spc1024_f10_lr1e-3|--encoder_type sigma_pi_complex --hidden_dim 1024 --fwhm_ratio 0.10 --lr 1e-3"
+    "spc2048_f10_mix2|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list mix2"
+    "spc2048_f10_mixsmall|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list mixsmall"
+    "spc2048_f10_mixtop_xxl|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10 --npos_list mixtop_xxl"
+    "mlp1024_f25_mixsmall|--encoder_type mlp --hidden_dim 1024 --num_hidden_layers 4 --fwhm_ratio 0.25 --npos_list mixsmall"
 )
 
 if [[ -z "${SLURM_ARRAY_TASK_ID:-}" ]]; then
