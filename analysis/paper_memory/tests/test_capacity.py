@@ -412,6 +412,52 @@ def test_run_curve_writes_one_file_per_key(store, monkeypatch):
     assert not list((paths.capacity_dir() / f"s{SEED}").glob(".*tmp"))
 
 
+def test_run_all_writes_lattice_and_crowd_files(store, monkeypatch):
+    """The lattice and crowd families end to end on the small run: one file per
+    (key, N) for the lattice and per (key, spacing) for the crowd."""
+    monkeypatch.setattr(A, "CROWD_N", (4,))
+    monkeypatch.setattr(A, "CROWD_SPACINGS", (6, 0))
+    A.mint_all(SEED, crowd_n=(4,), spacings=(6, 0), log=lambda m: None)
+    cfg = store["cfg"]
+    ctx = _ctx(cfg, _fake_field(cfg))
+    written = R.run_all(ctx, SEED, families=("lattice", "crowd"), n_values=[2, 4],
+                        lifetimes=8, max_lifetimes=8, reads=2, log=lambda m: None)
+    want = {f"{k}_lattice_N{n}.json" for k in K.KEYS for n in (2, 4)}
+    want |= {f"{k}_crowd_s{s}_N4.json" for k in K.KEYS for s in (6, 0)}
+    assert {p.name for p in written} == want
+    for p in written:
+        r = json.loads(p.read_text())
+        assert len(r["arena_sets"]) == len(A.PROTOCOL_SEEDS)
+        if r["family"] == "crowd":
+            assert r["spacing"] == int(r["source"].split("_s")[1])
+            assert len(r["scores"]["q1"]["frac45_by_position"]) == 4
+        else:
+            assert r["spacing"] == A.geometry(SEED).margin
+    lines = []
+    R.table(SEED, log=lines.append)
+    assert len(lines) == 1 + len(want)
+
+
+def test_run_parity_writes_parity_json(store):
+    """``run_parity`` end to end on the small run. The fake field's code is not
+    an encoder of the grid code, so only the plumbing of that check is tested
+    here; the GPU test checks its value on the real scaffold."""
+    for p in ts.TEST_SEEDS:
+        ts.mint(SEED, p, 30, "test")
+    cfg = store["cfg"]
+    field = _fake_field(cfg)
+    ctx = _ctx(cfg, field)
+    D = field.encoded_Phi.shape[-1]
+    rep = R.run_parity(ctx, SEED, log=lambda m: None,
+                       encoder=lambda g: torch.zeros(len(g), D))
+    assert rep["max_abs_diff"] == 0.0
+    assert rep["n_patterns"] == R.TESTSET_N
+    assert rep["n_reads"] == R.TESTSET_N * R.READS_PER_ARENA
+    assert rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] > 0
+    on_disk = json.loads((paths.capacity_dir() / f"s{SEED}" / "parity.json").read_text())
+    assert on_disk["arena_set"] == {ts.file_name("test", 0): ts.set_sha256(SEED, 0)}
+
+
 # ---------------------------------------------------------------------------
 # GPU: the real scaffold
 # ---------------------------------------------------------------------------
