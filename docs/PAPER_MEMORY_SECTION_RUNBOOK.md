@@ -317,13 +317,15 @@ Every build in wave 1, with its thread, what it needs first, and a rough size
 
 ### 4.1 T1, Agent-HaSH
 
-**Seed 44** (D12). `git worktree add --detach
-.claude/worktrees/agenthash-78cb61b 78cb61b`, then launch seed 42's exact
-`argv` from its `run.json` with `--seed 44` and its own `--save_dir`, on
-`--partition=ou_bcs_normal,pi_fiete` with 6 hours (A100s took 4.4 to 5.9
-hours, H100s 3.0 to 3.3). Acceptance: its `run.json` differs from seed 42's
-only in seed, save directory, times, host and job ids. Nobody edits that
-worktree; it is removed after the run.
+**Seed 44** (D12). Launched 2026-12-02 as job 31369081 from a detached
+worktree at 78cb61b on the pool (`cls_runs/code/pm_t1_agenthash_s44_wt78cb61b`),
+with seed 42's launcher settings (`run_embed_width.sh` with
+`RECIPE=se_b8_lr1_h100 GEN=1 UPDATES=1000 ALPHA=0.95 MULTISTEP=2 PANORAMA=1.0
+WIDTHS=E4:7.5 SEEDS=44 NO_HELDOUT=1`), on `--partition=ou_bcs_normal,pi_fiete`
+with 6 hours (A100s took 4.4 to 5.9 hours, H100s 3.0 to 3.3). Acceptance,
+passed at start: its `run.json` differs from seed 42's only in seed, save
+directory, times, host and job ids. Nobody edits that worktree; it is removed
+after the run.
 
 **Protocol runs.** The final checkpoint of each seed; the oracle store at the
 first arrival, locked after (`--oracle_store_at_goal
