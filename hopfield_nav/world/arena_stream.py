@@ -10,11 +10,27 @@ without importing ``analysis``.
 The file is gzip-compressed JSON lines. Line ``u`` (counted from 1) holds the
 arenas update ``u`` trains on, in the order the run's worlds hold them::
 
-    {"update": u, "hash": "<sha256>", "arenas": [<ArenaSpec.to_json()>, ...]}
+    {"update": u, "hash": "<sha256>", "content": "<sha256>",
+     "arenas": [<ArenaSpec.to_json()>, ...]}
 
 A sidecar ``<name>.meta.json`` beside it records the stream's seed and where
 the stream came from. A run longer than the file cycles: update ``u`` reads
 line ``((u - 1) mod n) + 1``, so update ``n + 1`` reads line 1 again.
+
+Two digests per update, because they catch different faults:
+
+``hash`` (``specs_hash``)
+    sha256 of the arena specs as canonical JSON. Two models that read the same
+    line agree on it whatever code builds their envs.
+``content`` (``content_digest``)
+    sha256 of the wall codes and panoramas themselves. The file records the
+    values the export computed with ``wall_code_for`` and ``panorama_for``,
+    the functions ``GridEnv`` draws them with, so a loader that builds other
+    walls or another panorama from the same seed fails this one while passing
+    ``hash``. Format version 1 files have no ``content``; for them the
+    expected value is computed from the specs at load.
+
+``ArenaStream.check_built`` checks a model's own built envs against both.
 """
 from __future__ import annotations
 
@@ -25,11 +41,18 @@ import json
 import os
 from dataclasses import dataclass
 
+import numpy as np
+
+from .env import panorama_for
+from .generate import wall_code_for
 from .spec import EnvSpec
 
 STREAM_SUFFIX = ".jsonl.gz"
 META_SUFFIX = ".meta.json"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+# Each update's digests, as a training run built its arenas, beside its
+# checkpoints. Written by training/refresh.py's StreamRefresher.
+ARENA_HASHES_NAME = "arena_hashes.jsonl"
 
 TRAITS = ("place", "wall", "goal", "size")
 
@@ -117,6 +140,66 @@ def world_arenas(worlds) -> list[ArenaSpec]:
             for w in worlds for env, off in zip(w.envs, w.offsets)]
 
 
+def world_envs(worlds) -> tuple[list, list]:
+    """``(envs, offsets)`` of every train env of ``worlds``, in run order."""
+    envs = [env for w in worlds for env in w.envs]
+    offsets = [off for w in worlds for off in w.offsets]
+    return envs, offsets
+
+
+def _content_digest(pairs) -> str:
+    """sha256 over ``(wall_code, panorama)`` pairs, in order.
+
+    Arrays enter as float32 with their shapes, so a wall code of another
+    resolution cannot collide with this one; a missing panorama
+    (``distal_amp == 0``) enters as a marker.
+    """
+    h = hashlib.sha256()
+    for wall, pano in pairs:
+        w = np.ascontiguousarray(wall, dtype=np.float32)
+        h.update(b"wall" + repr(w.shape).encode() + w.tobytes())
+        if pano is None:
+            h.update(b"panorama:none")
+        else:
+            p = np.ascontiguousarray(pano, dtype=np.float32)
+            h.update(b"panorama" + repr(p.shape).encode() + p.tobytes())
+    return h.hexdigest()
+
+
+def content_digest(envs) -> str:
+    """Digest of built envs' actual wall codes and panoramas, in order.
+
+    Reads ``env._wall_code`` and ``env._panorama``, the arrays every
+    observation is ray-cast from. A model's loader calls this on its own
+    built envs (or ``ArenaStream.check_built`` does) to show it trains on the
+    stream's walls and panoramas, not merely on its seeds.
+    """
+    return _content_digest((env._wall_code, env._panorama) for env in envs)
+
+
+def spec_content_digest(arenas) -> str:
+    """The ``content_digest`` the arenas' envs should have, from their specs."""
+    return _content_digest(
+        (wall_code_for(a.wall_seed, a.size, a.wall_resolution),
+         panorama_for(a.wall_seed, a.distal_amp)) for a in arenas)
+
+
+def read_hash_log(path) -> dict[int, dict]:
+    """``arena_hashes.jsonl`` as one entry per update, the last one written.
+
+    A resumed run re-logs every update after its resume point, and a segment
+    that died after its last checkpoint logged some of those already. The
+    later entry is the one the finished run trained on.
+    """
+    out: dict[int, dict] = {}
+    with open(path) as f:
+        for text in f:
+            if text.strip():
+                row = json.loads(text)
+                out[int(row["update"])] = row
+    return dict(sorted(out.items()))
+
+
 def meta_path(path) -> str:
     p = str(path)
     if not p.endswith(STREAM_SUFFIX):
@@ -148,6 +231,7 @@ def write_stream(path, lines, meta: dict) -> dict:
                                                mtime=0) as gz:
         for u, arenas in enumerate(lines, start=1):
             row = {"update": u, "hash": specs_hash(arenas),
+                   "content": spec_content_digest(arenas),
                    "arenas": [a.to_json() for a in arenas]}
             gz.write((json.dumps(row, sort_keys=True) + "\n").encode("utf-8"))
     with open(tmp, "rb") as f:
@@ -165,19 +249,30 @@ def write_stream(path, lines, meta: dict) -> dict:
 class ArenaStream:
     """A stream file, read whole and checked line by line on load."""
 
-    def __init__(self, lines, meta: dict | None = None, path: str | None = None):
+    def __init__(self, lines, meta: dict | None = None, path: str | None = None,
+                 contents: list | None = None):
         self._lines = [tuple(a) for a in lines]
         if not self._lines:
             raise ValueError("an arena stream needs at least one update")
         self._hashes = [specs_hash(a) for a in self._lines]
+        # The content digests the file recorded; None for a line without one
+        # (format version 1), whose expected value comes from its specs.
+        self._contents = (list(contents) if contents is not None
+                          else [None] * len(self._lines))
+        if len(self._contents) != len(self._lines):
+            raise ValueError("one content digest per line, or none")
         self.meta = dict(meta or {})
         self.path = path
 
     @classmethod
-    def read(cls, path) -> "ArenaStream":
-        """Load a stream and its sidecar, refusing any line that fails its hash."""
+    def read(cls, path, verify_content: bool = False) -> "ArenaStream":
+        """Load a stream and its sidecar, refusing any line that fails its hash.
+
+        ``verify_content`` also recomputes every recorded content digest from
+        the specs (about a second for 1,000 updates of 20 arenas).
+        """
         path = str(path)
-        lines = []
+        lines, contents = [], []
         with gzip.open(path, "rt", encoding="utf-8") as f:
             for i, text in enumerate(f, start=1):
                 row = json.loads(text)
@@ -188,7 +283,14 @@ class ArenaStream:
                 if specs_hash(arenas) != row["hash"]:
                     raise ValueError(f"{path}: line {i}'s arenas do not match "
                                      "the hash recorded beside them")
+                content = row.get("content")
+                if (verify_content and content is not None
+                        and spec_content_digest(arenas) != content):
+                    raise ValueError(f"{path}: line {i}'s content digest does "
+                                     "not match the walls and panoramas its "
+                                     "specs give")
                 lines.append(arenas)
+                contents.append(content)
         meta = {}
         if os.path.exists(meta_path(path)):
             with open(meta_path(path)) as f:
@@ -196,7 +298,7 @@ class ArenaStream:
             if meta.get("n_updates") not in (None, len(lines)):
                 raise ValueError(f"{path}: the sidecar says {meta['n_updates']} "
                                  f"updates, the file holds {len(lines)}")
-        return cls(lines, meta=meta, path=path)
+        return cls(lines, meta=meta, path=path, contents=contents)
 
     def __len__(self) -> int:
         return len(self._lines)
@@ -214,7 +316,44 @@ class ArenaStream:
         return self._lines[self.line(u) - 1]
 
     def update_hash(self, u: int) -> str:
+        """sha256 of update ``u``'s specs as canonical JSON."""
         return self._hashes[self.line(u) - 1]
+
+    def content_digest(self, u: int) -> str:
+        """The wall-and-panorama digest update ``u``'s envs must have.
+
+        The value the file recorded, or for a version 1 file the value
+        computed from the specs now.
+        """
+        recorded = self._contents[self.line(u) - 1]
+        return (recorded if recorded is not None
+                else spec_content_digest(self.update(u)))
+
+    def check_built(self, u: int, envs, offsets) -> dict:
+        """Check a model's built envs for update ``u`` against the stream.
+
+        ``envs`` and ``offsets`` come in the stream's order. Raises
+        ``RuntimeError`` if the specs read back from the envs, or their wall
+        codes and panoramas, differ from the stream's. Returns the entry
+        ``arena_hashes.jsonl`` records.
+        """
+        envs, offsets = list(envs), list(offsets)
+        got = specs_hash([ArenaSpec.from_env(e, o) for e, o in zip(envs, offsets)])
+        want = self.update_hash(u)
+        if len(envs) != len(self.update(u)) or got != want:
+            raise RuntimeError(
+                f"update {u}: the arenas built hash to {got[:12]}..., the "
+                f"stream's line {self.line(u)} to {want[:12]}.... The run is "
+                "not training on the stream's arenas.")
+        content, want_c = content_digest(envs), self.content_digest(u)
+        if content != want_c:
+            raise RuntimeError(
+                f"update {u}: the built envs' wall codes and panoramas digest "
+                f"to {content[:12]}..., the stream's line {self.line(u)} to "
+                f"{want_c[:12]}.... The specs match, so the loader builds "
+                "other walls or another panorama from the same seeds.")
+        return {"update": int(u), "line": self.line(u), "hash": got,
+                "content": content}
 
     def lifetimes(self, u: int, n: int = 10) -> tuple[tuple[ArenaSpec, ...], ...]:
         """Update ``u``'s arenas cut into consecutive lifetimes of ``n``.
@@ -245,5 +384,7 @@ class ArenaStream:
         return {get[trait](a) for arenas in self._lines for a in arenas}
 
 
-__all__ = ["ArenaSpec", "ArenaStream", "META_SUFFIX", "STREAM_SUFFIX",
-           "line_of", "meta_path", "specs_hash", "world_arenas", "write_stream"]
+__all__ = ["ARENA_HASHES_NAME", "ArenaSpec", "ArenaStream", "META_SUFFIX",
+           "STREAM_SUFFIX", "content_digest", "line_of", "meta_path",
+           "read_hash_log", "spec_content_digest", "specs_hash",
+           "world_arenas", "world_envs", "write_stream"]

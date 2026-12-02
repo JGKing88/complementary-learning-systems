@@ -44,16 +44,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import subprocess
+import warnings
 from pathlib import Path
 
 from cls_paths import checkpoints_dir
 from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
 from hopfield_nav.training.refresh import Cadence, Refresher
 from hopfield_nav.training.world_setup import setup_worlds_declared
-from hopfield_nav.world.arena_stream import (ArenaSpec, ArenaStream, line_of,
+from hopfield_nav.world.arena_stream import (ArenaSpec, ArenaStream,
+                                             content_digest, line_of,
+                                             read_hash_log, spec_content_digest,
                                              specs_hash, write_stream)
+from hopfield_nav.world.generate import build_envs
 from hopfield_nav.world.scaffold import VectorHash
 
 from . import paths
@@ -94,21 +97,56 @@ def stream_path(seed: int, out_dir=None) -> Path:
     return Path(out_dir or paths.streams_dir()) / f"stream_{int(seed)}.jsonl.gz"
 
 
+class NotFinal(ValueError):
+    """A stream checked against a run that had not finished, in the store."""
+
+
+def in_store(path) -> bool:
+    """Whether ``path`` is a file in the store's ``streams/`` directory."""
+    return Path(path).resolve().parent == paths.streams_dir().resolve()
+
+
+def check_final(meta: dict, path) -> None:
+    """Refuse a stream in the store unless its world.json check was final.
+
+    ``world_check.final`` is False when the source run was still training at
+    export, so only a prefix of the stream was compared with its world.json.
+    Such a file may sit in scratch, with a warning, but never in the store.
+    """
+    check = meta.get("world_check") or {}
+    final = check.get("final")
+    if in_store(path) and final is not True:
+        raise NotFinal(
+            f"{path}: its world.json check is not final (checked to update "
+            f"{check.get('ticks')}), so it cannot be in the store. Re-export "
+            "it once the source run has finished.")
+    if final is False:
+        warnings.warn(f"{path} was checked against its source run's world.json "
+                      f"only to update {check.get('ticks')}; the run had not "
+                      "finished", stacklevel=3)
+
+
 class Stream(ArenaStream):
     """A stream file (``hopfield_nav/world/arena_stream.py``), found by seed.
 
     ``update(u)`` (1-indexed; update u > n reads line ((u - 1) mod n) + 1),
-    ``lifetimes(u)``, ``update_hash(u)`` and ``used(trait)`` come from
+    ``lifetimes(u)``, ``update_hash(u)``, ``content_digest(u)``,
+    ``check_built(u, envs, offsets)`` and ``used(trait)`` come from
     ``ArenaStream``.
     """
 
     @classmethod
     def load(cls, seed: int, path=None) -> "Stream":
-        """The stream of ``seed`` from the store, or from ``path``."""
+        """The stream of ``seed`` from the store, or from ``path``.
+
+        Refuses a store file whose world.json check was not final
+        (``check_final``).
+        """
         s = cls.read(path or stream_path(seed))
         if s.seed is not None and s.seed != int(seed):
             raise ValueError(f"{s.path} holds the stream of seed {s.seed}, "
                              f"not {seed}")
+        check_final(s.meta, s.path)
         return s
 
 
@@ -343,10 +381,25 @@ def export(seed: int, out_dir=None, *, run_dir=None,
         "regime": REGIME_NOTE,
     }
     path = stream_path(seed, out_dir)
+    if in_store(path) and not world_check["final"]:
+        raise NotFinal(
+            f"seed {seed}'s run is at update {world_check['ticks']} of "
+            f"{n_updates}, so its stream is checked only that far and cannot "
+            "go into the store. Export it to scratch with --out, or wait for "
+            "the run to finish.")
+    # The content digests come from wall_code_for and panorama_for. Build the
+    # first and last update's envs as training does and compare, so the file
+    # records what GridEnv actually builds.
+    for u in (1, n_updates):
+        envs = build_envs([a.to_env_spec() for a in lines[u - 1]], cfg.env,
+                          cfg.agent.movement_mode)
+        if content_digest(envs) != spec_content_digest(lines[u - 1]):
+            raise RuntimeError(f"update {u}: GridEnv builds other walls or "
+                               "panoramas than wall_code_for and panorama_for")
     meta = write_stream(path, lines, meta)
     # Read back through the loader every model uses, so a file that does not
     # round-trip is caught here rather than in a training job.
-    back = Stream.load(seed, path)
+    back = ArenaStream.read(path, verify_content=True)
     if len(back) != len(lines) or any(
             back.update_hash(u) != specs_hash(lines[u - 1])
             for u in range(1, len(lines) + 1)):
@@ -373,7 +426,8 @@ def _cmd_export(args) -> int:
 def _cmd_show(args) -> int:
     s = Stream.load(args.seed, args.path)
     u = args.update
-    print(f"update {u} -> line {line_of(u, len(s))}, hash {s.update_hash(u)}")
+    print(f"update {u} -> line {line_of(u, len(s))}, hash {s.update_hash(u)}, "
+          f"content {s.content_digest(u)}")
     for i, a in enumerate(s.update(u)):
         print(f"  {i:2d} {json.dumps(a.to_json(), sort_keys=True)}")
     return 0
@@ -397,5 +451,7 @@ def register(subparsers) -> None:
     s.set_defaults(func=_cmd_show)
 
 
-__all__ = ["ArenaSpec", "N_UPDATES", "SOURCE_RUN", "Stream", "StreamMismatch",
-           "export", "register", "replay", "stream_path", "to_env_spec"]
+__all__ = ["ArenaSpec", "N_UPDATES", "NotFinal", "SOURCE_RUN", "Stream",
+           "StreamMismatch", "check_final", "content_digest", "export",
+           "in_store", "read_hash_log", "register", "replay", "stream_path",
+           "to_env_spec"]

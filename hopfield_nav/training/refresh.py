@@ -36,7 +36,7 @@ import numpy as np
 from ..config import TrainConfig
 from ..world import domains as dom
 from ..world import generate
-from ..world.arena_stream import ArenaStream, specs_hash, world_arenas
+from ..world.arena_stream import ARENA_HASHES_NAME, ArenaStream, world_envs
 from ..world.generate import build_envs, sample_places
 from ..world.scaffold import fit_env_assoc
 from ..world.spec import EnvSpec, GeneratedSplit
@@ -333,9 +333,6 @@ class Refresher:
 # Arenas from a recorded stream (--arena_stream, paper memory build B2)
 # ---------------------------------------------------------------------------
 
-ARENA_HASHES_NAME = "arena_hashes.jsonl"
-
-
 def stream_from_config(cfg: TrainConfig) -> ArenaStream | None:
     """Read ``--arena_stream`` and refuse the flags it cannot be combined with.
 
@@ -367,6 +364,11 @@ def stream_from_config(cfg: TrainConfig) -> ArenaStream | None:
             f"--seed {cfg.seed}. The held-out goal cells and validation "
             "arenas are drawn from the run's seed, so another seed's stream "
             "would train on this run's held-out values.")
+    check = stream.meta.get("world_check") or {}
+    if check.get("final") is False:
+        print(f"  WARNING: {path} was checked against its source run's "
+              f"world.json only to update {check.get('ticks')}; the run had "
+              "not finished. Re-export it once the run ends.", flush=True)
     return stream
 
 
@@ -386,9 +388,11 @@ class StreamRefresher(Refresher):
     preflight replays every update through ``_draw``, so a stream that breaks
     this fails at startup.
 
-    After each refresh the envs actually built are read back
-    (``ArenaSpec.from_env``) and their hash must equal the stream's hash for
-    that update. With ``hash_log`` set, each update's hash is appended there.
+    After each refresh the envs actually built are checked against the stream:
+    the specs read back from them (``ArenaSpec.from_env``) and the digest of
+    their wall codes and panoramas must both equal the stream's for that
+    update. With a hash log open (``open_hash_log``), each update's two
+    digests are appended there.
     """
 
     STREAM_CADENCE = Cadence(place=1, wall=1, goal=1)
@@ -450,21 +454,31 @@ class StreamRefresher(Refresher):
             self.check_built(tick)
         return traits
 
-    def check_built(self, tick: int) -> str:
-        """Hash the envs as built, compare with the stream, log the result."""
-        got = specs_hash(world_arenas(self.worlds))
-        want = self.stream.update_hash(tick)
-        if got != want:
-            raise RuntimeError(
-                f"update {tick}: the arenas built hash to {got[:12]}..., the "
-                f"stream's line {self.stream.line(tick)} to {want[:12]}.... "
-                "The run is not training on the stream's arenas.")
+    def check_built(self, tick: int) -> dict:
+        """Check the envs as built against the stream and log both digests.
+
+        ``ArenaStream.check_built`` compares the specs read back from the envs
+        and the digest of their actual wall codes and panoramas, and raises on
+        either mismatch.
+        """
+        entry = self.stream.check_built(tick, *world_envs(self.worlds))
         if self.hash_log:
             with open(self.hash_log, "a") as f:
-                f.write(json.dumps({"update": int(tick),
-                                    "line": self.stream.line(tick),
-                                    "hash": got}) + "\n")
-        return got
+                f.write(json.dumps(entry) + "\n")
+        return entry
+
+    def open_hash_log(self, path: str, *, fresh: bool) -> None:
+        """Log each update's digests to ``path`` from now on.
+
+        A fresh run (no ``--continue_from``) empties the file, so a reused
+        save directory cannot leave a dead run's entries in it. A resumed run
+        keeps it and appends; it re-logs the updates after its resume point,
+        and ``read_hash_log`` takes the last entry per update.
+        """
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        if fresh:
+            open(path, "w").close()
+        self.hash_log = path
 
     def report(self) -> dict:
         rep = super().report()
