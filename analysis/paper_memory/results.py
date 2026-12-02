@@ -91,6 +91,17 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     spl_own, spl_final) have position NA; ``success_by_arrival`` has position
     j = 1..K (arrival order) and ``success_vs_n`` position N = 1..K. ``n`` is
     the arena count. Other keyword filters go to ``runs``.
+
+    Model naming. ``model`` is the model family: the first token of the run
+    id's model part (``store.model_family``), one of the contract's models
+    ``agenthash``, ``iw``, ``meta`` and ``ictx``. ``store.plan_run`` writes it
+    into the manifest from the run id, and ``pm index`` copies it into the
+    index. The rest of the model part (``ewc`` in ``T2-iw-ewc-noxi-s42``,
+    ``gru2048`` in ``T4-ictx-gru2048-xi-s42``) is not a column: it stays in
+    ``run_id`` and ``training_id``. ``method`` is the continual-learning
+    method the launcher passed to ``plan_run`` (None where it gave none).
+    So ``table(model="iw")`` has every iw run, and a figure that splits iw by
+    method filters on ``method``.
     """
     import pandas as pd
 

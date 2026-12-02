@@ -40,10 +40,21 @@ def _lower(x: np.ndarray) -> list[list[float | None]]:
 
 
 def scores(reached: np.ndarray, path_len: np.ndarray, optimal_len: np.ndarray) -> dict:
-    """The summary's numbers from block-end arrays of shape [K, K, E]."""
+    """The summary's numbers from block-end arrays of shape [K, K, E].
+
+    ValueError, naming the field and the first entry, if a length of an
+    arrived arena (j <= k) is NaN or infinite.
+    """
     reached = np.asarray(reached, dtype=bool)
     K = reached.shape[0]
     arrived = np.arange(K)[None, :] <= np.arange(K)[:, None]           # [k, j]
+    for name, x in (("path_len", path_len), ("optimal_len", optimal_len)):
+        bad = ~np.isfinite(np.asarray(x, dtype=np.float64)) & arrived[:, :, None]
+        if bad.any():
+            k, j, e = (int(i) for i in np.argwhere(bad)[0])
+            raise ValueError(f"{name}[{k}, {j}, {e}] is {np.asarray(x)[k, j, e]}, and "
+                             f"{int(bad.sum())} entries of {name} in all are not "
+                             "finite; the scorer needs finite lengths")
     a = np.full((K, K), np.nan)
     a[arrived] = reached.mean(axis=-1, dtype=np.float64)[arrived]
     P = float(np.mean(np.diag(a)))
