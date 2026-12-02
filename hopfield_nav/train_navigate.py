@@ -453,7 +453,8 @@ def run_navigate(
     last_update, done_reason = start_update, "schedule_end"
     # B13 (review N3): a segment that resumes after its run already stopped
     # (it died between the stop's resume write and navigate_final.pt) runs no
-    # further update and goes straight to the final checkpoint.
+    # further update. It skips the loop and goes on, as a finished run does,
+    # to the final evaluation and then navigate_final.pt.
     first_update = start_update + 1
     if start_update and stop_at_cap and cum_env_steps >= max(step_targets):
         done_reason, first_update = "last_step_target", n_updates_total + 1
@@ -2512,6 +2513,11 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
             fail("--lifetime_order stream runs each block of envs once per "
                  "update; --env_repeats must be 1")
     if cfg.lifetime_gate is not None:
+        no_k = [format_schedule([st]) for st in life if st.k is None]
+        if no_k:
+            fail("--lifetime_gate splits revisit success into follow-up and "
+                 "return trials by the block order of k= (k trials in the new "
+                 f"arena, then one pass); give k= in {no_k}")
         if not 0.0 <= cfg.lifetime_gate <= 1.0:
             fail(f"--lifetime_gate {cfg.lifetime_gate} is a success rate in [0, 1]")
         if cfg.lifetime_gate_window < 1:

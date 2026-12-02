@@ -30,8 +30,9 @@ for one trial; a return trial asks it to hold an older goal across trials in
 other arenas. The split is in the log line, in ``history`` (one record per
 update) and in the saved state, and the move rule never reads it.
 
-The state is integers only (n, the per-lifetime counts, the per-update
-records, the record of moves), so a resumed run restores it exactly and two
+The state is plain Python numbers in lists and dicts: n, the per-lifetime
+counts and the per-update records are integers, and each recorded move also
+holds the float rate it moved at. A resumed run restores it exactly, and two
 runs can be compared with ``==``.
 """
 from __future__ import annotations
@@ -71,8 +72,9 @@ class LifetimeGate:
         # One tuple of _FIELDS per row (lifetime) at the current n.
         self._counts: deque[tuple[int, ...]] = deque(maxlen=self.window)
         self.moves: list[dict] = []
-        # One record per observed update: the update, the n it ran at, its
-        # rows, and the sums of _FIELDS over those rows.
+        # One record per observed update: the update, the gate's n before
+        # this update's move test (the update ran min(n, the stage's envs)
+        # arenas per lifetime), its rows, and the sums of _FIELDS over them.
         self.history: list[dict] = []
 
     # ------------------------------------------------------------------
