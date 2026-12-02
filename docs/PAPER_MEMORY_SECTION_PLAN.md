@@ -508,7 +508,8 @@ in the methods.
 
 ### 2.6 Protocol
 
-The continual protocol of Fig 3, with these settings.
+The same design as the continual protocol of Cosyne Fig 3, with new settings
+(below). None of Fig 3's settings, test arenas or results carry over.
 
 **Per update.** One store-allowed episode in the current arena (200-step cap),
 then one evaluation episode from a random start in every arena seen so far
