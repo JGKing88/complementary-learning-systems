@@ -26,6 +26,18 @@ with torch's global generator.
 
 The fingerprint hashes the memory matrix, its count, the set of locked arenas
 and the controller's weights.
+
+Loading a model turns cuDNN's TF32 off for the process
+(``torch.backends.cudnn.allow_tf32 = False``; torch's default is on, and
+cuDNN runs the controller's RNN). On an A100 with TF32 on, the same row's
+action at an episode's first step differs by up to 1.1e-3 between a batch of 3
+and a batch of 1; of 210 evaluation episodes, 132 then have an action that
+differs by more than 1e-3, 21 take a different number of steps, and block-end
+success differs per episode. With it off the first-step difference is 1e-6; 5
+episodes differ by more than 1e-3, 1 takes a different number of steps, and
+success matches per episode (job 31391811,
+``smoke/pm_build/B6/diag_a4_a100/diag_a4.json``; an H100, job 31387344, gives
+the same picture). Repeated runs of one setting are bit-identical either way.
 """
 from __future__ import annotations
 
@@ -93,6 +105,7 @@ class AgentHashModel:
 
     def __init__(self, *, cfg, agent, vh, device, raw_config=None, checkpoint=""):
         check_supported(cfg)
+        torch.backends.cudnn.allow_tf32 = False   # see the module docstring
         self.cfg = cfg
         self.agent = agent.eval()
         for p in self.agent.parameters():
@@ -200,6 +213,8 @@ class AgentHashAdapter(Adapter):
                 "allow_offcell_store": bool(getattr(self.cfg.env, "allow_offcell_store", True)),
                 "controller_state": "reset to zeros at every episode",
                 "sampling": "numpy Generator.vonmises / .beta per episode stream",
+                "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+                "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
                 "config_keys": {"oracle_store_at_goal": True,
                                 "lock_store_after_goal": True,
                                 "oracle_lock_store_not_at_goal": True}}
