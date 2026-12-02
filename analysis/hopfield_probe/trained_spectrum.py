@@ -24,6 +24,7 @@ Encoders (label: what):
   att42u/43u  the same before the tanh, u / |u| with u = net(c)
   gwn         the grid wave network learned with local rules (conc_clean_eta0.2_late.pt)
   input       the smoothed grid code itself, c / |c|
+  LABEL=SPEC  given on the command line: any checkpoint path or probe spec
 Writes DIR/S_<label>.npy (float64, L x L, row n1 mod L, column n2 mod L), DIR/ti_<label>.npz and
 DIR/meta_<label>.json. Encoders whose S file exists are skipped.
 """
@@ -148,14 +149,23 @@ def run(label, out: Path, device, rows):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--only", nargs="*", default=list(ENCODERS))
+    ap.add_argument("--only", nargs="*", default=list(ENCODERS),
+                    help="labels from ENCODERS, or LABEL=SPEC for any checkpoint or probe spec "
+                         "(split at the first '=', analysed as its final output)")
     ap.add_argument("--rows", type=int, default=32, help="x rows of positions per forward pass")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("device", device, flush=True)
-    for label in a.only:
+    labels = []
+    for item in a.only:
+        if "=" in item:
+            label, spec = item.split("=", 1)
+            ENCODERS[label] = (spec, "final")
+            item = label
+        labels.append(item)
+    for label in labels:
         if (out / f"S_{label}.npy").exists():
             print(f"{label}: exists, skipped", flush=True)
             continue
