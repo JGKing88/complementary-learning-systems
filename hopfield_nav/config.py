@@ -399,6 +399,16 @@ class AgentConfig:
     # config has the buffer's shape.
     encoded_state_unit_var: bool = False
     encoded_state_dim: int = 0
+    # --- B9 and B12 (paper memory wave 1): the in-weights agent's layout -----
+    # Put the encoded-state channel (xi) after every other channel instead of
+    # third (policy/channels.py). The in-weights agents' xi arms use it, so
+    # the arm started from Agent-HaSH's controller (B12) appends xi's columns,
+    # at zero, after the controller's own: the first layer then sums the
+    # controller's terms in the same order as before, and with xi's weights at
+    # zero its outputs equal the controller's bit for bit. With xi third,
+    # the same weights differ by about 2e-7 from float rounding, because the
+    # controller's terms land in other blocks of the matrix product.
+    encoded_state_last: bool = False
 
 
 @dataclass
@@ -749,6 +759,32 @@ class TrainConfig:
     resume_every: int | None = None
     exit_before_slurm_end_min: float | None = None
     stop_at_gate_n: int | None = None
+    # --- B9 and B12 (paper memory wave 1): the in-weights agents ------------
+    # The supervised teacher's labels (sup=1 stages, rollout/collector.py).
+    # "search_then_goal" heads for the nearest unvisited cell until the row
+    # has touched the goal, then straight at it (idea 3, the in-context agent).
+    # "goal" heads straight at the goal from the first step: the in-weights
+    # agents' labels (plan section 2.5, runbook D8).
+    teacher_mode: str = "search_then_goal"
+    # The labels' speed as a fraction of the step range: lo + frac (hi - lo),
+    # 0.95 cells at Agent-HaSH's 0.5 to 1 (runbook D8). 0.9 is the speed the
+    # teacher has always used, so the default changes no run.
+    label_speed_frac: float = 0.9
+    # The value head's targets in sup=1 stages. "mc" (default, every run so
+    # far): the discounted return with lambda 1 over each packed sequence,
+    # whose end is treated as terminal. "ppo": PPO's own returns (GAE with
+    # ppo.gamma and ppo.gae_lambda, bootstrapped where a trial ran out of
+    # steps), so a later PPO fine-tune starts from a critic of the returns it
+    # will train on. "ppo" needs every sup=1 stage to be a lifetime of one
+    # arena and one trial, the only case where a packed sequence ends where
+    # its trial ends.
+    sup_value_targets: str = "mc"
+    # B12: start from another run's controller (an Agent-HaSH checkpoint).
+    # policy/controller_transplant.py copies every weight, drops the input
+    # columns of its memory readouts (equivalent to zeroing them, since this
+    # agent's readouts would be zero), adds xi's columns at zero in a xi arm,
+    # and refuses any other difference. None = a fresh agent.
+    warm_start_controller: str | None = None
 
 
 @dataclass

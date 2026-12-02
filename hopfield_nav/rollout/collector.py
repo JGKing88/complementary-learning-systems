@@ -119,7 +119,9 @@ class RolloutCollector:
                 every step is labelled with the teacher's move -- toward the
                 nearest unvisited cell until this row has touched the goal
                 (``novelty_action_batch_continuous``), straight at the goal
-                after -- and with probability ``teacher_beta`` per row and
+                after; under ``TrainConfig.teacher_mode`` "goal" (B9), straight
+                at the goal from the first step -- at ``label_speed_frac`` of
+                the step range, and with probability ``teacher_beta`` per row and
                 step the teacher's move, turned by Gaussian noise of
                 ``teacher_noise_deg``, is the one executed. The label is the
                 clean move, so the previous action does not give the next one
@@ -352,7 +354,11 @@ class RolloutCollector:
             # likelihood under the polar head.
             _lo = float(cfg.env.min_action_norm or 0.0)
             _hi = float(cfg.env.max_action_norm or 1.0)
-            teacher_speed = _lo + 0.9 * (_hi - _lo)
+            # B9: TrainConfig.label_speed_frac (0.9, the speed this teacher
+            # has always used) and teacher_mode ("goal": straight at the goal
+            # from the first step, the in-weights agents' labels).
+            teacher_speed = _lo + float(getattr(cfg, "label_speed_frac", 0.9)) * (_hi - _lo)
+            teacher_goal_only = getattr(cfg, "teacher_mode", "search_then_goal") == "goal"
             teacher_lbl = torch.zeros(B, T, 2, device=self.device)
             teacher_lmask = torch.zeros(B, T, device=self.device)
             goal_disp_buf = torch.zeros(B, T, 2, device=self.device)
@@ -564,9 +570,15 @@ class RolloutCollector:
                     to_goal = np.asarray(vec._goal, dtype=np.float32)[None, :] - pos_c
                     g_unit = to_goal / np.maximum(
                         np.linalg.norm(to_goal, axis=1, keepdims=True), 1e-6)
-                    nov = novelty_action_batch_continuous(
-                        pos_c, visited_cells, cfg.env.size, teacher_rng)
-                    clean = np.where(fired_pre[:, None], g_unit, nov).astype(np.float32)
+                    if teacher_goal_only:
+                        # B9: no search; the arena is an open square and the
+                        # goal lies inside it, so the straight line never
+                        # meets a wall.
+                        clean = g_unit.astype(np.float32)
+                    else:
+                        nov = novelty_action_batch_continuous(
+                            pos_c, visited_cells, cfg.env.size, teacher_rng)
+                        clean = np.where(fired_pre[:, None], g_unit, nov).astype(np.float32)
                     ang = np.arctan2(clean[:, 1], clean[:, 0]) + teacher_rng.normal(
                         0.0, np.deg2rad(teacher_noise_deg), B)
                     noisy = np.stack([np.cos(ang), np.sin(ang)], 1).astype(np.float32)

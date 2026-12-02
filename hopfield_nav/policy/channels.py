@@ -75,7 +75,9 @@ def channel_specs(
     specs = [ChannelSpec("current_reward", 1)]
     if cfg.input_prev_reward:
         specs.append(ChannelSpec("prev_reward", 1))
-    if cfg.input_encoded_state:
+    # B9/B12: AgentConfig.encoded_state_last moves xi to the end (below).
+    xi_last = bool(getattr(cfg, "encoded_state_last", False))
+    if cfg.input_encoded_state and not xi_last:
         specs.append(ChannelSpec("encoded_state", embed_dim))
     if cfg.input_hopfield_signal:
         specs.append(ChannelSpec("hopfield_signal", signal_width(cfg)))
@@ -122,6 +124,8 @@ def channel_specs(
         # each step -- view canvas, own grid phases, oracle store flag. The
         # agent consumes it and fills hopfield_signal and memory_conf itself.
         specs.append(ChannelSpec("memory_input", MEMORY_INPUT_WIDTH))
+    if cfg.input_encoded_state and xi_last:
+        specs.append(ChannelSpec("encoded_state", embed_dim))
     return specs
 
 
