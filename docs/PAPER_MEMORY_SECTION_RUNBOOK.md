@@ -1,6 +1,6 @@
 # Paper memory section: runbook for wave 1
 
-Revision 1, 2026-12-02. How to build, run, check and store wave 1 of
+Revision 2, 2026-12-02. How to build, run, check and store wave 1 of
 `PAPER_MEMORY_SECTION_PLAN.md`. The plan says what to run and why; this
 document says how. Where the two disagree, the plan holds until Jack approves
 a change (§12 lists the changes this document proposes).
@@ -32,12 +32,12 @@ another branch is named.
 
 ### 0.1 Decisions needed before building
 
-Each has a recommendation. The builds of §3 wait on D1, D2 and D5; the rest
-can be settled while T0 is built.
+Jack approved all twelve on 2026-12-02, with D1 changed to merging
+everything to main, and started wave 1 the same day.
 
 | | decision | recommendation | why |
 |---|---|---|---|
-| D1 | where the code lives | a new branch `worktree-paper-memory`, cut from 78cb61b, with `worktree-sensory-key-retrieval` merged in | the in-context agent's lifetime trainer, the state-carrying `agenthash.py`, `scripts/snapshot_code.sh` and the `run_manifest` sha fallback exist only on `worktree-sensory-key-retrieval`. The merge conflicts in three files (§2). `worktree-embedding-paper-section` stays the record of Agent-HaSH's training and is not built on |
+| D1 | where the code lives | settled (Jack, 2026-12-02): everything merged to main (`worktree-embedding-paper-section` at 78cb61b and `worktree-sensory-key-retrieval`, main at ed82364 and later); every build goes on a branch off main | the in-context agent's lifetime trainer, the state-carrying `agenthash.py`, `scripts/snapshot_code.sh` and the `run_manifest` sha fallback exist only on `worktree-sensory-key-retrieval`. The merge conflicts in three files (§2). `worktree-embedding-paper-section` stays the record of Agent-HaSH's training and is not built on |
 | D2 | what the in-weights agents are built on | Agent-HaSH's own controller code (`NavAgent` with the memory channels off), with the continual-learning methods ported onto it | the old controls' `RNNAgent` stack lacks the current-reward and previous-displacement channels, wall resolution, the panorama, the generator, the polar step bounds, PPO, and any way to start from Agent-HaSH's weights. `NavAgent` has all of these. The methods are written as six hooks that take the agent as an argument (`hopfield_nav/continual/base.py`), so porting them means adapting the rollout format |
 | D3 | methods given the arena's identity | run XdG + SI and multi-head, show them in panel B marked "given arena ID", and leave them out of the choice of best in-weights agent (multi-head settled by Jack, 2026-12-02). Optional wave 2 arm: XdG + SI with the arena inferred from a stored panorama per arena, labelled as carrying an explicit arena index | XdG does give each arena a random set of active units (`isolate.py:225-228`), but `forward` applies `masks[self.task]`, so evaluating an old arena needs that arena's mask and therefore its identity; `set_task` raises rather than guess. No version in the code infers it. Inferring it means storing a signature per arena, written once and looked up by nearest match: a separate memory, which is the prior this part asks about. XdG + SI was the best old method (0.739 retained), so the choice matters |
 | D4 | HNET at width 1024 | not run, and said so in the methods | its hypernetwork would have to output the controller's ~1M weights for each arena; it has never been sized at this width |
@@ -46,9 +46,9 @@ can be settled while T0 is built.
 | D7 | the known exploit in the PPO reward | keep Agent-HaSH's reward exactly, and report a wall-pinning measure for every PPO run | the run scores persistence on the commanded action (`--no-persistence_realized`), so pushing into a wall nets about +0.196 − 0.093 per step (`EXPERIMENTS_NAV_P2.md` §18.8). Any change would give the alternatives a different reward from Agent-HaSH's |
 | D8 | the speed in cloning labels | 0.9 of the step range (lo + 0.9 (hi − lo)), for every cloned model | unit-length labels drive the polar head's speed to the edge of its range, where its likelihood is clamped (`polar_head.py:204-208`). The in-context teacher already uses 0.9 of the range |
 | D9 | the tuning stream | tuning arenas from the held-out half, with protocol seeds 9001 and up and wall seeds disjoint from every test set | the old suite chose configurations on the same seeds it reported; no tuning stream was ever built. Tuning in the held-out half keeps tuning arenas like test arenas without reusing any |
-| D10 | where the orchestrating session runs | settled (Jack, 2026-12-02): a new session of at least 4 days, 7 if possible, plus the watchdog job of §9. Its end must fall before 2026-12-15 00:00 or the job will not start, so a 7-day job has to start by 12-08 | this session runs in interactive job 30950193, which ends 2026-12-03 09:01, and `scrontab` is disabled on the cluster |
-| D11 | disk | keep at least 80 GB free on the pool through wave 1; keep only step-target checkpoints and the latest resume file; Jack reviews `scripts/gc_runs.py`'s list before anything is deleted. On home, keep at least 50k files of headroom | the pool has 165 GB free (84% full). Wave 1 writes about 50 GB if the in-context agent is width 2048 and about 15 GB at width 512 (§6); 80 GB leaves margin for reruns. Home is at 956k of 1,000k files; wave 1 adds about 10 to 15k there (builder worktrees, about 1,000 files each), and no run output goes there |
-| D12 | seed 44's provenance | launch it from a detached worktree at 78cb61b, as seeds 42 and 43 were launched from a live worktree | a snapshot of 78cb61b would record an empty `git` field in `run.json`, because the sha fallback is not in 78cb61b |
+| D10 | where the orchestrating session runs | settled (Jack, 2026-12-02): a new session of at least 4 days, 7 if possible, plus the watchdog job of §9. Its end must fall before 2026-12-15 00:00 or the job will not start, so a 7-day job has to start by 12-08 | the planning session ran in interactive job 30950193, which ends 2026-12-03 09:01, and `scrontab` is disabled on the cluster. Wave 1's orchestrating session is job 31352433 on `pi_evelina9` (2 CPUs, 16 GB), which ends 2026-12-09 11:55 |
+| D11 | disk | keep at least 80 GB free on the pool through wave 1; keep only step-target checkpoints and the latest resume file; Jack reviews `scripts/gc_runs.py`'s list before anything is deleted. On home, keep at least 50k files of headroom | after Jack's cleanup on 2026-12-02 the pool has 508 GB free (51% full) and home is at about 484k files (it had 165 GB free and 956k files before). Wave 1 writes about 50 GB if the in-context agent is width 2048 and about 15 GB at width 512 (§6); 80 GB leaves margin for reruns. Home is at 956k of 1,000k files; wave 1 adds about 10 to 15k there (builder worktrees, about 1,000 files each), and no run output goes there |
+| D12 | seed 44's provenance | launch it from a detached worktree at 78cb61b, as seeds 42 and 43 were launched from a live worktree. Done 2026-12-02: job 31369081 from `cls_runs/code/pm_t1_agenthash_s44_wt78cb61b` (a detached worktree on the pool, which nothing builds on); its `run.json` records 78cb61b with a clean tree, and its argv and config match seed 42's apart from the seed and save directory. A first launch from a snapshot (job 31368831) was cancelled after a minute because its `run.json` had no sha; its directory is kept as `navigate_embw_E4a95m2p_gseh_s44_cancelled_31368831` | a snapshot of 78cb61b would record an empty `git` field in `run.json`, because the sha fallback is not in 78cb61b |
 
 ### 0.2 Details that change numbers in the plan
 
@@ -83,7 +83,7 @@ can be settled while T0 is built.
 
 ### 0.3 Corrections to the plan's recipe lessons
 
-Listed in §12, to apply on Jack's OK.
+Listed in §12; approved and applied to the plan (revision 11) on 2026-12-02.
 
 ---
 
@@ -136,10 +136,13 @@ protocol driver), then T4's trainings (longest), then T2, then T3.
 
 ## 2. Code base
 
-**The branch.** `worktree-paper-memory`, cut from 78cb61b.
-1. `git worktree add .claude/worktrees/paper-memory -b worktree-paper-memory
-   78cb61b`, then `git reset --hard 78cb61b` if the worktree tool cut it from
-   somewhere else (the worktree base is often stale).
+**The base is main** (D1). Done 2026-12-02 on branch
+`worktree-paper-memory-merge` and fast-forwarded into main by Jack: main
+holds `worktree-embedding-paper-section` (78cb61b) and
+`worktree-sensory-key-retrieval` merged (0c50850 and 88fbeec), a merge fix
+(7454179) and a refreshed golden (ed82364). The steps below are the record of
+how it was done and checked.
+1. Merge `worktree-embedding-paper-section` at 78cb61b.
 2. Merge `worktree-sensory-key-retrieval`. Three files conflict, each where
    both sides added code next to each other (merge base b8670f0):
    - `hopfield_nav/evaluation/protocols.py`: keep both sides. 78cb61b adds
@@ -159,8 +162,9 @@ protocol driver), then T4's trainings (longest), then T2, then T3.
    run for 5 updates on the merged branch, gives the same weights as on
    78cb61b, bit for bit.
 
-**Every build** goes on its own branch off `worktree-paper-memory` and merges
-back after review (§7). Seed 44 is the exception (D12).
+**Every build** goes on a branch off main. Wave 1's working branch is
+`worktree-pm-wave1`; builders work on it or on branches off it, and Jack
+merges to main after review (§7). Seed 44 is the exception (D12).
 
 **Every launch** runs from a snapshot (`scripts/snapshot_code.sh`, which
 arrives with the merge), never from a live worktree. The snapshot's sha goes
@@ -338,7 +342,7 @@ seeds 42 and 43.
 
 ### 4.2 T2, in-weights agents
 
-**Build** (D2), on `worktree-paper-memory`.
+**Build** (D2), on `worktree-pm-wave1`.
 - The agent: `NavAgent` with `--memory_backend none`, no Hopfield signal and
   no multi-step readout, and the run's other inputs (`--input_sensory
   --input_prev_reward --input_prev_action --input_prev_displacement`). The
@@ -431,7 +435,7 @@ runs).
 
 ### 4.4 T4, in-context agent
 
-**Build**, on `worktree-paper-memory`.
+**Build**, on `worktree-pm-wave1`.
 - Lifetimes in stream order from the stream file, two disjoint lifetimes of
   10 per update. Block i is k consecutive trials in the new arena, then one
   pass over the earlier ones. This is new: `rollout/lifetime.py`'s
@@ -909,9 +913,10 @@ runs:
 
 ## 12. Plan changes proposed here
 
-To apply to `PAPER_MEMORY_SECTION_PLAN.md` on Jack's OK.
+Approved by Jack on 2026-12-02 and applied in the plan's revision 11, with
+change 1 following D1 as settled (branches off main).
 
-1. §1, code: builds go on `worktree-paper-memory` (D1), not on
+1. §1, code: builds go on branches off main (D1), not on
    `worktree-embedding-paper-section`.
 2. §1 (experience per arena) and §2.5 (batch): trials average about 100
    steps per row, so an update is about 230k steps; 16M steps come at about
