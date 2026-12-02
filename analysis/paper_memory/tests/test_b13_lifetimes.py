@@ -107,6 +107,33 @@ def test_k_refuses_bad_stages(bad):
         parse_schedule(bad)
 
 
+class _Refused(Exception):
+    pass
+
+
+def _refuse(msg):
+    raise _Refused(msg)
+
+
+@pytest.mark.parametrize("schedule", [
+    "lifetime:10,envs=10,sup=1,beta=0",
+    "lifetime:10,envs=10,iters=2,sup=1,beta=0",
+    "lifetime:5,envs=10,k=10,sup=1,beta=0 ; lifetime:5,envs=10,sup=1,beta=0",
+])
+def test_the_gate_needs_k_in_every_lifetime_stage(schedule):
+    """The follow-up and return split reads trials by the k= block order, so
+    the validator refuses a gated lifetime stage without k=."""
+    from hopfield_nav.config import TrainConfig
+    from hopfield_nav.train_navigate import _check_b13
+    cfg = TrainConfig()
+    cfg.lifetime_gate = 0.9
+    with pytest.raises(_Refused, match="give k= in"):
+        _check_b13(cfg, parse_schedule(schedule), _refuse)
+    _check_b13(cfg, parse_schedule("lifetime:10,envs=10,k=10,sup=1,beta=0"), _refuse)
+    cfg.lifetime_gate = None
+    _check_b13(cfg, parse_schedule(schedule), _refuse)
+
+
 # ---------------------------------------------------------------------------
 # The curriculum gate. The unit is the row: each row of a block is one
 # lifetime in the window (coordinator's decision, 2026-12-02).
@@ -643,23 +670,42 @@ def test_atomic_torch_save_writes_the_bytes_of_a_direct_save(tmp_path):
     assert direct.read_bytes() == atomic.read_bytes()
 
 
-def test_atomic_torch_save_keeps_the_old_file_when_a_write_dies(tmp_path, monkeypatch):
-    p = tmp_path / "a.pt"
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), OSError(28, "No space left on device")],
+                         ids=["interrupt", "disk_full"])
+def test_atomic_torch_save_keeps_the_old_file_and_no_temp_when_a_write_fails(
+        tmp_path, monkeypatch, exc):
+    d = tmp_path / "ck"
+    d.mkdir()
+    p = d / "a.pt"
     link.atomic_torch_save({"x": 1}, str(p))
 
-    def dies(obj, f):
+    def fails(obj, f):
         with open(f, "wb") as fh:
             fh.write(b"torn")
-        raise KeyboardInterrupt
-    monkeypatch.setattr(link.torch, "save", dies)
-    with pytest.raises(KeyboardInterrupt):
+        raise exc
+    monkeypatch.setattr(link.torch, "save", fails)
+    with pytest.raises(type(exc)) as got:
         link.atomic_torch_save({"x": 2}, str(p))
     monkeypatch.undo()
+    assert got.value is exc                         # the original, raised again
     assert torch.load(p) == {"x": 1}
-    # The next save goes through the leftover temporary directory.
+    assert not (d / ".a.pt.partial").exists()
+    assert [f.name for f in d.iterdir()] == ["a.pt"]
+
+
+def test_atomic_torch_save_reuses_the_temp_a_sigkill_left(tmp_path):
+    """A SIGKILL during torch.save runs no cleanup and leaves a torn file in
+    the temporary directory; the next save writes over it and removes it."""
+    d = tmp_path / "ck"
+    d.mkdir()
+    p = d / "a.pt"
+    link.atomic_torch_save({"x": 1}, str(p))
+    (d / ".a.pt.partial").mkdir()
+    (d / ".a.pt.partial" / "a.pt").write_bytes(b"torn")
+    assert torch.load(p) == {"x": 1}
     link.atomic_torch_save({"x": 3}, str(p))
     assert torch.load(p) == {"x": 3}
-    assert not (tmp_path / ".a.pt.partial").exists()
+    assert [f.name for f in d.iterdir()] == ["a.pt"]
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +790,9 @@ def b13_link_runs(tmp_path_factory):
     out["bad_region"] = _refused(
         _set(_train_args(enc, sched, root / "bad_region"), "--place_region", "anywhere"),
         env)
+    # The gate's follow-up and return split needs k= in the lifetime stage.
+    out["bad_k"] = _refused(_train_args(enc, "lifetime:5,envs=2,sup=1,beta=0",
+                                        root / "bad_k"), env)
     return out
 
 
@@ -862,6 +911,13 @@ def test_e2e_unit_var_refuses_a_region_that_is_not_a_rect(b13_link_runs):
     assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
     assert "--place_region must be rect:X0,Y0,W,H" in bad.stderr
     assert "'anywhere'" in bad.stderr
+
+
+@pytest.mark.slow
+def test_e2e_the_gate_refuses_a_lifetime_stage_without_k(b13_link_runs):
+    bad = b13_link_runs["bad_k"]
+    assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
+    assert "give k= in ['lifetime:5,envs=2,sup=1,beta=0']" in bad.stderr
 
 
 # ---------------------------------------------------------------------------

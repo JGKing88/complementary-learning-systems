@@ -15,9 +15,10 @@ Three pieces live here:
 - ``atomic_torch_save``: ``torch.save`` into a temporary directory beside the
   final file, under the final file's own name, then a rename. ``os.replace``
   is atomic within a file system, so a kill during the write leaves the old
-  file or none, never a torn one. ``torch.save`` names the zip's entries
-  after the file's base name, so keeping that name gives the same bytes as a
-  direct save to the final path.
+  file or none, never a torn one. A failed write removes its temporary
+  directory before the error propagates. ``torch.save`` names the zip's
+  entries after the file's base name, so keeping that name gives the same
+  bytes as a direct save to the final path.
 
 The trainer checks the remaining time at the end of each update. Below the
 margin it writes the resume file, prints ``LINK_DONE``, and exits 0 without
@@ -27,6 +28,7 @@ instead, so a launcher can tell a link's end from the run's end.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -123,12 +125,25 @@ def link_end_time(env: Mapping[str, str] | None = None, run=subprocess.run,
 def atomic_torch_save(obj, path: str) -> None:
     """``torch.save`` to ``path`` through a temporary directory and a rename,
     keeping ``path``'s base name so the zip's entry names are those of a
-    direct save."""
+    direct save.
+
+    If ``torch.save`` raises (disk full, quota, an object that does not
+    pickle, an interrupt), the temporary file and directory are removed and
+    the exception is raised again. A SIGKILL runs no cleanup; the directory it
+    leaves is reused by the next save to ``path``.
+    """
     folder, base = os.path.split(os.path.abspath(path))
     tmp_dir = os.path.join(folder, f".{base}.partial")
     os.makedirs(tmp_dir, exist_ok=True)
     tmp = os.path.join(tmp_dir, base)
-    torch.save(obj, tmp)
+    try:
+        torch.save(obj, tmp)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        with contextlib.suppress(OSError):
+            os.rmdir(tmp_dir)
+        raise
     os.replace(tmp, path)
     os.rmdir(tmp_dir)
 
