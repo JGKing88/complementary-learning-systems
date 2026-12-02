@@ -12,7 +12,7 @@ whether a network trained with the project's contrastive loss learns a code equi
 Where things stand on 2026-12-02 (evening). Runs still going are named in each section.
 
 - The claim loss learns E4's near curve and not its far field. At radius 4.5, att0.5's recipe
-  with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.03 of E4's out to
+  with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.04 of E4's out to
   28 cells, on both seeds (section 5.2). It keeps one-module revival aliases (0.66 against
   0.02) and twice E4's share of power on each module's lowest harmonics (5.2.2). No radius,
   output form, bump, rate term (up to 8x, 5.2.3) or E4-kernel target removes the aliases with the
@@ -300,7 +300,8 @@ similarity over the six one-module shifts. Screens in `$CLS_RUNS/results/learn_e
 
 - The claim loss matches E4's near curve. At radius 4.5 the similarity at 2.7 / 7.2 / 10.6 /
   14.5 cells is 0.90 / 0.53 / 0.26 / 0.09 against E4's 0.90 / 0.50 / 0.25 / 0.10, the half-width
-  is 7.48 cells (the criterion is 7.2 +- 0.7) and the two seeds agree to 0.002 in RMS. That is
+  is 7.48 cells (the criterion is 7.2 +- 0.7), the largest deviation out to 28 cells is 0.036-0.038
+  (at 7-9 cells; the criterion is 0.05) and the two seeds agree to 0.002 in RMS. That is
   level 1 of section 1 for the near field.
 - The radius sets the width and the output form does not: half-width rises about 1.1 cells per
   unit of radius, and tanh gives the same curve as E4's form at matched radius (within 0.5 cells).
