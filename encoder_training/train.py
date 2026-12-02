@@ -562,7 +562,7 @@ def main():
     p = argparse.ArgumentParser(description="Binary-method encoder training")
     # Model
     p.add_argument("--encoder_type", default="mlp",
-                   choices=["mlp", "cnn", "equivariant", "sigma_pi"])
+                   choices=["mlp", "cnn", "equivariant", "sigma_pi", "sigma_pi_complex"])
     p.add_argument("--char_p_max", type=int, default=2,
                    help="equivariant: per-module integer frequency bound")
     p.add_argument("--char_m_max", type=int, default=120,

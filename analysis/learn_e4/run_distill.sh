@@ -10,6 +10,8 @@
 #   2 mlp1024_f25   4 x 1024, a capacity control
 #   3 sp4096_f25    multiplicative network, 4096 product units, bump 0.25
 #   4 sp4096_f10    the same at bump 0.10
+#   5-8 spc*        complex product units (one plane wave per unit): 1024 at bump 0.10 and 0.25,
+#                   2048 at 0.10, 1024 at 0.10 with lr 1e-3
 set -euo pipefail
 
 PY=/home/jackking/.conda/envs/cls/bin/python
@@ -23,6 +25,10 @@ ARMS=(
     "mlp1024_f25|--encoder_type mlp --hidden_dim 1024 --num_hidden_layers 4 --fwhm_ratio 0.25"
     "sp4096_f25|--encoder_type sigma_pi --hidden_dim 4096 --fwhm_ratio 0.25"
     "sp4096_f10|--encoder_type sigma_pi --hidden_dim 4096 --fwhm_ratio 0.10"
+    "spc1024_f10|--encoder_type sigma_pi_complex --hidden_dim 1024 --fwhm_ratio 0.10"
+    "spc1024_f25|--encoder_type sigma_pi_complex --hidden_dim 1024 --fwhm_ratio 0.25"
+    "spc2048_f10|--encoder_type sigma_pi_complex --hidden_dim 2048 --fwhm_ratio 0.10"
+    "spc1024_f10_lr1e-3|--encoder_type sigma_pi_complex --hidden_dim 1024 --fwhm_ratio 0.10 --lr 1e-3"
 )
 
 if [[ -z "${SLURM_ARRAY_TASK_ID:-}" ]]; then
@@ -38,7 +44,8 @@ echo "host $(hostname)  code $CODE  $(cat GIT_COMMIT 2>/dev/null)"
 nvidia-smi --query-gpu=name --format=csv,noheader || true
 IFS='|' read -r name flags <<< "${ARMS[$SLURM_ARRAY_TASK_ID]}"
 read -r -a FL <<< "$flags"
-"$PY" -u -m encoder_training.train_distill "${FL[@]}" \
+# shared flags first, the arm's after them, so an arm can override (argparse keeps the last)
+"$PY" -u -m encoder_training.train_distill \
     --output_nonlinearity relu_rank --sparse_active 0.262 --output_center \
     --npos_list sm50 --steps 72000 --batch_size 4096 --lr 3e-4 --seed "$SEED" \
-    --save_dir "$OUT" --run_name "${name}_seed=${SEED}"
+    "${FL[@]}" --save_dir "$OUT" --run_name "${name}_seed=${SEED}"

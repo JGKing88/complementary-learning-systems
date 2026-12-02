@@ -247,25 +247,42 @@ class SigmaPiNet(nn.Module):
 
     Init: each factor has unit variance over positions (weights scaled by the module block's
     norm), with a bias of 1 so that early products are not vanishingly small.
+
+    ``complex_units``: each factor is complex (two real readouts) and the product is complex, so
+    one hidden unit can be exactly one plane wave exp(i (t1 + t2 + t3)); its real and imaginary
+    parts both go to the mix. A real unit needs four products for one cosine, so 512 waves take
+    4096 real units but 512 complex ones.
     """
 
-    def __init__(self, lambdas: list[int], hidden: int, out_dim: int):
+    def __init__(self, lambdas: list[int], hidden: int, out_dim: int, complex_units: bool = False):
         super().__init__()
         self.sizes = [int(l) * int(l) for l in lambdas]
-        self.factors = nn.ModuleList(nn.Linear(n, hidden) for n in self.sizes)
+        self.complex_units = bool(complex_units)
+        width = 2 * hidden if self.complex_units else hidden
+        self.factors = nn.ModuleList(nn.Linear(n, width) for n in self.sizes)
         for lin in self.factors:
             nn.init.normal_(lin.weight, std=1.0)
             nn.init.ones_(lin.bias)
-        self.mix = nn.Linear(hidden, out_dim)
+            if self.complex_units:
+                with torch.no_grad():
+                    lin.bias[hidden:] = 0.0          # factor starts near 1 + 0i
+        self.mix = nn.Linear(width, out_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = None
-        for k, (lin, g) in enumerate(zip(self.factors, torch.split(x, self.sizes, dim=-1))):
+        re = im = None
+        for lin, g in zip(self.factors, torch.split(x, self.sizes, dim=-1)):
             # Each module block is scaled to unit norm, so a_km . g_m has the init's unit
             # variance whatever the bump width.
             f = lin(g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8))
-            h = f if h is None else h * f
-        return self.mix(h)
+            if not self.complex_units:
+                re = f if re is None else re * f
+                continue
+            fr, fi = f.chunk(2, dim=-1)
+            if re is None:
+                re, im = fr, fi
+            else:
+                re, im = re * fr - im * fi, re * fi + im * fr
+        return self.mix(re if im is None else torch.cat([re, im], dim=-1))
 
 
 def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEncoder | GridEncoderCNN:
@@ -278,7 +295,7 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
             gain=cfg.gain, sparse_active=getattr(cfg, "sparse_active", 0.1),
             output_center=getattr(cfg, "output_center", False),
         )
-    elif cfg.encoder_type == "sigma_pi":
+    elif cfg.encoder_type in ("sigma_pi", "sigma_pi_complex"):
         # Per-module linear readouts multiplied across modules, then a linear mix to out_dim
         # (SigmaPiNet). Output forms as for "mlp".
         enc = GridEncoder(
@@ -288,7 +305,8 @@ def create_encoder(cfg: EncoderModelConfig, device: str | None = None) -> GridEn
             sparse_active=getattr(cfg, "sparse_active", 0.1),
             output_center=getattr(cfg, "output_center", False),
         )
-        enc.net = SigmaPiNet(cfg.lambdas, cfg.hidden_dim, cfg.out_dim)
+        enc.net = SigmaPiNet(cfg.lambdas, cfg.hidden_dim, cfg.out_dim,
+                             complex_units=cfg.encoder_type == "sigma_pi_complex")
     elif cfg.encoder_type == "cnn":
         enc = GridEncoderCNN(
             lambdas=cfg.lambdas, hidden_channels=cfg.hidden_channels,

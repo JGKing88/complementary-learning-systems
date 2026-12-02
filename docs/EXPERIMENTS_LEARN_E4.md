@@ -142,4 +142,37 @@ so that the job scripts `cd` into the snapshot.
 
 ## 5. Results
 
-Pending.
+### 5.1 Stage 1: fitting networks directly to E4
+
+`encoder_training.train_distill`, seed 43, 72,000 steps at batch 4096 with lr 3e-4 decayed to
+5%, trained on sm50 patches (10% of the scaffold). R^2 is of the standardised pre-activations
+against E4's units before the threshold; "held out" is positions in no training patch. The
+screen columns (`analysis.learn_e4.screen`) are over random scaffold positions, 90% of them
+never trained on. Results in `$CLS_RUNS/sweeps/learn_e4_distill/` and
+`$CLS_RUNS/results/learn_e4/screen_distill.json`.
+
+| Network | Bump | R^2 train | R^2 held out | Half-width | Similarity at 7.2 / 10.6 / 14.5 cells | Far pairs above 0.25 | Similarity at 792 / 143 cells |
+|---|---|---|---|---|---|---|---|
+| MLP 4 x 256 (att0.5's) | 0.25 | 0.18 | -0.93 | 12.2 | 0.76 / 0.58 / 0.39 | 0.0028 | 0.58 / 0.28 |
+| MLP 4 x 256 | 0.10 | 0.02 | -0.92 | 12.5 | 0.76 / 0.59 / 0.43 | 0.0041 | 0.75 / 0.59 |
+| MLP 4 x 1024 | 0.25 | 0.82 | -0.93 | 9.9 | 0.67 / 0.46 / 0.27 | 0.0014 | 0.33 / 0.08 |
+| Multiplicative, 4096 products | 0.25 | 0.29 | -0.87 | 9.3 | 0.63 / 0.42 / 0.24 | 0.0029 | 0.67 / 0.52 |
+| Multiplicative, 4096 products | 0.10 | 0.66 | -0.64 | 10.3 | 0.68 / 0.48 / 0.30 | 0.0016 | 0.52 / 0.35 |
+| E4 | | | | 7.2 | 0.50 / 0.25 / 0.10 | 0.0000 | 0.02 / 0.02 |
+
+- No network reproduces E4 even when given E4's units as the target. The best half-width is
+  9.3 cells and every network keeps the one-module revival aliases (0.33-0.75 at 792 cells,
+  E4 0.02).
+- Off the training patches no MLP's units correlate with E4's (held-out code cosine 0.02-0.03).
+  The MLPs' own similarity curves are the same on and off the patches, so they generalise a
+  code, just not E4's.
+- att0.5's network cannot fit E4's narrow curve even on its training positions: similarity 0.59
+  at 10 cells against E4's 0.28. The 4 x 1024 MLP fits the training positions (0.36) and
+  reverts to a wider code off them (0.51).
+- The multiplicative network is the only one whose units partly generalise (held-out R^2 -0.64,
+  code cosine 0.11 at bump 0.10). The narrower bump helps it fit (train R^2 0.66 against 0.29).
+  It is the narrowest code but aliases most at 143 and 792 cells. A product unit with a low
+  harmonic on one module survives a shift that moves only that module.
+- 4096 real product units only just contain E4: one plane wave cos(t1 + t2 + t3) is four real
+  three-way products, and E4 has 512 frequencies (cos and sin share eight products, so
+  512 x 8 = 4096). A complex product unit, one plane wave per unit, is the obvious next form.

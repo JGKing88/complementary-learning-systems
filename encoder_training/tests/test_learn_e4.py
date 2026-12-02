@@ -139,6 +139,35 @@ def test_sigma_pi_factors_are_per_module_tables():
     assert abs(float(out[0, 0]) - 1.0) < 1e-6 and abs(float(out[1, 0])) < 1e-6
 
 
+def test_complex_sigma_pi_unit_is_a_plane_wave():
+    """With each module's factor set to its harmonic table, one complex unit is
+    exp(i sum_m 2 pi j_m . s_m / lambda_m): its real part is the plane wave's cosine."""
+    lambdas = [3, 4, 5]
+    harm = [(1, 2), (3, 1), (2, 4)]
+    net = SigmaPiNet(lambdas, hidden=1, out_dim=2, complex_units=True)
+    with torch.no_grad():
+        for lin, lam, (jx, jy) in zip(net.factors, lambdas, harm):
+            sx, sy = np.meshgrid(np.arange(lam), np.arange(lam), indexing="ij")
+            ph = 2 * np.pi * (jx * sx + jy * sy).ravel() / lam
+            lin.weight[0] = torch.tensor(np.cos(ph), dtype=torch.float32)
+            lin.weight[1] = torch.tensor(np.sin(ph), dtype=torch.float32)
+            lin.bias.zero_()
+        net.mix.weight.copy_(torch.eye(2)); net.mix.bias.zero_()
+    g = np.random.default_rng(0)
+    rows, want = [], []
+    for _ in range(20):
+        x, total = [], 0.0
+        for lam, (jx, jy) in zip(lambdas, harm):
+            s = g.integers(0, lam, 2)
+            oh = np.zeros(lam * lam); oh[s[0] * lam + s[1]] = 1.0
+            x.append(oh)
+            total += 2 * np.pi * (jx * s[0] + jy * s[1]) / lam
+        rows.append(np.concatenate(x)); want.append([np.cos(total), np.sin(total)])
+    with torch.no_grad():
+        out = net(torch.tensor(np.array(rows), dtype=torch.float32)).numpy()
+    np.testing.assert_allclose(out, np.array(want), atol=1e-5)
+
+
 def test_train_with_the_target_kernel_runs(tmp_path):
     """A few steps of train.py with --graded_kernel and the centred rank output."""
     cmd = [sys.executable, "-m", "encoder_training.train",

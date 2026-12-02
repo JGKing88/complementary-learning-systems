@@ -111,7 +111,7 @@ def evaluate(student, teacher, lambdas, fwhm, ys, xs, device, chunk=4096) -> dic
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--teacher", default=DEFAULT_TEACHER)
-    p.add_argument("--encoder_type", default="mlp", choices=["mlp", "sigma_pi"])
+    p.add_argument("--encoder_type", default="mlp", choices=["mlp", "sigma_pi", "sigma_pi_complex"])
     p.add_argument("--hidden_dim", type=int, default=256)
     p.add_argument("--num_hidden_layers", type=int, default=4)
     p.add_argument("--out_dim", type=int, default=1024)
