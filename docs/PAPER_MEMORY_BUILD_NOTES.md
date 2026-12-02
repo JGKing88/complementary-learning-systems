@@ -1,0 +1,131 @@
+# Paper memory: build notes for wave 1
+
+For every builder and reviewer of the builds in
+`PAPER_MEMORY_SECTION_RUNBOOK.md` §3.5 (B1 to B20), and for the orchestrating
+session. Read this first, then the runbook sections your brief names. The
+plan (`PAPER_MEMORY_SECTION_PLAN.md`) says what is run and why; the runbook
+says how; this file says how to work on the code without stepping on other
+builders.
+
+## Branches
+
+- The base is `worktree-pm-wave1` (off main). Work in your own worktree.
+  Worktrees start from `origin/main`, which lacks wave 1's commits, so begin
+  with `git fetch -q origin && git reset --hard origin/worktree-pm-wave1`.
+- Commit on your own branch, named `pm-B<id>-<slug>` (rename the worktree's
+  branch with `git branch -m`), and push it with `git push -u origin HEAD`.
+- Do not merge, rebase other branches, push to main or force-push. The
+  orchestrator cherry-picks reviewed commits onto `worktree-pm-wave1`.
+- Before you report, check `git diff --name-status origin/worktree-pm-wave1
+  HEAD`: every `M` line must be a change you meant.
+
+## Modules and owners
+
+Everything lives in `analysis/paper_memory/`. Tests go in
+`analysis/paper_memory/tests/`, where `conftest.py` points `PM_ROOT` at a
+temporary directory so no test touches the real store.
+
+| module | build | what it gives other modules |
+|---|---|---|
+| `paths.py` | done | every path of the store (runbook §6); `PM_ROOT` overrides the root |
+| `cli.py`, `scripts/pm` | done | routes `pm <group>` to the module that owns the group; a module adds its subcommands in `register(subparsers)`. Do not edit `cli.py` |
+| `stream.py` | B2 | `ArenaSpec`; `export(seed, ...)`; `Stream.load(seed)`, `.update(u)` (1-indexed, cycling past the last update), `.lifetimes(u)` (arenas 0 to 9 and 10 to 19, in file order), `.update_hash(u)`, `.used(trait)`; `to_env_spec(spec)` |
+| `testsets.py` | B3 | `mint(stream, protocol_seed, n, kind)`, `load(stream, protocol_seed, kind, n)`, `start_cell(stream, protocol_seed, phase, update, arena, episode)` |
+| `contract.py` | B4 | `load()`, `sha256()`, `check(kind, arm, config)` raising `ContractError` with every mismatch |
+| `store.py` | B5 | run ids, manifests, atomic writes, `Heartbeat`, `validate(run_id)`, the index (`index/runs.csv`; pyarrow is not installed, so no parquet) |
+| `score.py` | B5 | `score(run_id)`, the one scorer; writes `summary.json` |
+| `results.py` | B5 | the loader: `runs()`, `blockend()`, `per_update()`, `summary()`, `table()` |
+| `protocol.py` | B6 | the driver and the adapter interface (runbook §3.3); the Agent-HaSH adapter |
+| `launcher.py` | B7 | profiles, chains, the run queue and workers |
+| `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
+
+Interfaces in the table are the agreed names. A builder who needs a different
+signature says so in the report instead of changing a module another build
+owns.
+
+**Flags added to `train_navigate`.** Each defaults to off, so Agent-HaSH's
+command and its golden test are unchanged. Put each build's flags in their own
+block in `config.py` with a comment naming the build, and keep edits to
+`train_navigate.py` small and local, so cherry-picks do not collide.
+
+| flag | build |
+|---|---|
+| `--arena_stream <file>` | B2 |
+| `--pm_run_dir <dir>` (heartbeat and manifest updates) | B5 |
+| `--ckpt_step_targets`, `--encoded_state_unit_var` | B13 |
+
+## Where code runs
+
+- Your shell commands run in the orchestrator's Slurm job (node3905, 2 CPUs,
+  16 GB). Here: editing, git, and unit tests that do not load the scaffold.
+  Not here: anything that loads the scaffold (5 to 12 GB), trains, needs a
+  GPU, or runs longer than about 10 minutes.
+- For those, submit a job named `pm-build-B<id>-<what>`:
+  `--partition=ou_bcs_normal,pi_fiete --gres=gpu:1 -c 8 --mem=64G`, a time
+  limit of 1 hour or less unless the test needs more (6 hours at most),
+  `--output=/orcd/pool/003/jackking/cls_runs/logs/pm_build_%j.out`. Run it
+  from a snapshot of your commit: `scripts/snapshot_code.sh
+  pm-build-B<id>-<sha7>` (it refuses a dirty tree, so commit first). The job
+  script starts with `module load miniforge/24.3.0-0; module load
+  cuda/13.0.1; source activate cls; export WANDB_MODE=disabled; cd
+  <snapshot>`.
+- Wait for a job with a background Bash loop on `sacct -j <id> -X -n -o
+  State`, not a foreground sleep. Report every job id you submitted, and
+  cancel your own jobs if you stop. Never touch a job you did not submit.
+- Scratch output goes to
+  `/orcd/pool/003/jackking/cls_runs/smoke/pm_build/B<id>/`. Never write into
+  the real store (`cls_runs/paper_memory/`); the orchestrator fills it after
+  review. No run output goes to home.
+- Do not run `find` or `du` over `/orcd/pool` or `cls_runs`: they take
+  minutes. Use the paths the runbook and plan give.
+- Python is `/home/jackking/.conda/envs/cls/bin/python` (the system
+  `python3` is 3.6). Run from the repo root.
+
+## Tests
+
+- New tests: `analysis/paper_memory/tests/`, fast and on CPU where possible.
+  A test that needs the scaffold or a GPU is marked `@pytest.mark.slow` and
+  run in a job.
+- The existing suite is `pytest hopfield_nav/tests`. These fail on main at
+  6904f30 and are not yours to fix: `test_continue.py`'s two `train_store`
+  tests (errors), `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
+  `test_layering.py`'s four tests, and `test_trunk_cost.py`'s three tests.
+  Any other failure after your change is yours.
+- Agent-HaSH's training must stay bit-identical. After any change to
+  `train_navigate.py`, `config.py`, the collector, the refresher, the world
+  code or the agent, run `hopfield_nav/tests/test_golden_agenthash_run.py`
+  and `hopfield_nav/tests/test_continue.py` in a GPU job, and report the
+  output.
+
+## Forbidden for every agent (runbook §7.3)
+
+- Changing the reward, the shaping, the discount, the inputs, the labels, the
+  evaluation settings, the test or tuning sets, or the start cells.
+- Reading test sets during tuning or selection; stopping a run early because
+  of its test performance.
+- Dropping seeds or runs, or rerunning a seed because its result was bad. A
+  rerun is allowed only after an infrastructure failure (node, out of memory,
+  timeout, preemption), with the same config and seed, and it is logged.
+- Silencing errors, skipping tests, `--no-verify`, or loosening a test to
+  make it pass.
+- Any number in a report without the run id or file it came from.
+
+If something in the runbook cannot be done as written, stop and report it.
+Do not work around it.
+
+## Style
+
+Comments, docstrings and commit messages follow the user's writing rules
+(`~/.claude/CLAUDE.md`): plain words, whole sentences, active voice, no em
+dashes. End each commit message with
+`Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## The report
+
+At most about 60 lines:
+- branch and final commit sha, and `git diff --name-status
+  origin/worktree-pm-wave1 HEAD`;
+- each acceptance test: the command and its result, with numbers and the file
+  they came from;
+- every job submitted, with its id and outcome;
+- what is not done, obstacles, and any decision the runbook did not settle.

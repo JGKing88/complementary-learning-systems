@@ -577,7 +577,7 @@ paper_memory/
     per_update.npz       protocol runs: the full per-update record
     summary.json         protocol runs: scores from the one scorer
     log                  symlink to the Slurm log
-  index/runs.parquet     rebuilt from the manifests by `pm index`
+  index/runs.csv         rebuilt from the manifests by `pm index` (CSV: no pyarrow)
   figures/               each figure, with a sidecar of the index hash and run ids
   status/                watchdog status, events log, ledger, daily notes
 ```
@@ -892,7 +892,7 @@ pm launch <tranche> [--smoke]                      # submit a tranche's training
 pm status                                          # summary of status/status.json
 pm validate <run_id> | --all
 pm score <run_id> | --all                          # summary.json from blockend.npz
-pm index                                           # rebuild index/runs.parquet
+pm index                                           # rebuild index/runs.csv
 pm ledger                                          # GPU-hours by thread against allocation
 ```
 

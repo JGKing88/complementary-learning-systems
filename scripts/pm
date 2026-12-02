@@ -1,0 +1,9 @@
+#!/bin/bash
+# The paper memory section's command (runbook §11). Runs the `pm` CLI of the
+# source tree this script sits in, so a code snapshot runs its own copy.
+#   scripts/pm stream export --seed 42
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PY=${PM_PYTHON:-/home/jackking/.conda/envs/cls/bin/python}
+cd "$here"
+exec "$PY" -m analysis.paper_memory.cli "$@"
