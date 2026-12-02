@@ -274,13 +274,20 @@ def _read_run(run_json: Path):
     return run, cfg_from_checkpoint(run["config"]), hashlib.sha256(raw).hexdigest()
 
 
-def source_settings(seed: int = CONFIG_SEED, *, hash_encoder: bool = True) -> dict:
+def source_settings(seed: int = CONFIG_SEED) -> dict:
     """What a table records about its source, read without the scaffold.
 
     Reads seed ``seed``'s ``run.json`` and checks it against the contract's
-    pins: the encoder is ``ENCODER_PATH`` at gain ``ENCODER_GAIN``, the run's
-    recorded encoder sha256 is the file's, and ``alias_mod`` is 0.
+    pins: the encoder is ``ENCODER_PATH`` at gain ``ENCODER_GAIN``, it is the
+    file the run used, and ``alias_mod`` is 0.
+
+    The run's ``encoder.sha256`` is ``run_manifest.file_digest``, the sha256 of
+    the file's first megabyte, so the check compares that digest. The table
+    records it as ``first_mb_sha256`` and the whole file's sha256 as
+    ``sha256``.
     """
+    import run_manifest
+
     path = config_run_json(seed)
     run, cfg, run_sha = _read_run(path)
     sc = _scaffold_of(cfg)
@@ -292,15 +299,19 @@ def source_settings(seed: int = CONFIG_SEED, *, hash_encoder: bool = True) -> di
     if sc["alias_mod"] != 0:
         bad.append(f"alias_mod {sc['alias_mod']}; the tables assume 0")
     enc = dict(run.get("encoder") or {})
-    sha = _sha256_file(ENCODER_PATH) if hash_encoder else enc.get("sha256")
-    if hash_encoder and enc.get("sha256") not in (None, sha):
-        bad.append(f"{ENCODER_PATH} hashes to {sha[:12]}, the run recorded "
-                   f"{enc['sha256'][:12]}")
+    first_mb = run_manifest.file_digest(ENCODER_PATH)
+    if first_mb is None:
+        bad.append(f"{ENCODER_PATH} cannot be read")
+    elif enc.get("sha256") != first_mb:
+        bad.append(f"{ENCODER_PATH}'s first megabyte hashes to {first_mb[:12]}, "
+                   f"the run recorded {str(enc.get('sha256'))[:12]} "
+                   "(run_manifest.file_digest)")
     if bad:
         raise XiTableError(f"{path} does not match the contract's xi:\n    "
                            + "\n    ".join(bad))
     return {
-        "encoder": {"path": ENCODER_PATH, "sha256": sha, "gain": ENCODER_GAIN,
+        "encoder": {"path": ENCODER_PATH, "sha256": _sha256_file(ENCODER_PATH),
+                    "first_mb_sha256": first_mb, "gain": ENCODER_GAIN,
                     "encoder_type": enc.get("encoder_type"),
                     "out_dim": enc.get("out_dim")},
         "scaffold": sc,
