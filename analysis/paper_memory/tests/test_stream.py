@@ -20,9 +20,11 @@ import pytest
 
 from analysis.paper_memory import stream as pm_stream
 from analysis.paper_memory.stream import Stream, StreamMismatch, export
-from hopfield_nav.world.arena_stream import (ArenaSpec, ArenaStream, line_of,
-                                             meta_path, specs_hash,
-                                             world_arenas, write_stream)
+from hopfield_nav.world.arena_stream import (ArenaSpec, ArenaStream,
+                                             content_digest, line_of, meta_path,
+                                             read_hash_log, spec_content_digest,
+                                             specs_hash, world_arenas,
+                                             world_envs, write_stream)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -95,12 +97,13 @@ def _argv(cfg):
     return argv
 
 
-def _fake_run_dir(tmp_path, cfg):
+def _fake_run_dir(tmp_path, cfg, ticks=None):
     """A run directory as train_navigate leaves it: run.json and world.json.
 
     The run is driven the way training drives it, with built worlds, and the
     arenas actually built at each update are returned as the truth the export
-    has to match.
+    has to match. ``ticks`` below ``cfg.n_updates`` leaves the world.json of a
+    run still training.
     """
     from hopfield_nav.training.refresh import Cadence, Refresher
     from hopfield_nav.world.spec import WorldSpec
@@ -109,7 +112,7 @@ def _fake_run_dir(tmp_path, cfg):
     r = Refresher(Cadence.from_config(cfg), split, worlds, cfg.env,
                   cfg.agent.movement_mode, cfg.seed)
     truth = []
-    for u in range(1, cfg.n_updates + 1):
+    for u in range(1, (ticks or cfg.n_updates) + 1):
         r.maybe_refresh(u)
         truth.append(world_arenas(worlds))
     split.diagnostics = {"refresh": r.report()}
@@ -311,6 +314,9 @@ def test_stream_refresher_builds_the_drawn_arenas_and_records_them(tmp_path):
     assert [r["update"] for r in rows] == list(range(1, cfg.n_updates + 1))
     assert [r["hash"] for r in rows] == [stream.update_hash(u)
                                          for u in range(1, cfg.n_updates + 1)]
+    assert [r["content"] for r in rows] == [stream.content_digest(u)
+                                            for u in range(1, cfg.n_updates + 1)]
+    assert rows[-1]["content"] == content_digest(world_envs(worlds_a)[0])
 
     # Past the last line it cycles, and the union does not grow.
     used_before = {t: set(v) for t, v in split_b.used.items()}
@@ -335,6 +341,129 @@ def test_stream_refresher_raises_when_the_built_arenas_differ(tmp_path):
     env.set_goal(((gx + 1) % env.size, gy))
     with pytest.raises(RuntimeError, match="not training on the stream"):
         fed.check_built(1)
+
+
+def test_content_digest_catches_other_walls_or_panorama_from_the_same_seeds(tmp_path):
+    """The spec hash cannot see a loader that builds the wrong arrays; this can."""
+    from hopfield_nav.training.refresh import StreamRefresher
+    cfg = _tiny_cfg()
+    stream, lines = _stream_for(cfg, tmp_path)
+    split, worlds = _built_run(cfg)
+    fed = StreamRefresher(stream, split, worlds, cfg.env,
+                          cfg.agent.movement_mode, cfg.seed)
+    fed.maybe_refresh(1)
+    envs, offsets = world_envs(worlds)
+    # What GridEnv built is what the stream recorded from the generator's
+    # own functions.
+    assert content_digest(envs) == spec_content_digest(lines[0]) == stream.content_digest(1)
+    entry = stream.check_built(1, envs, offsets)
+    assert entry["hash"] == stream.update_hash(1)
+
+    env = envs[3]
+    env._wall_code[1, 2] *= -1
+    assert specs_hash(world_arenas(worlds)) == stream.update_hash(1)
+    with pytest.raises(RuntimeError, match="same seeds"):
+        fed.check_built(1)
+    env._wall_code[1, 2] *= -1
+    env._panorama = -env._panorama
+    with pytest.raises(RuntimeError, match="same seeds"):
+        stream.check_built(1, envs, offsets)
+    env._panorama = -env._panorama
+    stream.check_built(1, envs, offsets)
+
+
+def test_content_digest_is_recorded_and_checked_on_read(tmp_path):
+    cfg = _tiny_cfg()
+    stream, lines = _stream_for(cfg, tmp_path)
+    rows = [json.loads(t) for t in gzip.open(stream.path, "rt")]
+    assert all(r["content"] == spec_content_digest(lines[r["update"] - 1])
+               for r in rows)
+    # A version 1 file has no content field; the digest comes from the specs.
+    v1 = tmp_path / "v1" / f"stream_{cfg.seed}.jsonl.gz"
+    v1.parent.mkdir()
+    with gzip.open(v1, "wt") as f:
+        f.writelines(json.dumps({k: v for k, v in r.items() if k != "content"}) + "\n"
+                     for r in rows)
+    old = ArenaStream.read(v1)
+    assert [old.content_digest(u) for u in (1, 2)] == [stream.content_digest(u)
+                                                        for u in (1, 2)]
+    # A wrong recorded digest is caught by verify_content.
+    rows[1]["content"] = "0" * 64
+    bad = tmp_path / "bad" / f"stream_{cfg.seed}.jsonl.gz"
+    bad.parent.mkdir()
+    with gzip.open(bad, "wt") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    assert ArenaStream.read(bad).content_digest(2) == "0" * 64
+    with pytest.raises(ValueError, match="line 2's content digest"):
+        ArenaStream.read(bad, verify_content=True)
+
+
+def test_hash_log_is_emptied_on_a_fresh_start_and_kept_on_a_resume(tmp_path):
+    from hopfield_nav.training.refresh import StreamRefresher
+    cfg = _tiny_cfg()
+    stream, _ = _stream_for(cfg, tmp_path)
+    log = tmp_path / "run" / "arena_hashes.jsonl"
+    log.parent.mkdir()
+    log.write_text(json.dumps({"update": 1, "line": 1, "hash": "dead"}) + "\n")
+
+    split, worlds = _built_run(cfg)
+    fresh = StreamRefresher(stream, split, worlds, cfg.env,
+                            cfg.agent.movement_mode, cfg.seed)
+    fresh.open_hash_log(str(log), fresh=True)
+    assert log.read_text() == ""
+    for u in (1, 2, 3):
+        fresh.maybe_refresh(u)
+
+    # A continuation from u2: fast-forwards, keeps the file, re-logs u3 on.
+    split, worlds = _built_run(cfg)
+    resumed = StreamRefresher(stream, split, worlds, cfg.env,
+                              cfg.agent.movement_mode, cfg.seed)
+    resumed.fast_forward(2)
+    resumed.open_hash_log(str(log), fresh=False)
+    for u in (3, 4):
+        resumed.maybe_refresh(u)
+    rows = [json.loads(t) for t in log.read_text().splitlines()]
+    assert [r["update"] for r in rows] == [1, 2, 3, 3, 4]
+    last = read_hash_log(log)
+    assert list(last) == [1, 2, 3, 4]
+    assert all(last[u]["hash"] == stream.update_hash(u)
+               and last[u]["content"] == stream.content_digest(u) for u in last)
+    rows[3]["hash"] = "later"
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert read_hash_log(log)[3]["hash"] == "later"
+
+
+def test_a_partly_checked_stream_stays_out_of_the_store(tmp_path, pm_root):
+    from analysis.paper_memory import paths
+    cfg = _tiny_cfg()
+    run_dir, _ = _fake_run_dir(tmp_path, cfg, ticks=4)
+    # Into the store: refused, nothing written.
+    with pytest.raises(pm_stream.NotFinal, match="update 4 of 6"):
+        export(cfg.seed, None, run_dir=run_dir)
+    assert not paths.streams_dir().exists() or not any(paths.streams_dir().iterdir())
+    # Into scratch: written, and loading it warns.
+    scratch = tmp_path / "scratch"
+    meta = export(cfg.seed, scratch, run_dir=run_dir)
+    assert meta["world_check"]["final"] is False
+    assert meta["world_check"]["ticks"] == 4
+    with pytest.warns(UserWarning, match="only to update 4"):
+        Stream.load(cfg.seed, pm_stream.stream_path(cfg.seed, scratch))
+    # Copied into the store by hand: refused on load.
+    paths.streams_dir().mkdir(parents=True)
+    for name in (f"stream_{cfg.seed}.jsonl.gz", f"stream_{cfg.seed}.meta.json"):
+        (paths.streams_dir() / name).write_bytes((scratch / name).read_bytes())
+    with pytest.raises(pm_stream.NotFinal, match="not final"):
+        Stream.load(cfg.seed)
+
+
+def test_a_final_stream_installs_and_loads_from_the_store(tmp_path, pm_root):
+    cfg = _tiny_cfg()
+    run_dir, truth = _fake_run_dir(tmp_path, cfg)
+    meta = export(cfg.seed, None, run_dir=run_dir)
+    assert meta["world_check"]["final"]
+    s = Stream.load(cfg.seed)
+    assert pm_stream.in_store(s.path)
+    assert list(s.update(cfg.n_updates)) == truth[-1]
 
 
 def test_stream_fast_forward_matches_tick_by_tick(tmp_path):
@@ -457,11 +586,18 @@ def test_arena_stream_trains_identically_end_to_end(tmp_path):
     c = train("cycled", "--arena_stream", str(path), schedule="interleave:5")
 
     s = Stream.load(0, path)
-    hooks = {n: [json.loads(t)["hash"] for t in (tmp_path / f"{n}.hooks.jsonl").read_text().splitlines()]
-             for n in ("drawn", "streamed", "cycled")}
+    rows = {n: [json.loads(t) for t in (tmp_path / f"{n}.hooks.jsonl").read_text().splitlines()]
+            for n in ("drawn", "streamed", "cycled")}
+    hooks = {n: [r["hash"] for r in v] for n, v in rows.items()}
+    contents = {n: [r["content"] for r in v] for n, v in rows.items()}
     logged = [json.loads(t) for t in (b / "arena_hashes.jsonl").read_text().splitlines()]
     want = [s.update_hash(u) for u in (1, 2, 3)]
+    want_content = [s.content_digest(u) for u in (1, 2, 3)]
     assert hooks["drawn"] == hooks["streamed"] == [r["hash"] for r in logged] == want
+    # The wall codes and panoramas the run without the flag built are the ones
+    # the stream recorded at export.
+    assert (contents["drawn"] == contents["streamed"]
+            == [r["content"] for r in logged] == want_content)
     for name in ["navigate_u1.pt", "navigate_u2.pt", "navigate_u3.pt", "navigate_final.pt"]:
         sa = torch.load(a / name, map_location="cpu", weights_only=False)["agent_state_dict"]
         sb = torch.load(b / name, map_location="cpu", weights_only=False)["agent_state_dict"]
@@ -471,6 +607,22 @@ def test_arena_stream_trains_identically_end_to_end(tmp_path):
     cyc = [json.loads(t) for t in (c / "arena_hashes.jsonl").read_text().splitlines()]
     assert [r["line"] for r in cyc] == [1, 2, 3, 1, 2]
     assert [r["hash"] for r in cyc] == want + want[:2] == hooks["cycled"]
+    assert [r["content"] for r in cyc] == want_content + want_content[:2]
     wa = json.loads((a / "world.json").read_text())["split"]
     wc = json.loads((c / "world.json").read_text())["split"]
     assert wa["used"] == wc["used"] and wa["base_val"] == wc["base_val"]
+
+    # Stopped after update 2 and continued: the hash log keeps the first
+    # segment's entries, and the continuation trains on line 3 as the
+    # uninterrupted run did.
+    from hopfield_nav.training.resume import RESUME_FILE
+    d = train("resumed", "--arena_stream", str(path), schedule="interleave:2")
+    _run([hook, str(tmp_path / "resumed.hooks.jsonl"),
+          "--continue_from", str(d / RESUME_FILE), "--schedule", "interleave:3"], env)
+    sb = torch.load(b / "navigate_u3.pt", map_location="cpu", weights_only=False)["agent_state_dict"]
+    sd = torch.load(d / "navigate_u3.pt", map_location="cpu", weights_only=False)["agent_state_dict"]
+    assert all(torch.equal(sb[k], sd[k]) for k in sb)
+    last = read_hash_log(d / "arena_hashes.jsonl")
+    assert list(last) == [1, 2, 3]
+    assert [last[u]["hash"] for u in last] == want
+    assert [last[u]["content"] for u in last] == want_content

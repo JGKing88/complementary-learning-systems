@@ -1061,10 +1061,11 @@ def train_navigate(
     # and the historical path could not (see docs/EVAL_SPLITS_DESIGN.md 1.4).
     refresher = rw.refresher
     if isinstance(refresher, StreamRefresher):
-        # Each update's arena hash, checked against the stream, goes beside the
-        # run's checkpoints (paper memory runbook §3.1).
-        os.makedirs(cfg.save_dir, exist_ok=True)
-        refresher.hash_log = os.path.join(cfg.save_dir, ARENA_HASHES_NAME)
+        # Each update's arena digests, checked against the stream, go beside
+        # the run's checkpoints (paper memory runbook §3.1). Emptied on a fresh
+        # start, appended to on a continuation.
+        refresher.open_hash_log(os.path.join(cfg.save_dir, ARENA_HASHES_NAME),
+                                fresh=resume_ck is None)
     record_world = rw.record
     ckpt_world = record_world()
 
