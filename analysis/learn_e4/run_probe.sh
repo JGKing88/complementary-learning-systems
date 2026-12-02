@@ -28,7 +28,7 @@ if [[ "$SET" == base ]]; then
 else
     OUT=${OUT:?set OUT for a custom SET}
     mapfile -t ENCS < <(grep -v '^\s*#' "$SET" | grep -v '^\s*$')
-    read -r -a SEEDS <<< "${SEEDS:-0}"
+    read -r -a SEEDS <<< "${SEEDS:-0 1 2}"   # the same three scaffolds as SET=base
 fi
 REGIONS=("|whole" "0 0 500|corner")
 export OUT

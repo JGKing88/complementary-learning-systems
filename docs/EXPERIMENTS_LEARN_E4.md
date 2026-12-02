@@ -302,3 +302,57 @@ alpha 0.95. Two differences could cause it: the far aliases (a goal dies when on
 competitor crosses cosine 0.25, EXPERIMENTS_HOPFIELD_PROBE section 10.3) and the narrower
 half-width (6.4 against 7.2; att0.5, at 18.5, probes better than E4). Radius 4.5 matches E4's
 width and separates the two: pending.
+
+#### 5.2.2 Spectrum
+
+`run_spectrum.sh` job 31365545 on seed 43 of each encoder, then
+`python -m analysis.learn_e4.spectrum_stats --r 7.5 E4 att43 le4_r45 le4_r4 le4_tanh6 le4_kern
+le4_spc2048` (columns as in section 2.2).
+
+| Code | Half-width | Effective waves | Low \|j\| share, modules 11 / 12 / 13 | k(792, 0) | k(143, 0) | Largest k beyond 22.5 cells |
+|---|---|---|---|---|---|---|
+| E4 | 7.08 | 3,337 | 0.28 / 0.26 / 0.24 | 0.017 | 0.023 | 0.076 |
+| Claim, radius 4.5 | 7.51 | 1,178 | 0.58 / 0.65 / 0.57 | 0.623 | 0.663 | 0.872 at (0, 787) |
+| Claim, radius 4 | 6.48 | 1,409 | 0.55 / 0.69 / 0.53 | 0.574 | 0.707 | 0.810 at (0, 786) |
+| tanh, radius 6 | 8.36 | 1,044 | 0.67 / 0.61 / 0.54 | 0.584 | 0.621 | 0.863 at (0, 786) |
+| Bound (E4's kernel on every pair) | 8.74 | 1,549 | 0.62 / 0.54 / 0.59 | 0.646 | 0.529 | 0.782 at (787, 0) |
+| Distilled, complex products 2048 | 8.96 | 3,401 | 0.54 / 0.40 / 0.51 | 0.494 | 0.312 | 0.536 at (787, 0) |
+| att0.5 s43 | 18.69 | 644 | 0.68 / 0.42 / 0.61 | 0.647 | 0.326 | 0.702 at (0, 786) |
+
+The near curve matches and the spectrum does not. Every trained code puts 53-69% of its power
+on each module's lowest harmonics (E4 24-28%, uniform 23-27%) and has a third of E4's effective
+waves. A low harmonic of one module is what survives a shift that moves only that module, so
+this is the revival alias seen in the screen. It is the same signature IDEAL_ENCODER section 24
+found for att0.5, now at E4's half-width: narrowing the code did not spread its power. The
+distilled complex network reaches E4's wave count and still over-weights the low harmonics.
+By the section 1 diagnostic the claim found another code with E4's near curve, not E4.
+
+### 5.3 Stage 3: multiplicative networks with the claim loss
+
+Wave `w76_e4_sigma_pi`, seed 43, screens in `screen_w76_a.json` and `screen_w76_b.json`.
+
+| Encoder | Bump | Radius | Half-width | RMS to E4 | Far > 0.25 | Far p99 | Max revival |
+|---|---|---|---|---|---|---|---|
+| E4 | | | 7.19 | 0.006 | 0 | 0.080 | 0.02 |
+| Complex products, 1024 | 0.10 | 4 | 5.08 | 0.092 | 0.054 | 0.494 | 0.98 |
+| Complex products, 1024 | 0.10 | 5 | 6.00 | 0.059 | 0.040 | 0.445 | 0.96 |
+| Complex products, 1024 | 0.25 | 4 | 5.67 | 0.064 | 0.0086 | 0.233 | 0.86 |
+| Complex products, 1024 | 0.25 | 5 | 7.34 | 0.047 | 0.0072 | 0.212 | 0.81 |
+| Real products, 4096 | 0.10 | 4 | 4.97 | 0.097 | 0.058 | 0.502 | 0.98 |
+| Real products, 4096 | 0.10 | 5 | 5.63 | 0.075 | 0.065 | 0.547 | 0.98 |
+| MLP 4 x 256 | 0.10 | 4 | 6.37 | 0.041 | 0.0033 | 0.119 | 0.70 |
+| MLP 4 x 256 | 0.10 | 5 | 7.47 | 0.017 | 0.0041 | 0.134 | 0.68 |
+| MLP 4 x 256 (w73b) | 0.25 | 4.5 | 7.48 | 0.017 | 0.0033 | 0.122 | 0.66 |
+
+- Products make the far field worse, not better. At bump 0.10 they alias at 0.96-0.98 at 143
+  cells and put 4-6% of far pairs above 0.25 (the MLP 0.3%). The largest revival is at 143 =
+  11 x 13, the period of modules 11 and 13 together: these codes have nearly dropped module 12.
+- The reason is the patch. Inside a 50-cell patch two modules already tell every position apart
+  (their joint period, 132 to 156 cells, exceeds the patch), so a code that ignores one module
+  satisfies every within-patch pair. A product unit can drop a module exactly, by setting that
+  module's factor to a constant; an MLP drops one only partly. Nothing in the claim loss asks
+  for the third module; only the rate term could (wave `w77_e4_rate`).
+- Bump 0.10 changes nothing for the MLP: radius 5 at bump 0.10 is the radius 4.5 code at bump
+  0.25 to within 0.01 everywhere. The MLP does not use the high harmonics the wider bump hides.
+- The plan's Stage 3 premise was that products would remove the aliases because one complex unit
+  is one E4 wave. Under within-patch pairs they are free not to be, and they are not.
