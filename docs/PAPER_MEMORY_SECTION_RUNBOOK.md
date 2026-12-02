@@ -627,6 +627,8 @@ paper_memory/
     log                  symlink to the Slurm log
   index/runs.csv         rebuilt from the manifests by `pm index` (CSV: no pyarrow)
   status/                watchdog status, events log, ledger, daily notes
+  xi_tables/s42/         per-arena xi tables for the test and tuning sets (B18)
+  capacity/              T5, the Hebbian capacity test (B19)
 ```
 
 Figures go to `cls_paths.figures_dir()/paper_memory/`, each with a sidecar of

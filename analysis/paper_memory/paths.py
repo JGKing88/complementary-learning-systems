@@ -66,3 +66,9 @@ def status_dir() -> Path:
 
 def xi_tables_dir() -> Path:
     return root() / "xi_tables"
+
+
+def capacity_dir() -> Path:
+    """T5's Hebbian capacity results (B19). They feed the keys experiment and
+    the main Agent-HaSH section, not Figure 6."""
+    return root() / "capacity"
