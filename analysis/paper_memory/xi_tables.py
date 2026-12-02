@@ -65,9 +65,13 @@ settings come from seed 42's ``run.json`` (``CONFIG_SEED``), the run the
 contract's xi was defined on, not from CLI defaults; ``build`` also checks
 that the stream's own source run used the same scaffold settings.
 
-The field is built on the GPU, as ``train_navigate`` builds it. The encoder
-computes in float64 (``ideal_threshold``), so a field built on other hardware
-can differ in the last float32 bit; the parity test reports what it compared.
+The field is built on the GPU, as ``train_navigate`` builds it, and the build
+records the GPU model. The encoder computes in float64 (``ideal_threshold``),
+and the last float32 bit depends on the GPU model: a field built on an A100
+reproduces A100-built tables bit for bit, while one built on an H100 differed
+from them in 28 of 213M elements, by at most 9.3e-10 (build job 31391583,
+parity jobs 31391583 and 31391589). Agent-HaSH trained on an A100 (node3807),
+so the tables are built there.
 
     scripts/pm xi build --stream 42 --all
     scripts/pm xi build --stream 42 --kind tune
