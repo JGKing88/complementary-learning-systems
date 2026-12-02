@@ -10,8 +10,8 @@ The scale is a fixed property of the encoder and the training region, not of
 the data an update happens to see:
 
 - computed once, at the start of a fresh run, from the scaffold's codes at
-  every cell of the training region (``--place_region``; the whole scaffold
-  when it is ``anywhere``), so the held-out half used for tests never enters;
+  every cell of the training region (``--place_region``, which must be a
+  ``rect:`` region), so the held-out half used for tests never enters;
 - per element: ``scale_i = 1 / std_i``, the standard deviation over those
   cells, so each element has variance 1 there;
 - scaling only, no centring. E4 removes the mean rate inside the encoder, so
@@ -36,14 +36,20 @@ STD_FLOOR = 0.01
 
 
 def region_box(place_region: str, npos: int) -> tuple[int, int, int, int]:
-    """(x0, x1, y0, y1) of the training region on the scaffold, clipped."""
+    """(x0, x1, y0, y1) of the training region on the scaffold, clipped.
+
+    Only a ``rect:`` region is accepted. ``anywhere`` covers the whole
+    scaffold, held-out half included, and a scale computed over it would
+    carry statistics of cells the test sets use (B13 review, N2).
+    """
     from ..world.domains import Rect, parse_place
     dom = parse_place(place_region)
-    if isinstance(dom, Rect):
-        x0, y0 = max(0, dom.x0), max(0, dom.y0)
-        x1, y1 = min(npos, dom.x0 + dom.w), min(npos, dom.y0 + dom.h)
-    else:
-        x0, y0, x1, y1 = 0, 0, npos, npos
+    if not isinstance(dom, Rect):
+        raise ValueError(
+            f"the xi scale comes from the training region only, and place "
+            f"region {place_region!r} is not a rect:X0,Y0,W,H region")
+    x0, y0 = max(0, dom.x0), max(0, dom.y0)
+    x1, y1 = min(npos, dom.x0 + dom.w), min(npos, dom.y0 + dom.h)
     if x1 <= x0 or y1 <= y0:
         raise ValueError(f"place region {place_region!r} has no cell on a "
                          f"{npos} x {npos} scaffold")

@@ -14,7 +14,7 @@ _SUFFIX = {"K": 10 ** 3, "M": 10 ** 6, "G": 10 ** 9}
 
 
 def parse_target(text) -> int:
-    """``"16M"`` -> 16000000; ``"500K"``, ``"1.5M"`` and ``"2000"`` also parse."""
+    """A step count from ``"16M"`` (16000000), ``"500K"``, ``"1.5M"`` or ``"2000"``."""
     if isinstance(text, int):
         n = text
     else:
@@ -32,7 +32,8 @@ def parse_target(text) -> int:
 
 
 def parse_targets(items) -> list[int]:
-    """Sorted, de-duplicated step counts; refuses duplicates under two spellings."""
+    """The step counts, sorted. Raises ValueError if two items name the same
+    count, including under two spellings ("1M" and "1000K")."""
     out = [parse_target(x) for x in items]
     if len(set(out)) != len(out):
         raise ValueError(f"step targets {list(items)} name a count twice")
@@ -40,7 +41,7 @@ def parse_targets(items) -> list[int]:
 
 
 def label(n: int) -> str:
-    """The file label: 16000000 -> '16M', 500000 -> '500K', 1234 -> '1234'."""
+    """The file label: '16M' for 16000000, '500K' for 500000, '1234' for 1234."""
     n = int(n)
     for suffix in ("G", "M", "K"):
         if n % _SUFFIX[suffix] == 0:

@@ -64,6 +64,7 @@ from .training import resume as resume_io
 from .training import step_targets as step_targets_io
 from .training import link
 from .training.lifetime_gate import LifetimeGate
+from .world.arena_stream import ArenaSpec, specs_hash
 from .memory import backend as memory_backend
 from .training.stages import (
     Knobs, ScheduleError, Stage, format_schedule, parse_schedule, resolve,
@@ -436,7 +437,10 @@ def run_navigate(
     link_end = link_margin_s = None
     if getattr(cfg, "exit_before_slurm_end_min", None) is not None:
         link_margin_s = 60.0 * float(cfg.exit_before_slurm_end_min)
-        link_end, _src = link.slurm_end_time()
+        # Raises inside a Slurm job with no end time in the future; outside
+        # Slurm the link exit is off (validator checks this too, before any
+        # loading).
+        link_end, _src = link.link_end_time()
         if link_end is None:
             print(f"Link exit: INACTIVE, {_src}", flush=True)
         else:
@@ -447,8 +451,24 @@ def run_navigate(
                   f"less than {cfg.exit_before_slurm_end_min:g} min left",
                   flush=True)
     last_update, done_reason = start_update, "schedule_end"
+    # B13 (review N3): a segment that resumes after its run already stopped
+    # (it died between the stop's resume write and navigate_final.pt) runs no
+    # further update and goes straight to the final checkpoint.
+    first_update = start_update + 1
+    if start_update and stop_at_cap and cum_env_steps >= max(step_targets):
+        done_reason, first_update = "last_step_target", n_updates_total + 1
+        print(f"  already stopped: cum_env_steps={cum_env_steps} at u{start_update} "
+              f"reached the last step target "
+              f"{step_targets_io.label(max(step_targets))}; no further update",
+              flush=True)
+    elif (start_update and gate is not None and stop_gate_n is not None
+          and gate.held(stop_gate_n)):
+        done_reason, first_update = f"gate_held_{stop_gate_n}", n_updates_total + 1
+        print(f"  already stopped: the curriculum gate at u{start_update} held "
+              f"{stop_gate_n} arenas for a full window ({gate.describe()}); "
+              f"no further update", flush=True)
 
-    for update in range(start_update + 1, n_updates_total + 1):
+    for update in range(first_update, n_updates_total + 1):
         stage, local_update = stage_at(stages, update)
 
         # Before the rollouts, so this update trains on the envs it records.
@@ -613,6 +633,11 @@ def run_navigate(
             # update's train envs in index order, in disjoint blocks.
             n_life = gate.arenas(knobs.envs) if gate is not None else knobs.envs
             stream = getattr(cfg, "lifetime_order", "random") == "stream"
+            # With --arena_stream as well, each lifetime's arenas are checked
+            # against the stream file's own cut of this update's line
+            # (ArenaStream.lifetimes), and their indices and spec hash logged.
+            arena_stream = getattr(refresher, "stream", None) if stream else None
+            stream_picks = []
             for w_idx, world in enumerate(worlds):
                 collector = RolloutCollector(world.field, cfg, embed_dim, device)
                 blocks = (lifetime.stream_lifetimes(len(world.envs), knobs.envs,
@@ -623,6 +648,19 @@ def run_navigate(
                     # "stream" the next block of envs in index order.
                     pick = (blocks[_rep] if stream else
                             np.random.permutation(len(world.envs))[:n_life])
+                    if arena_stream is not None:
+                        _g = (w_idx * len(world.envs)) // knobs.envs + _rep
+                        _want = list(arena_stream.lifetimes(update, knobs.envs)[_g][:n_life])
+                        _got = [ArenaSpec.from_env(world.envs[k], world.offsets[k])
+                                for k in pick]
+                        if _got != _want:
+                            raise RuntimeError(
+                                f"update {update}: lifetime {_g} trains on envs "
+                                f"{list(pick)}, which are not the first {n_life} "
+                                f"arenas of the stream's lifetime {_g} (line "
+                                f"{arena_stream.line(update)})")
+                        stream_picks.append(([w_idx * len(world.envs) + int(k)
+                                              for k in pick], specs_hash(_got)))
                     _rs, _order = lifetime.run_lifetime(
                         collector, agent, [world.envs[k] for k in pick],
                         [world.offsets[k] for k in pick], n_envs=n_life,
@@ -633,6 +671,12 @@ def run_navigate(
                     pre_flags.extend([False] * len(_rs))
                     lifetime_packed.append(lifetime.pack(_rs))
                     lifetime_out.append(lifetime.trial_outcomes(_rs, _order))
+            if arena_stream is not None:
+                print(f"  u{update} stream lifetimes: line={arena_stream.line(update)} "
+                      f"n={n_life} envs="
+                      + " ".join(",".join(map(str, p)) for p, _ in stream_picks)
+                      + " hashes=" + ",".join(h for _, h in stream_picks),
+                      flush=True)
         else:
             for w_idx, world in enumerate(worlds):
                 vh = world.field
@@ -855,9 +899,11 @@ def run_navigate(
             if gate is not None and is_lifetime:
                 log["train/lifetime_gate/arenas"] = n_life
                 log["train/lifetime_gate/n_next"] = gate.n
-                _gr = gate.rate()
-                if _gr == _gr:
-                    log["train/lifetime_gate/known_reached"] = _gr
+                for _k, _gr in (("known_reached", gate.rate()),
+                                ("known_reached_follow_up", gate.rate_follow()),
+                                ("known_reached_return", gate.rate_return())):
+                    if _gr == _gr:
+                        log[f"train/lifetime_gate/{_k}"] = _gr
             for k, v in task_now.items():
                 if v == v:  # skip NaN
                     log[f"train/task/{k}"] = v
@@ -2225,7 +2271,7 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
                         "envs=10: arenas 0-9 and 10-19).")
     g.add_argument("--lifetime_gate", type=float, default=None,
                    help="Curriculum gate on arenas per lifetime: start at "
-                        "--lifetime_gate_start and move n -> n + 1 (up to the "
+                        "--lifetime_gate_start and move from n to n + 1 (up to the "
                         "stage's envs) when revisit success on found goals over "
                         "the last --lifetime_gate_window lifetimes at n reaches "
                         "this. Off by default.")
@@ -2437,6 +2483,16 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
              "give the targets")
     if cfg.agent.encoded_state_unit_var and not cfg.agent.input_encoded_state:
         fail("--encoded_state_unit_var scales xi, so it needs --input_encoded_state")
+    if cfg.agent.encoded_state_unit_var:
+        from .world.domains import Rect, parse_place
+        try:
+            _region = parse_place(cfg.place_region)
+        except ValueError as exc:
+            fail(f"--place_region: {exc}")
+        if not isinstance(_region, Rect):
+            fail(f"--encoded_state_unit_var computes xi's scale over the "
+                 f"training region, so --place_region must be rect:X0,Y0,W,H "
+                 f"(got {cfg.place_region!r}, which includes the held-out half)")
     life = [st for st in stages if st.kind == "lifetime"]
     if cfg.lifetime_order != "random" or cfg.lifetime_gate is not None:
         if not life:
@@ -2475,9 +2531,15 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
     if cfg.ckpt_every == 0 and cfg.resume_every is None:
         fail("--ckpt_every 0 turns off the periodic checkpoints, which also "
              "wrote the resume point; give --resume_every")
-    if (cfg.exit_before_slurm_end_min is not None
-            and cfg.exit_before_slurm_end_min <= 0):
-        fail("--exit_before_slurm_end_min must be positive")
+    if cfg.exit_before_slurm_end_min is not None and not (
+            math.isfinite(cfg.exit_before_slurm_end_min)
+            and cfg.exit_before_slurm_end_min > 0):
+        fail("--exit_before_slurm_end_min must be a positive number of minutes")
+    if cfg.exit_before_slurm_end_min is not None:
+        try:
+            link.link_end_time()
+        except link.LinkEndTimeError as exc:
+            fail(str(exc))
     if cfg.stop_at_gate_n is not None:
         if cfg.lifetime_gate is None:
             fail("--stop_at_gate_n reads the curriculum gate; give --lifetime_gate")

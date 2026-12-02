@@ -1,15 +1,23 @@
 """Chained Slurm links for long runs (B13, paper memory runbook section 8.2).
 
 A long training runs as a chain of Slurm jobs ("links"), each resuming with
-``--continue_from <run>/resume/latest.pt``. Three pieces live here:
+``--continue_from <save_dir>/resume/latest.pt``, the file
+``training/resume.py`` writes. In the paper memory store ``--save_dir`` is
+``<run>/ckpts``, so that is the runbook's ``<run>/ckpts/resume/latest.pt``.
+Three pieces live here:
 
-- ``slurm_end_time``: when this job will be killed, from ``SLURM_JOB_END_TIME``
-  or, if that is not set, from ``scontrol show job``'s ``EndTime``.
+- ``link_end_time``: when this job will be killed, from ``SLURM_JOB_END_TIME``
+  or, if that is unset or unusable, from ``scontrol show job``'s ``EndTime``.
+  Only a finite time in the future counts. Inside a Slurm job with no such
+  time it raises; outside Slurm it returns None and the link exit is off.
 - ``due``: the cadence test for periodic checkpoints and resume writes, where
   0 means never.
-- ``atomic_torch_save``: write to a temporary name in the same directory, then
-  rename. ``os.replace`` is atomic within a directory on POSIX, so a kill
-  during the write leaves either the old file or none, never a torn one.
+- ``atomic_torch_save``: ``torch.save`` into a temporary directory beside the
+  final file, under the final file's own name, then a rename. ``os.replace``
+  is atomic within a file system, so a kill during the write leaves the old
+  file or none, never a torn one. ``torch.save`` names the zip's entries
+  after the file's base name, so keeping that name gives the same bytes as a
+  direct save to the final path.
 
 The trainer checks the remaining time at the end of each update. Below the
 margin it writes the resume file, prints ``LINK_DONE``, and exits 0 without
@@ -19,6 +27,7 @@ instead, so a launcher can tell a link's end from the run's end.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -29,6 +38,11 @@ import torch
 
 LINK_DONE = "LINK_DONE"
 TRAINING_DONE = "TRAINING_DONE"
+
+
+class LinkEndTimeError(RuntimeError):
+    """``--exit_before_slurm_end_min`` inside a Slurm job whose end time
+    cannot be read."""
 
 
 def due(update: int, every: int | None) -> bool:
@@ -50,38 +64,75 @@ def parse_scontrol_end_time(text: str) -> float | None:
         return None
 
 
-def slurm_end_time(env: Mapping[str, str] | None = None,
-                   run=subprocess.run) -> tuple[float | None, str]:
+def _usable(t: float | None, now: float) -> bool:
+    return t is not None and math.isfinite(t) and t > now
+
+
+def in_slurm(env: Mapping[str, str]) -> bool:
+    return bool(env.get("SLURM_JOB_ID") or env.get("SLURM_JOB_END_TIME"))
+
+
+def slurm_end_time(env: Mapping[str, str] | None = None, run=subprocess.run,
+                   now: float | None = None) -> tuple[float | None, str]:
     """(Unix end time of this Slurm job, where it came from), or (None, why
-    not). ``SLURM_JOB_END_TIME`` wins; else ``scontrol show job
-    $SLURM_JOB_ID``."""
+    not). Only a finite time after ``now`` counts. ``SLURM_JOB_END_TIME``
+    first, then ``scontrol show job $SLURM_JOB_ID``."""
     env = os.environ if env is None else env
+    now = time.time() if now is None else float(now)
+    why = []
     raw = env.get("SLURM_JOB_END_TIME")
     if raw:
         try:
-            return float(raw), "SLURM_JOB_END_TIME"
+            t = float(raw)
         except ValueError:
-            return None, f"SLURM_JOB_END_TIME={raw!r} is not a Unix time"
+            t = None
+        if _usable(t, now):
+            return t, "SLURM_JOB_END_TIME"
+        why.append(f"SLURM_JOB_END_TIME={raw!r} is not a finite time in the future")
     job = env.get("SLURM_JOB_ID")
-    if not job:
-        return None, "not in a Slurm job (no SLURM_JOB_END_TIME or SLURM_JOB_ID)"
-    try:
-        out = run(["scontrol", "show", "job", str(job)], capture_output=True,
-                  text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"scontrol show job {job} failed: {exc}"
-    end = parse_scontrol_end_time(getattr(out, "stdout", "") or "")
-    if end is None:
-        return None, f"scontrol show job {job} gave no EndTime"
-    return end, f"scontrol show job {job}"
+    if job:
+        try:
+            out = run(["scontrol", "show", "job", str(job)], capture_output=True,
+                      text=True, timeout=60)
+            t = parse_scontrol_end_time(getattr(out, "stdout", "") or "")
+        except (OSError, subprocess.SubprocessError) as exc:
+            t = None
+            why.append(f"scontrol show job {job} failed: {exc}")
+        else:
+            if _usable(t, now):
+                return t, f"scontrol show job {job}"
+            why.append(f"scontrol show job {job} gave no EndTime in the future")
+    if not why:
+        why.append("not in a Slurm job (no SLURM_JOB_END_TIME or SLURM_JOB_ID)")
+    return None, "; ".join(why)
+
+
+def link_end_time(env: Mapping[str, str] | None = None, run=subprocess.run,
+                  now: float | None = None) -> tuple[float | None, str]:
+    """``slurm_end_time``, but raising ``LinkEndTimeError`` inside a Slurm job
+    that has no usable end time. Outside Slurm it returns (None, why)."""
+    env = os.environ if env is None else env
+    end, why = slurm_end_time(env, run, now)
+    if end is None and in_slurm(env):
+        raise LinkEndTimeError(
+            "--exit_before_slurm_end_min is set inside a Slurm job, but no end "
+            f"time in the future could be read: {why}")
+    return end, why
 
 
 def atomic_torch_save(obj, path: str) -> None:
-    """``torch.save`` to ``path`` through a temporary name and a rename."""
-    tmp = path + ".tmp"
+    """``torch.save`` to ``path`` through a temporary directory and a rename,
+    keeping ``path``'s base name so the zip's entry names are those of a
+    direct save."""
+    folder, base = os.path.split(os.path.abspath(path))
+    tmp_dir = os.path.join(folder, f".{base}.partial")
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, base)
     torch.save(obj, tmp)
     os.replace(tmp, path)
+    os.rmdir(tmp_dir)
 
 
-__all__ = ["LINK_DONE", "TRAINING_DONE", "atomic_torch_save", "due",
-           "parse_scontrol_end_time", "slurm_end_time"]
+__all__ = ["LINK_DONE", "LinkEndTimeError", "TRAINING_DONE", "atomic_torch_save",
+           "due", "in_slurm", "link_end_time", "parse_scontrol_end_time",
+           "slurm_end_time"]

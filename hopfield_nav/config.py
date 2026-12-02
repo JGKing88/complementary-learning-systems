@@ -712,9 +712,9 @@ class TrainConfig:
     # --- B13 (paper memory wave 1): lifetimes and step-target checkpoints ---
     # Checkpoints at environment-step targets, for any stage: the first time
     # cum_env_steps reaches a target the trainer writes navigate_s<label>.pt
-    # (16M -> navigate_s16M.pt). Empty = none. With stop_at_last_step_target
-    # the run ends at the update that reaches the largest target (the budget
-    # cap).
+    # (the 16M target writes navigate_s16M.pt). Empty = none. With
+    # stop_at_last_step_target the run ends at the update that reaches the
+    # largest target (the budget cap).
     ckpt_step_targets: list[int] = field(default_factory=list)
     stop_at_last_step_target: bool = False
     # Lifetime stages: which train envs form each lifetime. "random" draws a
@@ -728,8 +728,8 @@ class TrainConfig:
     # `envs`, when revisit success on found goals (lifetime.summarise's
     # known_reached, pooled) over the last lifetime_gate_window lifetimes at
     # the current n reaches this value. One lifetime is one row of a block
-    # (16 per update at 2 blocks of 8 rows). Its state rides in every
-    # checkpoint and the resume point (training/lifetime_gate.py).
+    # (16 per update at 2 blocks of 8 rows). Every checkpoint and the
+    # resume point save its state (training/lifetime_gate.py).
     lifetime_gate: float | None = None
     lifetime_gate_window: int = 200
     lifetime_gate_start: int = 2
