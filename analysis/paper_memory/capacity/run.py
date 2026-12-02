@@ -588,15 +588,18 @@ def run_curve(ctx: Context, stream: int, family: str, N: int,
     return written
 
 
-def run_parity(ctx: Context, stream: int, log=print) -> dict:
+def run_parity(ctx: Context, stream: int, log=print, encoder=None) -> dict:
     """``memory.parity`` on test set p0's 30 goals, written in a random order by
     searches, and 32 reads per arena; writes ``parity.json``. Also checks that
     the grid key is the code the encoder reads: the encoder on
-    ``SmoothedGridCode.at`` against ``encoded_Phi`` at the same cells."""
-    from hopfield_nav.encoder_io import load_encoder
-
+    ``SmoothedGridCode.at`` against ``encoded_Phi`` at the same cells.
+    ``encoder`` defaults to the run's (``load_encoder`` with its gain)."""
     cfg = ctx.cfg
-    arenas, name, sha = arena_set(stream, "testset", 0)
+    if encoder is None:
+        from hopfield_nav.encoder_io import load_encoder
+        encoder = load_encoder(cfg.encoder_checkpoint, str(ctx.device),
+                               cfg.encoder_gain)[0]
+    arenas, name, sha, _ = arena_set(stream, "testset", 0)
     draw = draw_lifetime(stream, "testset", TESTSET_N, 0, [a.goal for a in arenas],
                          int(cfg.env.size), float(cfg.env.goal_radius))
     ar = [arenas[int(j)] for j in draw.order]
@@ -605,10 +608,9 @@ def run_parity(ctx: Context, stream: int, log=print) -> dict:
     pos = (draw.cells + offs[:, None, :]).reshape(-1, 2)
     emb = np.concatenate([ctx.keys.xi(a, draw.cells[t]) for t, a in enumerate(ar)])
     rep = parity(ctx.field, cfg, pats, emb, pos, (0, 0), ctx.device)
-    enc, _, _ = load_encoder(cfg.encoder_checkpoint, str(ctx.device), cfg.encoder_gain)
     g = ctx.keys.grid_code.at(pos[:, 0], pos[:, 1])
     with torch.no_grad():
-        xi_from_grid = enc(torch.from_numpy(g).to(ctx.device)).cpu().numpy()
+        xi_from_grid = encoder(torch.from_numpy(g).to(ctx.device)).cpu().numpy()
     rep["grid_key_encoder_vs_encoded_Phi_max_abs_diff"] = float(
         np.abs(xi_from_grid - emb).max())
     rep.update({"stream": int(stream), "arena_set": {name: sha},
