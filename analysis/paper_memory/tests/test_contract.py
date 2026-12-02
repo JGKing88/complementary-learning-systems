@@ -14,6 +14,12 @@ from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
 pytestmark = pytest.mark.usefixtures("repo_contract")
 
 
+def check(kind, arm, cfg):
+    """contract.check with run_model set to the kind's own model."""
+    model = contract.load()["kinds"].get(kind, {}).get("model", "iw")
+    return contract.check(kind, arm, cfg, model)
+
+
 # ---------------------------------------------------------------------------
 # The contract's own files
 # ---------------------------------------------------------------------------
@@ -38,7 +44,7 @@ def test_an_edited_contract_fails_pm_contract_check(capsys):
     with pytest.raises(contract.ContractError):
         contract.load()
     with pytest.raises(contract.ContractError):
-        contract.check("iw-pretrain", "noxi", iw_config())
+        check("iw-pretrain", "noxi", iw_config())
 
 
 def test_a_whitespace_edit_fails_too():
@@ -56,7 +62,7 @@ def test_the_stores_copy_is_checked_against_both(capsys):
     assert any("store's copy" in p and "has sha256" in p for p in problems)
     assert any("differs from" in p for p in problems)
     with pytest.raises(contract.ContractError, match="store's copy"):
-        contract.check("iw-pretrain", "noxi", iw_config())
+        check("iw-pretrain", "noxi", iw_config())
     with pytest.raises(contract.ContractError, match="never overwritten"):
         contract.install()
 
@@ -100,9 +106,9 @@ def test_agenthash_config_passes_environment_and_reward_groups():
 def test_agenthash_protocol_run_passes_whole():
     sha = registered_testset()
     cfg = protocol_config("agenthash", agenthash_config(), sha)
-    assert contract.check("agenthash-protocol", "noxi", cfg) == contract.CONTRACT_V1_SHA256
+    assert check("agenthash-protocol", "noxi", cfg) == contract.CONTRACT_V1_SHA256
     with pytest.raises(contract.ContractError, match="arm 'xi' is not one of agenthash"):
-        contract.check("agenthash-protocol", "xi", cfg)
+        check("agenthash-protocol", "xi", cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +120,7 @@ def test_every_models_config_passes_for_each_of_its_arms():
     n = 0
     for kind, model in KIND_MODEL.items():
         for arm in models[model]["arms"]:
-            assert contract.check(kind, arm, train_config(model, arm)), (kind, arm)
+            assert check(kind, arm, train_config(model, arm)), (kind, arm)
             n += 1
     assert n == 2 + 2 + 4 + 4
 
@@ -125,7 +131,7 @@ def test_the_arms_are_the_contracts():
     assert c["models"]["ictx"]["arms"] == ["noxi", "xi", "xi-aided", "grid-aided"]
     for model in ("iw", "meta"):
         with pytest.raises(contract.ContractError, match="arm 'xi-aided' is not one of"):
-            contract.check(f"{model}-protocol", "xi-aided", {})
+            check(f"{model}-protocol", "xi-aided", {})
 
 
 def test_a_trainconfig_dataclass_is_accepted():
@@ -140,7 +146,7 @@ def test_goal_in_memory_fails_and_is_named():
     cfg = iw_config()
     cfg["agent"]["input_goal_in_memory"] = True
     with pytest.raises(contract.ContractError) as exc:
-        contract.check("iw-pretrain", "noxi", cfg)
+        check("iw-pretrain", "noxi", cfg)
     assert any("input_goal_in_memory" in p for p in exc.value.problems)
     assert "agent.input_goal_in_memory = True" in str(exc.value)
 
@@ -154,7 +160,7 @@ def test_every_mismatch_is_listed_not_only_the_first():
     cfg["env"]["time_penalty"] = 0.01
     cfg["agent"]["movement_mode"] = "discrete"
     with pytest.raises(contract.ContractError) as exc:
-        contract.check("iw-pretrain", "noxi", cfg)
+        check("iw-pretrain", "noxi", cfg)
     text = "\n".join(exc.value.problems)
     for key in ("input_goal_in_memory", "input_visited", "input_abs_position",
                 "env.goal_radius", "env.time_penalty", "agent.movement_mode"):
@@ -166,34 +172,34 @@ def test_the_xi_arm_needs_unit_variance():
     for model, arm in (("iw", "xi"), ("ictx", "xi"), ("ictx", "xi-aided")):
         kind = "iw-pretrain" if model == "iw" else "ictx-train"
         cfg = train_config(model, arm)
-        assert contract.check(kind, arm, cfg)
+        assert check(kind, arm, cfg)
         del cfg["agent"]["encoded_state_unit_var"]
         with pytest.raises(contract.ContractError) as exc:
-            contract.check(kind, arm, cfg)
+            check(kind, arm, cfg)
         # Missing before B13 is integrated; TrainConfig's False after.
         assert any("encoded_state_unit_var is missing" in p
                    or "encoded_state_unit_var = False" in p for p in exc.value.problems)
         cfg["encoded_state_unit_var"] = False        # wherever B13 puts it
         with pytest.raises(contract.ContractError, match="encoded_state_unit_var = False"):
-            contract.check(kind, arm, cfg)
+            check(kind, arm, cfg)
 
 
 def test_grid_aided_must_scale_xi_if_it_feeds_it():
     cfg = train_config("ictx", "grid-aided")
-    assert contract.check("ictx-train", "grid-aided", cfg)       # no xi
+    assert check("ictx-train", "grid-aided", cfg)       # no xi
     cfg["agent"]["input_encoded_state"] = True
     ms = contract.mismatches("ictx-train", "grid-aided", cfg)
     assert [m.group for m in ms] == ["inputs (grid-aided arm feeds xi)"]
     assert ms[0].key.endswith("encoded_state_unit_var")      # agent. once B13 is in
     cfg["agent"]["encoded_state_unit_var"] = True
-    assert contract.check("ictx-train", "grid-aided", cfg)
+    assert check("ictx-train", "grid-aided", cfg)
 
 
 def test_the_noxi_arm_refuses_xi_and_the_xi_arm_needs_it():
     with pytest.raises(contract.ContractError, match="input_encoded_state = True"):
-        contract.check("iw-pretrain", "noxi", iw_config("xi"))
+        check("iw-pretrain", "noxi", iw_config("xi"))
     with pytest.raises(contract.ContractError, match="input_encoded_state = False"):
-        contract.check("iw-pretrain", "xi", iw_config("noxi"))
+        check("iw-pretrain", "xi", iw_config("noxi"))
 
 
 def test_memory_readouts_and_the_grid_code_are_forbidden_outside_agenthash():
@@ -210,7 +216,7 @@ def test_memory_readouts_and_the_grid_code_are_forbidden_outside_agenthash():
         cfg["agent"]["input_grid_code"] = True
         assert [m.key for m in contract.mismatches("ictx-train", arm, cfg)] == [
             "agent.input_grid_code"], arm
-    assert contract.check("ictx-train", "grid-aided", train_config("ictx", "grid-aided"))
+    assert check("ictx-train", "grid-aided", train_config("ictx", "grid-aided"))
 
 
 def test_memory_imposing_auxiliary_losses_only_in_the_aided_arms():
@@ -224,7 +230,7 @@ def test_memory_imposing_auxiliary_losses_only_in_the_aided_arms():
     for arm in ("xi-aided", "grid-aided"):
         cfg = train_config("ictx", arm)
         assert cfg["agent"]["aux_goal_weight"] > 0 and cfg["agent"]["aux_disp_weight"] > 0
-        assert contract.check("ictx-train", arm, cfg)
+        assert check("ictx-train", arm, cfg)
         cfg["agent"]["aux_visited_weight"] = 0.5          # never allowed
         assert [m.key for m in contract.mismatches("ictx-train", arm, cfg)] == [
             "agent.aux_visited_weight"], arm
@@ -268,7 +274,7 @@ def test_each_model_has_its_network():
     for width in (512, 2048):
         cfg = train_config("ictx")
         cfg["agent"]["hidden_size"] = width
-        assert contract.check("ictx-train", "noxi", cfg)
+        assert check("ictx-train", "noxi", cfg)
     cfg = train_config("ictx")
     cfg["agent"].update(hidden_size=1024, num_rnn_layers=1, rnn_cell="rnn")
     ms = contract.mismatches("ictx-ppo-train", "noxi", cfg)
@@ -367,9 +373,9 @@ def test_budget_fields_absent_everywhere_fail_loudly():
 
 def test_unknown_kind_and_arm_are_refused():
     with pytest.raises(contract.ContractError, match="unknown kind"):
-        contract.check("iw-train", "noxi", iw_config())
+        check("iw-train", "noxi", iw_config())
     with pytest.raises(contract.ContractError, match="arm 'both'"):
-        contract.check("iw-pretrain", "both", iw_config())
+        check("iw-pretrain", "both", iw_config())
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +385,7 @@ def test_unknown_kind_and_arm_are_refused():
 def test_protocol_settings_are_checked():
     sha = registered_testset()
     good = protocol_config("iw", iw_config(), sha)
-    assert contract.check("iw-protocol", "noxi", good)
+    assert check("iw-protocol", "noxi", good)
     bad = dict(good, sampled=False, store_cap=100, eval_cap=200, blockend_episodes=10,
                goal_radius=0.5, ends_on_arrival=False, start_cells="random",
                n_arenas=5, schedule=150)
@@ -393,7 +399,7 @@ def test_k10pass_is_the_in_context_agents_only():
     sha = registered_testset()
     ictx = protocol_config("ictx", train_config("ictx"), sha, schedule="k10pass",
                            n_arenas=30)
-    assert contract.check("ictx-protocol", "noxi", ictx)
+    assert check("ictx-protocol", "noxi", ictx)
     iw = protocol_config("iw", iw_config(), sha, schedule="k10pass")
     assert [m.key for m in contract.mismatches("iw-protocol", "noxi", iw)] == ["schedule"]
 
@@ -408,7 +414,7 @@ def test_k10pass_carries_the_state_and_evaluates_from_copies():
     assert keys == {"carry_state", "trials_per_new_arena", "blockend_from_state_copies"}
     # A per-arena schedule does not need them.
     plain = protocol_config("ictx", train_config("ictx"), sha, schedule=200)
-    assert contract.check("ictx-protocol", "noxi", plain)
+    assert check("ictx-protocol", "noxi", plain)
 
 
 def test_the_model_under_test_is_checked_through_train_config():
@@ -440,7 +446,7 @@ def test_the_training_kind_names_how_the_model_was_made():
     tc = train_config("ictx", "xi")
     tc["agent"]["init_log_std"] = -0.5
     ppo = protocol_config("ictx", tc, sha, train_kind="ictx-ppo-train")
-    assert contract.check("ictx-protocol", "xi", ppo)
+    assert check("ictx-protocol", "xi", ppo)
     dagger = protocol_config("ictx", tc, sha, train_kind="ictx-train")
     assert [m.key for m in contract.mismatches("ictx-protocol", "xi", dagger)] == [
         "agent.init_log_std"]
@@ -468,8 +474,8 @@ def test_test_sets_need_final_and_tuning_sets_forbid_it():
     tc = agenthash_config()
     ok_test = protocol_config("agenthash", tc, test_sha, final=True)
     ok_tune = protocol_config("agenthash", tc, tune_sha, final=False)
-    assert contract.check("agenthash-protocol", "noxi", ok_test)
-    assert contract.check("agenthash-protocol", "noxi", ok_tune)
+    assert check("agenthash-protocol", "noxi", ok_test)
+    assert check("agenthash-protocol", "noxi", ok_tune)
     for cfg in (dict(ok_test, final=False), dict(ok_tune, final=True)):
         assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
             "final"]
@@ -579,7 +585,7 @@ def test_agenthash_values_come_from_its_run():
             hits = contract._lookup(cfg, name)
             assert hits, name
             for path, got in hits:
-                assert contract._same(want, got), (path, want, got)
+                assert contract._matches(contract._frozen(want), got), (path, want, got)
     gen = c["environment"]["arenas"]["generator"]
     raw = agenthash_config()
     for k, v in gen.items():
@@ -703,12 +709,44 @@ def test_check_refuses_a_kind_of_another_model_than_the_run_id():
     with pytest.raises(contract.ContractError,
                        match="ictx-train is a ictx kind, but the run id names model iw"):
         contract.check("ictx-train", "noxi", cfg, run_model="iw")
+    with pytest.raises(TypeError):
+        contract.check("ictx-train", "noxi", cfg)              # run_model is required
+
+
+def test_agenthash_recall_is_seed_42s():
+    sha = registered_testset()
+    for block, key, bad in (("hopfield", "alpha", 1.0), ("hopfield", "steps", 2),
+                            ("hopfield", "init_mode", "pre_stored"),
+                            ("hopfield", "beta", 50.0),
+                            ("agent", "hopfield_mode", "discrete")):
+        tc = agenthash_config()
+        tc[block][key] = bad
+        cfg = protocol_config("agenthash", tc, sha)
+        assert [m.key for m in contract.mismatches("agenthash-protocol", "noxi", cfg)] == [
+            f"{block}.{key}"], key
+    tc = agenthash_config()
+    tc["hopfield"]["beta"] = None                          # the encoder's gain, 100
+    assert check("agenthash-protocol", "noxi", protocol_config("agenthash", tc, sha))
+    # A dotted name reads one block: an alpha elsewhere is not Agent-HaSH's.
+    assert contract._lookup({"hopfield": {"alpha": 1}, "bc": {"alpha": 2}},
+                            "hopfield.alpha") == [("hopfield.alpha", 1)]
+
+
+def test_the_arena_stream_is_the_config_seeds():
+    for kind, model in KIND_MODEL.items():
+        cfg = train_config(model)
+        cfg["arena_stream"] = "/pm/streams/stream_43.jsonl.gz"
+        ms = contract.mismatches(kind, "noxi", cfg)
+        assert [m.key for m in ms] == ["arena_stream"], kind
+        assert "stream_42.jsonl.gz" in str(ms[0])
+        cfg["seed"] = 43
+        assert contract.mismatches(kind, "noxi", cfg) == [], kind
 
 
 def test_the_protocol_reads_the_registered_test_set_file():
     sha = registered_testset()
     ok = protocol_config("agenthash", agenthash_config(), sha)
-    assert contract.check("agenthash-protocol", "noxi", ok)
+    assert check("agenthash-protocol", "noxi", ok)
     f = contract.paths.testsets_dir(42) / "test_p0_n30.json"
     # The config must name the registered file.
     for bad in (None, "/elsewhere/test_p0_n30.json"):

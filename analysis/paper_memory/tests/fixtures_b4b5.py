@@ -185,12 +185,12 @@ def synthetic_per_update(K: int = 3, schedule: int = 2) -> dict[str, np.ndarray]
 def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p0") -> str:
     """A complete, non-contract protocol-shaped run with both records written:
     a smoke or regression id, since a paper protocol run needs a contract kind
-    (contract_protocol_run)."""
+    (contract_protocol_run). Marked final, so results.table reads it."""
     contract.install()
     rid = store.parse_run_id(run_id)
     store.plan_run(run_id, rid.kind, {"config": {"blockend_episodes": 4},
                                        "model": rid.model.split("-")[0],
-                                       "method": "ewc"})
+                                       "method": "ewc", "final": True})
     store.write_record(run_id, store.BLOCKEND, synthetic_blockend())
     store.write_record(run_id, store.PER_UPDATE, synthetic_per_update())
     store.set_status(run_id, "running", job="101")
@@ -202,14 +202,18 @@ PAPER_RUN = "T2-iw-ewc-noxi-s42@final--10x10--p0"
 
 
 def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str:
-    """A paper iw protocol run under contract kind iw-protocol: 10 arenas,
-    schedule 10, 20 block-end episodes, on a registered test set."""
-    sha = registered_testset()
+    """A paper iw protocol run under contract kind iw-protocol: the id's arena
+    count and schedule, 20 block-end episodes, on the registered set the id
+    names (a test set, or a tuning set, final False, for protocol seeds from
+    9001)."""
     rid = store.parse_run_id(run_id)
+    final = rid.protocol_seed < 9001
+    sha = (registered_testset(stream=rid.seed, seed=rid.protocol_seed) if final else
+           registered_testset(stream=rid.seed, kind="tune", seed=rid.protocol_seed, n=10))
     cfg = protocol_config("iw", iw_config(rid.arm), sha, n_arenas=rid.n_arenas,
-                          schedule=rid.schedule)
+                          schedule=rid.schedule, final=final, stream=rid.seed)
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
-                                         "final": True, "method": "ewc",
+                                         "final": final, "method": "ewc",
                                          "contract_kind": "iw-protocol"})
     if complete:
         store.write_record(run_id, store.BLOCKEND, patterned_blockend(rid.n_arenas, 20))
