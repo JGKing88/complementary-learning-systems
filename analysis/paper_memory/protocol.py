@@ -72,13 +72,24 @@ segments on the boundary and carry the bar code, positions are clipped to
 the length is exact. Start cells lie outside the goal radius, so it is
 positive.
 
+Checkpoints. A run reads only a checkpoint its parent training recorded
+(``resolve_parent``): the parent is the training ``--pretraining`` names
+(``{training id}@{label}``) or else the run id's own, it is in the store, and
+the file is the one it recorded for the run id's label, still with the
+recorded sha256. Agent-HaSH's trainings finished before the store and are
+registered after the fact (``scripts/pm register-finished <dir>``).
+``plan_fields`` builds the manifest fields from the store and the files alone,
+so the launcher plans a run with the config the driver plans again.
+
     python -m analysis.paper_memory.protocol --run-id T1-agenthash-noxi-s42@final--10x10--p0 \\
-        --checkpoint .../navigate_final.pt --stream 42 --protocol-seed 0 --n-arenas 10 --episodes 10
+        --pretraining T1-agenthash-noxi-s42@final --stream 42 --protocol-seed 0 \\
+        --n-arenas 10 --episodes 10
 
 writes ``paths.run_dir(run_id)``: the manifest (through ``store``), a
 heartbeat, ``arenas.json`` (each arena's spec and the digest of its built walls
 and panorama), ``blockend.npz`` and ``per_update.npz``. ``--regression fig3``
-runs Cosyne Fig 3's arenas and settings instead, as a run outside the contract.
+runs Cosyne Fig 3's arenas and settings instead, as a run outside the contract
+under a ``regression--`` id; test runs use ``smoke--`` ids.
 """
 from __future__ import annotations
 
@@ -645,29 +656,121 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
 
 
 # ---------------------------------------------------------------------------
+# The checkpoint a run reads
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Parent:
+    """The checkpoint a protocol run reads, as its parent training recorded it."""
+    training: str           # the store training
+    label: str              # the run id's checkpoint label
+    path: str               # the file the training recorded
+    sha256: str             # the sha256 it recorded, which the file still has
+    manifest: dict          # the training's manifest
+
+    @property
+    def pretraining(self) -> str:
+        """``{training id}@{label}``, as the config and the tranche file name it."""
+        return f"{self.training}@{self.label}"
+
+
+def resolve_parent(run_id: str, *, pretraining: str | None = None,
+                   checkpoint: str | None = None) -> Parent:
+    """The checkpoint ``run_id`` reads, from its parent training's record.
+
+    The parent is the training ``pretraining`` names (``{training id}@{label}``,
+    the label being the run id's), or else the run id's own training. It must
+    be in the store (``PM_ROOT``), not failed or killed, and complete if the
+    label is ``final``. The file is the one it recorded for the label
+    (``store.recorded_checkpoint``: a registered training's checkpoint_sha256,
+    a store training's ``checkpoints``), and it must still have the recorded
+    sha256. ``checkpoint``, if given, must be that file. A file the parent
+    never recorded is refused, as the store refuses it at plan time
+    (``store._parent_problems``), for smoke and regression ids too.
+    """
+    rid = store.parse_run_id(run_id)
+    if rid.shape != "protocol":
+        raise ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
+    if pretraining is None:
+        training, label = rid.training_id, rid.checkpoint
+    else:
+        if not (isinstance(pretraining, str) and pretraining.count("@") == 1):
+            raise ProtocolError(f"{run_id}: pretraining {pretraining!r} is not "
+                                "{training id}@{label}")
+        training, label = pretraining.split("@")
+        if label != rid.checkpoint:
+            raise ProtocolError(f"{run_id}: pretraining {pretraining} reads @{label}, but "
+                                f"the run id reads @{rid.checkpoint}")
+    try:
+        t = store.parse_run_id(training)
+    except store.StoreError as exc:
+        raise ProtocolError(f"{run_id}: the parent {training!r}: {exc}") from None
+    if t.shape != "training":
+        raise ProtocolError(f"{run_id}: the parent {training} is a {t.shape} id, not a "
+                            "training's")
+    name = store.checkpoint_file(label, t.thread)
+    if name is None:
+        raise ProtocolError(f"{run_id}: @{label} names no checkpoint file (final, a step "
+                            "target such as 16M, or u<N> in thread T1)")
+    try:
+        pm = store.read_manifest(training)
+    except store.StoreError:
+        raise ProtocolError(
+            f"{run_id}: the store ({paths.root()}) has no training {training}. A protocol "
+            "run reads only a checkpoint its parent training recorded: register a "
+            "finished Agent-HaSH training with `scripts/pm register-finished <dir>`, or "
+            "name the parent with --pretraining <training id>@<label>") from None
+    status = pm.get("status")
+    if status in store.STOPPED:
+        raise ProtocolError(f"{run_id}: the parent training {training} is {status} "
+                            f"({str(pm.get('reason'))[:200]}); its checkpoints are not tested")
+    if label == "final" and status != "complete":
+        raise ProtocolError(f"{run_id}: @final reads a complete training, and {training} "
+                            f"is {status}")
+    rec = store.recorded_checkpoint(pm, name)
+    if rec is None:
+        raise ProtocolError(
+            f"{run_id}: the parent training {training} recorded no {name}. A protocol run "
+            "reads only a checkpoint its parent recorded (registration's checkpoint_sha256, "
+            "or the checkpoints the trainer records as it writes them)")
+    path, sha = str(rec[0]), rec[1]
+    if checkpoint is not None and os.path.realpath(checkpoint) != os.path.realpath(path):
+        raise ProtocolError(f"{run_id}: --checkpoint {checkpoint} is not {path}, the file "
+                            f"{training} recorded for @{label}")
+    got = store.file_sha256(path) if os.path.isfile(path) else None
+    if got != sha:
+        raise ProtocolError(f"{run_id}: {path} "
+                            + ("does not exist" if got is None else f"has sha256 {got}")
+                            + f", but {training} recorded sha256 {sha} for it")
+    return Parent(training=training, label=label, path=path, sha256=sha, manifest=pm)
+
+
+# ---------------------------------------------------------------------------
 # Configs and runs in the store
 # ---------------------------------------------------------------------------
 
-def _file_sha256(path) -> str:
-    return store.file_sha256(path)
-
-
 def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule: int,
                     train_config: dict, checkpoint: str, adapter: dict,
-                    batched: bool = True, regression: str | None = None) -> dict:
+                    batched: bool = True, regression: str | None = None,
+                    checkpoint_sha256: str | None = None, train_kind: str | None = None,
+                    pretraining: str | None = None) -> dict:
     """The run's config: every key ``contract.check`` reads for protocol kinds,
     plus how this driver keys and records episodes.
 
     For a contract run the test set is the stream's ``test`` or ``tune`` set
-    of ``protocol_seed`` and its hash comes from the store's ``sha256.json``.
-    ``regression="fig3"`` is Cosyne Fig 3's arenas and settings: no test set,
-    goal radius 0.5, and never a contract run.
+    of ``protocol_seed``: its hash comes from the store's ``sha256.json`` and
+    ``testset_file`` is its path. ``regression="fig3"`` is Cosyne Fig 3's
+    arenas and settings: no test set, goal radius 0.5, and never a contract
+    run. ``train_config``, ``train_kind`` and ``pretraining`` say which model
+    runs: the parent training's config and contract kind, and
+    ``{training id}@{label}`` (``plan_fields`` takes all three from the
+    parent's record). ``checkpoint_sha256`` defaults to the file's hash.
     """
     if regression not in (None, "fig3"):
         raise ValueError(f"unknown regression {regression!r}")
     numerics = set_numerics()
     if regression == "fig3":
-        kind, sha, final = None, None, False
+        sha, final, testset_file = None, False, None
         goal_radius = FIG3["goal_radius"]
         arenas = {"source": "fig3 --env_seed", "env_seed": int(protocol_seed),
                   "rule": FIG3_ARENA_RULE}
@@ -675,6 +778,7 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         kind = testsets.kind_of(protocol_seed)
         sha = testsets.set_sha256(stream, protocol_seed, kind)
         final = kind == "test"
+        testset_file = str(testsets.testset_path(stream, protocol_seed, kind))
         goal_radius = GOAL_RADIUS
         arenas = {"source": "testset", "kind": kind,
                   "file": testsets.file_name(kind, protocol_seed),
@@ -692,11 +796,15 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         "stream": int(stream),
         "protocol_seed": int(protocol_seed),
         "testset_hash": sha,
+        "testset_file": testset_file,
         "final": final,
         "train_config": train_config,
+        "train_kind": train_kind,
+        "pretraining": pretraining,
         "learner": "none",
         "checkpoint": str(checkpoint),
-        "checkpoint_sha256": _file_sha256(checkpoint),
+        "checkpoint_sha256": (checkpoint_sha256 if checkpoint_sha256 is not None
+                              else store.file_sha256(checkpoint)),
         "adapter": {k: v for k, v in adapter.items() if k != "config_keys"},
         "arenas": arenas,
         "batched_eval": bool(batched),
@@ -712,6 +820,120 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
     }
     cfg.update(adapter.get("config_keys", {}))
     return cfg
+
+
+def protocol_fields(config: dict, *, contract_kind: str | None, model: str,
+                    method: str | None = None, note: str | None = None,
+                    parent_checkpoint: str | None = None) -> dict:
+    """``store.plan_run``'s fields for a run with this config. The parent
+    checkpoint defaults to the config's ``checkpoint``."""
+    return {"config": config, "model": model, "method": method,
+            "stream": config["stream"], "protocol_seed": config["protocol_seed"],
+            "schedule": config["schedule"], "n_arenas": config["n_arenas"],
+            "parent_checkpoint": (parent_checkpoint if parent_checkpoint is not None
+                                  else config.get("checkpoint")),
+            "testset_hash": config.get("testset_hash"),
+            "final": bool(config.get("final")), "contract_kind": contract_kind,
+            "note": note}
+
+
+def _driver_parser(**kw) -> argparse.ArgumentParser:
+    """The flags beside the launcher's fixed ones (``--run-id``, ``--checkpoint``,
+    ``--pretraining``, ``--stream``, ``--protocol-seed``, ``--n-arenas``,
+    ``--episodes``, ``--log``): what a tranche's ``driver_args`` may hold."""
+    p = argparse.ArgumentParser(add_help=False, **kw)
+    p.add_argument("--regression", choices=["fig3"], default=None,
+                   help="Cosyne Fig 3's arenas (--env_seed = protocol seed) and "
+                        "settings; a run outside the contract, under a regression-- id")
+    p.add_argument("--unbatched", action="store_true",
+                   help="evaluation episodes one at a time (same actions, slower)")
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--scaffold-cache", default=None,
+                   help="prep_scaffold directory; default: the content-addressed "
+                        "cache under $CLS_RUNS/scaffold_cache")
+    return p
+
+
+def _driver_opts(driver_args) -> argparse.Namespace:
+    args = [str(a) for a in driver_args]
+    try:
+        opts, rest = _driver_parser(exit_on_error=False).parse_known_args(args)
+    except argparse.ArgumentError as exc:
+        raise ProtocolError(f"driver args {args}: {exc}") from None
+    if rest:
+        raise ProtocolError(f"driver args {args}: {rest} are not this driver's flags "
+                            "(--regression, --unbatched, --device, --scaffold-cache)")
+    return opts
+
+
+def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, stream: int,
+          protocol_seed: int, n_arenas: int, episodes: int,
+          driver_args=()) -> tuple[dict, Parent]:
+    from .agenthash_adapter import describe_model
+
+    opts = _driver_opts(driver_args)
+    rid = store.parse_run_id(run_id)
+    if rid.shape != "protocol":
+        raise ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
+    if store.model_family(rid.model) != "agenthash":
+        raise ProtocolError(f"{run_id}: this driver runs Agent-HaSH, not "
+                            f"{store.model_family(rid.model)!r}")
+    if isinstance(episodes, bool) or not isinstance(episodes, int):
+        raise ProtocolError(f"{run_id}: episodes {episodes!r}; this driver runs a number "
+                            "of store-allowed episodes per arena")
+    said = {"stream": (int(stream), rid.seed), "protocol seed": (protocol_seed, rid.protocol_seed),
+            "arena count": (n_arenas, rid.n_arenas), "schedule": (episodes, rid.schedule)}
+    wrong = [f"{k} {a!r} (the run id says {b!r})" for k, (a, b) in said.items() if a != b]
+    if wrong:
+        raise ProtocolError(f"{run_id}: " + "; ".join(wrong) + ". A model is tested on its "
+                            "own stream, and the id names the run")
+    if opts.regression == "fig3":
+        if rid.kind != "regression":
+            raise ProtocolError(f"{run_id}: the fig3 regression runs under a regression-- id")
+        if n_arenas != FIG3["n_arenas"] or episodes != FIG3["schedule"]:
+            raise ProtocolError(f"the fig3 regression is {FIG3['n_arenas']} arenas x "
+                                f"{FIG3['schedule']} episodes")
+    parent = resolve_parent(run_id, pretraining=pretraining, checkpoint=checkpoint)
+    train_config = parent.manifest.get("config")
+    if not isinstance(train_config, dict):
+        raise ProtocolError(f"{run_id}: the parent training {parent.training}'s manifest "
+                            "holds no config")
+    cfg = protocol_config(
+        stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas, schedule=episodes,
+        train_config=train_config, checkpoint=parent.path,
+        adapter=describe_model(train_config, parent.path), batched=not opts.unbatched,
+        regression=opts.regression, checkpoint_sha256=parent.sha256,
+        train_kind=(parent.manifest.get("contract") or {}).get("kind"),
+        pretraining=parent.pretraining)
+    if opts.regression == "fig3":
+        fields = protocol_fields(
+            cfg, contract_kind=None, model="agenthash", method="regression-fig3",
+            note=("regression run (Cosyne Fig 3's arenas and settings, runbook 3.3 "
+                  "acceptance 1); not a contract run"), parent_checkpoint=parent.path)
+    else:
+        fields = protocol_fields(cfg, contract_kind="agenthash-protocol", model="agenthash",
+                                 parent_checkpoint=parent.path)
+    return fields, parent
+
+
+def plan_fields(run_id: str, *, checkpoint: str | None = None,
+                pretraining: str | None = None, stream: int, protocol_seed: int,
+                n_arenas: int, episodes: int, driver_args=()) -> dict:
+    """The manifest fields this driver plans for an Agent-HaSH run, so the
+    launcher (B7) plans the run with the config the driver will plan again.
+
+    Built from the store and the files alone, without the scaffold, the
+    weights or a GPU. The checkpoint is the one the parent training recorded
+    (``resolve_parent``); ``train_config`` and ``train_kind`` are the parent's
+    config and contract kind, and ``pretraining`` names it, so a run planned
+    with ``pretraining`` given and one left to the run id's own training get
+    the same config. ``driver_args`` may hold ``--regression fig3``,
+    ``--unbatched``, ``--device`` and ``--scaffold-cache``; the first two
+    change the config.
+    """
+    return _plan(run_id, checkpoint=checkpoint, pretraining=pretraining, stream=stream,
+                 protocol_seed=protocol_seed, n_arenas=n_arenas, episodes=episodes,
+                 driver_args=driver_args)[0]
 
 
 def _git_code() -> dict:
@@ -731,16 +953,18 @@ def _on_sigterm(signum, frame):
 
 def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
             contract_kind: str | None, model: str, method: str | None = None,
-            note: str | None = None, batched: bool = True, log: str | None = None,
+            note: str | None = None, parent_checkpoint: str | None = None,
+            batched: bool = True, log: str | None = None,
             action_log: ActionLog | None = None) -> dict:
     """Run one protocol run into the store and return its manifest.
 
-    Checks the contract (for a contract kind), plans the run (a no-op if a
-    launcher planned it with the same config), moves it to running, writes
-    heartbeats, ``arenas.json`` and both records, and marks it complete. Any
-    error marks it failed, and SIGTERM marks it killed, with the reason.
-    The config must record this process's numerics (``protocol_config``
-    writes them; ``set_numerics``).
+    Checks the contract (for a contract kind, with the run id's model), plans
+    the run under the run id's kind (a no-op if a launcher planned it with
+    the same config; a run planned with no code gets this process's code,
+    ``store.record_code``), moves it to running, writes heartbeats, ``arenas.json``
+    and both records, and marks it complete. Any error marks it failed, and
+    SIGTERM marks it killed, with the reason. The config must record this
+    process's numerics (``protocol_config`` writes them; ``set_numerics``).
     """
     numerics = set_numerics()
     wrong = {k: (config.get(k, "missing"), v) for k, v in numerics.items()
@@ -748,17 +972,19 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     if wrong:
         raise ProtocolError(f"config numerics differ from this process's "
                             f"(config, process): {wrong}; build it with protocol_config")
-    rid = store.validate_run_id(run_id, "protocol")
+    rid = store.parse_run_id(run_id)
+    if rid.shape != "protocol":
+        raise ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
     if contract_kind is not None:
-        contract.check(contract_kind, rid.arm, config)
-    fields = {"config": config, "model": model, "method": method,
-              "stream": config["stream"], "protocol_seed": config["protocol_seed"],
-              "schedule": config["schedule"], "n_arenas": config["n_arenas"],
-              "parent_checkpoint": config.get("checkpoint"),
-              "testset_hash": config.get("testset_hash"),
-              "final": bool(config.get("final")), "contract_kind": contract_kind,
-              "code": _git_code(), "note": note}
-    store.plan_run(run_id, "protocol", fields)
+        contract.check(contract_kind, rid.arm, config, run_model=store.model_family(rid.model))
+    fields = protocol_fields(config, contract_kind=contract_kind, model=model, method=method,
+                             note=note, parent_checkpoint=parent_checkpoint)
+    fields["code"] = _git_code()
+    m = store.plan_run(run_id, rid.kind, fields)
+    if fields["code"].get("sha") and not (m.get("code") or {}).get("sha"):
+        # Planned before this code's snapshot existed and not recorded since
+        # (the launcher records it when it submits): the code that runs it.
+        store.record_code(run_id, fields["code"])
     d = paths.run_dir(run_id)
     if log:
         store.link_log(d, log)
@@ -808,76 +1034,87 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
 # One Agent-HaSH run, as the launcher's workers call it
 # ---------------------------------------------------------------------------
 
-def agenthash_run(run_id: str, *, checkpoint: str, stream: int, protocol_seed: int,
+def check_model_is_planned(model, config: dict, parent: Parent) -> None:
+    """The loaded model is the one the config planned: its file is the parent
+    checkpoint, its config is the config's ``train_config`` (up to the
+    parent's recorded derived fields, ``store.config_changes``), and its
+    adapter describes itself as the config says."""
+    from .agenthash_adapter import AgentHashAdapter
+
+    if os.path.realpath(model.checkpoint) != os.path.realpath(parent.path):
+        raise ProtocolError(f"the loaded model is {model.checkpoint}, not {parent.path}, "
+                            f"the file {parent.training} recorded")
+    changed = store.config_changes(config["train_config"], model.raw_config,
+                                   parent.manifest.get("derived"))
+    if changed:
+        raise ProtocolError(f"the checkpoint {parent.path}'s config differs from "
+                            f"{parent.training}'s recorded config in {changed[:6]}")
+    live = AgentHashAdapter(model).describe()
+    keys = live.pop("config_keys")
+    planned = dict(config["adapter"])
+    live.pop("checkpoint")                  # the files agree (realpath, above)
+    planned.pop("checkpoint", None)
+    if live != planned or any(config.get(k) != v for k, v in keys.items()):
+        raise ProtocolError(f"the adapter describes itself as {live} with {keys}, but the "
+                            f"config planned {planned}")
+
+
+def agenthash_run(run_id: str, *, checkpoint: str | None = None,
+                  pretraining: str | None = None, stream: int, protocol_seed: int,
                   n_arenas: int, episodes: int, regression: str | None = None,
                   batched: bool = True, device: str = "cuda",
                   scaffold_cache: str | None = None, model=None,
                   log: str | None = None) -> dict:
-    """Plan and run one Agent-HaSH protocol run; see ``execute``.
+    """Plan and run one Agent-HaSH protocol run; see ``plan_fields`` and
+    ``execute``.
 
-    ``model`` reuses a loaded ``AgentHashModel`` (its scaffold and weights)
-    across runs in one process; each run gets a fresh memory.
+    The checkpoint is the one the parent training recorded (``resolve_parent``;
+    ``checkpoint``, if given, must be it). ``model`` reuses a loaded
+    ``AgentHashModel`` (its scaffold and weights) across runs in one process;
+    each run gets a fresh memory.
     """
     from .agenthash_adapter import AgentHashAdapter, AgentHashModel
 
     set_numerics()
-    rid = store.validate_run_id(run_id, "protocol")
-    if rid.seed != int(stream):
-        raise ProtocolError(f"run id {run_id} names training seed {rid.seed}; "
-                            f"a model is tested on its own stream, not stream {stream}")
+    driver_args = ((["--regression", regression] if regression else [])
+                   + ([] if batched else ["--unbatched"]))
+    fields, parent = _plan(run_id, checkpoint=checkpoint, pretraining=pretraining,
+                           stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
+                           episodes=episodes, driver_args=driver_args)
+    cfg = fields["config"]
     if model is None:
-        model = AgentHashModel.load(checkpoint, device=device, scaffold_cache=scaffold_cache)
-    elif os.path.realpath(model.checkpoint) != os.path.realpath(checkpoint):
-        raise ProtocolError(f"loaded model is {model.checkpoint}, not {checkpoint}")
+        model = AgentHashModel.load(parent.path, device=device, scaffold_cache=scaffold_cache)
+    check_model_is_planned(model, cfg, parent)
     adapter = AgentHashAdapter(model)
-    cfg = protocol_config(stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
-                          schedule=episodes, train_config=model.raw_config,
-                          checkpoint=checkpoint, adapter=adapter.describe(),
-                          batched=batched, regression=regression)
-    env_cfg = model.cfg.env
     if regression == "fig3":
-        if n_arenas != FIG3["n_arenas"] or episodes != FIG3["schedule"]:
-            raise ProtocolError(f"the fig3 regression is {FIG3['n_arenas']} arenas x "
-                                f"{FIG3['schedule']} episodes")
         specs = fig3_arena_specs(model.cfg, protocol_seed, n_arenas)
-        contract_kind = None
-        note = ("regression run (Cosyne Fig 3's arenas and settings, runbook 3.3 "
-                "acceptance 1); not a contract run")
-        method = "regression-fig3"
     else:
         specs = testsets.load(stream, protocol_seed, testsets.kind_of(protocol_seed),
                               n_arenas)
-        contract_kind = "agenthash-protocol"
-        note = None
-        method = None
-    arenas = build_arenas(specs, env_cfg, model.cfg.agent.movement_mode,
+    arenas = build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                           cfg["goal_radius"])
-    return execute(run_id, adapter, arenas, cfg, contract_kind=contract_kind,
-                   model="agenthash", method=method, note=note, batched=batched,
-                   log=log)
+    return execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
+                   model=fields["model"], method=fields["method"], note=fields["note"],
+                   parent_checkpoint=fields["parent_checkpoint"], batched=batched, log=log)
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m analysis.paper_memory.protocol",
+        prog="python -m analysis.paper_memory.protocol", parents=[_driver_parser()],
         description="Run one Agent-HaSH protocol run into the results store "
                     "(PM_ROOT overrides the store's root).")
     p.add_argument("--run-id", required=True)
-    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--checkpoint", default=None,
+                   help="the checkpoint file; default: the one the parent training "
+                        "recorded for the run id's label, which this must be if given")
+    p.add_argument("--pretraining", default=None,
+                   help="the parent as <training id>@<label>, as the run id and the "
+                        "tranche name it; default: the run id's own training")
     p.add_argument("--stream", type=int, required=True)
     p.add_argument("--protocol-seed", type=int, required=True)
     p.add_argument("--n-arenas", type=int, required=True)
     p.add_argument("--episodes", type=int, required=True,
                    help="store-allowed episodes per arena (the schedule)")
-    p.add_argument("--regression", choices=["fig3"], default=None,
-                   help="Cosyne Fig 3's arenas (--env_seed = protocol seed) and "
-                        "settings; a run outside the contract")
-    p.add_argument("--unbatched", action="store_true",
-                   help="evaluation episodes one at a time (same actions, slower)")
-    p.add_argument("--device", default="cuda")
-    p.add_argument("--scaffold-cache", default=None,
-                   help="prep_scaffold directory; default: the content-addressed "
-                        "cache under $CLS_RUNS/scaffold_cache")
     p.add_argument("--log", default=None, help="Slurm log to link as the run's log")
     return p
 
@@ -885,11 +1122,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     t0 = time.time()
-    m = agenthash_run(args.run_id, checkpoint=args.checkpoint, stream=args.stream,
-                      protocol_seed=args.protocol_seed, n_arenas=args.n_arenas,
-                      episodes=args.episodes, regression=args.regression,
-                      batched=not args.unbatched, device=args.device,
-                      scaffold_cache=args.scaffold_cache, log=args.log)
+    m = agenthash_run(args.run_id, checkpoint=args.checkpoint, pretraining=args.pretraining,
+                      stream=args.stream, protocol_seed=args.protocol_seed,
+                      n_arenas=args.n_arenas, episodes=args.episodes,
+                      regression=args.regression, batched=not args.unbatched,
+                      device=args.device, scaffold_cache=args.scaffold_cache, log=args.log)
     gpu = ""
     torch = sys.modules.get("torch")
     if torch is not None and torch.cuda.is_available():
