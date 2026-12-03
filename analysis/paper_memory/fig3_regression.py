@@ -66,9 +66,12 @@ def _cl_results():
 def history_from_run(rid: str) -> dict:
     """A run's per-update record as a Fig 3 history (``trace``, ``blocks`` and
     the store-allowed episodes' ``train_trace``, steps numbered from 1), so Fig
-    3's scorer reads it unchanged."""
-    pu = store.load_record(rid, store.PER_UPDATE)
+    3's scorer reads it unchanged. The run must be complete."""
     m = store.read_manifest(rid)
+    if m["status"] != "complete":
+        raise store.StoreError(f"{rid} is {m['status']}, not complete; only a complete "
+                               "run's record is compared")
+    pu = store.load_record(rid, store.PER_UPDATE)
     S, K = int(m["schedule"]), int(m["n_arenas"])
     trace, train_trace = [], []
     for t in range(K * S):
