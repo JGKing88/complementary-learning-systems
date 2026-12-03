@@ -16,10 +16,18 @@ from the first (``--teacher_mode goal``) at 0.9 of the step range
 the run's reward, shaping included (``--sup_value_targets ppo``), so PPO at
 test starts from a critic of the returns it will train on.
 
-The second pretraining (B12) starts the same agent from Agent-HaSH's trained
-controller (``--warm_start_controller``, ``policy/controller_transplant.py``).
-The xi arms put xi last (``--encoded_state_last``) so that B12's xi columns,
-at zero, leave the controller's outputs bit-identical.
+The second pretraining (B12) is Agent-HaSH's trained controller itself, in
+the in-weights agent's layout (``--warm_start_controller``,
+``policy/controller_transplant.py``), with no native training after it ("the
+pretraining is identical", plan section 2.5). A warm-started run writes the
+transplanted agent as ``navigate_s0.pt``, a zero-update checkpoint in the
+step-target format, beside ``controller_transplant.json``, so a protocol run
+loads it as it loads a native ``navigate_s1M.pt``; ``--warm_start_only`` ends
+the run there. The xi arms put xi last (``--encoded_state_last``) so that
+B12's xi columns, at zero, leave the controller's outputs bit-identical.
+
+Every step-target checkpoint of a run on ``--arena_stream`` also records the
+stream and how far along it the run is (``stream_record``).
 
 This module holds the flags, their config fields and their checks, so the
 edits to ``train_navigate.py`` stay a few lines.
@@ -35,12 +43,15 @@ import torch
 TEACHER_MODES = ("search_then_goal", "goal")
 VALUE_TARGETS = ("mc", "ppo")
 REPORT_NAME = "controller_transplant.json"
+# Not step_targets.filename(0), which reads "navigate_s0G.pt".
+ZERO_UPDATE_NAME = "navigate_s0.pt"
 
 CFG_FIELDS = {
     "teacher_mode": ("teacher_mode",),
     "label_speed_frac": ("label_speed_frac",),
     "sup_value_targets": ("sup_value_targets",),
     "warm_start_controller": ("warm_start_controller",),
+    "warm_start_only": ("warm_start_only",),
     "encoded_state_last": ("agent.encoded_state_last",),
 }
 
@@ -69,7 +80,16 @@ def add_args(p: argparse.ArgumentParser) -> None:
                         "Agent-HaSH's). Its memory readouts' input columns are "
                         "dropped (zero for an agent without memory), xi's are "
                         "added at zero, and any other difference is refused "
-                        "(policy/controller_transplant.py). A fresh run only.")
+                        "(policy/controller_transplant.py). A fresh run only. "
+                        "The transplanted agent is written as navigate_s0.pt, "
+                        "a zero-update checkpoint in the step-target format.")
+    g.add_argument("--warm_start_only", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="With --warm_start_controller: write navigate_s0.pt, "
+                        "navigate_final.pt and controller_transplant.json and "
+                        "end the run before its first update (B12, the "
+                        "transplanted controller with no native training). The "
+                        "schedule is parsed and recorded but never runs.")
     g.add_argument("--encoded_state_last", action=argparse.BooleanOptionalAction,
                    default=None,
                    help="Put the xi channel after every other input channel "
@@ -118,6 +138,16 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
             cfg.warm_start_controller = None
         elif not continuing and not os.path.isfile(cfg.warm_start_controller):
             fail(f"--warm_start_controller {cfg.warm_start_controller}: no such file")
+    if cfg.warm_start_only:
+        if load_checkpoint is not None:
+            if "warm_start_only" in typed:
+                fail("--warm_start_only ends a warm-started run before its first "
+                     "update; a --load_checkpoint fork has nothing to transplant")
+            # Inherited from a warm-start-only parent (navigate_s0.pt): a fork
+            # of it trains.
+            cfg.warm_start_only = False
+        elif not cfg.warm_start_controller:
+            fail("--warm_start_only needs --warm_start_controller")
 
 
 def describe(cfg) -> str:
@@ -149,5 +179,73 @@ def write_report(save_dir: str, report: dict) -> None:
         json.dump(report, f, indent=1)
 
 
+def stream_record(refresher, update: int) -> dict | None:
+    """The arena stream a run trains on and where it is: the file, its
+    digest and seed, its length, and the line update ``update`` trained on
+    (lines cycle: update u reads line ((u - 1) mod n) + 1). None without
+    ``--arena_stream``. Update 0 (B12's zero-update checkpoint) has trained
+    on no line."""
+    stream = getattr(refresher, "stream", None)
+    if stream is None:
+        return None
+    n = len(stream)
+    return {"file": stream.path,
+            "file_sha256": stream.meta.get("file_sha256"),
+            "seed": stream.seed,
+            "n_lines": n,
+            "update": int(update),
+            "line": stream.line(update) if update > 0 else None,
+            "passes_completed": int(update) // n if n else None}
+
+
+def save_zero_update(cfg, agent, world_spec, refresher, report: dict) -> str:
+    """B12: the transplanted agent as ``navigate_s0.pt``, the step-target
+    checkpoint format at update 0 and 0 env steps, with the transplant report
+    inside it as well as beside it. Returns the path."""
+    from dataclasses import asdict
+
+    import run_manifest
+
+    from . import link
+    payload = {
+        "agent_state_dict": agent.state_dict(),
+        "config": asdict(cfg),
+        "world_spec": world_spec,
+        "update": 0,
+        "cum_episodes": 0,
+        "cum_env_steps": 0,
+        "step_target": 0,
+        "controller_transplant": report,
+    }
+    rec = stream_record(refresher, 0)
+    if rec is not None:
+        payload["arena_stream"] = rec
+    os.makedirs(cfg.save_dir, exist_ok=True)
+    path = os.path.join(cfg.save_dir, ZERO_UPDATE_NAME)
+    link.atomic_torch_save(payload, path)
+    run_manifest.record_checkpoint(cfg.save_dir, ZERO_UPDATE_NAME, 0)
+    print(f"Zero-update checkpoint (the transplanted controller): {path}", flush=True)
+    return path
+
+
+def finish_warm_start_only(cfg, agent, world_spec) -> None:
+    """``--warm_start_only``: navigate_final.pt (the same weights), the run
+    marked finished, and the trainer's end line."""
+    from dataclasses import asdict
+
+    import run_manifest
+
+    from . import link
+    link.atomic_torch_save({"agent_state_dict": agent.state_dict(),
+                            "config": asdict(cfg), "world_spec": world_spec},
+                           os.path.join(cfg.save_dir, "navigate_final.pt"))
+    run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
+    run_manifest.finish(cfg.save_dir)
+    print(f"{link.TRAINING_DONE} reason=warm_start_only u=0 cum_env_steps=0",
+          flush=True)
+
+
 __all__ = ["CFG_FIELDS", "REPORT_NAME", "TEACHER_MODES", "VALUE_TARGETS",
-           "add_args", "check", "describe", "warm_start", "write_report"]
+           "ZERO_UPDATE_NAME", "add_args", "check", "describe",
+           "finish_warm_start_only", "save_zero_update", "stream_record",
+           "warm_start", "write_report"]

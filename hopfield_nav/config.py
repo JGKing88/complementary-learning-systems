@@ -785,6 +785,9 @@ class TrainConfig:
     # agent's readouts would be zero), adds xi's columns at zero in a xi arm,
     # and refuses any other difference. None = a fresh agent.
     warm_start_controller: str | None = None
+    # B12: end a warm-started run after writing the transplanted controller
+    # as navigate_s0.pt (and navigate_final.pt), before any update.
+    warm_start_only: bool = False
 
 
 @dataclass
