@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 import torch
 
+from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401
 from hopfield_nav.config import TrainConfig
 from hopfield_nav.memory import backend as mb
 from hopfield_nav.policy import channels
@@ -422,6 +423,86 @@ def test_check_on_a_fork_resets_inherited_knobs_and_refuses_typed_ones():
                  typed={"decode_pretrain_steps"})
 
 
+# ---------------------------------------------------------------------------
+# The parent a fork names
+# ---------------------------------------------------------------------------
+
+def test_note_parent_names_the_file_a_symlink_resolves_to(tmp_path):
+    from hopfield_nav.training import inweights
+    real = tmp_path / "pre" / "navigate_final.pt"
+    real.parent.mkdir()
+    real.write_bytes(b"pretrained")
+    link = tmp_path / "parent.pt"
+    link.symlink_to(real)
+    cfg = TrainConfig()
+    assert dp.note_parent(cfg, {dp.RECORD_KEY: {}}, str(link)) is True
+    assert cfg.decode_pretrain_parent == os.path.realpath(real)
+    assert cfg.decode_pretrain_parent_sha256 == inweights.file_sha256(str(real))
+    other = TrainConfig()
+    assert dp.note_parent(other, {}, str(link)) is False
+    assert other.decode_pretrain_parent is None
+
+
+def _store_parent(tmp_path, status="complete", record=True, sha=None):
+    """A decode pretraining's file and a hand-written store manifest for it."""
+    from analysis.paper_memory import store
+    from hopfield_nav.training import inweights
+    run = tmp_path / "runs" / "smoke--T0-dec-xi-aided-s7"
+    real = run / "ckpts" / "navigate_final.pt"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(b"pretrained")
+    cks = {}
+    if record:
+        cks["navigate_final.pt"] = {"path": str(real), "update": 0,
+                                    "sha256": sha or inweights.file_sha256(str(real))}
+    (run / store.MANIFEST).write_text(json.dumps(
+        {"run_id": run.name, "status": status, "checkpoints": cks}))
+    cfg = TrainConfig()
+    dp.note_parent(cfg, {dp.RECORD_KEY: {}}, str(real))
+    return cfg, {"pm_run_dir": str(run)}, real
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({}, None),
+    ({"status": "running"}, "is running, not complete"),
+    ({"status": "failed"}, "is failed, not complete"),
+    ({"record": False}, "recorded no sha256 for navigate_final.pt"),
+    ({"sha": "0" * 64}, "which the decode pretraining's store run"),
+])
+def test_a_fork_reads_a_store_pretraining_only_through_its_recorded_file(
+        tmp_path, over, needle):
+    import hopfield_nav.train_navigate as tn
+    cfg, parent_cfg, _ = _store_parent(tmp_path, **over)
+    got = tn._decode_parent_problems(cfg, parent_cfg)
+    if needle is None:
+        assert got == []
+    else:
+        assert len(got) == 1 and needle in got[0], got
+
+
+def test_a_fork_refuses_a_copy_of_the_recorded_file(tmp_path):
+    import shutil
+    import hopfield_nav.train_navigate as tn
+    cfg, parent_cfg, real = _store_parent(tmp_path)
+    copy = tmp_path / "copy" / "navigate_final.pt"
+    copy.parent.mkdir()
+    shutil.copyfile(real, copy)
+    dp.note_parent(cfg, {dp.RECORD_KEY: {}}, str(copy))
+    got = tn._decode_parent_problems(cfg, parent_cfg)
+    assert len(got) == 1 and "is not the file the decode pretraining's store run" in got[0]
+
+
+def test_a_store_fork_reads_only_a_store_pretraining(tmp_path):
+    import hopfield_nav.train_navigate as tn
+    cfg, _, _ = _store_parent(tmp_path)
+    assert tn._decode_parent_problems(cfg, {"pm_run_dir": None}) == []
+    cfg.pm_run_dir = str(tmp_path / "runs" / "smoke--T0-dec-life-xi-aided-s7")
+    got = tn._decode_parent_problems(cfg, {"pm_run_dir": None})
+    assert len(got) == 1 and "did not run in the results store" in got[0]
+    got = tn._decode_parent_problems(cfg, {"pm_run_dir": str(tmp_path / "nowhere")})
+    assert len(got) == 1 and "has no readable manifest" in got[0]
+
+
 def _sidecar(tmp_path, seed, **gen):
     p = tmp_path / f"stream_{seed}.jsonl.gz"
     p.write_bytes(b"")
@@ -573,7 +654,7 @@ def b15_runs(tmp_path_factory):
     export(7, root / "streams", run_dir=root / "drawn", n_updates=3)
     path = str(stream_path(7, root / "streams"))
     stream = ["--arena_stream", path]
-    out = {"root": root, "stream": path}
+    out = {"root": root, "stream": path, "env": env, "args": args}
     out["fresh"] = _run(args(root / "fresh") + stream, env)
     out["fork"] = _run(args(root / "fork") + stream
                        + ["--load_checkpoint", str(root / "fresh" / "navigate_final.pt")],
@@ -587,6 +668,7 @@ def b15_runs(tmp_path_factory):
     def pre_args(save):
         return _drop(args(save), "--ckpt_step_targets") + stream + dec
 
+    out["pre_args"] = pre_args
     out["pre"] = _run(pre_args(root / "pre"), env)
     # A link whose job ends in a minute, inside the 5 minute margin: it stops
     # after decode step 1.
@@ -702,7 +784,7 @@ def test_e2e_the_lifetimes_stage_loads_the_pretraining_without_reinitialising(b1
     cfg = u1["config"]
     for k, v in dp.DEFAULTS.items():
         assert cfg[k] == v, k
-    assert cfg["decode_pretrain_parent"] == os.path.abspath(parent)
+    assert cfg["decode_pretrain_parent"] == os.path.realpath(parent)
     assert cfg["decode_pretrain_parent_sha256"] == inweights.file_sha256(str(parent))
     assert cfg["agent"]["aux_disp_weight"] == 2.0
     out = r["aided0"].stdout
@@ -733,3 +815,148 @@ def test_e2e_refusals(b15_runs):
     bad = b15_runs["bad_fork"]
     assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
     assert "start a fresh decode pretraining run" in bad.stderr
+
+
+# ---------------------------------------------------------------------------
+# Through the results store (--pm_run_dir)
+# ---------------------------------------------------------------------------
+
+# train_navigate in a child whose store counts 0 environment steps as a
+# complete training's. A smoke run names no contract kind, and the store
+# allows 0 only for a kind with no learner (store._trains_nothing), which is
+# what B4/B5's decode pretraining kind will say.
+_ZERO_STEPS_CHILD = (
+    "import runpy, sys\n"
+    "import analysis.paper_memory.store as s\n"
+    "s._trains_nothing = lambda kind: True\n"
+    "runpy.run_module('hopfield_nav.train_navigate', run_name='__main__', "
+    "alter_sys=True)\n")
+
+
+@pytest.fixture
+def _writable_store(pm_root):
+    yield
+    for dirpath, _dirs, _files in os.walk(pm_root):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | 0o200)
+
+
+@pytest.mark.slow
+def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
+        b15_runs, pm_root, repo_contract, tmp_path, monkeypatch, capsys,
+        _writable_store):
+    """The pretraining as a store training: it starts, beats, records its
+    navigate_final.pt and ends complete at 0 environment steps. A lifetimes
+    fork that is itself a store run names the recorded file (through a
+    symlink too) and trains to completion; a copy of the file, or a
+    pretraining outside the store, is refused."""
+    import shutil
+    from dataclasses import asdict
+    import hopfield_nav.train_navigate as tn
+    from analysis.paper_memory import contract, store
+    r = b15_runs
+    env = {k: v for k, v in r["env"].items() if not k.startswith("SLURM_")}
+    env.update(PM_ROOT=str(pm_root), SLURM_JOB_ID="777")
+    contract.install()
+
+    rid = "smoke--T0-dec-xi-aided-s7"
+    d = store.run_path(rid)
+    argv = r["pre_args"](d / "ckpts")[1:] + ["--pm_run_dir", str(d)]
+    store.plan_run(rid, "training", {"config": asdict(tn.build_run(argv)[0])})
+    proc = subprocess.run([sys.executable, "-c", _ZERO_STEPS_CHILD, *argv],
+                          cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+                          timeout=1200)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert "TRAINING_DONE reason=decode_pretrain u=0 cum_env_steps=0" in proc.stdout
+    m = store.read_manifest(rid)
+    assert (m["status"], m["env_steps"]) == ("complete", 0)
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
+    assert m["slurm_jobs"] == ["777"]
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["state"], hb["update"], hb["env_steps"]) == ("complete", 0, 0)
+    final = d / "ckpts" / "navigate_final.pt"
+    rec = m["checkpoints"]["navigate_final.pt"]
+    assert (rec["path"], rec["sha256"], rec["update"]) == (
+        os.path.realpath(final), contract.file_sha256(final), 0)
+    assert sorted(m["checkpoints"]) == ["navigate_final.pt"]
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "_trains_nothing", lambda kind: True)
+        v = store.validate(rid)
+    assert v.valid, v.problems
+
+    # The same pretraining in two links: the first, whose job ends in a minute
+    # inside a 5 minute margin, stops after decode step 1 and leaves the run
+    # running; the next link, another job, continues it to complete.
+    lrid = "smoke--T0-dec-link-xi-aided-s7"
+    ld = store.run_path(lrid)
+    largv = (r["pre_args"](ld / "ckpts")[1:]
+             + ["--pm_run_dir", str(ld), "--exit_before_slurm_end_min", "5"])
+    store.plan_run(lrid, "training", {"config": asdict(tn.build_run(largv)[0])})
+    proc = subprocess.run([sys.executable, "-c", _ZERO_STEPS_CHILD, *largv],
+                          cwd=REPO_ROOT, capture_output=True, text=True, timeout=1200,
+                          env=dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60)))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert "LINK_DONE decode_step=1 of 6" in proc.stdout
+    lm = store.read_manifest(lrid)
+    hb = json.loads((ld / store.HEARTBEAT).read_text())
+    assert (lm["status"], lm["slurm_jobs"]) == ("running", ["777"])
+    assert (hb["state"], hb["update"], hb["env_steps"]) == ("link_done", 0, 0)
+    assert not (ld / "ckpts" / "navigate_final.pt").exists()
+    proc = subprocess.run(
+        [sys.executable, "-c", _ZERO_STEPS_CHILD, "--continue_from",
+         str(ld / "ckpts" / "resume" / "latest.pt")], cwd=REPO_ROOT,
+        capture_output=True, text=True, timeout=1200,
+        env=dict(env, SLURM_JOB_ID="778", SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6)))
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    assert "Decode pretraining continues after step 1 of 6" in proc.stdout
+    lm = store.read_manifest(lrid)
+    hb = json.loads((ld / store.HEARTBEAT).read_text())
+    assert [h["status"] for h in lm["history"]] == ["planned", "running", "running",
+                                                    "complete"]
+    assert (lm["env_steps"], lm["slurm_jobs"]) == (0, ["777", "778"])
+    assert (hb["state"], hb["update"], hb["env_steps"]) == ("complete", 0, 0)
+    lfinal = ld / "ckpts" / "navigate_final.pt"
+    assert lm["checkpoints"]["navigate_final.pt"]["sha256"] == contract.file_sha256(lfinal)
+    a, b = _ck(final)["agent_state_dict"], _ck(lfinal)["agent_state_dict"]
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+    fork_rid = "smoke--T0-dec-life-xi-aided-s7"
+    fd = store.run_path(fork_rid)
+    link = tmp_path / "parent.pt"
+    link.symlink_to(final)
+
+    def fork_argv(parent, pm=True):
+        return (r["args"](fd / "ckpts")[1:]
+                + ["--arena_stream", r["stream"], "--aux_disp_weight", "2",
+                   "--load_checkpoint", str(parent)]
+                + (["--pm_run_dir", str(fd)] if pm else []))
+
+    cfg = tn.build_run(fork_argv(link))[0]
+    assert cfg.decode_pretrain_parent == os.path.realpath(final)
+    assert cfg.decode_pretrain_parent_sha256 == rec["sha256"]
+    store.plan_run(fork_rid, "training", {"config": asdict(cfg)})
+    proc = subprocess.run([sys.executable, "-m", "hopfield_nav.train_navigate",
+                           *fork_argv(link)], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=1200)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    fm = store.read_manifest(fork_rid)
+    assert fm["status"] == "complete" and fm["env_steps"] > 0
+    assert fm["config"]["decode_pretrain_parent"] == os.path.realpath(final)
+
+    # A copy of the recorded file, and a pretraining outside the store.
+    copy = tmp_path / "copy" / "navigate_final.pt"
+    copy.parent.mkdir()
+    shutil.copyfile(final, copy)
+    outside = tmp_path / "outside" / "navigate_final.pt"
+    outside.parent.mkdir()
+    ck = _ck(final)
+    ck["config"]["pm_run_dir"] = None
+    torch.save(ck, outside)
+    capsys.readouterr()
+    for parent, needle in ((copy, "is not the file the decode pretraining's store run"),
+                           (outside, "did not run in the results store")):
+        with pytest.raises(SystemExit) as exc:
+            tn.build_run(fork_argv(parent))
+        assert exc.value.code == 2
+        assert needle in capsys.readouterr().err
+    assert tn.build_run(fork_argv(outside, pm=False))[0].decode_pretrain_parent \
+        == os.path.realpath(outside)

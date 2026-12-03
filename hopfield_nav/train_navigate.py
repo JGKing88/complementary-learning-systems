@@ -154,6 +154,53 @@ def _pm_link_done(cfg: TrainConfig) -> None:
                 "link-return path")
 
 
+def _decode_parent_problems(cfg: TrainConfig, parent_cfg: dict) -> list[str]:
+    """B15: what is wrong with the decode pretraining a fork reads, judged as
+    the results store judges a protocol run's parent (store._parent_problems).
+
+    A pretraining that ran in the store (its config has pm_run_dir) is read
+    only through the file it recorded: the run is complete, it recorded the
+    file cfg.decode_pretrain_parent resolves to (record_checkpoint, by name and
+    path), and the file still has the sha256 it recorded. A fork that is itself
+    a store run (--pm_run_dir) reads only such a pretraining. A fork outside
+    the store from a pretraining outside the store has nothing to check.
+    """
+    parent_run = parent_cfg.get("pm_run_dir")
+    real = cfg.decode_pretrain_parent
+    if not parent_run:
+        if getattr(cfg, "pm_run_dir", None):
+            return [f"the decode pretraining {real} did not run in the results "
+                    "store (its config has no pm_run_dir), so no store run "
+                    "recorded the file; a --pm_run_dir run reads a pretraining "
+                    "the store recorded"]
+        return []
+    from analysis.paper_memory.store import (StoreError, read_manifest,
+                                             recorded_checkpoint)
+    try:
+        m = read_manifest(parent_run)
+    except (StoreError, OSError, ValueError) as exc:
+        return [f"the decode pretraining's store run {parent_run} has no readable "
+                f"manifest ({exc})"]
+    out = []
+    if m.get("status") != "complete":
+        out.append(f"the decode pretraining's store run {m.get('run_id')} is "
+                   f"{m.get('status')}, not complete")
+    name = os.path.basename(real)
+    rec = recorded_checkpoint(m, name)
+    if rec is None:
+        out.append(f"the decode pretraining's store run {m.get('run_id')} recorded "
+                   f"no sha256 for {name}")
+    else:
+        if os.path.realpath(str(rec[0])) != real:
+            out.append(f"{real} is not the file the decode pretraining's store run "
+                       f"{m.get('run_id')} recorded, {rec[0]}")
+        if rec[1] != cfg.decode_pretrain_parent_sha256:
+            out.append(f"{real} has sha256 {cfg.decode_pretrain_parent_sha256}, not "
+                       f"{rec[1]}, which the decode pretraining's store run "
+                       f"{m.get('run_id')} recorded")
+    return out
+
+
 def run_navigate(
     cfg: TrainConfig,
     stages: list[Stage],
@@ -1378,9 +1425,22 @@ def train_navigate(
     # B15: --decode_pretrain_steps trains the decode on synthetic sequences and
     # ends with a zero-update navigate_final.pt; no update of the schedule runs.
     if decode_pretrain.active(cfg):
-        decode_pretrain.run(cfg, agent, field, rw.split, device,
-                            record_world=record_world, refresher=refresher,
-                            resume_ck=resume_ck)
+        # --pm_run_dir: the store's heartbeat beats through the Adam steps at
+        # update 0 and 0 environment steps (the pretraining takes none).
+        done = decode_pretrain.run(
+            cfg, agent, field, rw.split, device, record_world=record_world,
+            refresher=refresher, resume_ck=resume_ck,
+            beat=(None if pm is None else lambda _step: pm.beat(0, 0)))
+        if pm is not None:
+            if done["status"] == "link":
+                # A link that ended before its Slurm time limit: main's
+                # _pm_link_done leaves the run running for the next link.
+                pm.mark_link_exit()
+            else:
+                # Complete at 0 environment steps, as B12's zero-update
+                # transplant is; navigate_final.pt is the file a fork reads.
+                pm.record_checkpoint(done["path"], 0)
+                pm.finish(env_steps=0)
         if cfg.use_wandb:
             import wandb
             wandb.finish()
@@ -2503,8 +2563,13 @@ def build_run(argv: list[str] | None = None):
         # it would have this run overwrite its own parent.
         cfg.save_dir = args.save_dir
         cfg.pm_run_dir = args.pm_run_dir  # likewise the parent's store record
-        # B15: a fork of a decode pretraining names it in its config.
-        decode_pretrain.note_parent(cfg, ck, args.load_checkpoint)
+        # B15: a fork of a decode pretraining names it in its config, and
+        # reads a store-recorded pretraining only through its recorded file.
+        if decode_pretrain.note_parent(cfg, ck, args.load_checkpoint):
+            problems = _decode_parent_problems(cfg, parent_cfg)
+            if problems:
+                p.error(f"--load_checkpoint {args.load_checkpoint}: "
+                        + "; ".join(problems))
     else:
         cfg = TrainConfig()
         apply_args(cfg, args, set(CFG_FIELDS))
