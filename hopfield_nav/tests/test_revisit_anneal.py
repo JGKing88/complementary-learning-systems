@@ -79,7 +79,7 @@ class TestTargetCapture:
         and decay geometrically to zero."""
         src = open("hopfield_nav/train_navigate.py").read()
         cap = src.index("_rp_target = float(")
-        loop = src.index("for update in range(start_update + 1")
+        loop = src.index("for update in range(first_update, n_updates_total + 1)")
         assert cap < loop
         assert "cfg.hopfield.revisit_penalty = _rp_target * _rp_frac" in src
 
