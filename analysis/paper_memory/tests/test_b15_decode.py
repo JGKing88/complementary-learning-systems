@@ -1,0 +1,735 @@
+"""B15: the aided arm's decode pretraining on xi, its handoff to the lifetimes
+stage, and the --load_checkpoint fork onto --arena_stream (paper memory
+runbook D6 and section 4.4).
+
+The fast tests run on CPU without a scaffold: the synthetic input against the
+collector's layout and the agent's xi slice, the draws, the handoff of the
+pretrained weights at hidden 512 and 2048, the validator and the fork's
+union check. The slow tests run tiny models end to end through
+``train_navigate`` on CPU: a fork onto a stream builds the world a fresh
+stream run builds, decode pretraining writes a zero-update checkpoint that
+the lifetimes stage loads without reinitialising anything, and a pretraining
+cut by a link exit continues bit for bit.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from hopfield_nav.config import TrainConfig
+from hopfield_nav.memory import backend as mb
+from hopfield_nav.policy import channels
+from hopfield_nav.policy.agent import compute_input_dim
+from hopfield_nav.policy.memory_agent import build_agent
+from hopfield_nav.tests.fixtures import make_stub_cfg
+from hopfield_nav.training import decode_pretrain as dp
+from hopfield_nav.training.stages import parse_schedule
+from hopfield_nav.training.synth_decode import Synth
+from hopfield_nav.training.world_setup import stream_fork_absorb
+from hopfield_nav.world import generate
+from hopfield_nav.world.domains import AnyCells, Rect
+from hopfield_nav.world.spec import GeneratedSplit
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CPU = torch.device("cpu")
+LAMBDAS = [7, 9]
+NPOS = 63
+SIZE = 8
+SUP = parse_schedule("lifetime:10,envs=10,k=10,sup=1,beta=0")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _cfg(*, xi=True, xi_last=False, grid=False, D=24, hidden=16, obs=None):
+    """The in-context agent's inputs (view, current and previous reward,
+    previous action and displacement, xi), a three-layer GRU and the
+    displacement head, on a 63 x 63 stub scaffold."""
+    cfg = make_stub_cfg(movement_mode="continuous", input_hopfield_signal=False,
+                        input_prev_reward=True, input_prev_action=True,
+                        input_sensory=True)
+    cfg.vectorhash.lambdas = list(LAMBDAS)
+    cfg.vectorhash.Npos = NPOS
+    if obs is not None:
+        cfg.env.observation_size = obs
+    cfg.env.size = SIZE
+    cfg.env.goal_radius = 1.0
+    a = cfg.agent
+    a.memory_backend = "none"
+    a.input_prev_displacement = True
+    a.input_encoded_state = xi
+    a.encoded_state_unit_var = xi
+    a.encoded_state_last = xi_last
+    a.encoded_state_dim = D if xi else 0
+    if grid:
+        a.input_grid_code = True
+        a.grid_code_dim = mb.grid_code_dim(cfg)
+        a.grid_lambdas = list(LAMBDAS)
+    a.hidden_size = hidden
+    a.num_rnn_layers = 3
+    a.rnn_cell = "gru"
+    a.aux_disp_weight = 2.0
+    return cfg
+
+
+def _field(D, seed=0):
+    rng = np.random.default_rng(seed)
+    return SimpleNamespace(
+        Npos=NPOS, encoded_Phi=rng.standard_normal((NPOS, NPOS, D)).astype(np.float32))
+
+
+FULL = (0, 0, NPOS - SIZE, NPOS - SIZE)
+
+
+def _offset(specs, name):
+    o = 0
+    for s in specs:
+        if s.name == name:
+            return o
+        o += s.width
+    raise KeyError(name)
+
+
+class _Refused(Exception):
+    pass
+
+
+def _refuse(msg):
+    raise _Refused(msg)
+
+
+def _pre_cfg():
+    """A decode pretraining config the validator accepts."""
+    cfg = TrainConfig()
+    cfg.agent.memory_backend = "none"
+    cfg.agent.aux_disp_weight = 2.0
+    cfg.agent.input_encoded_state = True
+    cfg.env_generator = True
+    cfg.place_region = "rect:0,0,858,1716"
+    cfg.decode_pretrain_steps = 10
+    return cfg
+
+
+def _old_batch(s, B, T, noise_lo=30.0, noise_hi=120.0):
+    """``Synth.batch`` as it was before B15 (worktree-pm-wave1 at 1771f63)."""
+    d, S = s.device, s.size
+    off = torch.randint(0, s.npos - S, (B, 2), device=d)
+    goal = torch.randint(0, S, (B, 2), device=d).float()
+    pos = torch.rand(B, 2, device=d) * (S - 1)
+    sigma = (torch.rand(B, device=d) * (noise_hi - noise_lo) + noise_lo) * math.pi / 180
+    prev_r = torch.zeros(B, device=d)
+    prev_a = torch.zeros(B, 2, device=d)
+    prev_d = torch.zeros(B, 2, device=d)
+    known = torch.zeros(B, dtype=torch.bool, device=d)
+    first = torch.zeros(B, dtype=torch.bool, device=d)
+    D = sum(sp.width for sp in s.specs)
+    obs = torch.zeros(B, T, D, device=d)
+    tgt = torch.zeros(B, T, 2, device=d)
+    msk = torch.zeros(B, T, device=d)
+    fst = torch.zeros(B, T, device=d)
+    for t in range(T):
+        if t > 0 and t % s.visit == 0:
+            pos = torch.rand(B, 2, device=d) * (S - 1)
+            prev_r.zero_(); prev_a.zero_(); prev_d.zero_()
+            first = known.clone()
+        cell = torch.round(pos).long().clamp(0, S - 1)
+        at = (pos - goal).norm(dim=-1) <= s.radius
+        cur_r = torch.where(at, torch.full_like(prev_r, s.goal_reward),
+                            torch.full_like(prev_r, -s.time_pen))
+        vals = {"current_reward": cur_r[:, None], "prev_reward": prev_r[:, None],
+                "prev_action": prev_a, "prev_displacement": prev_d,
+                "grid_code": s.code(off[:, 0] + cell[:, 0], off[:, 1] + cell[:, 1])}
+        o = 0
+        for sp in s.specs:
+            if sp.name in vals:
+                obs[:, t, o:o + sp.width] = vals[sp.name]
+            o += sp.width
+        tgt[:, t] = (goal - pos) / 10.0
+        msk[:, t] = known.float()
+        fst[:, t] = (first & known).float()
+        first = torch.zeros_like(first)
+        to = goal - pos
+        ang = torch.atan2(to[:, 1], to[:, 0]) + torch.randn(B, device=d) * sigma
+        a = 0.9 * torch.stack([torch.cos(ang), torch.sin(ang)], -1)
+        new = (pos + a).clamp(0, S - 1)
+        moved = torch.where(at[:, None], torch.zeros_like(a), new - pos)
+        tele = torch.rand(B, 2, device=d) * (S - 1)
+        pos = torch.where(at[:, None], tele, new)
+        first = at & known | at
+        known = known | at
+        prev_r, prev_a, prev_d = cur_r, a, moved
+    return obs, tgt, msk, fst
+
+
+# ---------------------------------------------------------------------------
+# The synthetic input's layout
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("xi,xi_last,grid", [
+    (True, False, False),    # the aided arm: xi where the main arm has it
+    (True, True, False),     # xi last (B9's placement)
+    (True, False, True),     # xi and the grid code
+    (False, False, True),    # the grid fallback (D6)
+])
+def test_synth_input_is_the_collectors_layout(xi, xi_last, grid):
+    """Every synthetic step is what ``channels.build_policy_input`` assembles
+    from the same values with a zero view, at the widths the collector and the
+    trainer use, and xi is the scaffold's raw code at the agent's cell, in the
+    columns the agent scales."""
+    D = 24
+    cfg = _cfg(xi=xi, xi_last=xi_last, grid=grid, D=D)
+    field = _field(D)
+    synth = Synth(cfg, CPU, size=SIZE, visit=10, place_bounds=FULL,
+                  xi=dp.xi_table(field, FULL, SIZE, CPU) if xi else None)
+    obs_w = cfg.env.observation_size
+    specs = channels.channel_specs(cfg.agent, D, obs_w)   # the collector's call
+    assert synth.specs == specs
+    width = compute_input_dim(cfg.agent, D, obs_w)       # the trainer's
+    assert sum(s.width for s in synth.specs) == width
+    seen = []
+    values = synth._values
+
+    def spy(*args):
+        v = values(*args)
+        seen.append(({k: x.clone() for k, x in v.items()},
+                     args[4].clone(), args[5].clone()))
+        return v
+
+    synth._values = spy
+    B, T = 3, 25
+    obs, tgt, msk, fst = synth.batch(B, T, generator=torch.Generator().manual_seed(0))
+    assert obs.shape == (B, T, width) and len(seen) == T
+    for t, (v, gx, gy) in enumerate(seen):
+        full = dict(v, sensory=torch.zeros(B, obs_w))
+        assert torch.equal(obs[:, t], channels.build_policy_input(specs, full)), t
+        if xi:
+            want = torch.from_numpy(field.encoded_Phi[gx.numpy(), gy.numpy()])
+            assert torch.equal(v["encoded_state"], want), t
+    agent = build_agent(cfg, width, specs=specs)
+    if xi:
+        a = _offset(specs, "encoded_state")
+        assert agent._xi_slice == (a, a + D)
+        assert (a == width - D) == xi_last
+    _, _, _, _, feats = agent(obs, return_features=True)
+    assert agent.goal_disp_head(feats).shape == (B, T, 2)
+
+
+@pytest.mark.parametrize("hidden", [512, 2048])
+def test_pretrained_weights_load_strictly_into_the_lifetimes_agent(hidden):
+    """At the real widths (xi 1024, view 60): the pretraining's agent and the
+    lifetimes stage's agent have the same tensors, so the fork's strict load
+    leaves none missing, none unused and none at its initial value; the view
+    columns stay zero."""
+    D, obs_w = 1024, 60
+    cfg = _cfg(xi=True, D=D, hidden=hidden, obs=obs_w)
+    synth = Synth(cfg, CPU, size=SIZE, visit=10, place_bounds=FULL,
+                  xi=dp.xi_table(_field(D), FULL, SIZE, CPU))
+    specs = channels.channel_specs(cfg.agent, D, obs_w)
+    width = compute_input_dim(cfg.agent, D, obs_w)
+    assert width == 1 + 1 + D + 2 + 2 + obs_w == 1090
+    torch.manual_seed(0)
+    pre = build_agent(cfg, width, specs=specs)
+    with torch.no_grad():
+        pre.encoded_state_scale.fill_(0.5)      # stands in for the trainer's scale
+    opt = torch.optim.Adam(pre.parameters(), lr=1e-2)
+    obs, tgt, _, _ = synth.batch(2, 6, generator=torch.Generator().manual_seed(0))
+    _, _, _, _, feats = pre(obs, return_features=True)
+    ((pre.goal_disp_head(feats) - tgt) ** 2).mean().backward()
+    opt.step()
+    cols = dp.zero_view_columns(pre, specs)
+    assert cols == (1 + 1 + D + 2 + 2, width)
+    sd = pre.state_dict()
+    assert float(sd["rnn.weight_ih_l0"][:, cols[0]:cols[1]].abs().sum()) == 0.0
+    life_cfg = copy.deepcopy(cfg)
+    torch.manual_seed(1)
+    life = build_agent(life_cfg, width, specs=specs)
+    differs = [k for k, v in life.state_dict().items() if not torch.equal(v, sd[k])]
+    assert "rnn.weight_hh_l2" in differs and "goal_disp_head.weight" in differs
+    res = life.load_state_dict(sd, strict=True)
+    assert not res.missing_keys and not res.unexpected_keys
+    for k, v in life.state_dict().items():
+        assert torch.equal(v, sd[k]), k
+    assert (life.rnn.hidden_size, life.rnn.num_layers, life.rnn.input_size) == (
+        hidden, 3, width)
+    assert life.goal_disp_head is not None
+
+
+def test_synth_refusals():
+    D = 24
+    xi = dp.xi_table(_field(D), FULL, SIZE, CPU)
+    with pytest.raises(ValueError, match="needs xi's table"):
+        Synth(_cfg(D=D), CPU, size=SIZE)
+    with pytest.raises(ValueError, match="encoded_state_dim is 32"):
+        Synth(_cfg(D=32), CPU, size=SIZE, xi=xi, place_bounds=FULL)
+    cfg = _cfg(D=D)
+    cfg.agent.input_hopfield_signal = True
+    with pytest.raises(ValueError, match="hopfield_signal"):
+        Synth(cfg, CPU, size=SIZE, xi=xi, place_bounds=FULL)
+    cfg = _cfg(D=D)
+    cfg.agent.movement_mode = "discrete"
+    with pytest.raises(ValueError, match="discrete"):
+        Synth(cfg, CPU, size=SIZE, xi=xi, place_bounds=FULL)
+    small = dp.xi_table(_field(D), (0, 0, 10, 10), SIZE, CPU)
+    with pytest.raises(ValueError, match="reach beyond"):
+        Synth(_cfg(D=D), CPU, size=SIZE, xi=small, place_bounds=(0, 0, 20, 10))
+    with pytest.raises(ValueError, match="no goal cells"):
+        Synth(_cfg(D=D), CPU, size=SIZE, xi=xi, place_bounds=FULL, goal_cells=[])
+
+
+def test_synth_draws_keep_to_bounds_goal_cells_margin_and_speed():
+    D = 8
+    bounds = (0, 0, 40, NPOS - SIZE)
+    avoid = [((20, 20), SIZE), ((50, 5), SIZE), ((10, 60), SIZE)]   # the last wraps
+    goal_cells = [(1, 1), (2, 5), (6, 6)]
+    margin = 3
+    synth = Synth(_cfg(D=D), CPU, size=SIZE, visit=20,
+                  xi=dp.xi_table(_field(D), bounds, SIZE, CPU), place_bounds=bounds,
+                  goal_cells=goal_cells, avoid=avoid, margin=margin, period=NPOS,
+                  speed=(0.5, 1.0))
+    gen = torch.Generator().manual_seed(1)
+    off = synth._offsets((3000,), gen)
+    assert int(off[:, 0].min()) >= 0 and int(off[:, 0].max()) <= 40
+    assert int(off[:, 1].min()) >= 0 and int(off[:, 1].max()) <= NPOS - SIZE
+    for o in off.tolist():
+        for bo, bs in avoid:
+            assert generate.toroidal_gap(tuple(o), SIZE, bo, bs, NPOS) >= margin
+    # The vectorised check is the generator's toroidal_gap.
+    raw = torch.stack([torch.randint(0, 41, (2000,), generator=gen),
+                       torch.randint(0, NPOS - SIZE + 1, (2000,), generator=gen)], -1)
+    want = [any(generate.toroidal_gap(tuple(o), SIZE, bo, bs, NPOS) < margin
+                for bo, bs in avoid) for o in raw.tolist()]
+    assert synth._too_close(raw).tolist() == want
+    assert 0 < sum(want) < len(want)
+    goals = synth._goals((500,), gen)
+    assert {tuple(int(v) for v in g) for g in goals.tolist()} == set(goal_cells)
+    obs, tgt, msk, fst = synth.batch(64, 60, generator=gen)
+    a = _offset(synth.specs, "prev_action")
+    n = obs[..., a:a + 2].norm(dim=-1)
+    n = n[n > 0]
+    assert float(n.min()) >= 0.5 - 1e-5 and float(n.max()) <= 1.0 + 1e-5
+    assert float(n.min()) < 0.6 and float(n.max()) > 0.9
+
+
+def test_synth_without_the_new_arguments_draws_what_it_drew_before():
+    """The grid-code callers (idea 3's pretraining and rehearsal) pass none of
+    B15's arguments and get the same sequences from the same global seed."""
+    synth = Synth(_cfg(xi=False, grid=True), CPU, size=SIZE, visit=10)
+    torch.manual_seed(3)
+    want = _old_batch(synth, 4, 30)
+    torch.manual_seed(3)
+    got = synth.batch(4, 30)
+    for w, g in zip(want, got):
+        assert torch.equal(w, g)
+
+
+def test_synth_batch_with_a_generator_is_reproducible_and_leaves_the_global_stream():
+    synth = Synth(_cfg(D=8), CPU, size=SIZE, visit=10, place_bounds=FULL,
+                  xi=dp.xi_table(_field(8), FULL, SIZE, CPU), avoid=[((20, 20), SIZE)],
+                  margin=2, speed=(0.5, 1.0))
+    state = torch.get_rng_state()
+    a = synth.batch(4, 30, generator=torch.Generator().manual_seed(5))
+    b = synth.batch(4, 30, generator=torch.Generator().manual_seed(5))
+    assert torch.equal(torch.get_rng_state(), state)
+    for x, y in zip(a, b):
+        assert torch.equal(x, y)
+
+
+def test_evaluate_scores_one_fixed_batch():
+    D = 8
+    cfg = _cfg(D=D)
+    synth = Synth(cfg, CPU, size=SIZE, visit=20, place_bounds=FULL,
+                  xi=dp.xi_table(_field(D), FULL, SIZE, CPU), speed=(0.5, 1.0))
+    specs = channels.channel_specs(cfg.agent, D, cfg.env.observation_size)
+    agent = build_agent(cfg, compute_input_dim(cfg.agent, D, cfg.env.observation_size),
+                        specs=specs)
+    agent.train()
+    state = torch.get_rng_state()
+    a = dp.evaluate(agent, synth, 16, 60, seed=0)
+    b = dp.evaluate(agent, synth, 16, 60, seed=0)
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    assert agent.training and torch.equal(torch.get_rng_state(), state)
+    assert set(a) == {"all", "first_step"}
+    assert a["all"]["n"] > a["first_step"]["n"] > 0
+    assert set(a["all"]) == {"r2", "mse_cells2", "dir_err_deg", "dir_err_median_deg",
+                             "n", "n_far"}
+
+
+# ---------------------------------------------------------------------------
+# The validator
+# ---------------------------------------------------------------------------
+
+def test_check_accepts_the_aided_arms_pretraining():
+    dp.check(_pre_cfg(), SUP, _refuse)
+    cfg = _pre_cfg()
+    cfg.agent.input_encoded_state = False
+    cfg.agent.input_grid_code = True                # the fallback (D6)
+    dp.check(cfg, SUP, _refuse)
+
+
+@pytest.mark.parametrize("breaks,needle", [
+    (lambda c: setattr(c.agent, "aux_disp_weight", 0.0), "--aux_disp_weight > 0"),
+    (lambda c: setattr(c.agent, "memory_backend", "hopfield"), "no memory module"),
+    (lambda c: setattr(c.agent, "input_encoded_state", False), "position code"),
+    (lambda c: setattr(c, "warm_start_controller", "x.pt"), "two different starts"),
+    (lambda c: setattr(c, "ckpt_step_targets", [1000]), "--ckpt_step_targets"),
+    (lambda c: setattr(c, "stop_at_last_step_target", True),
+     "--stop_at_last_step_target"),
+    (lambda c: setattr(c, "env_generator", False), "--env_generator"),
+    (lambda c: setattr(c, "place_region", "anywhere"), "rect:X0,Y0,W,H"),
+    (lambda c: setattr(c, "decode_pretrain_batch", 0),
+     "--decode_pretrain_batch must be at least 1"),
+    (lambda c: setattr(c, "decode_pretrain_lr", 0.0), "positive"),
+    (lambda c: setattr(c, "decode_pretrain_exclude_streams",
+                       ["/nonexistent/stream_9.jsonl.gz"]), "no sidecar"),
+])
+def test_check_refuses(breaks, needle):
+    cfg = _pre_cfg()
+    breaks(cfg)
+    with pytest.raises(_Refused, match=re.escape(needle)):
+        dp.check(cfg, SUP, _refuse)
+
+
+def test_check_refuses_knobs_without_a_pretraining():
+    dp.check(TrainConfig(), SUP, _refuse)
+    cfg = TrainConfig()
+    cfg.decode_pretrain_batch = 128
+    with pytest.raises(_Refused, match="act only with"):
+        dp.check(cfg, SUP, _refuse)
+
+
+def test_check_on_a_fork_resets_inherited_knobs_and_refuses_typed_ones():
+    cfg = _pre_cfg()
+    cfg.decode_pretrain_batch = 64
+    dp.check(cfg, SUP, _refuse, load_checkpoint="parent.pt", typed={"lr"})
+    assert not dp.active(cfg)
+    for k, v in dp.DEFAULTS.items():
+        assert getattr(cfg, k) == v, k
+    with pytest.raises(_Refused, match="--decode_pretrain_steps start a fresh"):
+        dp.check(_pre_cfg(), SUP, _refuse, load_checkpoint="parent.pt",
+                 typed={"decode_pretrain_steps"})
+
+
+def _sidecar(tmp_path, seed, **gen):
+    p = tmp_path / f"stream_{seed}.jsonl.gz"
+    p.write_bytes(b"")
+    meta = {"base_val": [{"offset": [300, 400], "size": 20, "wall_seed": 5,
+                          "goal": [7, 7]}],
+            "goal_cells_val": [[7, 7]],
+            "generator": {"place_region": "rect:0,0,858,1716", "env.size": 20, **gen}}
+    (tmp_path / f"stream_{seed}.meta.json").write_text(json.dumps(meta))
+    return str(p)
+
+
+def test_check_reads_the_excluded_streams_sidecars(tmp_path):
+    cfg = _pre_cfg()
+    cfg.env.size = 20
+    cfg.decode_pretrain_exclude_streams = [_sidecar(tmp_path, 9)]
+    dp.check(cfg, SUP, _refuse)
+    cfg.decode_pretrain_exclude_streams = [
+        _sidecar(tmp_path, 8, place_region="rect:858,0,858,1716")]
+    with pytest.raises(_Refused, match="place region"):
+        dp.check(cfg, SUP, _refuse)
+    cfg.decode_pretrain_exclude_streams = [_sidecar(tmp_path, 7, **{"env.size": 30})]
+    with pytest.raises(_Refused, match="arena size 30"):
+        dp.check(cfg, SUP, _refuse)
+
+
+def test_the_displacement_target_is_the_goal_vector_only_under_sup_stages():
+    cfg = _pre_cfg()
+    assert dp.disp_target_is_goal_vector(cfg, SUP)
+    assert not dp.disp_target_is_goal_vector(cfg, SUP + parse_schedule("explore:5"))
+    cfg.agent.memory_backend = "hopfield"
+    assert not dp.disp_target_is_goal_vector(cfg, SUP)
+
+
+def test_exclusions_hold_out_every_named_validation_set(tmp_path):
+    split = SimpleNamespace(
+        domains=SimpleNamespace(place=Rect(0, 0, 858, 1716), goal=AnyCells()),
+        Npos=1716, margin=80, period=1716,
+        base_val=[SimpleNamespace(offset=(100, 200), size=20)],
+        goal_cells_val=frozenset({(0, 0), (5, 5)}))
+    cfg = _pre_cfg()
+    cfg.env.size = 20
+    other = _sidecar(tmp_path, 9)
+    cfg.decode_pretrain_exclude_streams = [other]
+    ex = dp.exclusions(cfg, split)
+    assert ex["place_bounds"] == (0, 0, 838, 1696)
+    assert ex["avoid"] == [((100, 200), 20), ((300, 400), 20)]
+    assert ex["goal_cells_excluded"] == [(0, 0), (5, 5), (7, 7)]
+    assert len(ex["goal_cells"]) == 400 - 3
+    assert not set(ex["goal_cells"]) & {(0, 0), (5, 5), (7, 7)}
+    assert (ex["margin"], ex["period"]) == (80, 1716)
+    assert ex["sources"] == ["this run's split", os.path.abspath(other)]
+
+
+# ---------------------------------------------------------------------------
+# The fork onto a stream: the parent's union goes in after the draw
+# ---------------------------------------------------------------------------
+
+def _val_split():
+    s = SimpleNamespace(margin=10, period=100,
+                        base_val=[SimpleNamespace(offset=(50, 50), size=4, wall_seed=7)],
+                        goal_cells_val=frozenset({(1, 1)}), used={})
+    s.absorb_used = lambda other: GeneratedSplit.absorb_used(s, other)
+    return s
+
+
+def test_stream_fork_absorbs_a_parent_union_clear_of_the_validation_set():
+    s = _val_split()
+    parent = {"place": {((0, 0), 4), ((20, 0), 4)}, "wall": {3}, "goal": {(2, 2)},
+              "size": {4}}
+    stream_fork_absorb(s, parent, "p.pt")
+    assert s.used["place"] == parent["place"] and s.used["goal"] == {(2, 2)}
+    assert s.base_val[0].offset == (50, 50) and s.goal_cells_val == {(1, 1)}
+
+
+@pytest.mark.parametrize("bad,needle", [
+    ({"place": {((40, 50), 4)}}, "within margin 10"),
+    ({"place": {((0, 0), 4)}, "wall": {7}}, "validation wall seeds [7]"),
+    ({"goal": {(1, 1)}}, "validation goal cells [(1, 1)]"),
+])
+def test_stream_fork_refuses_a_parent_that_trained_on_the_validation_set(bad, needle):
+    s = _val_split()
+    with pytest.raises(ValueError, match=re.escape(needle)):
+        stream_fork_absorb(s, bad, "p.pt")
+    assert s.used == {}
+
+
+# ---------------------------------------------------------------------------
+# End to end (slow, CPU)
+# ---------------------------------------------------------------------------
+
+GRU3 = ["--rnn_cell", "gru", "--num_rnn_layers", "3"]
+
+
+def _run(args, env, timeout=1200):
+    proc = subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        pytest.fail(f"`{' '.join(args[:1])}` exited {proc.returncode}\n"
+                    f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}")
+    return proc
+
+
+def _refused(args, env):
+    return subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=600)
+
+
+def _drop(args, flag):
+    """Remove ``flag`` and its values from ``args``."""
+    args = list(args)
+    i = args.index(flag)
+    j = i + 1
+    while j < len(args) and not args[j].startswith("--"):
+        j += 1
+    return args[:i] + args[j:]
+
+
+def _ck(path):
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _world(run_dir):
+    from hopfield_nav.world.spec import WorldSpec
+    return WorldSpec.from_json(json.loads((Path(run_dir) / "world.json").read_text()))
+
+
+@pytest.fixture(scope="module")
+def b15_runs(tmp_path_factory):
+    """A drawn run and its stream; a fresh stream run and a fork of it onto
+    the stream; a decode pretraining, the same cut by a link exit and
+    continued, and two lifetimes forks of it (one at lr 0)."""
+    from analysis.paper_memory.stream import export, stream_path
+    from analysis.paper_memory.tests.test_b13_lifetimes import _stream_args
+    root = tmp_path_factory.mktemp("b15")
+    env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "11", "12", "--seed", "0", "--out", str(enc)],
+         env)
+    sched = "lifetime:{},envs=2,k=2,sup=1,beta=0"
+
+    def args(save, n=2, schedule=None):
+        return _stream_args(enc, schedule or sched.format(n), save) + GRU3
+
+    _run(args(root / "drawn", 3), env)
+    export(7, root / "streams", run_dir=root / "drawn", n_updates=3)
+    path = str(stream_path(7, root / "streams"))
+    stream = ["--arena_stream", path]
+    out = {"root": root, "stream": path}
+    out["fresh"] = _run(args(root / "fresh") + stream, env)
+    out["fork"] = _run(args(root / "fork") + stream
+                       + ["--load_checkpoint", str(root / "fresh" / "navigate_final.pt")],
+                       env)
+    dec = ["--aux_disp_weight", "2", "--decode_pretrain_steps", "6",
+           "--decode_pretrain_batch", "4", "--decode_pretrain_seq", "30",
+           "--decode_pretrain_visit", "10", "--decode_pretrain_eval_every", "3",
+           "--decode_pretrain_resume_every", "2",
+           "--decode_pretrain_exclude_streams", path]
+
+    def pre_args(save):
+        return _drop(args(save), "--ckpt_step_targets") + stream + dec
+
+    out["pre"] = _run(pre_args(root / "pre"), env)
+    # A link whose job ends in a minute, inside the 5 minute margin: it stops
+    # after decode step 1.
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+    out["pre_link1"] = _run(pre_args(root / "pre_link")
+                            + ["--exit_before_slurm_end_min", "5"], near)
+    out["pre_link1_files"] = sorted(p.name for p in (root / "pre_link").iterdir())
+    far = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    out["pre_link2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                             str(root / "pre_link" / "resume" / "latest.pt")], far)
+    parent = str(root / "pre" / "navigate_final.pt")
+    fork = stream + ["--aux_disp_weight", "2", "--load_checkpoint", parent]
+    out["aided0"] = _run(args(root / "aided0",
+                              schedule="lifetime:1,envs=2,k=2,sup=1,beta=0,lr=0") + fork,
+                         env)
+    out["aided"] = _run(args(root / "aided") + fork, env)
+    # Refused: decode pretraining with step targets; a fork typing a knob.
+    out["bad_targets"] = _refused(args(root / "bad_targets") + stream + dec, env)
+    out["bad_fork"] = _refused(args(root / "bad_fork") + fork
+                               + ["--decode_pretrain_steps", "3"], env)
+    return out
+
+
+@pytest.mark.slow
+def test_e2e_a_fork_onto_the_stream_builds_the_fresh_stream_runs_world(b15_runs):
+    """The B9 failure (jobs 31420521, 31419048): a fork drew its split around
+    the parent's union and so moved the validation arenas. Now it keeps the
+    fresh run's split, trains on the same arenas, and records the parent's
+    union."""
+    from hopfield_nav.world.arena_stream import ARENA_HASHES_NAME, read_hash_log
+    r = b15_runs
+    root = r["root"]
+    assert "stream fork: the split is the fresh stream run's" in r["fork"].stdout
+    fresh, fork = _world(root / "fresh").split, _world(root / "fork").split
+    assert fork.base_val == fresh.base_val and fork.train == fresh.train
+    assert fork.goal_cells_val == fresh.goal_cells_val
+    assert fork.goal_cells_train == fresh.goal_cells_train
+    assert fork.used == fresh.used        # its own union is the parent's
+    a = read_hash_log(root / "fresh" / ARENA_HASHES_NAME)
+    b = read_hash_log(root / "fork" / ARENA_HASHES_NAME)
+    assert sorted(a) == sorted(b) == [1, 2]
+    for u in a:
+        assert a[u]["hash"] == b[u]["hash"], u
+
+
+@pytest.mark.slow
+def test_e2e_decode_pretraining_writes_a_zero_update_checkpoint(b15_runs):
+    r = b15_runs
+    root = r["root"]
+    out = r["pre"].stdout
+    assert "TRAINING_DONE reason=decode_pretrain u=0 cum_env_steps=0 decode_steps=6" in out
+    assert "stream lifetimes" not in out           # no update of the schedule ran
+    ck = _ck(root / "pre" / "navigate_final.pt")
+    assert (ck["update"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0)
+    assert ck["config"]["decode_pretrain_steps"] == 6
+    rec = ck["decode_pretrain"]
+    assert rec["steps"] == 6 and [h["step"] for h in rec["history"]] == [3, 6]
+    for h in rec["history"]:
+        assert math.isfinite(h["loss"]) and h["all"]["n"] > 0
+    sd = ck["agent_state_dict"]
+    w = sd["rnn.weight_ih_l0"]
+    c0, c1 = rec["view_columns_zeroed"]
+    assert rec["input_dim"] == w.shape[1] and c1 > c0
+    assert float(w[:, c0:c1].abs().sum()) == 0.0 and float(w[:, :c0].abs().sum()) > 0
+    assert "encoded_state_scale" in sd and "goal_disp_head.weight" in sd
+    # It trained on no arena, and its arenas kept clear of the validation set.
+    split = _world(root / "pre").split
+    assert not any(split.used.values())
+    val = {(tuple(v.offset), int(v.size)) for v in split.base_val}
+    assert val <= {((a[0], a[1]), a[2]) for a in rec["avoid"]}
+    assert {tuple(c) for c in rec["goal_cells_excluded"]} == set(split.goal_cells_val)
+    assert rec["sources"] == ["this run's split", os.path.abspath(r["stream"])]
+    assert json.loads((root / "pre" / dp.SUMMARY_NAME).read_text())["steps"] == 6
+
+
+@pytest.mark.slow
+def test_e2e_decode_pretraining_link_exit_and_continue_are_bit_identical(b15_runs):
+    r = b15_runs
+    root = r["root"]
+    first = r["pre_link1"].stdout
+    assert "LINK_DONE decode_step=1 of 6" in first and "TRAINING_DONE" not in first
+    assert "navigate_final.pt" not in r["pre_link1_files"]
+    second = r["pre_link2"].stdout
+    assert "Decode pretraining continues after step 1 of 6" in second
+    assert "TRAINING_DONE reason=decode_pretrain" in second
+    a, b = _ck(root / "pre" / "navigate_final.pt"), _ck(root / "pre_link" / "navigate_final.pt")
+    assert a["agent_state_dict"].keys() == b["agent_state_dict"].keys()
+    for k in a["agent_state_dict"]:
+        assert torch.equal(a["agent_state_dict"][k], b["agent_state_dict"][k]), k
+
+    def hist(ck):
+        return [{k: v for k, v in h.items()
+                 if k not in ("seconds_per_step", "max_gpu_mem_gib")}
+                for h in ck["decode_pretrain"]["history"]]
+
+    assert json.dumps(hist(a)) == json.dumps(hist(b))
+
+
+@pytest.mark.slow
+def test_e2e_the_lifetimes_stage_loads_the_pretraining_without_reinitialising(b15_runs):
+    """At lr 0 the lifetimes fork's first checkpoint holds exactly the
+    pretrained tensors, every one of them; its config names the parent and
+    has the pretraining knobs back at their defaults."""
+    from hopfield_nav.training import inweights
+    r = b15_runs
+    root = r["root"]
+    parent = root / "pre" / "navigate_final.pt"
+    pre = _ck(parent)["agent_state_dict"]
+    u1 = _ck(root / "aided0" / "navigate_u1.pt")
+    assert u1["agent_state_dict"].keys() == pre.keys()
+    for k in pre:
+        assert torch.equal(u1["agent_state_dict"][k], pre[k]), k
+    cfg = u1["config"]
+    for k, v in dp.DEFAULTS.items():
+        assert cfg[k] == v, k
+    assert cfg["decode_pretrain_parent"] == os.path.abspath(parent)
+    assert cfg["decode_pretrain_parent_sha256"] == inweights.file_sha256(str(parent))
+    assert cfg["agent"]["aux_disp_weight"] == 2.0
+    out = r["aided0"].stdout
+    assert f"Loaded agent state from {parent}" in out
+    assert "return to their defaults" in out and "forking the decode pretraining" in out
+
+
+@pytest.mark.slow
+def test_e2e_the_aided_lifetimes_train_the_displacement_head_on_the_stream(b15_runs):
+    from hopfield_nav.world.arena_stream import ARENA_HASHES_NAME, read_hash_log
+    r = b15_runs
+    root = r["root"]
+    vals = [float(v) for v in re.findall(r"disp_loss=([-0-9.e+]+)", r["aided"].stdout)]
+    assert vals and all(math.isfinite(v) for v in vals) and max(vals) > 0, \
+        r["aided"].stdout[-3000:]
+    a = read_hash_log(root / "fresh" / ARENA_HASHES_NAME)
+    b = read_hash_log(root / "aided" / ARENA_HASHES_NAME)
+    for u in (1, 2):
+        assert a[u]["hash"] == b[u]["hash"], u
+    assert _world(root / "aided").split.base_val == _world(root / "fresh").split.base_val
+
+
+@pytest.mark.slow
+def test_e2e_refusals(b15_runs):
+    bad = b15_runs["bad_targets"]
+    assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
+    assert "--ckpt_step_targets and --stop_at_last_step_target would never act" in bad.stderr
+    bad = b15_runs["bad_fork"]
+    assert bad.returncode == 2, bad.stdout[-2000:] + bad.stderr[-2000:]
+    assert "start a fresh decode pretraining run" in bad.stderr
