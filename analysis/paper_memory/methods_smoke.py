@@ -10,11 +10,26 @@ block hooks; per method, the peak GPU memory and the bytes the method keeps.
 It also checks on the GPU that XdG's fused trunk matches its step loop.
 
 Each method is the grid configuration named in `METHODS`, built by
-`method_grid.runner_for` as a tuning run builds it. The grid's lr (1e-3) and
-epochs apply; nothing here is a tuning result.
+`method_grid.runner_for` as a tuning run builds it. The grid's lr and epochs
+apply unless `--lr` overrides the lr for every method; the JSON records the
+override. Nothing here is a tuning result.
+
+`--probe_lr` first measures what one cloning update from the checkpoint does
+at each listed lr, on one collected episode: the NLL before and after, the
+largest |h| over the episode after, the first step where h is not finite,
+the recurrent weights' spectral radius before and after, and the top
+singular value of the update to them against lr x hidden size (the most a
+first Adam step, lr times the sign of the gradient, can move them). It was
+added after the first smoke (job 31424817) found the state blowing up after
+one update at the grid's lr of 1e-3.
 
     python -m analysis.paper_memory.methods_smoke --ckpt <navigate_final.pt> \\
-        --out <smoke.json> [--arenas 2] [--updates 6] [--seed 0]
+        --out <smoke.json> [--arenas 2] [--updates 6] [--seed 0] \\
+        [--probe_lr 1e-3 3e-4 1e-4] [--lr 1e-4]
+
+The agent loads the checkpoint's weights directly (no `--load_checkpoint`
+fork, no arena stream); the arenas are the run's validation split in the
+`world.json` beside the checkpoint.
 
 It refuses a checkpoint that is not a one-layer ReLU RNN of width 1024 with
 the polar head and the goal teacher. It writes only `--out`.
@@ -106,9 +121,72 @@ def _xdg_fused_vs_loop(policy, rollout) -> float:
                float((fused.speed_mu - loop.speed_mu).abs().max()))
 
 
+def _trunk_stats(agent, obs) -> dict:
+    """Largest |h| over the episode and the first step where h is not
+    finite. Distribution checks are off for this one forward, so a state
+    that has blown up is measured rather than refused by the von Mises."""
+    from torch.distributions import Distribution
+    old = Distribution._validate_args
+    Distribution.set_default_validate_args(False)
+    try:
+        with torch.no_grad():
+            feats = agent(obs, return_features=True)[4]
+    finally:
+        Distribution.set_default_validate_args(old)
+    finite = torch.isfinite(feats).all(-1)[0]
+    bad = torch.nonzero(~finite)
+    good = feats[0][finite]
+    return {"h_abs_max": float(good.abs().max()) if good.numel() else None,
+            "first_nonfinite_step": int(bad[0]) if bad.numel() else None}
+
+
+def probe_lr(base_agent, collector, env, offset, lrs, *, seed: int) -> list[dict]:
+    """One cloning update (no method) from the checkpoint at each lr, on the
+    same collected episode."""
+    from hopfield_nav.training.clone_methods import CloneRunner
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    r = collector.collect_rollout(
+        env, base_agent, [None], allow_store=True, h_rnn=None,
+        env_offset=offset, task_mode=True, store_fired_init=None,
+        ends_on_goal=True, freeze_done_state=True, teacher_beta=0.0)
+    obs = as_clone_batch(r).obs
+    hidden = int(base_agent.rnn.hidden_size)
+    w0 = base_agent.rnn.weight_hh_l0.detach().clone()
+    rho0 = float(torch.linalg.eigvals(w0.float()).abs().max())
+    out = []
+    for lr in lrs:
+        agent = copy.deepcopy(base_agent)
+        runner = CloneRunner(agent, None, lr=lr)
+        runner.block_start(0)
+        before = _episode_nll(agent, r)
+        torch.manual_seed(seed)
+        runner.learn(r, 0)
+        w1 = agent.rnn.weight_hh_l0.detach().float()
+        sig = float(torch.linalg.svdvals(w1 - w0.float())[0])
+        rho = float(torch.linalg.eigvals(w1).abs().max())
+        stats = _trunk_stats(agent, obs)
+        after = (_episode_nll(agent, r) if stats["first_nonfinite_step"] is None
+                 else None)
+        out.append({"lr": lr, "episode_steps": int(obs.shape[1]),
+                    "nll_before": before, "nll_after": after,
+                    "dW_hh_sigma_max": sig,
+                    "dW_hh_sigma_max_over_lr_x_hidden": sig / (lr * hidden),
+                    "W_hh_spectral_radius_before": rho0,
+                    "W_hh_spectral_radius_after": rho, **stats})
+        print(f"probe lr {lr:g}: nll {before:.3f} -> {after}  |dW_hh|_2 {sig:.3f}"
+              f" ({sig / (lr * hidden):.2f} of lr x H)  radius {rho0:.3f} -> "
+              f"{rho:.3f}  max|h| {stats['h_abs_max']}  first non-finite step "
+              f"{stats['first_nonfinite_step']}", flush=True)
+    return out
+
+
 def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
-               updates: int, seed: int, device) -> dict:
+               updates: int, seed: int, device,
+               lr_override: float | None = None) -> dict:
     config = next(c for c in mg.load()["configs"] if c["id"] == cid)
+    if lr_override is not None:
+        config = dict(config, lr=float(lr_override))
     agent = copy.deepcopy(base_agent)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -173,7 +251,8 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
         x = torch.zeros(len(envs), 3, int(policy.rnn.input_size), device=device)
         policy(x)
     res = {
-        "id": cid, "method": runner.describe()["method"],
+        "id": cid, "lr": runner.lr, "lr_override": lr_override,
+        "method": runner.describe()["method"],
         "arch": runner.describe()["arch"], "updates": rows, "hooks": hooks,
         "learn_s_mean": float(np.mean([r["learn_s"] for r in rows])),
         "collect_s_mean": float(np.mean([r["collect_s"] for r in rows])),
@@ -203,6 +282,10 @@ def main(argv=None) -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--methods", nargs="+", default=list(METHODS))
     p.add_argument("--device", default="cuda")
+    p.add_argument("--lr", type=float, default=None,
+                   help="override every configuration's lr (recorded)")
+    p.add_argument("--probe_lr", type=float, nargs="*", default=[],
+                   help="lrs at which to measure one update first")
     a = p.parse_args(argv)
     if os.path.exists(a.out):
         raise SystemExit(f"{a.out} exists; refusing to overwrite")
@@ -220,13 +303,27 @@ def main(argv=None) -> int:
                "xi": bool(cfg.agent.input_encoded_state),
                "device": torch.cuda.get_device_name(device)
                if device.type == "cuda" else "cpu",
-               "grid": mg.load()["name"], "methods": []}
+               "grid": mg.load()["name"], "lr_override": a.lr, "methods": []}
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+
+    def write():
+        # After each step, so the results so far survive a later error
+        # (which still propagates and fails the job).
+        with open(a.out, "w") as f:
+            json.dump(results, f, indent=1)
+
+    if a.probe_lr:
+        results["probe_lr"] = probe_lr(base_agent, collector, envs[0],
+                                       offsets[0], a.probe_lr, seed=a.seed)
+        write()
     for cid in a.methods:
         t0 = time.perf_counter()
         res = run_method(cid, base_agent, cfg, collector, envs, offsets,
-                         updates=a.updates, seed=a.seed, device=device)
+                         updates=a.updates, seed=a.seed, device=device,
+                         lr_override=a.lr)
         res["wall_s"] = time.perf_counter() - t0
         results["methods"].append(res)
+        write()
         print(f"{cid:<24} learn {res['learn_s_mean'] * 1e3:7.1f} ms/update  "
               f"collect {res['collect_s_mean']:5.2f} s  "
               f"block_end {res['block_end_s_total']:5.2f} s  "
@@ -234,9 +331,6 @@ def main(argv=None) -> int:
               f"nll drop {res['nll_drop_mean']:+.4f} "
               f"({res['updates_where_nll_fell']}/{len(res['updates'])} fell)  "
               f"xdg diff {res['xdg_fused_vs_loop_max_abs']}", flush=True)
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    with open(a.out, "w") as f:
-        json.dump(results, f, indent=1)
     print(f"wrote {a.out}")
     return 0
 
