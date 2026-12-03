@@ -35,7 +35,7 @@ The store's queue (runbook §6) holds the launcher's records:
 
     queue/todo/<run_id>.json              one file per protocol or tuning run waiting
     queue/claimed/<job>/<run_id>.json     claimed by worker job <job> (an atomic rename)
-    queue/done/<run_id>.json              finished: outcome complete, failed, refused or crashed
+    queue/done/<run_id>.json              finished: complete, failed, refused, crashed or timed_out
     queue/trainings/<run_id>.json         a training's trainer, flags and profile, from pm plan
     queue/tranches/<name>.yaml, .json     the tranche as planned and its run ids
     queue/batches/<batch>.json            one launch: code sha and snapshot, profiles, jobs
@@ -65,6 +65,9 @@ to ``done/``, returns killed ones to ``todo/``, writes a heartbeat at least
 every minute, and returns its claims and exits before its time limit. On
 start it returns the claims of jobs Slurm no longer runs (preempted,
 requeued, ended) and its own earlier claims (a requeued job keeps its id).
+A run that ran code before runs only under that code, so ``pm launch``
+submits one group of workers per code, each from the batch that recorded it,
+after that code's driver has planned the group's runs again.
 
 Maintenance. ``fit_window`` shortens or holds any job whose limit would cross
 2026-12-15 00:00 to 21:00 (runbook §8.2); a held job carries ``--begin`` at
@@ -76,7 +79,7 @@ import argparse
 import contextlib
 import dataclasses
 import getpass
-import importlib
+import hashlib
 import json
 import math
 import os
@@ -160,13 +163,15 @@ TRAIN_PARTITIONS = ("ou_bcs_normal", "pi_fiete")     # runbook §8.2: non-preemp
 PROFILES: dict[str, Profile] = {p.name: p for p in (
     Profile(
         name="train-ictx", role="train", partitions=TRAIN_PARTITIONS,
-        time_min=330, gres="gpu:a100:1", cpus=4, mem_gb=48,
+        time_min=330, gres="gpu:1", cpus=4, mem_gb=48,
         exit_min=(15,), resume_every=2, min_time_min=60,
         source=(
-            "time: 5.5 h links (runbook §8.2). gres: both widths need an 80 GB GPU, "
-            "48.5 GB at width 512 and 66 GB at 2048 (runbook §0.2, B13), and every "
-            "A100 in the 34 pm_build logs of 2026-12-02 is an 'NVIDIA A100 80GB "
-            "PCIe' (no Slurm feature tells 40 GB from 80 GB). cpus: 1.1 to 1.8 CPUs "
+            "time: 5.5 h links (runbook §8.2). gres gpu:1, not gpu:a100:1: the "
+            "coordinator's decision of 2026-12-02 (B7 round 2); each link_start event "
+            "in the chain log records the GPU model and host the link got. The widths "
+            "use 48.5 GB of GPU memory at width 512 and 66 GB at 2048 (runbook §0.2, "
+            "B13); sinfo on 2026-12-02 lists only a100 and h100 GPUs on ou_bcs_normal "
+            "and pi_fiete. cpus: 1.1 to 1.8 CPUs "
             "busy on average, sacct TotalCPU/Elapsed of B13's jobs 31374327 "
             "(15:48/14:06) and 31383350 (38:24/20:56). mem: MaxRSS 27.4 GB (31374327, "
             "width 512, 10 arenas), 27.4 GB (31374328, width 2048), 27.8 GB "
@@ -182,9 +187,10 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
             "the in-weights agent is Agent-HaSH's controller (runbook D2), so "
             "Agent-HaSH's measured training: 16.3 s per update on an A100, 10.6 to "
             "11.6 on an H100, 28 GB of RAM and one busy CPU (runbook §8.3). time: 5.5 "
-            "h links (§8.2). mem 48 GB is 1.7 times 28 GB. resume_every 25: at 16.3 s "
-            "per update a crash loses at most 6.8 min. G2 replaces these with the "
-            "pretraining's own measurements")),
+            "h links (§8.2). gres gpu:1: the coordinator's decision of 2026-12-02 "
+            "(B7 round 2); link_start records the GPU model and host. mem 48 GB is 1.7 "
+            "times 28 GB. resume_every 25: at 16.3 s per update a crash loses at most "
+            "6.8 min. G2 replaces these with the pretraining's own measurements")),
     Profile(
         name="worker", role="worker", partitions=("ou_bcs_low",),
         overflow=("mit_preemptable", "mit_normal_gpu"), requeue=True,
@@ -204,7 +210,7 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
             "the claim cutoff, the exit margin and 10 min of work")),
     Profile(
         name="smoke-train", role="train", partitions=TRAIN_PARTITIONS, smoke=True,
-        time_min=15, gres="gpu:a100:1", cpus=4, mem_gb=48,
+        time_min=15, gres="gpu:1", cpus=4, mem_gb=48,
         exit_min=(13, 3), resume_every=1, min_time_min=10,
         source=(
             "time 15 min: a builder's smoke job (runbook §7.1). gres, cpus, mem: as "
@@ -726,33 +732,92 @@ def build_training_config(entry: str, argv: Sequence[str],
     raise LaunchError(f"{entry}.build_run printed no config:\n{r.stdout[-2000:]}")
 
 
-def protocol_fields(spec: RunSpec) -> dict:
-    """The fields the driver's own ``plan_run`` will use, from its
-    ``plan_fields``. A worker's driver plans the run again, and the store
-    accepts that only when the config is identical, so the driver says what it
-    will build."""
-    try:
-        mod = importlib.import_module(spec.module)
-    except ImportError as exc:
-        raise LaunchError(f"{spec.run_id}: cannot import the driver {spec.module}: {exc}")
-    fn = getattr(mod, PLAN_FUNCTION, None)
-    if fn is None:
-        raise LaunchError(
-            f"{spec.run_id}: the driver {spec.module} has no {PLAN_FUNCTION}(run_id, *, "
-            "checkpoint, pretraining, stream, protocol_seed, n_arenas, episodes, "
-            "driver_args). The "
-            "launcher plans a protocol run's manifest before a worker runs it (runbook "
-            "§8.3), and the driver's plan_run accepts it only with the same config, so "
-            "the driver must build that config without the scaffold or a GPU")
-    fields = dict(fn(spec.run_id, checkpoint=spec.checkpoint, pretraining=spec.pretraining,
-                     stream=spec.stream, protocol_seed=spec.protocol_seed,
-                     n_arenas=spec.n_arenas, episodes=spec.episodes,
-                     driver_args=list(spec.driver_args)))
-    bad = set(fields) - store.PLAN_FIELDS
-    if bad or "config" not in fields:
-        raise LaunchError(f"{spec.run_id}: {spec.module}.{PLAN_FUNCTION} returned "
-                          f"unknown fields {sorted(bad)} or no config")
-    return fields
+# The driver's plan_fields, run in a child process from the code a worker will
+# run (the batch's snapshot), the way build_training_config builds a training's
+# config: the plan must be the one the worker's driver makes, not whatever this
+# process happens to import. One child per driver module plans all its runs.
+_FIELDS_MARKER = "PM_PROTOCOL_FIELDS_JSON "
+_FIELDS_SNIPPET = (
+    "import importlib, json, sys\n"
+    "req = json.load(sys.stdin)\n"
+    "out = {'runs': {}}\n"
+    "try:\n"
+    "    mod = importlib.import_module(req['module'])\n"
+    "except ImportError as exc:\n"
+    "    out['import_error'] = f'{type(exc).__name__}: {exc}'\n"
+    "    mod = None\n"
+    "fn = getattr(mod, req['function'], None) if mod is not None else None\n"
+    "out['missing'] = mod is not None and fn is None\n"
+    "for r in (req['runs'] if fn is not None else []):\n"
+    "    kw = dict(r)\n"
+    "    rid = kw.pop('run_id')\n"
+    "    try:\n"
+    "        out['runs'][rid] = {'fields': dict(fn(rid, **kw))}\n"
+    "    except Exception as exc:\n"
+    "        out['runs'][rid] = {'error': f'{type(exc).__name__}: {exc}'}\n"
+    f"print({_FIELDS_MARKER!r} + json.dumps(out, sort_keys=True, allow_nan=False))\n")
+
+
+def build_protocol_fields(specs: Sequence[RunSpec], code_dir: str | os.PathLike = REPO_ROOT
+                          ) -> dict[str, dict | LaunchError]:
+    """{run id: the manifest fields the driver's own ``plan_run`` will use,
+    from its ``plan_fields``, or the LaunchError that says why there are
+    none}. A worker's driver plans the run again, and the store accepts that
+    only with an identical config, so the driver says what it will build.
+    ``code_dir``'s driver computes them in a child process (one per module),
+    with Slurm's variables dropped."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    env["WANDB_MODE"] = "disabled"
+    by_module: dict[str, list[RunSpec]] = {}
+    for s in specs:
+        by_module.setdefault(s.module, []).append(s)
+    out: dict[str, dict | LaunchError] = {}
+    for module, ss in by_module.items():
+        req = {"module": module, "function": PLAN_FUNCTION, "runs": [
+            {"run_id": s.run_id, "checkpoint": s.checkpoint, "pretraining": s.pretraining,
+             "stream": s.stream, "protocol_seed": s.protocol_seed, "n_arenas": s.n_arenas,
+             "episodes": s.episodes, "driver_args": list(s.driver_args)} for s in ss]}
+        res, err = None, None
+        try:
+            r = subprocess.run([sys.executable, "-c", _FIELDS_SNIPPET], input=json.dumps(req),
+                               cwd=str(code_dir), env=env, capture_output=True, text=True,
+                               timeout=900)
+        except subprocess.TimeoutExpired:
+            err = f"the driver {module} in {code_dir} took over 900 s to plan {len(ss)} runs"
+        else:
+            for line in r.stdout.splitlines():
+                if line.startswith(_FIELDS_MARKER):
+                    res = json.loads(line[len(_FIELDS_MARKER):])
+            if r.returncode != 0 or res is None:
+                err = (f"planning with the driver {module} in {code_dir} failed (exit "
+                       f"{r.returncode}):\n{(r.stderr or r.stdout)[-3000:]}")
+        if res is not None and err is None:
+            if res.get("import_error"):
+                err = f"cannot import the driver {module} from {code_dir}: {res['import_error']}"
+            elif res.get("missing"):
+                err = (f"the driver {module} has no {PLAN_FUNCTION}(run_id, *, checkpoint, "
+                       "pretraining, stream, protocol_seed, n_arenas, episodes, "
+                       "driver_args). The launcher plans a protocol run's manifest before a "
+                       "worker runs it (runbook §8.3), and the driver's plan_run accepts it "
+                       "only with the same config, so the driver must build that config "
+                       "without the scaffold or a GPU")
+        for s in ss:
+            if err is not None:
+                out[s.run_id] = LaunchError(f"{s.run_id}: {err}")
+                continue
+            got = res["runs"].get(s.run_id) or {}
+            fields = got.get("fields")
+            if "error" in got:
+                out[s.run_id] = LaunchError(f"{s.run_id}: {module}.{PLAN_FUNCTION} raised "
+                                            f"{got['error']}")
+            elif not isinstance(fields, dict) or "config" not in fields or \
+                    set(fields) - store.PLAN_FIELDS:
+                bad = sorted(set(fields or {}) - store.PLAN_FIELDS)
+                out[s.run_id] = LaunchError(f"{s.run_id}: {module}.{PLAN_FUNCTION} returned "
+                                            f"unknown fields {bad} or no config")
+            else:
+                out[s.run_id] = fields
+    return out
 
 
 def queue_record(spec: RunSpec, config_hash: str) -> dict:
@@ -784,7 +849,7 @@ class _Prepared:
     existing_record: Path | None
 
 
-def _prepare(spec: RunSpec, code_dir) -> _Prepared:
+def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
     prof = check_profile(spec)
     m = store.read_manifest(spec.run_id) if store.manifest_path(spec.run_id).exists() else None
     if spec.shape == "training":
@@ -812,7 +877,11 @@ def _prepare(spec: RunSpec, code_dir) -> _Prepared:
     if not Path(spec.checkpoint).exists():
         raise LaunchError(f"{spec.run_id}: checkpoint {spec.checkpoint} does not exist "
                           "(plan a protocol run once its checkpoint is written)")
-    fields = protocol_fields(spec)
+    fields = protocol_plans.get(spec.run_id)
+    if isinstance(fields, LaunchError):
+        raise fields
+    if fields is None:
+        raise LaunchError(f"{spec.run_id}: its driver planned nothing")
     chash = store.config_hash(fields["config"])
     if m is not None and m["config_hash"] != chash:
         raise LaunchError(f"{spec.run_id}: planned with config hash {m['config_hash'][:12]}, "
@@ -834,12 +903,25 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
     nothing; a planned run whose config or launch record changed is refused."""
     t, text = load_tranche(tranche_path)
     specs = expand(t)
-    prepared, problems = [], []
-    for spec in specs:
-        try:
-            prepared.append(_prepare(spec, code_dir))
-        except (LaunchError, store.StoreError) as exc:
-            problems.append(str(exc))
+    problems = []
+    paper = sorted({s.kind for s in specs} - set(store.NONPAPER_KINDS))
+    if paper:
+        tree = tree_code(code_dir)
+        if tree.get("dirty") or not tree.get("sha"):
+            problems.append(
+                f"{code_dir} " + ("has uncommitted changes to tracked files"
+                                  if tree.get("dirty") else "is neither a git checkout nor a "
+                                  "snapshot") + f"; {'/'.join(paper)} runs are planned only "
+                "from committed code, since that code builds their configs")
+    prepared = []
+    if not problems:
+        plans = build_protocol_fields([s for s in specs if s.shape == "protocol"
+                                       and Path(s.checkpoint).exists()], code_dir)
+        for spec in specs:
+            try:
+                prepared.append(_prepare(spec, code_dir, plans))
+            except (LaunchError, store.StoreError) as exc:
+                problems.append(str(exc))
     if problems:
         out(f"pm plan {t['tranche']}: refused, nothing written")
         for p in problems:
@@ -875,8 +957,10 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
     ypath = tdir / f"{name}.yaml"
     if not ypath.exists() or ypath.read_text() != text:
         store.atomic_write_bytes(ypath, text.encode())
-    rec = {"tranche": name, "runs": [s.run_id for s in specs],
-           "source": os.path.abspath(tranche_path)}
+    # Path-independent: planning the same tranche from another copy of its
+    # file changes nothing. "yaml" is the copy beside this record.
+    rec = {"tranche": name, "runs": [s.run_id for s in specs], "yaml": ypath.name,
+           "sha256": hashlib.sha256(text.encode()).hexdigest()}
     jpath = tdir / f"{name}.json"
     if not jpath.exists() or _read_json(jpath) != rec:
         _write_json(jpath, rec)
@@ -899,14 +983,16 @@ def rerun(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> di
                                     "final", "note", "code") if m.get(k) is not None}
     fields.update(config=m["config"], contract_kind=(m.get("contract") or {}).get("kind"),
                   stream=m["stream"])
+    training = store.shape_of(m) == "training"
+    q = None if training else find_queue_file(run_id)
+    if not training and q is None:
+        raise LaunchError(f"{run_id} has no queue file to return; nothing changed (pm plan "
+                          "its tranche to queue it)")
     store.plan_run(run_id, m["kind"], fields)
-    if store.shape_of(m) == "training":
+    if training:
         chain_event(run_id, "rerun", reason=reason, was=m["status"],
                     was_reason=m.get("reason"))
     else:
-        q = find_queue_file(run_id)
-        if q is None:
-            raise LaunchError(f"{run_id} has no queue file to return")
         if q.parent == done_dir():
             rec = _read_json(q)
             rec["crashes"] = 0
@@ -931,6 +1017,15 @@ HOLDING_STATES = LIVE_STATES - {"PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_H
 _TRANSIENT = ("Socket timed out", "Unable to contact slurm controller",
               "Resource temporarily unavailable", "Transport endpoint",
               "slurm_persist_conn", "Zero Bytes were transmitted")
+# job_states' answer for a job squeue could not report on: treated as holding.
+UNKNOWN_STATE = "UNKNOWN"
+_JOB_ID_RE = re.compile(r"^\d+$")
+
+
+def is_job_id(name: str) -> bool:
+    """A Slurm job id (digits). Claim directories may also carry staging or
+    local names, which are never sent to squeue."""
+    return bool(_JOB_ID_RE.match(str(name)))
 
 
 def slurm_run(cmd: list[str], input: str | None = None,
@@ -940,11 +1035,23 @@ def slurm_run(cmd: list[str], input: str | None = None,
     return subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout)
 
 
+def _live_ids_named(name: str | None) -> set[str] | None:
+    jobs = my_jobs()
+    if jobs is None or name is None:
+        return None
+    return set(live_named(jobs, name))
+
+
 def sbatch(args: Sequence[str], script: str, *, tries: int = 5,
            sleep: Callable[[float], None] = time.sleep) -> str:
     """Submit ``script`` (on stdin) and return the job id. Retries only the
-    controller's transient errors; any other refusal raises at once."""
+    controller's transient errors and client timeouts; any other refusal
+    raises at once. Slurm may have taken a job although the client saw an
+    error, so before each retry squeue is asked for a new live job of the
+    same name; if there is one, that is the job (the lowest id, if more)."""
     cls_paths.logs_dir(ensure=True)        # Slurm cannot start a job whose --output dir is missing
+    name = next((a.split("=", 1)[1] for a in args if a.startswith("--job-name=")), None)
+    before = _live_ids_named(name)
     last = ""
     for i in range(tries):
         try:
@@ -958,6 +1065,17 @@ def sbatch(args: Sequence[str], script: str, *, tries: int = 5,
             if not any(t in last for t in _TRANSIENT):
                 raise LaunchError(f"sbatch refused: {last}")
         sleep(min(60.0, 5.0 * 2 ** i))
+        now = _live_ids_named(name)
+        if before is not None and now is not None and now - before:
+            job = min(now - before, key=int)
+            print(f"pm sbatch: the submission of {name} reported '{last}', but squeue "
+                  f"lists a new job {job} of that name; taking it, not submitting again",
+                  file=sys.stderr, flush=True)
+            return job
+        if before is None:
+            print(f"pm sbatch: squeue did not answer before {name} was submitted, so a job "
+                  "Slurm took despite the error cannot be told apart; retrying (a duplicate "
+                  "link stops at run_link's tie-break)", file=sys.stderr, flush=True)
     raise LaunchError(f"sbatch failed {tries} times: {last}")
 
 
@@ -978,24 +1096,46 @@ def my_jobs() -> list[tuple[str, str, str]] | None:
     return out
 
 
-def job_states(job_ids: Sequence[str]) -> dict[str, str] | None:
-    """{job id: state} for the jobs squeue still lists; a job it does not
-    list has ended. None if squeue cannot answer."""
-    ids = [str(j) for j in job_ids if str(j)]
-    if not ids:
-        return {}
+def _squeue_ids(ids: Sequence[str]) -> subprocess.CompletedProcess | None:
     try:
-        r = slurm_run(["squeue", "-h", "-j", ",".join(ids), "-o", "%i|%T"])
+        return slurm_run(["squeue", "-h", "-j", ",".join(ids), "-o", "%i|%T"])
     except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode != 0:
-        return {} if "Invalid job id" in (r.stderr or "") else None
+
+
+def job_states(job_ids: Sequence[str]) -> dict[str, str]:
+    """{job id: state} for the numeric job ids given: squeue's state, or
+    UNKNOWN_STATE when squeue could not report on that job (which callers
+    treat as holding). A job missing from the answer has ended.
+
+    Real squeue (Slurm 26.05) exits 1 for one unknown numeric id ("Invalid
+    job id specified"), exits 0 with no line for several unknown ids, and
+    exits 1 printing nothing for a list with any non-numeric id. So only
+    numeric ids are sent, and an error from a query of several ids is never
+    read as "all ended": each id is asked again on its own."""
+    ids = [str(j) for j in job_ids if is_job_id(str(j))]
+    if not ids:
+        return {}
+    r = _squeue_ids(ids)
+    if r is not None and r.returncode == 0:
+        out = {}
+        for line in r.stdout.splitlines():
+            parts = line.strip().split("|")
+            if len(parts) == 2 and parts[0] in ids:
+                out[parts[0]] = parts[1]
+        return out
+    if len(ids) == 1:
+        gone = r is not None and "Invalid job id specified" in (r.stderr or "")
+        return {} if gone else {ids[0]: UNKNOWN_STATE}
     out = {}
-    for line in r.stdout.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) == 2:
-            out[parts[0]] = parts[1]
+    for j in ids:
+        out.update(job_states([j]))
     return out
+
+
+def holding(state: str | None) -> bool:
+    """Whether a job in ``state`` may still be running what it claimed."""
+    return state in HOLDING_STATES or state == UNKNOWN_STATE
 
 
 def live_named(jobs: list[tuple[str, str, str]], name: str) -> list[str]:
@@ -1027,9 +1167,10 @@ def job_end_time(job: str | None = None) -> float | None:
 MAINTENANCE = (datetime(2026, 12, 15, 0, 0), datetime(2026, 12, 15, 21, 0))
 # A job seldom starts the moment it is submitted (ou_bcs_normal: median wait
 # 3 min, 90% within 37 min, runbook §8.1). A job that would end within this
-# slack of the window is shortened too, so a short wait does not push it into
-# the window, where Slurm would hold it until 21:00.
-START_SLACK = timedelta(minutes=15)
+# slack of the window is shortened too, so a wait up to the 90th percentile
+# (and 8 min beyond) does not push it into the window, where Slurm would hold
+# it until 21:00.
+START_SLACK = timedelta(minutes=45)
 
 
 @dataclass(frozen=True)
@@ -1202,6 +1343,21 @@ def record_code(run_id: str, code: Mapping) -> dict:
     return m
 
 
+def unrecord_code(run_id: str, code: Mapping, previous: Mapping | None) -> None:
+    """Undo ``record_code`` when the driver it was recorded for never started
+    (its Popen failed), so the run is not pinned to code it never ran: the
+    manifest's code goes back to ``previous`` (plan_run's {"sha": None, ...}).
+    Only a run still planned, failed or killed, with that sha, is changed."""
+    m = store.read_manifest(run_id)
+    if (m.get("code") or {}).get("sha") == code.get("sha") and \
+            m["status"] in ("planned", "failed", "killed"):
+        if previous is None:
+            m.pop("code", None)
+        else:
+            m["code"] = dict(previous)
+        _write_json(store.manifest_path(run_id), m)
+
+
 # ---------------------------------------------------------------------------
 # Chains: a training's links
 # ---------------------------------------------------------------------------
@@ -1216,18 +1372,40 @@ def chain_event(run_id: str, event: str, **kw) -> dict:
     rec = {"time": store.now_iso(), "event": event, **kw}
     p = chain_path(run_id)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as f:
-        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    with open(p, "ab") as f:
+        # A torn last line (a node died mid-append) must not swallow this one.
+        if f.tell() > 0:
+            with open(p, "rb") as r:
+                r.seek(-1, os.SEEK_END)
+                if r.read(1) != b"\n":
+                    f.write(b"\n")
+        f.write((json.dumps(rec, sort_keys=True) + "\n").encode())
         f.flush()
         os.fsync(f.fileno())
     return rec
 
 
 def chain_events(run_id: str) -> list[dict]:
+    """The run's chain record. A torn line (a node crash mid-append, or two
+    nodes appending over NFS) is skipped and reported on stderr; it never
+    stops a chain or pm launch."""
     p = chain_path(run_id)
     if not p.exists():
         return []
-    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+    out = []
+    for n, line in enumerate(p.read_bytes().decode("utf-8", "replace").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            e = None
+        if not isinstance(e, dict) or "event" not in e:
+            print(f"pm chain: skipping torn line {n} of {p}: {line[:120]!r}",
+                  file=sys.stderr, flush=True)
+            continue
+        out.append(e)
+    return out
 
 
 def links_run(run_id: str) -> int:
@@ -1305,7 +1483,7 @@ def _run_trainer(cmd: list[str], cwd: Path) -> tuple[int, bool, bool]:
     for LINK_DONE and TRAINING_DONE. SIGTERM is passed on to it."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+                            stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
 
     def forward(signum, frame):
         with contextlib.suppress(OSError):
@@ -1343,7 +1521,7 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         return 2
     link = links_run(run_id) + 1
     chain_event(run_id, "link_start", job=job, link=link, host=socket.gethostname(),
-                batch=batch_id)
+                gpu=_gpu_name(), batch=batch_id, code=batch["code"].get("sha"))
     m = store.read_manifest(run_id)
     if m["status"] == "complete":
         chain_event(run_id, "link_end", job=job, link=link, outcome="training_done",
@@ -1356,18 +1534,28 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         out(f"{run_id} is {m['status']} ({m.get('reason')}); a rerun goes through "
             "pm plan --rerun")
         return 3
-    jobs = my_jobs()
-    # A job whose link has ended (its link_end is in the chain) holds nothing,
-    # even while squeue still lists it: the previous link submits this one
-    # and is still finishing (RUNNING or COMPLETING) when this one starts.
-    ended = {str(e.get("job")) for e in chain_events(run_id) if e["event"] == "link_end"}
-    others = [] if jobs is None else [j for j in live_named(jobs, link_name(run_id))
-                                      if j != job and j not in ended]
-    if others:
+    ran = (m.get("code") or {}).get("sha")
+    if ran and ran != batch["code"].get("sha"):
+        chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=5,
+                    note=f"the run ran code {ran}; this link's batch is "
+                         f"{batch['code'].get('sha')}")
+        out(f"{run_id} ran code {ran}; this link's batch {batch_id} is "
+            f"{batch['code'].get('sha')}, so it does not start")
+        return 5
+    holders = link_holders(run_id, job, my_jobs())
+    if holders:
         chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=3,
-                    note=f"live jobs {others} hold this run")
-        out(f"{run_id}: live jobs {others} hold this run; this link does not start")
+                    note=f"live jobs {holders} hold this run")
+        out(f"{run_id}: live jobs {holders} hold this run; this link does not start")
         return 3
+    if not ran:
+        try:
+            record_code(run_id, batch["code"])
+        except LaunchError as exc:
+            chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=5,
+                        note=str(exc))
+            out(f"{run_id}: {exc}")
+            return 5
     d = paths.run_dir(run_id)
     with contextlib.suppress(OSError):
         store.link_log(d, slurm_log(job))
@@ -1397,6 +1585,38 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         submit_link(run_id, batch, link + 1, reason="LINK_DONE",
                     after=os.environ.get("SLURM_JOB_ID"), out=out)
     return rc
+
+
+def link_holders(run_id: str, job: str, jobs) -> list[str]:
+    """The other live jobs of this training that may hold it, so this link
+    must not start. A job whose link has ended (its link_end is in the chain)
+    holds nothing, even while squeue still lists it: the previous link
+    submits this one and is still finishing when this one starts. Of two
+    links that have not started the trainer (a retried sbatch Slurm took
+    twice), the lower job id proceeds; a job that started the trainer and
+    has not ended holds the run whatever its id."""
+    if jobs is None:
+        return []
+    events = chain_events(run_id)
+    ended = {str(e.get("job")) for e in events if e["event"] == "link_end"}
+    training = {str(e.get("job")) for e in events if e["event"] == "trainer_start"} - ended
+    out = []
+    for j in live_named(jobs, link_name(run_id)):
+        if j == job or j in ended:
+            continue
+        if j in training or not (is_job_id(j) and is_job_id(job)) or int(j) < int(job):
+            out.append(j)
+    return out
+
+
+def _gpu_name() -> str | None:
+    """The GPU model this job got (nvidia-smi's first line), for the chain."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError, IndexError):
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().splitlines()[0].strip()
+    return None
 
 
 def spec_from_record(rec: Mapping) -> RunSpec:
@@ -1477,9 +1697,6 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
                               "watchdog resubmits infrastructure failures, or pass "
                               f"--resume {rid}")
         reason = "chain resumed" if hb == "link_done" else "operator resume (--resume)"
-        ran = (m.get("code") or {}).get("sha")
-        if ran and ran != code["sha"] and not dry_run:
-            raise LaunchError(f"it ran code {ran}; this batch is {code['sha']}")
     else:
         if not has_resume and checkpoint_files(rid):
             raise LaunchError(f"planned, but {paths.run_dir(rid) / 'ckpts'} already holds "
@@ -1494,15 +1711,25 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
             if changed:
                 raise LaunchError("the snapshot's trainer builds a config that differs from "
                                   f"the planned one in {changed}")
-        if not dry_run:
-            record_code(rid, code)
+    ran = (m.get("code") or {}).get("sha")
+    if ran and ran != code["sha"] and not dry_run:
+        raise LaunchError(f"it ran code {ran}; this batch is {code['sha']}")
     link = links_run(rid) + 1
     if dry_run:
         prof = batch_profile(batch, s.profile)
         argv = continue_argv(rid, prof, link) if has_resume else fresh_argv(s, prof, link)
         out(f"# {rid}: link {link} would run python -m {s.entry} "
             + " ".join(shlex.quote(x) for x in argv))
-    return submit_link(rid, batch, link, reason=reason, dry_run=dry_run, out=out)
+    job = submit_link(rid, batch, link, reason=reason, dry_run=dry_run, out=out)
+    if not dry_run:
+        # Only now: a failed submit must not pin the run to code it never ran.
+        # The link records the same sha itself if it starts first.
+        try:
+            record_code(rid, code)
+        except LaunchError as exc:
+            out(f"note       {rid}: job {job} is submitted, but its code was not recorded "
+                f"({exc}); the link records it or refuses to start")
+    return job
 
 
 def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
@@ -1593,28 +1820,133 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
 
     groups = sorted({s.profile for s in specs if s.shape == "protocol"})
     if groups and not dry_run:
-        return_dead_claims(f"launcher-{socket.gethostname()}-{os.getpid()}", out=out)
+        return_dead_claims_staged("launcher", out=out)
+    by_id = {s.run_id: s for s in specs if s.shape == "protocol"}
     n0 = _workers_launched(name)
+    live = [j for j, n, st in jobs if worker_name_re(name).match(n) and st in LIVE_STATES]
     for pname in groups:
-        prof = batch_profile(batch, pname)
-        todo = _todo_runs(name, pname)
-        other = [r for r in todo if (store.read_manifest(r).get("code") or {}).get("sha")
-                 not in (None, batch["code"]["sha"])]
-        if other:
-            out(f"note: {len(other)} of these ran code other than {batch['code']['sha']} "
-                f"before (for example {other[0]}); only a worker of that code runs them")
-        live = [j for j, n, st in jobs if n.startswith(f"pm-worker-{name}-") and st in LIVE_STATES]
-        want = math.ceil(len(todo) / prof.k) if todo else 0
-        want = min(want, prof.max_workers, workers if workers is not None else want)
-        need = max(0, want - len(live))
-        out(f"workers    {name} ({pname}): {len(todo)} runs waiting, K={prof.k}, "
-            f"{len(live)} live workers, submitting {need}")
+        n0 = _launch_workers(name, pname, batch, by_id, live, n0, workers=workers,
+                             dry_run=dry_run, out=out, add_job=add_job)
+    if dry_run:
+        out("dry run: nothing submitted, no snapshot, no batch record")
+    return 0
+
+
+def _worker_jobs(tranche: str) -> dict[str, dict]:
+    """{job id: {"sha", "code_batch"}} for every worker job the tranche's
+    batch records list: the code each worker runs. A record from before B7
+    round 2 has no "sha"; its batch's code is the worker's."""
+    out: dict[str, dict] = {}
+    d = batches_dir()
+    if d.exists():
+        for f in sorted(d.glob("*.json")):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                b = _read_json(f)
+                if b.get("tranche") != tranche:
+                    continue
+                for j in b.get("jobs", []):
+                    if j.get("kind") == "worker" and j.get("job"):
+                        out[str(j["job"])] = {"sha": j.get("sha") or b["code"].get("sha"),
+                                              "code_batch": j.get("code_batch") or b["batch"]}
+    return out
+
+
+def _code_batch(tranche: str, sha: str) -> dict | None:
+    """The newest batch of this tranche that ran code ``sha`` and whose
+    snapshot is still on disk: a run that ran that code goes on under it."""
+    best = None
+    d = batches_dir()
+    if d.exists():
+        for f in sorted(d.glob("*.json")):          # <tranche>-<YYYYmmdd-HHMMSS>: oldest first
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                b = _read_json(f)
+                snap = b["code"].get("snapshot")
+                if b.get("tranche") == tranche and b["code"].get("sha") == sha and snap \
+                        and Path(snap).is_dir():
+                    best = b
+    return best
+
+
+def recheck_protocol_configs(specs: Sequence[RunSpec], code_dir) -> list[str]:
+    """The runs whose driver in ``code_dir`` would not plan the config they
+    were planned with (a worker's driver would refuse them), and why."""
+    if not specs:
+        return []
+    plans = build_protocol_fields(specs, code_dir)
+    bad = []
+    for s in specs:
+        f = plans[s.run_id]
+        if isinstance(f, LaunchError):
+            bad.append(str(f))
+            continue
+        h, planned = store.config_hash(f["config"]), store.read_manifest(s.run_id)["config_hash"]
+        if h != planned:
+            bad.append(f"{s.run_id}: the driver in {code_dir} builds config hash {h[:12]}; "
+                       f"the run was planned with {planned[:12]}")
+    return bad
+
+
+def _launch_workers(name: str, pname: str, batch: dict, by_id: Mapping[str, RunSpec],
+                    live: Sequence[str], n0: int, *, workers: int | None, dry_run: bool,
+                    out: Callable[[str], None], add_job: Callable[[dict], None]) -> int:
+    """Submit workers for one worker profile's queued runs, one group per
+    code: a run that ran code before (a returned or rerun run) is run only by
+    a worker of that code, which is submitted from the batch that recorded
+    it (its snapshot and profile). Before submitting, each group's driver
+    plans its runs again from the group's code, and a group with a run whose
+    config would differ gets no workers. Returns the last worker number."""
+    cur = batch["code"]["sha"]
+    prof = batch_profile(batch, pname)
+    todo = _todo_runs(name, pname)
+    by_sha: dict[str | None, list[str]] = {}
+    for rid in todo:
+        sha = (store.read_manifest(rid).get("code") or {}).get("sha") or cur
+        by_sha.setdefault(sha, []).append(rid)
+    info = _worker_jobs(name)
+    unknown = [j for j in live if j not in info]
+    if unknown:
+        out(f"note: live workers {unknown} of {name} are in no batch record; counted as "
+            f"workers of code {cur}")
+    live_by_sha: dict[str | None, int] = {}
+    for j in live:
+        s = (info.get(j) or {}).get("sha") or cur
+        live_by_sha[s] = live_by_sha.get(s, 0) + 1
+    cap = prof.max_workers if workers is None else min(prof.max_workers, workers)
+    total = len(live)
+    for sha in [cur, *sorted((s for s in by_sha if s != cur), key=str)]:
+        rids = by_sha.get(sha, [])
+        b = batch if sha == cur else _code_batch(name, sha)
+        if b is None or pname not in b.get("profiles", {}):
+            out(f"refuse     workers for {len(rids)} runs of {name} that ran code {sha} (for "
+                f"example {rids[0]}): no batch of {name} with that code and profile {pname} "
+                "has its snapshot on disk; they wait in todo")
+            continue
+        stray = [r for r in rids if r not in by_id]
+        if stray:
+            out(f"note: {len(stray)} queued runs of {name} are not in its tranche file (for "
+                f"example {stray[0]}); not counted (pm plan the tranche file that has them)")
+            rids = [r for r in rids if r in by_id]
+        bprof = batch_profile(b, pname)
+        code_dir = REPO_ROOT if (dry_run and b is batch) else Path(b["code"]["snapshot"])
+        bad = recheck_protocol_configs([by_id[r] for r in rids], code_dir)
+        if bad:
+            out(f"refuse     workers of code {sha} for {name}: {len(bad)} of its {len(rids)} "
+                "queued runs would be planned differently by that code's driver")
+            for line in bad[:5]:
+                out(f"  - {line}")
+            continue
+        n_live = live_by_sha.get(sha, 0)
+        want = math.ceil(len(rids) / bprof.k) if rids else 0
+        need = max(0, min(want - n_live, cap - total))
+        if rids or sha == cur:
+            out(f"workers    {name} ({pname}, code {str(sha)[:12]}): {len(rids)} runs waiting, "
+                f"K={bprof.k}, {n_live} live workers, submitting {need}")
         for _ in range(need):
             n0 += 1
             wname = worker_name(name, n0)
-            fit = fit_window(prof.time_min, prof.min_time_min)
-            args = sbatch_args(prof, wname, fit, prof.k)
-            script = worker_script(batch, name, pname)
+            fit = fit_window(bprof.time_min, bprof.min_time_min)
+            args = sbatch_args(bprof, wname, fit, bprof.k)
+            script = worker_script(b, name, pname)
             if dry_run:
                 out("sbatch " + " ".join(shlex.quote(a) for a in args)
                     + f"   # window: {fit.describe()}")
@@ -1622,18 +1954,27 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
                 job = None
             else:
                 job = sbatch(args, script)
-                out(f"submitted  {wname} job {job} (window {fit.describe()})")
+                out(f"submitted  {wname} job {job} (code {str(sha)[:12]}, batch {b['batch']}, "
+                    f"window {fit.describe()})")
             add_job({"kind": "worker", "job": job, "name": wname, "profile": pname,
-                     "k": prof.k, "time_min": fit.time_min, "window": fit.action})
-    if dry_run:
-        out("dry run: nothing submitted, no snapshot, no batch record")
-    return 0
+                     "k": bprof.k, "time_min": fit.time_min, "window": fit.action,
+                     "sha": sha, "code_batch": b["batch"]})
+            total += 1
+    return n0
 
 
 def _is_training_job(name: str) -> bool:
+    if not name.startswith("pm-"):
+        return False
     with contextlib.suppress(store.StoreError):
         return store.parse_run_id(name[len("pm-"):]).shape == "training"
     return False
+
+
+def worker_name_re(tranche: str) -> re.Pattern:
+    """Exactly this tranche's workers: tranche T2 does not own
+    pm-worker-T2-panelB-first-3."""
+    return re.compile(rf"^pm-worker-{re.escape(tranche)}-\d+$")
 
 
 # ---------------------------------------------------------------------------
@@ -1660,65 +2001,157 @@ def _set_killed(run_id: str, reason: str) -> bool:
     return False
 
 
+MOVING = ".moving"            # a claim file's private name while its owner rewrites it
+STAGING_STALE_S = 600.0       # a staging or local claim directory idle this long is dead
+
+
+def _claim_files(d: Path) -> list[Path]:
+    """The claim files in one claim directory, including any left under the
+    private name by a process that died while moving it."""
+    if not d.exists():
+        return []
+    return sorted([*d.glob("*.json"), *d.glob(f"*.json{MOVING}")])
+
+
+def _claim_run_id(f: Path) -> str:
+    name = f.name[:-len(MOVING)] if f.name.endswith(MOVING) else f.name
+    return name[:-len(".json")]
+
+
+def move_claim(path: Path, rec: Mapping, dest: Path) -> bool:
+    """Write ``rec`` and move the claim file at ``path`` to ``dest`` (which
+    may be ``path`` itself, to rewrite it in place), unless another process
+    has taken the file. The file first moves to a private name in its own
+    directory, which no other process looks for, so it is never recreated
+    after another process moved it: returns False then. A ``dest`` that
+    already exists (the queue would hold the run twice) is refused and the
+    file stays where it was."""
+    private = path if path.name.endswith(MOVING) else path.with_name(path.name + MOVING)
+    if private != path:
+        try:
+            os.rename(path, private)
+        except FileNotFoundError:
+            print(f"pm queue: {path} was taken by another process; not rewritten",
+                  file=sys.stderr, flush=True)
+            return False
+    if dest != path and dest.exists():
+        if private != path:
+            os.rename(private, path)
+        print(f"pm queue: {dest} exists, so the queue would hold "
+              f"{_claim_run_id(path)} twice; left at {path} for a person to sort out",
+              file=sys.stderr, flush=True)
+        return False
+    _write_json(private, dict(rec))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(private, dest)
+    return True
+
+
 def return_claim(f: Path, why: str, me_dir: Path) -> bool:
     """Return one claimed run to ``todo/``. The file moves into ``me_dir``
     first, so only one process returns it; a run still marked running is
     marked killed (its worker died before its driver could)."""
-    mine = f if f.parent == me_dir else me_dir / f.name
+    rid = _claim_run_id(f)
+    mine = f if f.parent == me_dir else me_dir / f"{rid}.json"
     if f.parent != me_dir:
         me_dir.mkdir(parents=True, exist_ok=True)
         if not claim_file(f, mine):
             return False
-    rid = mine.name[:-len(".json")]
     _set_killed(rid, f"returned to the queue: {why}")
-    with contextlib.suppress(OSError, ValueError):
+    try:
         rec = _read_json(mine)
-        rec.setdefault("history", []).append({"event": "returned", "time": store.now_iso(),
-                                              "why": why})
-        _write_json(mine, rec)
-    dest = todo_dir() / mine.name
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        print(f"pm queue: {dest} exists while {mine} is claimed, so the queue holds {rid} "
-              "twice; left in the claim for a person to sort out", file=sys.stderr)
-        return False
-    os.replace(mine, dest)
-    return True
+    except (OSError, ValueError) as exc:
+        print(f"pm queue: {mine} unreadable ({exc}); returned as it is", file=sys.stderr)
+        rec = None
+    if rec is None:
+        dest = todo_dir() / f"{rid}.json"
+        if dest.exists():
+            return False
+        os.replace(mine, dest)
+        return True
+    rec.setdefault("history", []).append({"event": "returned", "time": store.now_iso(),
+                                          "why": why})
+    return move_claim(mine, rec, todo_dir() / f"{rid}.json")
+
+
+def _dir_idle_s(d: Path) -> float:
+    """Seconds since anything in a claim directory last changed."""
+    newest = 0.0
+    with contextlib.suppress(OSError):
+        newest = d.stat().st_mtime
+        for f in d.iterdir():
+            with contextlib.suppress(OSError):
+                newest = max(newest, f.stat().st_mtime)
+    return time.time() - newest
+
+
+def _named_dir_alive(name: str) -> bool:
+    """A claim directory with a staging or local name (never a Slurm job):
+    alive while its worker's heartbeat is fresh (3 of its intervals) or
+    while anything in it changed within STAGING_STALE_S."""
+    hb = workers_dir() / name / store.HEARTBEAT
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        h = _read_json(hb)
+        every = float(h.get("every_s") or 60.0)
+        if time.time() - float(h.get("unix") or 0.0) < 3 * every:
+            return True
+    return _dir_idle_s(claimed_dir(name)) < STAGING_STALE_S
 
 
 def return_dead_claims(me: str, *, out: Callable[[str], None] = print) -> list[str]:
     """Return to ``todo/`` the claims of jobs Slurm no longer runs (ended,
     preempted, pending after a requeue) and this job's own earlier claims (a
-    requeued job keeps its id). If squeue cannot answer, other jobs' claims
-    stay where they are."""
+    requeued job keeps its id). A job squeue cannot report on keeps its
+    claims. A directory with a staging or local name is judged by its
+    worker's heartbeat and its age (``_named_dir_alive``), never by squeue."""
     base = claimed_dir()
     if not base.exists():
         return []
     me_dir = claimed_dir(me)
     jobs = sorted(d.name for d in base.iterdir() if d.is_dir())
     others = [j for j in jobs if j != me]
-    states = job_states(others)
-    if states is None:
-        out("pm worker: squeue did not answer; other jobs' claims stay")
+    states = job_states([j for j in others if is_job_id(j)])
+    unknown = sorted(j for j, st in states.items() if st == UNKNOWN_STATE)
+    if unknown:
+        out(f"pm worker: squeue could not report on jobs {unknown}; their claims stay")
     returned = []
     for j in jobs:
         if j == me:
             why = f"job {j} started again (requeued)"
-        else:
-            if states is None:
-                continue
+        elif is_job_id(j):
             st = states.get(j)
-            if st in HOLDING_STATES:
+            if holding(st):
                 continue
             why = f"worker job {j} is {st or 'gone from squeue'}"
-        for f in sorted((base / j).glob("*.json")):
+        else:
+            if _named_dir_alive(j):
+                continue
+            why = f"claim directory {j} has been idle over {STAGING_STALE_S:.0f} s"
+        for f in _claim_files(base / j):
             if return_claim(f, why, me_dir):
-                returned.append(f.name[:-len(".json")])
-                out(f"returned   {f.name[:-5]} to todo ({why})")
+                returned.append(_claim_run_id(f))
+                out(f"returned   {_claim_run_id(f)} to todo ({why})")
         if j != me:
             with contextlib.suppress(OSError):
                 (base / j).rmdir()
     return returned
+
+
+def return_dead_claims_staged(who: str, *, out: Callable[[str], None] = print) -> list[str]:
+    """``return_dead_claims`` for a process that holds no claims of its own
+    (pm launch, pm worker --return-dead): it stages returns in a private
+    directory, which it removes afterwards."""
+    stage = f"{who}-{socket.gethostname()}-{os.getpid()}"
+    try:
+        return return_dead_claims(stage, out=out)
+    finally:
+        d = claimed_dir(stage)
+        if d.exists():
+            left = _claim_files(d)
+            if left:
+                out(f"pm queue: {len(left)} claims stay in {d} (see the messages above)")
+            else:
+                d.rmdir()
 
 
 # ---------------------------------------------------------------------------
@@ -1726,36 +2159,40 @@ def return_dead_claims(me: str, *, out: Callable[[str], None] = print) -> list[s
 # ---------------------------------------------------------------------------
 
 MAX_CRASHES = 2               # reruns after a driver dies by a signal (runbook §9: at most twice)
+TOO_LONG = "longer than a worker's time limit"
 
 
-def classify_run_end(rc: int, status: str | None, *, stopping: bool,
+def classify_run_end(rc: int, status: str | None, *, stop: str | None,
                      crashes: int) -> tuple[str, str, str | None]:
     """(where the queue file goes, outcome, the status to mark) after a
-    driver exits. ``status`` is the manifest's afterwards.
+    driver exits. ``status`` is the manifest's afterwards; ``stop`` is why the
+    worker was stopping its drivers (None, "time limit", or a signal or error).
 
-    complete: done. failed (the driver's code error): done, never rerun by a
-    worker. killed (SIGTERM, the driver's own record): back to todo. Still
-    running: the driver died without a record; by a signal it is marked
-    killed and goes back to todo (a crash counts unless the worker was
-    stopping, and after MAX_CRASHES it stays in done), otherwise it is marked
-    failed. Planned or no manifest: the driver ended before it started the
-    run; by a signal it goes back to todo the same way (nothing to mark),
-    otherwise it refused: done, outcome refused.
+    complete: done. failed (the driver's code error, or marked TOO_LONG by
+    the worker): done, never rerun by a worker. Stopped at the worker's time
+    limit: outcome timed_out, which counts with the crashes, back to todo
+    until MAX_CRASHES and then done (the worker marked the run failed before
+    stopping it, ``Worker._stop_children``). Stopped for a signal (Slurm
+    preempting or ending the job) or an error: back to todo, not counted.
+    Otherwise a driver that died by a signal crashed: back to todo (another
+    worker reruns it) until MAX_CRASHES, then done. A manifest still running
+    is marked killed after a signal and failed after any other exit. Planned
+    or no manifest and no signal: the driver refused before starting; done.
     """
     by_signal = rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM)
     if status == "complete":
         return "done", "complete", None
     if status == "failed":
         return "done", "failed", None
-    if status == "killed":
-        return "todo", "killed", None
     mark = "killed" if status == "running" else None
-    if by_signal:
-        if stopping:
+    if status == "killed" or by_signal:
+        if stop == "time limit":
+            return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "timed_out", mark
+        if stop:
             return "todo", "killed", mark
-        if crashes + 1 <= MAX_CRASHES:
-            return "todo", "crashed", mark
-        return "done", "crashed", mark
+        if status == "killed":
+            return "todo", "killed", None
+        return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "crashed", mark
     if status == "running":
         return "done", "failed", "failed"
     return "done", "refused", None
@@ -1814,16 +2251,14 @@ class Worker:
             steps += int(_heartbeat(rid).get("env_steps") or 0)
         self.hb.beat(episode=len(self.records), env_steps=steps, force=force, state=state,
                      tranche=self.tranche, running=sorted(self.running),
-                     done=len(self.records), claimed=len(list(self.dir.glob("*.json"))),
+                     done=len(self.records), claimed=len(_claim_files(self.dir)),
                      seconds_left=round(self.end_time - time.time()), **_gpu_stats())
 
     # -- claims -----------------------------------------------------------
 
-    def _to(self, path: Path, rec: dict, where: str) -> None:
-        _write_json(path, rec)
-        dest = (done_dir() if where == "done" else todo_dir()) / path.name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(path, dest)
+    def _to(self, path: Path, rec: dict, where: str) -> bool:
+        dest = (done_dir() if where == "done" else todo_dir()) / f"{_claim_run_id(path)}.json"
+        return move_claim(path, rec, dest)
 
     def _claim_next(self) -> tuple[Path, dict] | None:
         d = todo_dir()
@@ -1847,13 +2282,14 @@ class Worker:
                 rec["attempts"] = int(rec.get("attempts", 0)) + 1
                 rec.setdefault("history", []).append(
                     {"event": "claimed", "time": store.now_iso(), "job": self.job})
-                _write_json(mine, rec)
-                return mine, rec
+                if move_claim(mine, rec, mine):
+                    return mine, rec
         return None
 
     def _runnable(self, rid: str, mine: Path, rec: dict) -> bool:
         """Check a claimed run before starting it; one that cannot run here
-        goes to done (finished or failed) or back to todo (another code)."""
+        goes to done (finished or failed) or back to todo (another code, or
+        another job still holds it)."""
         try:
             m = store.read_manifest(rid)
         except (store.StoreError, ValueError) as exc:
@@ -1870,13 +2306,14 @@ class Worker:
             self._to(mine, rec, "done")
             return False
         if st == "running":
-            hb = _heartbeat(rid)
-            states = job_states([hb["job"]]) if hb.get("job") else {}
-            if states is None or states.get(str(hb.get("job"))) in HOLDING_STATES:
+            hb_job = str(_heartbeat(rid).get("job") or "")
+            alive = (holding(job_states([hb_job]).get(hb_job)) if is_job_id(hb_job)
+                     else _named_dir_alive(hb_job) if hb_job else False)
+            if alive:
                 self.skip.add(rid)
                 self._to(mine, rec, "todo")
                 return False
-            _set_killed(rid, f"found running in the queue; its job {hb.get('job')} is gone")
+            _set_killed(rid, f"found running in the queue; its job {hb_job or '?'} is gone")
         sha = (m.get("code") or {}).get("sha")
         mine_sha = (self.code or {}).get("sha")
         if sha and mine_sha and sha != mine_sha:
@@ -1884,28 +2321,36 @@ class Worker:
             self.skip.add(rid)
             self._to(mine, rec, "todo")
             return False
-        if mine_sha and not sha:
-            record_code(rid, self.code)
         return True
 
     # -- children ---------------------------------------------------------
 
     def _start(self, mine: Path, rec: dict) -> None:
         rid = rec["run_id"]
-        ldir = worker_log_dir(self.job)
-        ldir.mkdir(parents=True, exist_ok=True)
-        log = ldir / f"{rid}.log"
-        with contextlib.suppress(OSError):
-            store.link_log(paths.run_dir(rid), log)
-        env = dict(os.environ, PYTHONUNBUFFERED="1", OMP_NUM_THREADS=str(self.threads),
-                   MKL_NUM_THREADS=str(self.threads))
-        cmd = [sys.executable, "-m", rec["module"], *rec["args"], "--log", str(log)]
-        fh = open(log, "a")
-        fh.write(f"# pm worker {self.job} on {socket.gethostname()} at {store.now_iso()}: "
-                 f"{' '.join(shlex.quote(c) for c in cmd)}\n")
-        fh.flush()
-        proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env, stdout=fh,
-                                stderr=subprocess.STDOUT)
+        pinned = False
+        previous = store.read_manifest(rid).get("code")
+        if (self.code or {}).get("sha") and not (previous or {}).get("sha"):
+            record_code(rid, self.code)
+            pinned = True
+        try:
+            ldir = worker_log_dir(self.job)
+            ldir.mkdir(parents=True, exist_ok=True)
+            log = ldir / f"{rid}.log"
+            with contextlib.suppress(OSError):
+                store.link_log(paths.run_dir(rid), log)
+            env = dict(os.environ, PYTHONUNBUFFERED="1", OMP_NUM_THREADS=str(self.threads),
+                       MKL_NUM_THREADS=str(self.threads))
+            cmd = [sys.executable, "-m", rec["module"], *rec["args"], "--log", str(log)]
+            fh = open(log, "a")
+            fh.write(f"# pm worker {self.job} on {socket.gethostname()} at "
+                     f"{store.now_iso()}: {' '.join(shlex.quote(c) for c in cmd)}\n")
+            fh.flush()
+            proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env, stdout=fh,
+                                    stderr=subprocess.STDOUT)
+        except BaseException:
+            if pinned:
+                unrecord_code(rid, self.code, previous)
+            raise
         self.running[rid] = _Child(rid, proc, fh, mine, rec, time.time())
         self.out(f"started    {rid} (pid {proc.pid}, log {log})")
 
@@ -1917,7 +2362,7 @@ class Worker:
         except (store.StoreError, ValueError):
             m, status = None, None
         crashes = int(c.rec.get("crashes", 0))
-        where, outcome, mark = classify_run_end(rc, status, stopping=self.stop_reason is not None,
+        where, outcome, mark = classify_run_end(rc, status, stop=self.stop_reason,
                                                 crashes=crashes)
         if mark == "killed":
             _set_killed(c.run_id, f"the driver died with exit {rc} (signal or kill) under "
@@ -1926,10 +2371,11 @@ class Worker:
             with contextlib.suppress(store.StoreError):
                 store.set_status(c.run_id, "failed", reason=f"the driver exited {rc} without "
                                  f"recording an end; see {paths.run_dir(c.run_id) / 'log'}")
+        if outcome in ("crashed", "timed_out"):
+            c.rec["crashes"] = crashes + 1
         if outcome == "crashed":
             # Another worker reruns it: a cgroup OOM kill or a bad GPU would
             # recur in this job.
-            c.rec["crashes"] = crashes + 1
             self.skip.add(c.run_id)
         if m is not None and m.get("env_steps"):
             self.env_steps_done += int(m["env_steps"])
@@ -1938,10 +2384,10 @@ class Worker:
             {"event": "ended", "time": store.now_iso(), "job": self.job, "rc": rc,
              "outcome": outcome, "seconds": round(time.time() - c.started, 1),
              "log": str(worker_log_dir(self.job) / f"{c.run_id}.log")})
-        self._to(c.path, c.rec, where)
+        del self.running[c.run_id]
         self.records.append({"run_id": c.run_id, "rc": rc, "outcome": outcome, "to": where,
                              "seconds": round(time.time() - c.started, 1)})
-        del self.running[c.run_id]
+        self._to(c.path, c.rec, where)
         self.out(f"ended      {c.run_id}: exit {rc}, {outcome}, to {where}")
         self._write_record("running")
 
@@ -1951,22 +2397,48 @@ class Worker:
             if rc is not None:
                 self._finish(c, rc)
 
+    def _mark_too_long(self, c: _Child) -> None:
+        """Before the time-limit stop that is a run's last allowed one, mark
+        it failed: the store has no killed-to-failed step, and the driver's
+        own SIGTERM record would be killed."""
+        n = int(c.rec.get("crashes", 0)) + 1
+        with contextlib.suppress(store.StoreError, OSError, ValueError):
+            if store.read_manifest(c.run_id)["status"] in ("planned", "running"):
+                store.set_status(c.run_id, "failed",
+                                 reason=f"{TOO_LONG}: stopped at the time limit of worker "
+                                        f"jobs {n} times (the last {self.job}), and a run "
+                                        f"is rerun at most {MAX_CRASHES} times")
+
     def _stop_children(self) -> None:
+        """Stop every driver: SIGTERM, up to term_wait_s for their own
+        records, then SIGKILL. A driver whose end cannot be recorded (an
+        error in _finish) keeps its claim file, which _return_left returns."""
+        if self.stop_reason == "time limit":
+            for c in self.running.values():
+                if int(c.rec.get("crashes", 0)) + 1 > MAX_CRASHES:
+                    self._mark_too_long(c)
         for c in self.running.values():
             if c.proc.poll() is None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(ProcessLookupError):
                     c.proc.send_signal(signal.SIGTERM)
         deadline = time.time() + self.term_wait_s
-        while self.running and time.time() < deadline:
-            self._reap()
+        while time.time() < deadline and any(c.proc.poll() is None
+                                             for c in self.running.values()):
             time.sleep(0.2)
         for c in list(self.running.values()):
-            with contextlib.suppress(OSError):
-                c.proc.kill()
-            self._finish(c, c.proc.wait())
+            if c.proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    c.proc.kill()
+            rc = c.proc.wait()
+            try:
+                self._finish(c, rc)
+            except Exception as exc:          # noqa: BLE001 -- reported; the claim is returned
+                print(f"pm worker {self.job}: recording the end of {c.run_id} failed: "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                self.running.pop(c.run_id, None)
 
     def _return_left(self) -> None:
-        for f in sorted(self.dir.glob("*.json")) if self.dir.exists() else []:
+        for f in _claim_files(self.dir):
             return_claim(f, f"worker job {self.job} stopped ({self.stop_reason or 'done'})",
                          self.dir)
 
@@ -1986,7 +2458,7 @@ class Worker:
             while True:
                 self._reap()
                 if time.time() >= next_end_check:
-                    t = job_end_time(self.job if not self.job.startswith("local") else None)
+                    t = job_end_time(self.job if is_job_id(self.job) else None)
                     if t:
                         self.end_time = t
                     next_end_check = time.time() + 600
@@ -2007,11 +2479,21 @@ class Worker:
                     break
                 self._beat("running")
                 time.sleep(self.poll_s)
+        except BaseException as exc:
+            why = f"error: {type(exc).__name__}: {exc}"
+            self.stop_reason = self.stop_reason or why
+            raise
         finally:
-            self._return_left()
-            self.hb.stop_thread()
-            self._beat("exited", force=True)
-            self._write_record(f"exited: {why}")
+            # Each step runs even if an earlier one fails (the NFS error that
+            # ended the loop may recur); every failure is reported.
+            for step in (self._stop_children, self._return_left, self.hb.stop_thread,
+                         lambda: self._beat("exited", force=True),
+                         lambda: self._write_record(f"exited: {why}")):
+                try:
+                    step()
+                except Exception as exc:      # noqa: BLE001 -- reported, then the next step
+                    print(f"pm worker {self.job}: while exiting: {type(exc).__name__}: "
+                          f"{exc}", file=sys.stderr, flush=True)
             with contextlib.suppress(OSError):
                 self.dir.rmdir()
             for s, h in old.items():
@@ -2069,10 +2551,7 @@ def _cmd_worker(args) -> int:
     me = os.environ.get("SLURM_JOB_ID") or args.job_id or f"local-{socket.gethostname()}-{os.getpid()}"
     try:
         if args.return_dead:
-            stage = f"returner-{socket.gethostname()}-{os.getpid()}"
-            return_dead_claims(stage)
-            with contextlib.suppress(OSError):
-                claimed_dir(stage).rmdir()
+            return_dead_claims_staged("returner")
             return 0
         if args.link:
             if not args.batch:
