@@ -11,11 +11,17 @@ kind, ``heartbeat.json``, ``ckpts/``, ``blockend.npz``, ``per_update.npz``,
 Run ids are deterministic, so the same run cannot go out twice under two names:
 
     training   {thread}-{model}-{arm}-s{seed}                   T4-ictx-gru2048-xi-s42
-    protocol   {training id}@{ckpt}--{n}x{schedule}--p{seed}    T2-iw-ewc-noxi-s42@final--10x200--p3
-               ... optionally --g{grid point}, for tuning runs  T2-iw-ewc-noxi-s42@final--10x200--p9001--g07
+    protocol   {training id}@{ckpt}--{n}x{schedule}--p{seed}    T2-iw-ewc-pre-noxi-s42@final--10x200--p3
+               ... optionally --g{grid point}, for tuning runs  T2-iw-ewc-pre-noxi-s42@final--10x200--p9001--g07
     probe      {training id}@{ckpt}--probe-{name}
     smoke      smoke--{any id above}                            smoke--T2-iw-noxi-s42@final--2x10--p9001
     regression regression--{any id above}                       regression--T1-agenthash-noxi-s42@final--5x200--p0
+
+A protocol run's training part names the training it reads, or, when the
+store has no training under it, ends in that training's name: the iw test
+``T2-iw-ewc-pre-noxi-s42`` (method ewc) reads the native pretraining
+``T2-iw-pre-noxi-s42``, named again in the config's ``parent_run``
+(``_parent_problems``).
 
 The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``) but no token of
 an arm name; the arm is ``noxi``, ``xi``, ``xi-aided`` or ``grid-aided``; the
@@ -437,18 +443,106 @@ def _training_dirs(training: str) -> list[Path]:
     return out
 
 
-def _checkpoint_problems(rid: RunId, ckpt: Any) -> list[str]:
-    """A paper protocol run's parent checkpoint must be the file its id's
-    checkpoint label names (``checkpoint_file``), directly inside a store
-    training's run directory or save_dir. That training is the one the id's
-    training part names when the store has it. Otherwise (an iw protocol run
-    ``T2-iw-ewc-noxi-s42`` reads the pretraining ``T2-iw-pre-noxi-s42``) it
-    is a store training with the id's thread, model, arm and seed."""
-    want = checkpoint_file(rid.checkpoint)
+def _name_after_family(model_part: str) -> list[str]:
+    """A model part's tokens after the family: ``iw-pre`` -> ["pre"]."""
+    return model_part.split("-")[1:]
+
+
+def _ends_in(rid: RunId, name: list[str]) -> bool:
+    """Whether the id's model part ends in ``name`` after at least one token
+    of its own (the method): ``iw-ewc-pre`` ends in ["pre"]."""
+    mine = _name_after_family(rid.model)
+    return bool(name) and len(mine) > len(name) and mine[-len(name):] == name
+
+
+def _same_lineage(rid: RunId, t: RunId) -> bool:
+    return (t.thread == rid.thread and model_family(t.model) == model_family(rid.model)
+            and t.arm == rid.arm and t.seed == rid.seed)
+
+
+def _named_parent_problems(rid: RunId, named: Any) -> list[str]:
+    """What the parent training a protocol run names in ``parent_run`` must be
+    (``_parent_problems``)."""
+    if not (isinstance(named, str) and named.strip()):
+        return [f"the store has no training {rid.training_id}, so the config names "
+                f"the training the run reads in parent_run, not {named!r}; the store "
+                "does not guess it"]
+    try:
+        par = parse_run_id(named)
+    except StoreError as exc:
+        return [f"parent_run: {exc}"]
+    if par.kind != "training":
+        return [f"parent_run {named} is a {par.kind} id, not a paper training's"]
+    if not (paths.run_dir(named) / MANIFEST).exists():
+        return [f"parent_run {named} is not in the store"]
+    out = [f"parent_run {named} has {what} {a!r}, but the run id says {b!r}"
+           for what, a, b in (("thread", par.thread, rid.thread),
+                              ("model", model_family(par.model), model_family(rid.model)),
+                              ("arm", par.arm, rid.arm), ("seed", par.seed, rid.seed))
+           if a != b]
+    if out:
+        return out
+    name = _name_after_family(par.model)
+    fam = model_family(rid.model)
+    if not name:
+        return [f"parent_run {named}'s model part {par.model!r} has no name after "
+                f"{fam!r}, so no run id can say that it reads this training"]
+    if not _ends_in(rid, name):
+        return [f"the run id's model part {rid.model!r} must end in "
+                f"-{'-'.join(name)}, the name of parent_run {named}, after the method "
+                f"(for example {fam}-ewc-{'-'.join(name)}), so tests from two "
+                "trainings never share an id"]
+    also = []
+    for d in all_runs():
+        try:
+            t = parse_run_id(d.name)
+        except StoreError:
+            continue
+        if (d.name != named and t.kind == "training" and _same_lineage(rid, t)
+                and _ends_in(rid, _name_after_family(t.model))
+                and (d / MANIFEST).exists()):
+            also.append(d.name)
+    if also:
+        out.append(f"the run id's model part {rid.model!r} also ends in the name of "
+                   f"{', '.join(also)}, so it does not say which training it reads")
+    return out
+
+
+def _parent_problems(rid: RunId, cfg: Mapping, ckpt: Any) -> list[str]:
+    """A paper protocol run reads one checkpoint of one store training, its
+    parent.
+
+    When the store has a training under the id's training part, that training
+    is the parent, and a ``parent_run`` in the config must name it. Otherwise
+    the config must name the parent's run id in ``parent_run``: an iw test
+    reads the native pretraining or the one transplanted from Agent-HaSH's
+    controller, and the store does not guess which, even when only one
+    exists. A named parent is a paper training in the store with the id's
+    thread, model, arm and seed, and the id's model part ends, after its
+    method, in the parent's name (the parent's model part after the family):
+    ``T2-iw-ewc-pre-noxi-s42@final`` reads ``T2-iw-pre-noxi-s42``, and a test
+    of the transplant reads under the transplant's name. No other store
+    training of that thread, model, arm and seed may fit the same ending, so
+    tests from two parents never share an id.
+
+    The parent checkpoint is the file of the id's label (``checkpoint_file``)
+    directly in the parent's run directory or save_dir (``_training_dirs``).
+    """
     out = []
+    want = checkpoint_file(rid.checkpoint)
     if want is None:
         out.append(f"checkpoint label @{rid.checkpoint} is neither final nor a step "
                    "target as B13 labels it (16M, 500K)")
+    named = cfg.get("parent_run")
+    if (paths.run_dir(rid.training_id) / MANIFEST).exists():
+        parent = rid.training_id
+        if named is not None and named != parent:
+            out.append(f"config parent_run {named!r}, but the store has the run id's "
+                       f"own training {parent}, which is the parent")
+    else:
+        problems = _named_parent_problems(rid, named)
+        out += problems
+        parent = None if problems else named
     if not (isinstance(ckpt, (str, os.PathLike)) and str(ckpt).strip()):
         return out + [f"parent_checkpoint {ckpt!r}: a paper protocol run names the "
                       "checkpoint it reads"]
@@ -456,26 +550,10 @@ def _checkpoint_problems(rid: RunId, ckpt: Any) -> list[str]:
     if want is not None and p.name != want:
         out.append(f"parent_checkpoint {p} is not {want}, the file of the run id's "
                    f"@{rid.checkpoint}")
-    if (paths.run_dir(rid.training_id) / MANIFEST).exists():
-        owners = [rid.training_id]
-    else:
-        owners = []
-        for d in all_runs():
-            try:
-                t = parse_run_id(d.name)
-            except StoreError:
-                continue
-            if (t.kind == "training" and t.thread == rid.thread and t.arm == rid.arm
-                    and t.seed == rid.seed and model_family(t.model) == model_family(rid.model)
-                    and (d / MANIFEST).exists()):
-                owners.append(d.name)
-    if not any(_same_path(p.parent, d) for t in owners for d in _training_dirs(t)):
-        where = (f"the training {owners[0]}" if owners == [rid.training_id] else
-                 f"any store training of thread {rid.thread}, model "
-                 f"{model_family(rid.model)}, arm {rid.arm} and seed {rid.seed} "
-                 f"({', '.join(owners) or 'the store has none'})")
+    if parent is not None and not any(_same_path(p.parent, d)
+                                      for d in _training_dirs(parent)):
         out.append(f"parent_checkpoint {p} is not in the run directory or save_dir "
-                   f"of {where}")
+                   f"of the parent training {parent}")
     return out
 
 
@@ -533,10 +611,10 @@ def _id_problems(rid: RunId, m: Mapping) -> list[str]:
     model's training seed are the id's seed; the set's protocol seed is the
     id's; its arena count and schedule are the id's; the manifest's final,
     the config's final and "the set is a test set" agree; an id with a grid
-    point (--g) reads a tuning set with final False; and its parent checkpoint
-    is the file of the id's checkpoint label in the training it names
-    (``_checkpoint_problems``). Smoke, regression and probe runs are not
-    checked.
+    point (--g) reads a tuning set with final False; and it reads the file of
+    its id's checkpoint label in its parent training, which its id or its
+    config's ``parent_run`` names (``_parent_problems``). Smoke, regression
+    and probe runs are not checked.
     """
     if rid.kind in NONPAPER_KINDS or rid.shape == "probe":
         return []
@@ -573,7 +651,7 @@ def _id_problems(rid: RunId, m: Mapping) -> list[str]:
     final = cfg.get("final", "missing")
     if not (isinstance(final, bool) and final == bool(m.get("final"))):
         out.append(f"config final {final!r}, but the manifest's final is {m.get('final')!r}")
-    out += _checkpoint_problems(rid, m.get("parent_checkpoint"))
+    out += _parent_problems(rid, cfg, m.get("parent_checkpoint"))
     problems, entry = _testset_problems(m, cfg)
     out += problems
     if entry is None:

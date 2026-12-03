@@ -202,23 +202,28 @@ def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p
     return run_id
 
 
-PAPER_RUN = "T2-iw-ewc-noxi-s42@final--10x10--p0"
+PAPER_RUN = "T2-iw-ewc-pre-noxi-s42@final--10x10--p0"
 
 
 def pretraining_id(protocol_run: str) -> str:
-    """The iw pretraining an iw protocol run reads: ``T2-iw-pre-{arm}-s{seed}``."""
+    """The iw training an iw protocol run reads, named by the last token of
+    its model part: ``T2-iw-ewc-pre-noxi-s42@...`` reads ``T2-iw-pre-noxi-s42``
+    (the native pretraining), ``T2-iw-ewc-ahc-noxi-s42@...`` reads
+    ``T2-iw-ahc-noxi-s42``."""
     rid = store.parse_run_id(protocol_run)
-    return store.training_id(rid.thread, "iw-pre", rid.arm, rid.seed)
+    name = rid.model.split("-")[-1]
+    return store.training_id(rid.thread, f"iw-{name}", rid.arm, rid.seed)
 
 
-def parent_checkpoint(protocol_run: str) -> str:
-    """Plan the protocol run's iw pretraining (contract kind iw-pretrain, its
-    save_dir the run's ckpts/) and return the checkpoint the protocol run's
-    label names there."""
+def parent_checkpoint(protocol_run: str, parent: str | None = None) -> str:
+    """Plan ``parent`` (by default the protocol run's ``pretraining_id``) as
+    an iw training (contract kind iw-pretrain, its save_dir the run's
+    ckpts/) and return the checkpoint the protocol run's label names there."""
     rid = store.parse_run_id(protocol_run)
-    tid = pretraining_id(protocol_run)
-    cfg = iw_config(rid.arm)
-    cfg["seed"], cfg["arena_stream"] = rid.seed, stream_file(rid.seed)
+    tid = parent or pretraining_id(protocol_run)
+    t = store.parse_run_id(tid)
+    cfg = iw_config(t.arm)
+    cfg["seed"], cfg["arena_stream"] = t.seed, stream_file(t.seed)
     cfg["save_dir"] = str(paths.run_dir(tid) / "ckpts")
     store.plan_run(tid, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
     return str(paths.run_dir(tid) / "ckpts" / store.checkpoint_file(rid.checkpoint))
@@ -234,7 +239,8 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
     sha = (registered_testset(stream=rid.seed, seed=rid.protocol_seed) if final else
            registered_testset(stream=rid.seed, kind="tune", seed=rid.protocol_seed, n=10))
     cfg = protocol_config("iw", iw_config(rid.arm), sha, n_arenas=rid.n_arenas,
-                          schedule=rid.schedule, final=final, stream=rid.seed)
+                          schedule=rid.schedule, final=final, stream=rid.seed,
+                          parent_run=pretraining_id(run_id))
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
                                          "final": final, "method": "ewc",
                                          "contract_kind": "iw-protocol",
