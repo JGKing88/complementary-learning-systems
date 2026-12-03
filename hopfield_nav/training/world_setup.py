@@ -331,9 +331,18 @@ def setup_run_world(
     # Read before the draw, not after: a continuation has to place clear of what
     # its parent trained on, and `RunWorld.record` fires far too late for that.
     inherited = inherited_used(parent_ckpt)
+    # B15: on an arena stream every update's train arenas come from the file,
+    # so a fork draws its split as a fresh stream run does and only then takes
+    # in the parent's union (`stream_fork_absorb`). Drawing around the parent's
+    # union moved the validation arenas onto the stream's lines (B9, job
+    # 31420521) or left no room to place them (job 31419048).
+    stream_fork = stream is not None and inherited is not None
 
     if cfg.env_generator:
-        worlds, eval_world, split = setup_worlds_declared(cfg, field, inherited)
+        worlds, eval_world, split = setup_worlds_declared(
+            cfg, field, None if stream_fork else inherited)
+        if stream_fork:
+            stream_fork_absorb(split, inherited, parent_ckpt)
         kind = "declared"
     else:
         worlds = [setup_world(cfg, encoder, embed_dim, rng, role="train",
@@ -376,6 +385,52 @@ def setup_run_world(
                     field=field, kind=kind, refresher=refresher, preflight=pre,
                     cfg=cfg, encoder_ident=encoder_ident,
                     parent_ckpt=parent_ckpt)
+
+
+def stream_fork_absorb(split: GeneratedSplit, inherited: dict,
+                       parent_ckpt: str | None) -> None:
+    """Fold a parent's used union into a stream fork's split, after the draw.
+
+    A fork onto ``--arena_stream`` keeps the split a fresh stream run draws:
+    the same validation arenas and goal partition, against which the stream's
+    lines were checked when it was exported. The parent's union still goes
+    into ``split.used``, so ``world.json`` records everything the run's
+    lineage trained on, as ``generate_split`` records it for a drawn fork.
+
+    Raises if the parent trained on any part of this run's validation set: an
+    arena within the margin of a validation arena, a validation wall seed, or a
+    validation goal cell. A parent on the same stream and seed never does,
+    since the stream keeps clear of exactly this split. Any other parent would
+    make the in-training validation arenas ones the model was trained on.
+    """
+    margin, period = int(split.margin), int(split.period)
+    val_boxes = [(v.offset, int(v.size)) for v in split.base_val]
+    near = sorted({(o, s) for o, s in inherited.get("place", ())
+                   for vo, vs in val_boxes
+                   if generate.toroidal_gap(o, s, vo, vs, period) < margin})
+    walls = sorted(set(inherited.get("wall", ()))
+                   & {v.wall_seed for v in split.base_val})
+    goals = sorted(set(inherited.get("goal", ())) & set(split.goal_cells_val))
+    if near or walls or goals:
+        parts = []
+        if near:
+            parts.append(f"{len(near)} of its arenas lie within margin {margin} "
+                         f"of a validation arena (first: {near[:3]})")
+        if walls:
+            parts.append(f"it trained on validation wall seeds {walls[:5]}")
+        if goals:
+            parts.append(f"it put goals on validation goal cells {goals[:5]}")
+        raise ValueError(
+            f"--load_checkpoint {parent_ckpt}: this fork onto --arena_stream "
+            "keeps the split a fresh stream run draws, and the parent trained on "
+            "part of its validation set: " + "; ".join(parts) + ". Fork from a "
+            "parent on the same stream and seed, or from one with no world.json.")
+    split.absorb_used(inherited)
+    print(f"  stream fork: the split is the fresh stream run's; the parent's "
+          f"{len(inherited.get('place', ()))} placements, "
+          f"{len(inherited.get('wall', ()))} wall seeds and "
+          f"{len(inherited.get('goal', ()))} goal cells are recorded in its "
+          "used union, clear of the validation set", flush=True)
 
 
 PARENT_SPEC_NAME = "world_parent.json"
