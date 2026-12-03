@@ -40,7 +40,7 @@ temporary directory so no test touches the real store.
 | `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
 | `xi_tables.py` | B18 | `pm xi`: per-arena ξ tables for the test and tuning sets, and the lookup that gives a worker the env's ξ without the scaffold |
 | `capacity/` (a subpackage) | B19 | the Hebbian capacity test; results go to the store, not to Figure 6 |
-| `method_grid.py`, `grids/inweights_methods_grid_v2.json` (v1 kept as the record) | B10 | the in-weights methods' tuning grid, registered before tuning (runbook 4.2 step 2, 7.4): `configs(ported_only=True, dedupe=False)`; `runner_for(config, agent, seed=, n_tasks=, grid=None)` gives `(policy, CloneRunner)`, and `CloneRunner.describe()["grid"]` records the grid's name, version, file sha256 and the configuration id |
+| `method_grid.py`, `grids/inweights_methods_grid_v2.json` (v1 kept as the record) | B10 | the in-weights methods' tuning grid, registered before tuning (runbook 4.2 step 2, 7.4): `configs(ported_only=True, dedupe=False)`; `runner_for(config, agent, seed=, n_tasks=, grid=None)` gives `(policy, CloneRunner)` around a copy of `agent` (every arch; the loaded agent is never trained), and `CloneRunner.describe()["grid"]` records the grid's name, version, file sha256 and the configuration id |
 | `methods_smoke.py` | B10 | GPU smoke: every method for a few cloning updates on a B9 or B12 checkpoint, with time and memory per method |
 | `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
 | `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
@@ -85,11 +85,14 @@ block in `config.py` with a comment naming the build, and keep edits to
   adapter skips the update for such an episode.
 - Three B10 changes reach the old suite (`train_rnn.py`,
   `analysis/continual/`); its numbers would change if rerun:
-  - EWC's true-Fisher actions come from a forked torch generator seeded by
-    the method's seed, so the global torch stream after a Fisher pass is no
-    longer the one the old runs drew from.
-  - CLEAR's, LwF's, DER++'s and EWC's forwards start from each stored
-    batch's initial state, so an old in-context rollout that carries a state
+  - EWC draws a seed from its own generator at each block end and samples
+    the true Fisher's actions under a forked torch state seeded with it
+    (only the sampling device's generator is seeded, and every initialised
+    CUDA generator is restored), so the global torch stream after a Fisher
+    pass is no longer the one the old runs drew from.
+  - LwF, CLEAR, DER++ and EWC now pass an `RNNRolloutBatch`'s `initial_h`
+    to their forwards (`distill.py`, `regularize.py`), where they started
+    from a zero state, so an old in-context rollout that carries a state
     into its episode gets different targets and penalties.
   - A typed flag that contradicts the checkpoint is refused with one error
     listing every mismatch (`restore_arch_from_ckpt`), where the old code

@@ -61,11 +61,26 @@ from .base import ContinualMethod
 from .policy_io import SPEED_WEIGHT, batch_dist, masked_mean, step_logp, stored_copy
 
 
-def _forked_devices(device: torch.device) -> list[int]:
-    """CUDA devices whose generator state `fork_rng` must save and restore."""
-    if device.type == "cuda" and torch.cuda.is_available():
+def _forked_devices() -> list[int]:
+    """CUDA devices whose generator state `fork_rng` must save and restore:
+    all of them once CUDA is initialised, whatever device the agent is on.
+    Before CUDA is initialised there is no CUDA state to restore, and
+    `_seed_sampler` seeds no CUDA generator."""
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         return list(range(torch.cuda.device_count()))
     return []
+
+
+def _seed_sampler(seed: int, device: torch.device) -> None:
+    """Seed only the generator that samples on `device`: the CPU's, or that
+    one CUDA device's. `torch.manual_seed` would also seed every CUDA
+    generator, and before CUDA is initialised it queues that seeding for
+    whenever CUDA starts, which no fork restores."""
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed(seed)
+    else:
+        torch.default_generator.manual_seed(seed)
 
 
 class OnlineEWC(ContinualMethod):
@@ -217,10 +232,10 @@ class OnlineEWC(ContinualMethod):
         was_training = agent.training
         agent.eval()
         try:
-            with torch.random.fork_rng(devices=_forked_devices(device)), \
+            with torch.random.fork_rng(devices=_forked_devices()), \
                     torch.backends.cudnn.flags(enabled=False):
                 if sample_seed is not None:
-                    torch.manual_seed(sample_seed)
+                    _seed_sampler(sample_seed, device)
                 for stored in self._block_rollouts:
                     rollout = (stored.to(device) if hasattr(stored, "to")
                                else stored)

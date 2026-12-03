@@ -284,6 +284,54 @@ def test_ewc_fisher_sampling_leaves_the_global_torch_stream_alone():
     assert torch.equal(torch.random.get_rng_state(), before)
 
 
+def test_ewc_fisher_on_the_cpu_seeds_no_cuda_generator(monkeypatch):
+    """`torch.manual_seed` would seed every CUDA generator (or queue that
+    seeding until CUDA starts), which the fork does not restore for a CPU
+    agent. The Fisher pass seeds only the CPU generator."""
+    policy, runner = _runner("online_ewc", False)
+    data = _data(_dim(policy))
+    runner.block_start(0)
+    for b in data[0]:
+        runner.learn(b, 0)
+    calls = []
+    for name in ("manual_seed", "manual_seed_all"):
+        monkeypatch.setattr(torch.cuda, name,
+                            lambda *a, _n=name, **k: calls.append(_n))
+    runner.block_end(0)                            # the true Fisher's pass
+    assert calls == []
+    assert sum(float(v.sum()) for v in runner.method._fisher.values()) > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("on", ["cpu", "cuda"])
+def test_ewc_fisher_leaves_every_generator_alone_with_cuda_initialised(on):
+    """With CUDA initialised, the Fisher pass of an agent on the CPU or on
+    the GPU leaves the CPU generator and every CUDA generator as it found
+    them, and the samples still depend only on the method's seed."""
+    torch.zeros(1, device="cuda")                  # initialise CUDA
+    device = torch.device(on)
+
+    def fisher():
+        agent = _agent(False).to(device)
+        _, runner = mg.runner_for(_grid_config(REPRESENTATIVE["online_ewc"]),
+                                  agent, seed=1, n_tasks=2)
+        runner.block_start(0)
+        for b in _data(_dim(agent))[0]:
+            runner.learn(b.to(device), 0)
+        torch.manual_seed(7)
+        cpu, cuda = torch.random.get_rng_state(), torch.cuda.get_rng_state_all()
+        with torch.backends.cudnn.flags(enabled=False):
+            runner.block_end(0)
+        assert torch.equal(torch.random.get_rng_state(), cpu)
+        after = torch.cuda.get_rng_state_all()
+        assert len(after) == len(cuda)
+        assert all(torch.equal(a, b) for a, b in zip(after, cuda))
+        return {n: v.detach().cpu() for n, v in runner.method._fisher.items()}
+
+    one, two = fisher(), fisher()
+    assert all(torch.equal(one[n], two[n]) for n in one)
+
+
 def test_ewc_empirical_fisher_uses_the_labels_and_true_fisher_does_not_need_them():
     policy = _agent(False)
     data = _data(_dim(policy))
@@ -374,6 +422,35 @@ def test_multihead_starts_as_the_agent_bit_for_bit(xi):
     got = _outputs(mh, x)
     assert all(torch.equal(got[n], ref[n]) for n in ref)
     assert mh.base.movement_mean is None and mh.base.polar_head is None
+
+
+@pytest.mark.parametrize("xi", [False, True], ids=["noxi", "xi"])
+def test_multihead_routes_each_row_to_its_own_head(xi):
+    """With every head perturbed differently, one task id per row gives each
+    row what the per-task forward gives it (at construction every head is
+    the same copy, so routing there proves nothing)."""
+    agent = _agent(xi)
+    mh = MultiHeadNavAgent(agent, 3)
+    g = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for k, head in enumerate(mh.heads):
+            for p in head.parameters():
+                p.add_(0.3 * (k + 1) * torch.randn(p.shape, generator=g))
+    x = torch.randn(3, 9, _dim(agent))
+    per_task = []
+    for k in range(3):
+        mh.set_task(k)
+        per_task.append(_outputs(mh, x))
+    assert not torch.allclose(per_task[0]["theta"], per_task[1]["theta"])
+    rows = [2, 0, 1]
+    mh.set_task(rows)
+    got = _outputs(mh, x)
+    for name in ("theta", "kappa", "speed_mu", "speed_nu", "store", "value", "h"):
+        want = torch.stack([per_task[t][name][i] if name != "h"
+                            else per_task[t][name][:, i]
+                            for i, t in enumerate(rows)],
+                           dim=0 if name != "h" else 1)
+        assert torch.allclose(got[name], want, atol=1e-6, rtol=0), name
 
 
 @pytest.mark.parametrize("xi", [False, True], ids=["noxi", "xi"])
@@ -512,6 +589,39 @@ def test_runner_refuses_learning_outside_a_block():
     runner.block_start(0)
     with pytest.raises(RuntimeError, match="block_start"):
         runner.learn(b, 1)
+    with pytest.raises(RuntimeError, match="block_start"):
+        runner.block_end(1)
+
+
+def _multihead_ewc_fisher(detour: bool) -> dict[str, torch.Tensor]:
+    """Two blocks of a multi-head agent under EWC. With `detour`, a batched
+    evaluation (one task id per row) sits between block 1's last update and
+    its end, as a protocol run evaluates there."""
+    from hopfield_nav.training.clone_methods import CloneRunner
+    agent = _agent(False)
+    policy = MultiHeadNavAgent(agent, 3)
+    runner = CloneRunner(policy, build_method("online_ewc", seed=0), lr=1e-3)
+    data = _data(_dim(policy))
+    for k in range(2):
+        runner.block_start(k)
+        for b in data[k]:
+            runner.learn(b, k)
+        if detour and k == 1:
+            runner.set_task([0, 1, 2])
+            with torch.no_grad():
+                policy(torch.randn(3, 4, _dim(policy)))
+        runner.block_end(k)
+    return {n: v.clone() for n, v in runner.method._fisher.items()}
+
+
+def test_block_end_runs_the_method_under_the_blocks_task():
+    clean = _multihead_ewc_fisher(False)
+    after_eval = _multihead_ewc_fisher(True)
+    assert clean.keys() == after_eval.keys()
+    assert all(torch.equal(clean[n], after_eval[n]) for n in clean)
+    # Block 1's head has a Fisher of its own; the third head was never used.
+    assert float(clean["heads.1.movement_mean.weight"].sum()) > 0
+    assert float(clean["heads.2.movement_mean.weight"].abs().sum()) == 0
 
 
 @pytest.mark.parametrize("key", ["xdg_si", "lwf", "online_ewc"])
@@ -782,6 +892,31 @@ def test_a_runner_records_its_grid_in_describe(xi):
     _, r1 = mg.runner_for(c1, agent, seed=0, n_tasks=3, grid=v1)
     assert r1.describe()["grid"]["version"] == 1 and r1.lr == 1e-3
     assert r1.describe()["grid"]["sha256"] == mg.file_sha256(mg.GRID_V1_PATH)
+
+
+@pytest.mark.parametrize("cid", ["A_lr1e-3_rst0_ep1", "M_multihead", "N_xdg_g0.5"])
+def test_runs_built_from_one_loaded_agent_all_start_from_its_weights(cid):
+    """A driver that loads the checkpoint once and builds several runs from
+    it: training the first run's policy leaves the loaded agent as it was,
+    so the second run starts from the checkpoint's weights too."""
+    agent = _agent(False)
+    loaded = {n: p.detach().clone() for n, p in agent.state_dict().items()}
+    c = _grid_config(cid)
+    policy1, runner1 = mg.runner_for(c, agent, seed=0, n_tasks=2)
+    data = _data(_dim(agent))
+    runner1.block_start(0)
+    for b in data[0]:
+        runner1.learn(b, 0)
+    runner1.block_end(0)
+    assert all(torch.equal(agent.state_dict()[n], v) for n, v in loaded.items())
+    policy2, _ = mg.runner_for(c, agent, seed=0, n_tasks=2)
+    assert policy2 is not agent and policy1 is not agent
+    fresh, _ = mg.runner_for(c, _agent(False), seed=0, n_tasks=2)
+    s2, sf = policy2.state_dict(), fresh.state_dict()
+    assert s2.keys() == sf.keys()
+    assert all(torch.equal(s2[n], sf[n]) for n in sf)
+    s1 = policy1.state_dict()
+    assert any(not torch.equal(s1[n], sf[n]) for n in sf)
 
 
 def test_r_none_is_a_duplicate_of_its_a_configuration():

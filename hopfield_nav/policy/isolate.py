@@ -618,13 +618,17 @@ class XdGNavAgent(_NavTaskConditioned):
 
 def isolate_nav(agent: NavAgent, arch: str, n_tasks: int, *,
                 gating: float = 0.8, seed: int = 0):
-    """The in-weights policy `arch` asks for, built around a loaded agent.
+    """The in-weights policy `arch` asks for, built around a copy of a loaded
+    agent.
 
-    'rnn' returns the agent itself. 'multihead' and 'xdg' need the number of
-    tasks (arenas in the protocol run) and are told the task at every update
-    and evaluation (`set_task`)."""
+    Every arch trains a copy and leaves `agent` as loaded: 'rnn' is a deep
+    copy, and 'multihead' and 'xdg' copy it inside. So a driver that loads a
+    checkpoint once and builds several runs from it starts every run from the
+    checkpoint's weights. 'multihead' and 'xdg' need the number of tasks
+    (arenas in the protocol run) and are told the task at every update and
+    evaluation (`set_task`)."""
     if arch == "rnn":
-        return agent
+        return copy.deepcopy(agent)
     if arch == "multihead":
         return MultiHeadNavAgent(agent, n_tasks)
     if arch == "xdg":
