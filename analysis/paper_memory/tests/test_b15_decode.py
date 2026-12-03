@@ -492,13 +492,14 @@ def test_a_fork_refuses_a_copy_of_the_recorded_file(tmp_path):
     assert len(got) == 1 and "is not the file the decode pretraining's store run" in got[0]
 
 
-def test_a_store_fork_reads_only_a_store_pretraining(tmp_path):
+def test_a_pretraining_outside_the_store_has_nothing_to_check(tmp_path):
+    """The store refuses one for a paper aided run at plan time; a smoke store
+    run may fork it. A store pretraining without a manifest is refused."""
     import hopfield_nav.train_navigate as tn
     cfg, _, _ = _store_parent(tmp_path)
     assert tn._decode_parent_problems(cfg, {"pm_run_dir": None}) == []
     cfg.pm_run_dir = str(tmp_path / "runs" / "smoke--T0-dec-life-xi-aided-s7")
-    got = tn._decode_parent_problems(cfg, {"pm_run_dir": None})
-    assert len(got) == 1 and "did not run in the results store" in got[0]
+    assert tn._decode_parent_problems(cfg, {"pm_run_dir": None}) == []
     got = tn._decode_parent_problems(cfg, {"pm_run_dir": str(tmp_path / "nowhere")})
     assert len(got) == 1 and "has no readable manifest" in got[0]
 
@@ -847,8 +848,8 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     """The pretraining as a store training: it starts, beats, records its
     navigate_final.pt and ends complete at 0 environment steps. A lifetimes
     fork that is itself a store run names the recorded file (through a
-    symlink too) and trains to completion; a copy of the file, or a
-    pretraining outside the store, is refused."""
+    symlink too) and trains to completion; a copy of the file is refused,
+    and a pretraining outside the store is not checked."""
     import shutil
     from dataclasses import asdict
     import hopfield_nav.train_navigate as tn
@@ -942,7 +943,8 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     assert fm["status"] == "complete" and fm["env_steps"] > 0
     assert fm["config"]["decode_pretrain_parent"] == os.path.realpath(final)
 
-    # A copy of the recorded file, and a pretraining outside the store.
+    # A copy of the recorded file is refused; a pretraining outside the store
+    # has nothing to check (the store's plan refuses one for a paper run).
     copy = tmp_path / "copy" / "navigate_final.pt"
     copy.parent.mkdir()
     shutil.copyfile(final, copy)
@@ -952,11 +954,10 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     ck["config"]["pm_run_dir"] = None
     torch.save(ck, outside)
     capsys.readouterr()
-    for parent, needle in ((copy, "is not the file the decode pretraining's store run"),
-                           (outside, "did not run in the results store")):
-        with pytest.raises(SystemExit) as exc:
-            tn.build_run(fork_argv(parent))
-        assert exc.value.code == 2
-        assert needle in capsys.readouterr().err
-    assert tn.build_run(fork_argv(outside, pm=False))[0].decode_pretrain_parent \
-        == os.path.realpath(outside)
+    with pytest.raises(SystemExit) as exc:
+        tn.build_run(fork_argv(copy))
+    assert exc.value.code == 2
+    assert "is not the file the decode pretraining's store run" in capsys.readouterr().err
+    for pm in (True, False):
+        assert tn.build_run(fork_argv(outside, pm=pm))[0].decode_pretrain_parent \
+            == os.path.realpath(outside)
