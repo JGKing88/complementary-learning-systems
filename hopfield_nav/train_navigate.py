@@ -65,6 +65,7 @@ from .training import inweights  # B9 and B12, paper memory wave 1
 from .training import step_targets as step_targets_io
 from .training import link
 from .training.lifetime_gate import LifetimeGate
+from .training import lifetime_ppo  # B16, paper memory wave 1
 from .world.arena_stream import ArenaSpec, specs_hash
 from .memory import backend as memory_backend
 from .training.stages import (
@@ -387,8 +388,11 @@ def run_navigate(
     # control. Epsilon reaches the ROLLOUT only through the explore regime --
     # `exploit.py` hard-zeros it, because with the goal already in memory a
     # random action is a wasted step rather than exploration.
+    # B16: a lifetime stage trained by PPO (no sup=1) passes epsilon to its
+    # trials too, where it acts until the row has found the arena's goal.
     if cfg.epsilon_explore > 0 and not any(
-            s.kind in ("explore", "interleave", "task") for s in stages):
+            s.kind in ("explore", "interleave", "task")
+            or (s.kind == "lifetime" and not s.sup) for s in stages):
         print(f"  WARNING: --epsilon_explore {cfg.epsilon_explore} is INERT for "
               f"this schedule. Epsilon applies to explore rollouts only, and "
               f"this run has none ({', '.join(s.kind for s in stages)}). The "
@@ -479,6 +483,12 @@ def run_navigate(
               + " ".join(step_targets_io.label(t) for t in step_targets)
               + (f" (the run stops at {step_targets_io.label(max(step_targets))})"
                  if stop_at_cap else ""), flush=True)
+    # B16: a tuning run's budget, one of the step targets (validated in main).
+    stop_env_steps = getattr(cfg, "stop_at_env_steps", None)
+    if stop_env_steps is not None:
+        print(f"Env-step budget: the run stops at the update that reaches "
+              f"{step_targets_io.label(stop_env_steps)} (--stop_at_env_steps)",
+              flush=True)
     # B13: chained Slurm links (training/link.py). The resume cadence, the
     # job's end time for --exit_before_slurm_end_min, and the curriculum stop.
     resume_every = getattr(cfg, "resume_every", None)
@@ -516,6 +526,12 @@ def run_navigate(
         done_reason, first_update = f"gate_held_{stop_gate_n}", n_updates_total + 1
         print(f"  already stopped: the curriculum gate at u{start_update} held "
               f"{stop_gate_n} arenas for a full window ({gate.describe()}); "
+              f"no further update", flush=True)
+    elif (start_update and stop_env_steps is not None
+          and cum_env_steps >= stop_env_steps):
+        done_reason, first_update = "env_step_budget", n_updates_total + 1
+        print(f"  already stopped: cum_env_steps={cum_env_steps} at u{start_update} "
+              f"reached the env-step budget {step_targets_io.label(stop_env_steps)}; "
               f"no further update", flush=True)
 
     for update in range(first_update, n_updates_total + 1):
@@ -849,6 +865,11 @@ def run_navigate(
                                     cfg, "sup_value_targets", "mc") == "ppo" else 1.0))
             losses["beta"] = t_beta
         else:
+            # B16: the lifetime PPO arm re-forwards its packed lifetimes once,
+            # before any step, against what the collector recorded
+            # (training/lifetime_ppo.py). No RNG is drawn.
+            _replay = (lifetime_ppo.replay_check(agent, ppo_rollouts)
+                       if is_lifetime else None)
             losses = ppo_update(agent, ppo_rollouts, cfg.ppo, optimizer,
                                 aux_scale=1.0, prior=prior)
         if synth is not None:
@@ -914,6 +935,17 @@ def run_navigate(
                   + (f" | MOVED {_n_was} -> {gate.n}" if _moved else "")
                   + f" | steps={n_env_steps_now}" + _mem,
                   flush=True)
+        if is_lifetime and not is_sup:
+            # B16 (runbook 7.4, D7): KL, clip fraction, entropy, value loss,
+            # success and the share of steps pinned against a wall, every
+            # update, on one line and in <save_dir>/lifetime_ppo.jsonl.
+            _rec = lifetime_ppo.record(
+                update=update, cum_env_steps=cum_env_steps,
+                env_steps=n_env_steps_now, arenas=n_life, losses=losses,
+                lifetime_summary=lt_now, walls=lifetime_ppo.wall_stats(rollouts),
+                replay=_replay, gate=gate)
+            print(lifetime_ppo.format_line(_rec), flush=True)
+            lifetime_ppo.append(cfg.save_dir, _rec)
 
         if use_wandb:
             import wandb
@@ -1040,6 +1072,9 @@ def run_navigate(
         crossed = step_targets_io.crossed(step_targets, cum_before,
                                           cum_env_steps, step_targets_saved)
         stop_now = stop_at_cap and cum_env_steps >= max(step_targets)
+        # B16: a tuning run's env-step budget (--stop_at_env_steps).
+        stop_budget = (stop_env_steps is not None and not stop_now
+                       and cum_env_steps >= stop_env_steps)
         # B13: --stop_at_gate_n ends training once the gate has held that
         # many arenas for one full window. --ckpt_every 0 turns periodic
         # checkpoints off (a positive cadence fires exactly as before), and
@@ -1048,7 +1083,7 @@ def run_navigate(
         # writes the resume point.
         stop_gate = (gate is not None and stop_gate_n is not None
                      and gate.held(stop_gate_n))
-        final_stop = stop_now or stop_gate
+        final_stop = stop_now or stop_gate or stop_budget
         periodic = link.due(update, ckpt_every) or (final_stop and ckpt_every > 0)
         link_exit = (link_end is not None and not final_stop
                      and update < n_updates_total
@@ -1131,6 +1166,12 @@ def run_navigate(
                   f"{stop_gate_n} arenas and held it for a full window "
                   f"({gate.describe()})", flush=True)
             done_reason = f"gate_held_{stop_gate_n}"
+            break
+        if stop_budget:
+            print(f"  stopping at u{update}: cum_env_steps={cum_env_steps} "
+                  f"reached the env-step budget "
+                  f"{step_targets_io.label(stop_env_steps)}", flush=True)
+            done_reason = "env_step_budget"
             break
         if link_exit:
             # The resume point above is on disk (written through a rename);
@@ -2349,7 +2390,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Value-loss weight (PPOConfig default 0.5).")
     _add_b13_args(p)
     inweights.add_args(p)                      # B9 and B12
+    _add_b16_args(p)
     return p
+
+
+def _add_b16_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("paper memory B16: the in-context agent's PPO arm")
+    g.add_argument("--stop_at_env_steps", type=step_targets_io.parse_target,
+                   default=None,
+                   help="A tuning run's budget: end training at the first update "
+                        "that reaches this many environment steps (e.g. 16M). It "
+                        "must be one of --ckpt_step_targets, so the step-target "
+                        "checkpoint there is the run's last. Off by default.")
 
 
 # B13 (paper memory wave 1): the in-context agent's lifetimes, xi at unit
@@ -2368,6 +2420,10 @@ CFG_FIELDS.update({
     "stop_at_gate_n": ("stop_at_gate_n",),
 })
 CFG_FIELDS.update(inweights.CFG_FIELDS)        # B9 and B12
+# B16 (paper memory wave 1): the in-context agent's PPO arm.
+CFG_FIELDS.update({
+    "stop_at_env_steps": ("stop_at_env_steps",),
+})
 
 
 def _add_b13_args(p: argparse.ArgumentParser) -> None:
@@ -2542,6 +2598,7 @@ def build_run(argv: list[str] | None = None):
             p.error("sup=1 task stages need --aux_disp_weight > 0 (the "
                     "displacement head carries the dense goal signal)")
     _check_b13(cfg, stages, p.error)
+    _check_b16(cfg, p.error)
     inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
                     typed=explicit, continuing=args.continue_from is not None)
     trainable4 = bool(getattr(cfg.agent, "trainable_memory", False))
@@ -2717,6 +2774,21 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
             fail(f"--stop_at_gate_n {cfg.stop_at_gate_n} must be between "
                  f"--lifetime_gate_start {cfg.lifetime_gate_start} and the "
                  f"largest lifetime stage's envs ({top})")
+
+
+def _check_b16(cfg: TrainConfig, fail) -> None:
+    """Refuse a B16 setting that would be silently ignored."""
+    budget = getattr(cfg, "stop_at_env_steps", None)
+    if budget is None:
+        return
+    if budget <= 0:
+        fail("--stop_at_env_steps must be a positive number of environment steps")
+    if budget not in (cfg.ckpt_step_targets or []):
+        fail(f"--stop_at_env_steps {step_targets_io.label(budget)} must be one of "
+             "--ckpt_step_targets, so the run's last checkpoint is the step-target "
+             "checkpoint at its budget; the targets are "
+             + (" ".join(step_targets_io.label(t) for t in cfg.ckpt_step_targets)
+                if cfg.ckpt_step_targets else "not given"))
 
 
 # Sentinel defaults for the schedule comparison below. `resolve` overwrites a
