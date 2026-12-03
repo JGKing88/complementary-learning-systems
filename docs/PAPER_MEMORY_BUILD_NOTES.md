@@ -32,7 +32,7 @@ temporary directory so no test touches the real store.
 | `stream.py` | B2 | `ArenaSpec`; `export(seed, ...)`; `Stream.load(seed)`, `.update(u)` (1-indexed, cycling past the last update), `.lifetimes(u)` (arenas 0 to 9 and 10 to 19, in file order), `.update_hash(u)`, `.used(trait)`; `to_env_spec(spec)` |
 | `testsets.py` | B3 | `mint(stream, protocol_seed, n, kind)`, `load(stream, protocol_seed, kind, n)`, `start_cell(stream, protocol_seed, phase, update, arena, episode)` |
 | `contract.py` | B4 | `load()`, `sha256()`, `check(kind, arm, config)` raising `ContractError` with every mismatch |
-| `store.py` | B5 | run ids, manifests, atomic writes, `Heartbeat`, `validate(run_id)`, the index (`index/runs.csv`; pyarrow is not installed, so no parquet) |
+| `store.py` | B5 | run ids, manifests, atomic writes, `Heartbeat`, `TrainingHook`, `validate(run_id)`, `register_finished_training(dir)`, the index (`index/runs.csv`; pyarrow is not installed, so no parquet) |
 | `score.py` | B5 | `score(run_id)`, the one scorer; writes `summary.json` |
 | `results.py` | B5 | the loader: `runs()`, `blockend()`, `per_update()`, `summary()`, `table()` |
 | `protocol.py` | B6 | the driver and the adapter interface (runbook §3.3); the Agent-HaSH adapter |
@@ -61,6 +61,48 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged; refused with `--input_grid_code` and an auxiliary goal or displacement loss, which read the grid code as the last columns) | B9 |
 | `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `controller_transplant.json`, with the source's absolute path and sha256) | B12 |
 | `--warm_start_only` (with `--warm_start_controller`: the run's `navigate_final.pt` is the transplant as a zero-update checkpoint, update 0 and 0 env steps, no `step_target` key; the run ends before its first update and refuses `--ckpt_step_targets` and `--stop_at_last_step_target`. Run ids T2-iw-ahc-<arm>-s42) | B12 |
+
+## Run ids, parents and the store (B4, B5)
+
+| run id | what it is |
+|---|---|
+| `T1-agenthash-noxi-s42` | Agent-HaSH's training, registered after the fact (below) |
+| `T1-agenthash-noxi-s42@u500--10x100--p0` | a training-curve point (runbook §4.1) |
+| `T2-iw-pre-noxi-s42`, `T2-iw-pre-xi-s42` | the native pretraining (B9, contract kind `iw-pretrain`) |
+| `T2-iw-ahc-noxi-s42`, `T2-iw-ahc-xi-s42` | the transplanted controller (B12, contract kind `iw-transplant`) |
+| `T2-iw-ewc-pre-noxi-s42@final--10x200--p3` | an EWC test of the native pretraining |
+| `T2-iw-ewc-ahc-noxi-s42@final--10x200--p3` | the same test of the transplant |
+| `T2-iw-ewc-pre-noxi-s42@16M--10x100--p9001--g07` | a tuning-grid point on a tuning set, at a step target |
+
+- A checkpoint label names one file: `final` is `navigate_final.pt`, a B13
+  step target (`16M`, `500K`) is `navigate_s16M.pt`, and in thread T1 only
+  `u<N>` is `navigate_u<N>.pt` (u50, u75, u125, u250, u500, u1000).
+- A protocol run names the training it reads in its config, as the tranche
+  file does: `pretraining: T2-iw-pre-noxi-s42@final`, with the run id's
+  label. It may be left out only when the id's training part is itself a
+  store training (Agent-HaSH's T1 runs). The store never guesses the parent.
+  `parent_checkpoint` is an absolute path to the label's file in the parent's
+  run directory or save_dir, and a training's save_dir is absolute.
+- `iw-transplant` pins the source, seed 42's Agent-HaSH
+  `navigate_final.pt`, by path and sha256, requires `warm_start_only` and no
+  step targets, and reads no arena source or budget. `iw-protocol` takes it as
+  a train kind. B12's `--warm_start_only` path returns from `train_navigate`;
+  merged with B5 it must call the hook's `finish()` after
+  `finish_warm_start_only`, or the store marks the run failed.
+- `pm register-finished <dir> ...` (`store.register_finished_training`)
+  registers Agent-HaSH's finished trainings
+  (`/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s<seed>`,
+  B6 part B, seeds 42, 43, 44) as complete store trainings
+  `T1-agenthash-noxi-s<seed>`. It reads run.json (status done, a clean git
+  sha, a save_dir equal to the directory) and writes nothing inside the
+  directory. The manifest's `registered` holds the source, the sha256 of
+  run.json and of `navigate_final.pt`, and the file its environment steps
+  came from. Registering the same directory again changes nothing.
+- `train_navigate --pm_run_dir` claims the run (`start.claim`, created with
+  O_EXCL) before it checks its config. While another writer may be live it
+  stops with `RunBusy` and changes nothing: squeue decides whenever it
+  answers, and only when it cannot does a record's age (3 of its intervals)
+  decide. Any error in that check counts as live.
 
 ## Where code runs
 

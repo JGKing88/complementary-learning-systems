@@ -559,11 +559,13 @@ def test_a_missing_registered_file_fails_check():
 def test_contract_kinds_cover_the_brief():
     c = contract.load()
     kinds = c["kinds"]
-    assert set(kinds) == {"agenthash-protocol", "iw-pretrain", "iw-protocol", "meta-train",
-                          "meta-protocol", "ictx-train", "ictx-ppo-train", "ictx-protocol"}
+    assert set(kinds) == {"agenthash-protocol", "iw-pretrain", "iw-transplant",
+                          "iw-protocol", "meta-train", "meta-protocol", "ictx-train",
+                          "ictx-ppo-train", "ictx-protocol"}
     assert {k: v["learner"] for k, v in kinds.items() if v["stage"] == "train"} == {
-        "iw-pretrain": "cloning", "meta-train": "cloning", "ictx-train": "dagger",
-        "ictx-ppo-train": "ppo"}
+        "iw-pretrain": "cloning", "iw-transplant": None, "meta-train": "cloning",
+        "ictx-train": "dagger", "ictx-ppo-train": "ppo"}
+    assert kinds["iw-protocol"]["train_kinds"] == ["iw-pretrain", "iw-transplant"]
     assert c["budget"]["step_targets"] == STEP_TARGETS
     assert c["evaluation"]["protocol"]["store_cap"] == 200
     assert c["ppo_returns"]["config"]["novelty_reward"] == 0.3
@@ -794,3 +796,56 @@ def test_the_protocol_reads_the_registered_test_set_file():
     text = [str(m) for m in contract.mismatches("agenthash-protocol", "noxi", ok)]
     assert any("git's registry" in t for t in text)
     assert any("differs from git's" in p for p in contract.verify())
+
+
+# ---------------------------------------------------------------------------
+# Round 6: the transplant kind (B12's second pretraining)
+# ---------------------------------------------------------------------------
+
+def test_the_transplant_source_is_seed_42s_agenthash_checkpoint():
+    src = contract.load()["kinds"]["iw-transplant"]["source"]
+    assert src["path"].endswith("navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt")
+    assert contract.file_sha256(contract.Path(src["path"])) == src["sha256"]
+
+
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_the_transplant_kind_checks_the_iw_groups_and_its_source(arm):
+    from analysis.paper_memory.tests.fixtures_b4b5 import transplant_config
+    assert contract.check("iw-transplant", arm, transplant_config(arm), "iw")
+    # The groups every iw config meets still hold.
+    cfg = transplant_config(arm)
+    cfg["agent"]["hidden_size"] = 512
+    assert any("hidden_size" in str(m) for m in contract.mismatches("iw-transplant", arm, cfg))
+    cfg = transplant_config(arm)
+    cfg["agent"]["memory_backend"] = "hopfield"
+    assert any("memory_backend" in str(m) for m in contract.mismatches("iw-transplant", arm, cfg))
+    # No arena source and no budget: nothing trains.
+    cfg = transplant_config(arm)
+    cfg["arena_stream"] = None
+    assert contract.mismatches("iw-transplant", arm, cfg) == []
+    # No learner: the head's initial spread and the label speed are not read.
+    cfg = transplant_config(arm)
+    cfg["agent"]["init_log_std"] = -1.0
+    assert contract.mismatches("iw-transplant", arm, cfg) == []
+    cfg["ckpt_step_targets"] = STEP_TARGETS
+    assert [m.key for m in contract.mismatches("iw-transplant", arm, cfg)] == [
+        "ckpt_step_targets"]
+
+
+def test_an_iw_protocol_run_reads_its_learners_groups_on_a_transplant():
+    """The transplant learned nothing, so a cloning protocol run checks the
+    head's initial spread on its train_config, and a ppo one the returns."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import transplant_config
+    sha = registered_testset()
+    for learner in ("cloning", "ppo"):
+        cfg = protocol_config("iw", transplant_config(), sha, train_kind="iw-transplant",
+                              learner=learner)
+        assert contract.mismatches("iw-protocol", "noxi", cfg) == [], learner
+    tc = transplant_config()
+    tc["agent"]["init_log_std"] = -1.0
+    tc["ppo"]["gamma"] = 0.9
+    cloning = protocol_config("iw", tc, sha, train_kind="iw-transplant", learner="cloning")
+    ppo = protocol_config("iw", tc, sha, train_kind="iw-transplant", learner="ppo")
+    assert [m.key for m in contract.mismatches("iw-protocol", "noxi", cloning)] == [
+        "agent.init_log_std"]
+    assert [m.key for m in contract.mismatches("iw-protocol", "noxi", ppo)] == ["ppo.gamma"]
