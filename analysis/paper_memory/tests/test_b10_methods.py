@@ -840,3 +840,27 @@ def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
         assert (res["xdg_fused_vs_loop_max_abs"] is not None) == cid.startswith("N")
         if res["xdg_fused_vs_loop_max_abs"] is not None:
             assert res["xdg_fused_vs_loop_max_abs"] < 1e-4
+    res = methods_smoke.run_method("E_derpp_a1", agent, cfg, collector, envs,
+                                   [(3, 4), (3, 4)], updates=1, seed=0,
+                                   device=torch.device("cpu"), lr_override=1e-4)
+    assert res["lr"] == 1e-4 and res["lr_override"] == 1e-4
+    rows = methods_smoke.probe_lr(agent, collector, envs[0], (3, 4),
+                                  [1e-3, 1e-4], seed=0)
+    assert [r["lr"] for r in rows] == [1e-3, 1e-4]
+    for r in rows:
+        # Adam's first step is lr x sign(gradient) in every entry, so its top
+        # singular value is at most lr x hidden size.
+        assert 0 < r["dW_hh_sigma_max_over_lr_x_hidden"] <= 1.0 + 1e-4
+        assert r["first_nonfinite_step"] is None and r["nll_after"] is not None
+
+
+def test_trunk_stats_measure_a_blown_up_state_instead_of_raising():
+    from analysis.paper_memory import methods_smoke
+    agent = _agent(False)
+    with torch.no_grad():
+        agent.rnn.weight_hh_l0.mul_(50.0)
+    obs = torch.randn(1, 60, _dim(agent)) * 10
+    s = methods_smoke._trunk_stats(agent, obs)
+    assert s["first_nonfinite_step"] is not None and s["first_nonfinite_step"] > 0
+    from torch.distributions import Distribution
+    assert Distribution._validate_args is True
