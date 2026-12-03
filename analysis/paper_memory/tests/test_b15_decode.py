@@ -861,7 +861,7 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     rid = "smoke--T0-dec-xi-aided-s7"
     d = store.run_path(rid)
     argv = r["pre_args"](d / "ckpts")[1:] + ["--pm_run_dir", str(d)]
-    store.plan_run(rid, "training", {"config": asdict(tn.build_run(argv)[0])})
+    store.plan_run(rid, "smoke", {"config": asdict(tn.build_run(argv)[0])})
     proc = subprocess.run([sys.executable, "-c", _ZERO_STEPS_CHILD, *argv],
                           cwd=REPO_ROOT, env=env, capture_output=True, text=True,
                           timeout=1200)
@@ -890,7 +890,7 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     ld = store.run_path(lrid)
     largv = (r["pre_args"](ld / "ckpts")[1:]
              + ["--pm_run_dir", str(ld), "--exit_before_slurm_end_min", "5"])
-    store.plan_run(lrid, "training", {"config": asdict(tn.build_run(largv)[0])})
+    store.plan_run(lrid, "smoke", {"config": asdict(tn.build_run(largv)[0])})
     proc = subprocess.run([sys.executable, "-c", _ZERO_STEPS_CHILD, *largv],
                           cwd=REPO_ROOT, capture_output=True, text=True, timeout=1200,
                           env=dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60)))
@@ -933,7 +933,7 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     cfg = tn.build_run(fork_argv(link))[0]
     assert cfg.decode_pretrain_parent == os.path.realpath(final)
     assert cfg.decode_pretrain_parent_sha256 == rec["sha256"]
-    store.plan_run(fork_rid, "training", {"config": asdict(cfg)})
+    store.plan_run(fork_rid, "smoke", {"config": asdict(cfg)})
     proc = subprocess.run([sys.executable, "-m", "hopfield_nav.train_navigate",
                            *fork_argv(link)], cwd=REPO_ROOT, env=env,
                           capture_output=True, text=True, timeout=1200)
