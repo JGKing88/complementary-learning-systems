@@ -1,7 +1,8 @@
 """A stand-in for B6's protocol driver, for the launcher's tests and smoke runs.
 
 It takes B6's command line (``--run-id --checkpoint --stream --protocol-seed
---n-arenas --episodes [--device] [--scaffold-cache] [--log]``) and does with
+--n-arenas --episodes [--device] [--scaffold-cache] [--log]``) plus the
+``--parent-run`` the launcher asks B6 for, and does with
 the store what B6's ``execute`` does: plans the run (a no-op when the launcher
 planned it with the same config), links the log, moves the run to running,
 writes heartbeats, writes ``per_update.npz`` and ``blockend.npz`` that pass the
@@ -38,6 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m analysis.paper_memory.tests.fake_driver")
     p.add_argument("--run-id", required=True)
     p.add_argument("--checkpoint", required=True)
+    p.add_argument("--parent-run", default=None)
     p.add_argument("--stream", type=int, required=True)
     p.add_argument("--protocol-seed", type=int, required=True)
     p.add_argument("--n-arenas", type=int, required=True)
@@ -62,8 +64,8 @@ def _driver_opts(driver_args) -> argparse.Namespace:
     return p.parse_known_args(list(driver_args))[0]
 
 
-def plan_fields(run_id: str, *, checkpoint: str, stream: int, protocol_seed: int,
-                n_arenas: int, episodes: int, driver_args=()) -> dict:
+def plan_fields(run_id: str, *, checkpoint: str, parent_run: str | None, stream: int,
+                protocol_seed: int, n_arenas: int, episodes: int, driver_args=()) -> dict:
     """The manifest fields this driver plans: the launcher's interface."""
     o = _driver_opts(driver_args)
     config = {
@@ -71,6 +73,7 @@ def plan_fields(run_id: str, *, checkpoint: str, stream: int, protocol_seed: int
         "stream": int(stream), "protocol_seed": int(protocol_seed),
         "n_arenas": int(n_arenas), "schedule": int(episodes),
         "checkpoint": str(checkpoint), "checkpoint_sha256": store.file_sha256(checkpoint),
+        "parent_run": parent_run,
         "store_cap": 200, "eval_cap": 100, "blockend_episodes": int(o.fake_blockend),
         "fake_seconds": float(o.fake_seconds), "fake_mode": o.fake_mode,
         "fake_gpu": bool(o.fake_gpu), "final": False,
@@ -120,7 +123,8 @@ def main(argv=None) -> int:
     a = _parser().parse_args(argv)
     extra = [f"--fake-seconds={a.fake_seconds}", f"--fake-mode={a.fake_mode}",
              f"--fake-blockend={a.fake_blockend}"] + (["--fake-gpu"] if a.fake_gpu else [])
-    fields = plan_fields(a.run_id, checkpoint=a.checkpoint, stream=a.stream,
+    fields = plan_fields(a.run_id, checkpoint=a.checkpoint, parent_run=a.parent_run,
+                         stream=a.stream,
                          protocol_seed=a.protocol_seed, n_arenas=a.n_arenas,
                          episodes=a.episodes, driver_args=extra)
     rid = store.parse_run_id(a.run_id)
