@@ -681,7 +681,15 @@ def test_e2e_the_budget_stops_a_tuning_run_at_its_step_target(b16_runs):
     assert f"stopping at u{u}: cum_env_steps=" in out
     assert f"TRAINING_DONE reason=env_step_budget u={u}" in out
     assert _ck(root / "budget" / "navigate_s80.pt")["update"] == u
-    assert not (root / "budget" / "navigate_s120.pt").exists()
+    # The stopping update saves every target it crossed (one update may
+    # cross two, B13's rule) and no update follows it.
+    cum = rec[-1]["cum_env_steps"]
+    for lab in (120, 160, 400):
+        p = root / "budget" / f"navigate_s{lab}.pt"
+        assert p.exists() == (cum >= lab), lab
+        if p.exists():
+            assert _ck(p)["update"] == u
+    assert not (root / "budget" / f"navigate_u{u + 1}.pt").exists()
     # The job died after the stop wrote the resume point and before
     # navigate_final.pt: the next link writes the final checkpoint from the
     # same weights and trains nothing.
