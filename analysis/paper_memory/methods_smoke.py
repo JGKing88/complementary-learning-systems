@@ -250,7 +250,24 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
             before = _episode_nll(policy, r)
             _sync(device)
             t0 = time.perf_counter()
-            out = runner.learn(r, k)
+            try:
+                out = runner.learn(r, k)
+            except ValueError as e:
+                # With several optimizer steps per update (epochs 4), the
+                # state can blow up between two of them, and the next
+                # forward's von Mises refuses its NaN parameters. In a
+                # survival run that is a divergence inside the update, once
+                # the state on this episode confirms it; anything else
+                # propagates.
+                if not stop_on_divergence or "found invalid values" not in str(e):
+                    raise
+                stats = _trunk_stats(policy, as_clone_batch(r).obs)
+                if (stats["first_nonfinite_step"] is None
+                        and (stats["h_abs_max"] or 0.0) <= DIVERGED_H):
+                    raise
+                diverged = {"block": k, "update": u, "inside_update": True,
+                            **stats}
+                break
             _sync(device)
             t_learn = time.perf_counter() - t0
             if stop_on_divergence:

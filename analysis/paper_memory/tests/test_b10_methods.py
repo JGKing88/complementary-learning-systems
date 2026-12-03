@@ -890,6 +890,23 @@ def test_a_survival_run_stops_at_the_first_diverged_update():
     assert hot["diverged"] == {"block": 0, "update": 0, **{
         k: hot["diverged"][k] for k in ("h_abs_max", "first_nonfinite_step")}}
     assert hot["updates"] == []
+    # Four optimizer steps per update at a huge lr: the state blows up between
+    # two of them and the next forward refuses NaN parameters; a survival run
+    # records that as a divergence inside the update (job 31426109, xi arm).
+    torch.manual_seed(0)
+    fresh = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+    inside = methods_smoke.run_method("A_lr1e-3_rst1_ep4", fresh, cfg, collector,
+                                      [env], [(3, 4)], updates=3, seed=0,
+                                      device=torch.device("cpu"), lr_override=30.0,
+                                      stop_on_divergence=True)
+    assert inside["diverged"]["inside_update"] is True
+    assert inside["diverged"]["update"] == 0
+    with pytest.raises(ValueError, match="invalid values"):
+        torch.manual_seed(0)
+        fresh = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+        methods_smoke.run_method("A_lr1e-3_rst1_ep4", fresh, cfg, collector,
+                                 [env], [(3, 4)], updates=3, seed=0,
+                                 device=torch.device("cpu"), lr_override=30.0)
 
 
 def test_trunk_stats_measure_a_blown_up_state_instead_of_raising():
