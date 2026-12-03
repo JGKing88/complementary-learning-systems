@@ -2021,7 +2021,7 @@ class _GPU:
 
 
 # The public name of _GPU: the protocol driver (protocol.execute, B6) records
-# the GPU through it. B4/B5 round 9 and later keep this alias.
+# the GPU through it. B4/B5 round 10 and later keep this alias.
 GPU = _GPU
 
 
