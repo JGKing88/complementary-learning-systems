@@ -374,6 +374,19 @@ class RunSpec:
     driver_args: tuple[str, ...] = ()
     pretraining: str | None = None   # "<training id>@<label>", the checkpoint it reads
 
+    def __post_init__(self):
+        # The driver's command line carries both as given (protocol_args); a
+        # None would reach it as the string "None", which B6's driver refuses
+        # as malformed, so a protocol spec without them is refused here.
+        if self.shape == "protocol":
+            pre = self.pretraining
+            if not (isinstance(pre, str) and re.fullmatch(r"[^@\s]+@[A-Za-z0-9]+", pre)):
+                raise LaunchError(f"{self.run_id}: a protocol run needs pretraining "
+                                  f"'<training id>@<label>', not {pre!r}")
+            if not (isinstance(self.checkpoint, str) and os.path.isabs(self.checkpoint)):
+                raise LaunchError(f"{self.run_id}: a protocol run needs the absolute path "
+                                  f"of its checkpoint, not {self.checkpoint!r}")
+
     @property
     def smoke(self) -> bool:
         return self.kind == "smoke"
