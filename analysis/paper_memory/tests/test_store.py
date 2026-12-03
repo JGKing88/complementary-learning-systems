@@ -12,8 +12,9 @@ import pytest
 from analysis.paper_memory import cli, contract, paths, results, score, store
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     PAPER_RUN, agenthash_config, complete_protocol_run, contract_protocol_run,
-    iw_config, protocol_config, registered_testset, repo_contract,
-    synthetic_blockend, synthetic_per_update, train_config,
+    iw_config, parent_checkpoint, pretraining_id, protocol_config,
+    registered_testset, repo_contract, stream_file, synthetic_blockend,
+    synthetic_per_update, train_config,
 )
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
@@ -196,7 +197,7 @@ ID = "T2-iw-ewc-noxi-s42@final--10x100--p0"
 def _protocol_fields(sha, final=True, **over):
     cfg = protocol_config("iw", iw_config(), sha, final=final, **over)
     return {"config": cfg, "testset_hash": sha, "final": final,
-            "contract_kind": "iw-protocol"}
+            "contract_kind": "iw-protocol", "parent_checkpoint": parent_checkpoint(ID)}
 
 
 def test_b1a_a_protocol_run_reads_its_own_seeds_stream():
@@ -261,11 +262,11 @@ def test_b1e_a_tuning_grid_id_reads_a_tuning_set():
 def test_b1f_a_training_runs_its_ids_seed():
     rid = "T2-iw-pre-noxi-s42"
     bad = iw_config()
-    bad["seed"], bad["arena_stream"] = 43, "/pm/streams/stream_43.jsonl.gz"
+    bad["seed"], bad["arena_stream"] = 43, stream_file(43)
     with pytest.raises(store.StoreError, match="config seed 43, but the run id's seed is 42"):
         store.plan_run(rid, "training", {"config": bad, "contract_kind": "iw-pretrain"})
     other = iw_config()
-    other["arena_stream"] = "/pm/streams/stream_43.jsonl.gz"     # seed 42, stream 43
+    other["arena_stream"] = stream_file(43)                      # seed 42, stream 43
     with pytest.raises(contract.ContractError, match="arena_stream"):
         store.plan_run(rid, "training", {"config": other, "contract_kind": "iw-pretrain"})
     store.plan_run(rid, "training", {"config": iw_config(), "contract_kind": "iw-pretrain"})
@@ -275,6 +276,104 @@ def test_b1f_a_training_runs_its_ids_seed():
     with pytest.raises(store.StoreError, match="manifest stream 43"):
         store.plan_run("T1-agenthash-noxi-s42", "training",
                        {"config": agenthash_config(), "stream": 43})
+
+
+def test_a_store_training_names_its_save_dir():
+    """Without one, train_navigate makes a new timestamped directory at every
+    fresh start, which the first link's recorded save_dir would refuse."""
+    contract.install()
+    from hopfield_nav.config import TrainConfig
+    cfg = iw_config()
+    cfg["save_dir"] = None
+    with pytest.raises(store.StoreError, match="names its save_dir, not None"):
+        store.plan_run("T2-iw-pre-noxi-s42", "training",
+                       {"config": cfg, "contract_kind": "iw-pretrain"})
+    with pytest.raises(store.StoreError, match="names its save_dir"):
+        store.plan_run("T1-agenthash-noxi-s42", "training", {"config": {"seed": 42}})
+    with pytest.raises(store.StoreError, match="names its save_dir"):
+        store.plan_run("smoke--T0-toy-noxi-s7", "smoke", {"config": TrainConfig()})
+    # A smoke config that is not a TrainConfig, and protocol runs, are not checked.
+    store.plan_run("smoke--T0-toy-noxi-s8", "smoke", {"config": {"anything": 1}})
+    store.plan_run("smoke--T0-toy-noxi-s7@final--2x2--p0", "smoke", {"config": {}})
+
+
+def test_a_training_without_a_contract_kind_reads_the_stores_stream_file(tmp_path):
+    """Agent-HaSH's trainings have no contract kind. Their arena_stream, when
+    set, is the store's stream file for the id's seed (unset: they ran on the
+    refresher the stream replays)."""
+    contract.install()
+    rid = "T1-agenthash-noxi-s42"
+    cfg = agenthash_config()
+    assert cfg.get("arena_stream") is None
+    for bad in (stream_file(43), str(tmp_path / "streams" / "stream_42.jsonl.gz")):
+        cfg["arena_stream"] = bad
+        with pytest.raises(store.StoreError, match="is not the store's stream file"):
+            store.plan_run(rid, "training", {"config": cfg})
+    cfg["arena_stream"] = stream_file(42)
+    store.plan_run(rid, "training", {"config": cfg})
+    assert store.validate(rid, write=False).valid
+    cfg["arena_stream"] = str(tmp_path / "streams" / "stream_42.jsonl.gz")
+    assert "is not the store's stream file" in _around_plan_run(rid, rid, cfg)
+
+
+def test_a_protocol_run_reads_the_checkpoint_its_id_names(tmp_path):
+    """The parent checkpoint is the file of the id's label (@final, @16M),
+    in the run directory or save_dir of the training the id names, or, when
+    the store has no training under the id's training part (iw-ewc reads
+    iw-pre), of a training with the id's thread, model, arm and seed."""
+    sha = registered_testset()
+    good = parent_checkpoint(ID)
+    pre = pretraining_id(ID)
+    assert good == str(paths.run_dir(pre) / "ckpts" / "navigate_final.pt")
+    bad = {
+        "a step target's file at @final": good.replace("navigate_final", "navigate_s16M"),
+        "another directory": str(tmp_path / "navigate_final.pt"),
+        "another arm's training": parent_checkpoint(ID.replace("-noxi-", "-xi-")),
+        "another seed's training": parent_checkpoint(ID.replace("-s42@", "-s43@")),
+        "no checkpoint": None,
+    }
+    for why, ckpt in bad.items():
+        f = dict(_protocol_fields(sha), parent_checkpoint=ckpt)
+        with pytest.raises(store.StoreError, match="parent_checkpoint"):
+            store.plan_run(ID, "protocol", f)
+    store.plan_run(ID, "protocol", _protocol_fields(sha))
+    assert store.validate(ID, write=False).valid
+    text = _around_plan_run(ID, ID, parent_checkpoint=bad["another directory"])
+    assert "is not in the run directory or save_dir" in text
+    # The training's own run directory holds it too.
+    alt = str(paths.run_dir(pre) / "navigate_final.pt")
+    assert store._checkpoint_problems(store.parse_run_id(ID), alt) == []
+    # A step-target label names B13's file; a label B13 does not write fails.
+    at16 = ID.replace("@final", "@16M")
+    assert store._checkpoint_problems(
+        store.parse_run_id(at16), str(paths.run_dir(pre) / "ckpts" / "navigate_s16M.pt")) == []
+    assert any("neither final nor a step target" in p for p in store._checkpoint_problems(
+        store.parse_run_id(ID.replace("@final", "@u500")), good))
+    # When the store has a training under the id's own training part, only it counts.
+    own = "T2-iw-ewc-noxi-s42"
+    cfg = iw_config()
+    cfg["save_dir"] = str(paths.run_dir(own) / "ckpts")
+    store.plan_run(own, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
+    assert any("of the training T2-iw-ewc-noxi-s42" in p for p in
+               store._checkpoint_problems(store.parse_run_id(ID), good))
+    assert store._checkpoint_problems(
+        store.parse_run_id(ID), str(paths.run_dir(own) / "ckpts" / "navigate_final.pt")) == []
+
+
+def test_a_contract_kind_smoke_protocol_run_names_its_configs_test_set():
+    sha = registered_testset()
+    other = registered_testset(seed=3)
+    rid = "smoke--T2-iw-ewc-noxi-s42@final--10x100--p0"
+    f = dict(_protocol_fields(sha), testset_hash=other)
+    with pytest.raises(store.StoreError, match="manifest testset_hash"):
+        store.plan_run(rid, "smoke", f)
+    store.plan_run(rid, "smoke", _protocol_fields(sha))
+    assert store.validate(rid, write=False).valid
+    text = _around_plan_run(rid, rid, testset_hash=other)
+    assert "manifest testset_hash" in text
+    # Without a contract kind a smoke run is free to name any set, or none.
+    store.plan_run("smoke--T2-iw-ewc-noxi-s42@final--10x100--p1", "smoke",
+                   {"config": {}, "testset_hash": other})
 
 
 def test_plan_run_refuses_fields_that_disagree_with_the_id():
@@ -486,6 +585,12 @@ def test_the_heartbeat_thread_writes_while_an_update_runs(tmp_path):
     assert hb._thread is None
 
 
+def _tc():
+    """A TrainConfig as the store plans one: with its save_dir."""
+    from hopfield_nav.config import TrainConfig
+    return TrainConfig(save_dir="/somewhere/run")
+
+
 def _filled(cfg, gain=100.0):
     """cfg after train_navigate's startup fills, as a checkpoint holds it."""
     cfg.encoder_gain, cfg.hopfield.beta = gain, gain
@@ -496,22 +601,21 @@ def _filled(cfg, gain=100.0):
 def test_a_resumed_link_with_a_changed_config_is_refused():
     """Segment fields may differ, and the startup fills may take the values
     the first link recorded; nothing else."""
-    from hopfield_nav.config import TrainConfig
     contract.install()
-    planned = TrainConfig()
+    planned = _tc()
     rid = "smoke--T0-toy-noxi-s7"
     store.plan_run(rid, "smoke", {"config": planned})
     d = store.run_path(rid)
     first = store.TrainingHook(d)
-    first.start(TrainConfig())
-    first.record_derived(_filled(TrainConfig()))
+    first.start(_tc())
+    first.record_derived(_filled(_tc()))
     first.link_done()
-    resumed = _filled(TrainConfig())
+    resumed = _filled(_tc())
     resumed.device = "cuda:1"
     nxt = store.TrainingHook(d)
     nxt.start(resumed)                                     # the same run
     nxt.link_done()
-    changed = _filled(TrainConfig())
+    changed = _filled(_tc())
     changed.env.goal_reward = planned.env.goal_reward + 1.0
     changed.ppo.lr = planned.ppo.lr * 2
     with pytest.raises(store.StoreError, match=r"env.goal_reward .*ppo.lr"):
@@ -523,25 +627,24 @@ def test_a_resumed_link_with_a_changed_config_is_refused():
 
 
 def test_the_startup_fills_are_recorded_at_the_first_link():
-    from hopfield_nav.config import TrainConfig
     contract.install()
     rid = "smoke--T0-toy-noxi-s7"
-    store.plan_run(rid, "smoke", {"config": TrainConfig()})
+    store.plan_run(rid, "smoke", {"config": _tc()})
     d = store.run_path(rid)
     hook = store.TrainingHook(d)
-    hook.start(TrainConfig())
+    hook.start(_tc())
     assert store.read_manifest(rid)["derived"] is None
-    hook.record_derived(_filled(TrainConfig()))
+    hook.record_derived(_filled(_tc()))
     assert store.read_manifest(rid)["derived"] == {
         "encoder_gain": 100.0, "hopfield.beta": 100.0,
         "agent.encoded_state_dim": 1024, "save_dir": "/somewhere/run"}
-    hook.record_derived(_filled(TrainConfig()))            # the same fills: fine
+    hook.record_derived(_filled(_tc()))            # the same fills: fine
     with pytest.raises(store.StoreError, match=r"encoder_gain \(100.0 -> 50.0\)"):
-        hook.record_derived(_filled(TrainConfig(), gain=50.0))
+        hook.record_derived(_filled(_tc(), gain=50.0))
     hook.link_done()
     # Before this change a fill planned as None could take any value later.
     with pytest.raises(store.StoreError, match="encoder_gain"):
-        store.TrainingHook(d).start(_filled(TrainConfig(), gain=50.0))
+        store.TrainingHook(d).start(_filled(_tc(), gain=50.0))
 
 
 def test_start_refuses_while_another_job_may_still_train_the_run(monkeypatch):
@@ -560,11 +663,17 @@ def test_start_refuses_while_another_job_may_still_train_the_run(monkeypatch):
     alive = {"v": True}
     monkeypatch.setattr(store, "_slurm_job_alive", lambda job: alive["v"])
     heartbeat()
-    with pytest.raises(store.StoreError, match="Slurm job 111"):
+    before = store.read_manifest(rid)
+    with pytest.raises(store.RunBusy, match="Slurm job 111"):
         store.TrainingHook(d).start({"anything": 1})
     alive["v"] = None                                      # Slurm cannot tell: refuse
-    with pytest.raises(store.StoreError, match="another process may still"):
+    with pytest.raises(store.RunBusy, match="another process may still"):
         store.TrainingHook(d).start({"anything": 1})
+    # A refused start changes nothing, and the busy check comes first: a
+    # config that differs from the planned one is not even read.
+    with pytest.raises(store.RunBusy):
+        store.TrainingHook(d).start({"anything": 2})
+    assert store.read_manifest(rid) == before
     for ok in (dict(age_min=25.0), dict(state="link_done"), dict(job="222")):
         heartbeat(**ok)
         hook = store.TrainingHook(d)
@@ -576,6 +685,108 @@ def test_start_refuses_while_another_job_may_still_train_the_run(monkeypatch):
     hook.start({"anything": 1})
     hook.link_done()
     assert json.loads((d / store.HEARTBEAT).read_text())["job"] == "222"
+
+
+class _Squeue:
+    """Stands in for subprocess.run(["squeue", ...]): each call takes the next
+    answer, a (returncode, stdout, stderr) triple or an exception to raise."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), 0
+
+    def __call__(self, cmd, **kw):
+        import subprocess
+        assert cmd[:2] == ["squeue", "-h"] and cmd[-2:] == ["-o", "%T"]
+        self.calls += 1
+        a = self.answers.pop(0)
+        if isinstance(a, BaseException):
+            raise a
+        return subprocess.CompletedProcess(cmd, a[0], a[1], a[2])
+
+
+ENDED = ("COMPLETED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "FAILED", "PREEMPTED",
+         "OUT_OF_MEMORY", "BOOT_FAIL", "DEADLINE", "SPECIAL_EXIT", "REVOKED")
+LIVE = ("PENDING", "RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "REQUEUED",
+        "REQUEUE_FED", "REQUEUE_HOLD")
+
+
+def test_squeue_lists_an_ended_job_for_minutes_and_that_reads_as_gone(monkeypatch):
+    """squeue keeps an ended job for MinJobAge (120 s here) in its end state;
+    only the live states mean its process may still write."""
+    import subprocess
+    monkeypatch.setattr(store, "SQUEUE_RETRY_S", 0.0)
+    for state in ENDED:
+        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, f"{state}\n", "")))
+        assert store._slurm_job_alive("111") is False, state
+    for state in LIVE:
+        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, f"{state}\n", "")))
+        assert store._slurm_job_alive("111") is True, state
+    for answer in ((0, "", ""),
+                   (1, "", "slurm_load_jobs error: Invalid job id specified\n")):
+        monkeypatch.setattr(store.subprocess, "run", _Squeue(answer))
+        assert store._slurm_job_alive("111") is False, answer
+    # squeue fails once, then answers: asked twice.
+    sq = _Squeue(subprocess.TimeoutExpired("squeue", 30), (0, "RUNNING\n", ""))
+    monkeypatch.setattr(store.subprocess, "run", sq)
+    assert store._slurm_job_alive("111") is True and sq.calls == 2
+    # squeue fails twice: it cannot tell.
+    sq = _Squeue((1, "", "slurm_load_jobs error: Socket timed out\n"), OSError("no squeue"))
+    monkeypatch.setattr(store.subprocess, "run", sq)
+    assert store._slurm_job_alive("111") is None and sq.calls == 2
+    assert store._slurm_job_alive(None) is None
+
+
+def test_a_quick_resubmission_after_the_job_ended_starts(monkeypatch):
+    """The watchdog's cancel-and-resubmit: the old job's heartbeat says
+    running a minute ago, and squeue still lists the job as CANCELLED."""
+    import time
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": {"anything": 1}})
+    d = store.run_path(rid)
+    store.set_status(rid, "running", job="111")
+    store.atomic_write_json(d / store.HEARTBEAT, {
+        "unix": time.time() - 60, "every_s": 120.0, "state": "running", "job": "111"})
+    monkeypatch.setenv("SLURM_JOB_ID", "222")
+    for state, busy in (("RUNNING", True), ("CANCELLED", False)):
+        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, state + "\n", "")))
+        hook = store.TrainingHook(d)
+        if busy:
+            with pytest.raises(store.RunBusy):
+                hook.start({"anything": 1})
+        else:
+            hook.start({"anything": 1})
+            hook.link_done()
+    assert store.read_manifest(rid)["slurm_jobs"] == ["111", "222"]
+
+
+def test_when_squeue_cannot_answer_only_a_stale_heartbeat_lets_a_job_start(monkeypatch):
+    """squeue fails twice: a heartbeat under STALE_HEARTBEATS of its own
+    intervals old refuses with RunBusy; an older one is a dead job's."""
+    import time
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": {"anything": 1}})
+    d = store.run_path(rid)
+    monkeypatch.setenv("SLURM_JOB_ID", "222")
+    monkeypatch.setattr(store, "_slurm_job_alive", lambda job: None)
+
+    def heartbeat(age_min, every_s):
+        store.atomic_write_json(d / store.HEARTBEAT, {
+            "unix": time.time() - 60 * age_min, "every_s": every_s,
+            "state": "running", "job": "111"})
+
+    for age_min, every_s in ((1.0, 120.0), (5.0, 120.0), (7.0, 600.0)):
+        heartbeat(age_min, every_s)
+        with pytest.raises(store.RunBusy, match="squeue could not say"):
+            store.TrainingHook(d).start({"anything": 1})
+    assert store.read_manifest(rid)["status"] == "planned"
+    heartbeat(7.0, 120.0)                                  # over 3 x 120 s
+    hook = store.TrainingHook(d)
+    hook.start({"anything": 1})
+    hook.link_done()
+    rec = json.loads((d / store.HEARTBEAT).read_text())
+    assert (rec["job"], rec["every_s"]) == ("222", store.HEARTBEAT_EVERY_S)
 
 
 def test_a_heartbeat_write_error_is_logged_not_raised(tmp_path, monkeypatch, capsys):
@@ -732,7 +943,8 @@ def test_validator_checks_contract_runs_against_the_contract():
     cfg = protocol_config("iw", iw_config(), sha)
     rid = "T2-iw-ewc-noxi-s42@final--10x100--p0"
     store.plan_run(rid, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
-                                     "contract_kind": "iw-protocol"})
+                                     "contract_kind": "iw-protocol",
+                                     "parent_checkpoint": parent_checkpoint(rid)})
     assert store.validate(rid, write=False).valid
     d = store.run_path(rid)
     m = store.read_manifest(rid)
@@ -755,14 +967,13 @@ def test_index_keeps_every_run_and_the_loader_reads_it(capsys):
     rid2 = contract_protocol_run("T2-iw-ewc-xi-s42@final--10x10--p0", complete=False)
     store.set_status(rid2, "killed", reason="preempted")
     store.validate(rid2)
-    store.plan_run("T2-iw-pre-noxi-s42", "training",
-                   {"config": iw_config(), "contract_kind": "iw-pretrain"})
+    # Each protocol run planned its pretraining (T2-iw-pre-noxi-s42, -xi-s42).
     bad = paths.run_dir("T9-broken-noxi-s1")
     bad.mkdir(parents=True)
     (bad / "manifest.json").write_text("{not json")
     assert cli.main(["index"]) == 0
     df = results.runs()
-    assert len(df) == 4
+    assert len(df) == 5
     assert set(df["status"]) == {"complete", "killed", "planned", "unreadable"}
     assert df.set_index("run_id").loc[rid2, "reason"] == "preempted"
     assert results.runs(kind="protocol", arm="xi")["run_id"].tolist() == [rid2]
@@ -806,6 +1017,25 @@ def test_the_table_reads_test_set_runs_unless_asked_for_tuning_runs():
         results.table(model="iw", final=False)
 
 
+def test_with_nonpaper_the_table_keeps_smoke_and_regression_runs_whatever_final():
+    """B6 plans the Fig 3 regression as a regression run; table's test-set
+    filter is for paper runs."""
+    paper_tune = contract_protocol_run("T2-iw-ewc-noxi-s42@final--10x10--p9001--g07")
+    smoke = complete_protocol_run("smoke--T2-iw-ewc-noxi-s42@final--3x2--p0", final=False)
+    regr = complete_protocol_run("regression--T1-agenthash-noxi-s42@final--3x2--p0",
+                                 final=False)
+    for rid in (paper_tune, smoke, regr):
+        score.score(rid)
+        assert store.validate(rid).valid, rid
+    store.write_index(nonpaper=True)
+    assert set(results.table(nonpaper=True)["run_id"]) == {smoke, regr}
+    assert set(results.runs(nonpaper=True, kind=["smoke", "regression"])["run_id"]) == \
+        {smoke, regr}
+    assert results.table().empty
+    assert set(results.table(nonpaper=True, tuning=True)["run_id"]) == \
+        {paper_tune, smoke, regr}
+
+
 def test_smoke_and_regression_runs_stay_out_of_the_index_and_loader(capsys):
     paper = contract_protocol_run()
     smoke = complete_protocol_run("smoke--T2-iw-ewc-noxi-s42@final--3x2--p0")
@@ -818,14 +1048,15 @@ def test_smoke_and_regression_runs_stay_out_of_the_index_and_loader(capsys):
 
     assert cli.main(["index"]) == 0
     assert "smoke and regression runs left out" in capsys.readouterr().out
-    assert results.runs()["run_id"].tolist() == [paper]
-    assert results.runs(nonpaper=True)["run_id"].tolist() == [paper]   # not in the file
+    pre = pretraining_id(paper)                       # planned by contract_protocol_run
+    assert results.runs()["run_id"].tolist() == [paper, pre]
+    assert results.runs(nonpaper=True)["run_id"].tolist() == [paper, pre]   # not in the file
     assert results.table(model="iw")["run_id"].unique().tolist() == [paper]
 
     assert cli.main(["index", "--nonpaper"]) == 0
-    assert results.runs()["run_id"].tolist() == [paper]                 # loader drops them
+    assert results.runs()["run_id"].tolist() == [paper, pre]            # loader drops them
     every = results.runs(nonpaper=True)
-    assert set(every["run_id"]) == {paper, smoke, regr, "smoke--T2-iw-pre-noxi-s42"}
-    assert set(every["kind"]) == {"protocol", "smoke", "regression"}
+    assert set(every["run_id"]) == {paper, pre, smoke, regr, "smoke--T2-iw-pre-noxi-s42"}
+    assert set(every["kind"]) == {"training", "protocol", "smoke", "regression"}
     assert results.table(model="iw")["run_id"].unique().tolist() == [paper]
     assert set(results.table(nonpaper=True)["run_id"]) == {paper, smoke, regr}

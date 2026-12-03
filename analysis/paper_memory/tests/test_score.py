@@ -103,7 +103,8 @@ def test_only_complete_protocol_runs_are_scored():
                    {"config": {"blockend_episodes": 4}})
     with pytest.raises(store.StoreError, match="only complete runs"):
         score.score("smoke--T2-iw-ewc-noxi-s42@final--3x2--p5")
-    store.plan_run("T1-agenthash-noxi-s42", "training", {"config": {"seed": 42}})
+    store.plan_run("T1-agenthash-noxi-s42", "training",
+                   {"config": {"seed": 42, "save_dir": "/somewhere/s42"}})
     with pytest.raises(store.StoreError, match="only protocol runs"):
         score.score("T1-agenthash-noxi-s42")
     store.plan_run("smoke--T2-iw-pre-noxi-s42", "smoke", {"config": {}})

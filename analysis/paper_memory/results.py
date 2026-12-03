@@ -11,7 +11,9 @@ figure's sidecar records ``index_sha256()`` and the run ids it used.
 
 Smoke and regression runs are never paper results: ``runs`` and ``table``
 drop them unless called with ``nonpaper=True`` (and the index holds them only
-if ``pm index --nonpaper`` wrote it).
+if ``pm index --nonpaper`` wrote it). With ``nonpaper=True`` they come back
+whatever their final flag and grid point: ``table``'s test-set-only filter is
+for paper runs, and B6 plans the Fig 3 regression as a regression run.
 """
 from __future__ import annotations
 
@@ -41,7 +43,8 @@ def runs(nonpaper: bool = False, **filters):
     ``runs(model="iw", arm=["noxi", "xi"], valid=True)``. Integer columns
     are nullable integers, flags nullable booleans, the rest strings (the
     schedule too, since it may be "k10pass"). Smoke and regression runs are
-    dropped unless ``nonpaper``.
+    dropped unless ``nonpaper``; with it they are kept whatever their final
+    flag, like every other run (``runs`` filters only on what it is given).
     """
     import pandas as pd
 
@@ -88,11 +91,14 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
 
     Only complete, validated protocol runs with a summary, and only test-set
     runs (final True, no grid point): a tuning run is in the table only with
-    ``tuning=True``, which drops that filter. With ``nonpaper``, smoke and
-    regression runs of that shape too. Scalars (P, ACC, forgetting,
-    spl_own, spl_final) have position NA; ``success_by_arrival`` has position
-    j = 1..K (arrival order) and ``success_vs_n`` position N = 1..K. ``n`` is
-    the arena count. Other keyword filters go to ``runs``.
+    ``tuning=True``, which drops that filter. With ``nonpaper``, complete,
+    validated, scored smoke and regression runs of that shape too, whatever
+    their final flag and grid point (B6 plans the Fig 3 regression as a
+    regression run); the test-set filter is for paper runs only. Scalars
+    (P, ACC, forgetting, spl_own, spl_final) have position NA;
+    ``success_by_arrival`` has position j = 1..K (arrival order) and
+    ``success_vs_n`` position N = 1..K. ``n`` is the arena count. Other
+    keyword filters go to ``runs``.
 
     Model naming. ``model`` is the model family: the first token of the run
     id's model part (``store.model_family``), one of the contract's models
@@ -113,8 +119,6 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     kinds = ["protocol", *store.NONPAPER_KINDS] if nonpaper else "protocol"
     sel = {"kind": kinds, "status": "complete", "valid": True,
            "has_summary": True, **filters}
-    if not tuning:
-        sel["final"] = True
     for col, v in (("model", model), ("arm", arm), ("schedule", schedule),
                    ("n_arenas", n)):
         if v is not None:
@@ -122,7 +126,10 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     idx = runs(nonpaper=nonpaper, **sel)
     index_sha = idx.attrs.get("index_sha256")
     if not tuning:
-        idx = idx[idx["grid"].isna()].reset_index(drop=True)
+        nonpaper_run = idx["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)
+        test_set = (idx["final"].fillna(False).astype(bool)
+                    & idx["grid"].isna())
+        idx = idx[nonpaper_run | test_set].reset_index(drop=True)
     rows = []
     for rec in idx.to_dict("records"):
         s = summary(rec["run_id"])

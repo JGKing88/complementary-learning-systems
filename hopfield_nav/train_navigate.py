@@ -126,14 +126,21 @@ def _pm_beat(cfg: TrainConfig, update: int, env_steps: int) -> None:
 
 
 def _pm_link_done(cfg: TrainConfig) -> None:
-    """`train_navigate` returned and the hook is still open: only the run's
-    real end (the TRAINING_DONE path) calls ``pm.finish()``, so this was a
-    chained link that ended before its Slurm time limit (B13's LINK_DONE).
-    The run stays running and writable, with a heartbeat whose state is
-    link_done, and the next link's ``pm.start`` picks it up."""
+    """`train_navigate` ended (a return, or SystemExit 0) and the hook is
+    still open: only the run's real end (the TRAINING_DONE path) calls
+    ``pm.finish()``. If B13's link return marked the hook, this was a chained
+    link that ended before its Slurm time limit (LINK_DONE): the run stays
+    running and writable, with a heartbeat whose state is link_done, and the
+    next link's ``pm.start`` picks it up. Without the mark nothing says the
+    run can go on, so it fails."""
     pm = _pm_run(cfg)
-    if pm is not None and pm.open:
+    if pm is None or not pm.open:
+        return
+    if pm.link_exit:
         pm.link_done()
+    else:
+        pm.fail("train_navigate ended without finishing the run and not on B13's "
+                "link-return path")
 
 
 def run_navigate(
@@ -1357,6 +1364,8 @@ def train_navigate(
     if outcome.get("status") == "link":
         # B13: this Slurm link ended before the job's time ran out; the next
         # link continues from the resume point. The run is not finished.
+        if pm is not None:
+            pm.mark_link_exit()
         if cfg.use_wandb:
             import wandb
             wandb.finish()
@@ -2558,13 +2567,22 @@ def main(argv: list[str] | None = None):
     except BaseException as exc:
         # --pm_run_dir: the store's manifest says why the run stopped. A Slurm
         # time limit (SIGTERM) raises nothing and leaves it running, which is
-        # right for a chain link the next link resumes. SystemExit with code 0
-        # or None is a normal exit and, like a return, ends a link; any other
-        # code (a preflight's SystemExit carries its message) fails the run.
+        # right for a chain link the next link resumes. RunBusy (another job
+        # may still be training the run) leaves the manifest to that job.
+        # SystemExit with code 0 or None ends a link only after B13's link
+        # return marked the hook (_pm_link_done); any other exit, including a
+        # preflight's SystemExit with its message, fails the run.
         pm = _pm_run(cfg)
         if pm is not None:
-            if isinstance(exc, SystemExit) and exc.code in (0, None):
+            from analysis.paper_memory.store import RunBusy
+            if isinstance(exc, RunBusy):
+                print(f"pm: not starting, and the run's manifest is left as it is: "
+                      f"{exc}", file=sys.stderr, flush=True)
+            elif isinstance(exc, SystemExit) and exc.code in (0, None) and pm.link_exit:
                 _pm_link_done(cfg)
+            elif isinstance(exc, SystemExit) and exc.code in (0, None):
+                pm.fail(f"SystemExit({exc.code!r}) before the run finished, and not "
+                        "on B13's link-return path")
             else:
                 pm.fail(f"{type(exc).__name__}: {exc}",
                         status="killed" if isinstance(exc, KeyboardInterrupt) else "failed")
