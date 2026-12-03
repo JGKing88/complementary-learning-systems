@@ -19,11 +19,17 @@ STEP_TARGETS = [1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000,
 @pytest.fixture
 def repo_contract(tmp_path, monkeypatch):
     """A copy of the tree's contract directory, so registering test sets never
-    writes the real git copy of the registry."""
+    writes the real git copy of the registry.
+
+    The copy's registry starts empty. Git's copy holds the real store's sets
+    (streams 42 to 44), and a test that mints its own sets for those streams
+    would otherwise be refused as changing a registered set."""
     d = tmp_path / "contract_repo"
     shutil.copytree(contract.HERE, d)
     monkeypatch.setattr(contract, "HERE", d)
     monkeypatch.setattr(contract, "CONTRACT_PATH", d / contract.CONTRACT_NAME)
+    contract.repo_registry_path().write_text(
+        json.dumps({"version": contract.VERSION, "entries": []}, indent=2) + "\n")
     return d
 
 
