@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 
 import numpy as np
@@ -138,7 +139,7 @@ def test_a_paper_run_needs_a_contract_kind():
                       ("T3-meta-noxi-s42", "training"),
                       ("T4-ictx-gru512-xi-s42", "training"),
                       ("T1-agenthash-noxi-s42@final--10x100--p0", "protocol"),
-                      ("T2-iw-ewc-noxi-s42@final--10x100--p0", "protocol")):
+                      ("T2-iw-ewc-pre-noxi-s42@final--10x100--p0", "protocol")):
         with pytest.raises(store.StoreError, match="needs a contract kind"):
             store.plan_run(rid, kind, {"config": {}})
     with pytest.raises(store.StoreError, match="a paper run's model is one of"):
@@ -164,7 +165,7 @@ def test_the_contract_kind_must_be_the_run_ids_model():
     sha = registered_testset()
     cfg = protocol_config("ictx", train_config("ictx", "xi"), sha)
     with pytest.raises(contract.ContractError, match="the run id names model iw"):
-        store.plan_run("T2-iw-ewc-xi-s42@final--10x100--p0", "protocol",
+        store.plan_run("T2-iw-ewc-pre-xi-s42@final--10x100--p0", "protocol",
                        {"config": cfg, "testset_hash": sha, "final": True,
                         "contract_kind": "ictx-protocol"})
     with pytest.raises(contract.ContractError, match="the run id names model iw"):
@@ -191,10 +192,11 @@ def _around_plan_run(base: str, new: str, config=None, **fields):
     return "\n".join(v.problems)
 
 
-ID = "T2-iw-ewc-noxi-s42@final--10x100--p0"
+ID = "T2-iw-ewc-pre-noxi-s42@final--10x100--p0"
 
 
 def _protocol_fields(sha, final=True, **over):
+    over = {"parent_run": pretraining_id(ID), **over}
     cfg = protocol_config("iw", iw_config(), sha, final=final, **over)
     return {"config": cfg, "testset_hash": sha, "final": final,
             "contract_kind": "iw-protocol", "parent_checkpoint": parent_checkpoint(ID)}
@@ -316,48 +318,150 @@ def test_a_training_without_a_contract_kind_reads_the_stores_stream_file(tmp_pat
     assert "is not the store's stream file" in _around_plan_run(rid, rid, cfg)
 
 
-def test_a_protocol_run_reads_the_checkpoint_its_id_names(tmp_path):
-    """The parent checkpoint is the file of the id's label (@final, @16M),
-    in the run directory or save_dir of the training the id names, or, when
-    the store has no training under the id's training part (iw-ewc reads
-    iw-pre), of a training with the id's thread, model, arm and seed."""
+NATIVE = "T2-iw-pre-noxi-s42"          # the native pretraining (B9)
+TRANSPLANT = "T2-iw-ahc-noxi-s42"      # from Agent-HaSH's trained controller (B12)
+FROM_TRANSPLANT = "T2-iw-ewc-ahc-noxi-s42@final--10x100--p0"
+
+
+def _refused(rid, fields, match):
+    """plan_run refuses ``fields`` for ``rid``, and validate refuses the same
+    manifest written around plan_run (on top of the planned ``ID``)."""
+    with pytest.raises(store.StoreError, match=match):
+        store.plan_run(rid, "protocol", fields)
+    if not (paths.run_dir(ID) / store.MANIFEST).exists():
+        store.plan_run(ID, "protocol", _protocol_fields(registered_testset()))
+    base = store.read_manifest(ID)
+    text = _around_plan_run(ID, rid, fields["config"],
+                            parent_checkpoint=fields.get("parent_checkpoint"))
+    assert re.search(match, text), text
+    store.atomic_write_json(paths.run_dir(ID) / store.MANIFEST, base)
+
+
+def _fields(sha, rid=ID, parent_run=NATIVE, ckpt=None, **over):
+    cfg = protocol_config("iw", iw_config(store.parse_run_id(rid).arm), sha,
+                          parent_run=parent_run, **over)
+    return {"config": cfg, "testset_hash": sha, "final": True,
+            "contract_kind": "iw-protocol",
+            "parent_checkpoint": ckpt if ckpt is not None else parent_checkpoint(rid)}
+
+
+def test_the_two_pretrainings_give_their_tests_different_ids():
+    """A test from the native pretraining and one from the transplant differ
+    in the last token of the model part; each reads only its own parent."""
+    sha = registered_testset()
+    native = _fields(sha)
+    transplant = _fields(sha, FROM_TRANSPLANT, parent_run=TRANSPLANT,
+                         ckpt=parent_checkpoint(FROM_TRANSPLANT, TRANSPLANT))
+    assert ID != FROM_TRANSPLANT
+    store.plan_run(ID, "protocol", native)
+    store.plan_run(FROM_TRANSPLANT, "protocol", transplant)
+    for rid in (ID, FROM_TRANSPLANT):
+        assert store.validate(rid, write=False).valid, rid
+    assert store.read_manifest(FROM_TRANSPLANT)["parent_checkpoint"] == str(
+        paths.run_dir(TRANSPLANT) / "ckpts" / "navigate_final.pt")
+    # The same test of the same method from the other parent: refused.
+    with pytest.raises(store.StoreError, match="must end in -ahc"):
+        store.plan_run(ID.replace("--p0", "--p1"), "protocol", transplant)
+
+
+def test_a_protocol_run_without_its_own_training_names_its_parent():
+    """No guessing: refused without parent_run even when one training fits."""
+    sha = registered_testset()
+    f = _fields(sha)
+    del f["config"]["parent_run"]
+    _refused(ID, f, "names the training the run reads in parent_run")
+
+
+def test_the_named_parent_is_a_store_training_of_the_ids_lineage():
+    sha = registered_testset()
+    good = _fields(sha)
+    ckpt = good["parent_checkpoint"]
+    cases = {
+        "T2-iw-gone-noxi-s42": "is not in the store",
+        "smoke--T2-iw-pre-noxi-s42": "is a smoke id",
+        "not an id": "fits none of",
+    }
+    for parent, match in cases.items():
+        _refused(ID, _fields(sha, parent_run=parent, ckpt=ckpt), match)
+    lineage = {
+        "T3-iw-pre-noxi-s42": "has thread 'T3'",
+        "T2-iw-pre-xi-s42": "has arm 'xi'",
+        "T2-iw-pre-noxi-s43": "has seed 43",
+    }
+    for parent, match in lineage.items():
+        other = parent_checkpoint(ID, parent)
+        _refused(ID, _fields(sha, parent_run=parent, ckpt=other), match)
+    store.plan_run(ID, "protocol", good)
+    assert store.validate(ID, write=False).valid
+
+
+def test_the_ids_model_part_ends_in_its_parents_name():
+    sha = registered_testset()
+    tx = parent_checkpoint(FROM_TRANSPLANT, TRANSPLANT)
+    _refused(ID, _fields(sha, parent_run=TRANSPLANT, ckpt=tx), "must end in -ahc")
+    bare = "T2-iw-noxi-s42"
+    _refused(ID, _fields(sha, parent_run=bare, ckpt=parent_checkpoint(ID, bare)),
+             "has no name after 'iw'")
+    # Two store trainings whose names both end the id: it does not say which.
+    longer = "T2-iw-x-pre-noxi-s42"
+    rid = "T2-iw-ewc-x-pre-noxi-s42@final--10x100--p0"
+    parent_checkpoint(ID)                                  # plans the native one
+    parent_checkpoint(rid, longer)
+    _refused(rid, _fields(sha, rid, parent_run=longer,
+                          ckpt=str(paths.run_dir(longer) / "ckpts" / "navigate_final.pt")),
+             r"also ends in the name of T2-iw-pre-noxi-s42")
+
+
+def test_the_checkpoint_is_the_labels_file_in_the_parents_directories(tmp_path):
     sha = registered_testset()
     good = parent_checkpoint(ID)
-    pre = pretraining_id(ID)
-    assert good == str(paths.run_dir(pre) / "ckpts" / "navigate_final.pt")
-    bad = {
-        "a step target's file at @final": good.replace("navigate_final", "navigate_s16M"),
-        "another directory": str(tmp_path / "navigate_final.pt"),
-        "another arm's training": parent_checkpoint(ID.replace("-noxi-", "-xi-")),
-        "another seed's training": parent_checkpoint(ID.replace("-s42@", "-s43@")),
-        "no checkpoint": None,
+    assert good == str(paths.run_dir(NATIVE) / "ckpts" / "navigate_final.pt")
+    tx = parent_checkpoint(FROM_TRANSPLANT, TRANSPLANT)
+    cases = {
+        good.replace("navigate_final", "navigate_s16M"): "is not navigate_final.pt",
+        str(tmp_path / "navigate_final.pt"): "not in the run directory or save_dir",
+        tx: "of the parent training T2-iw-pre-noxi-s42",
     }
-    for why, ckpt in bad.items():
-        f = dict(_protocol_fields(sha), parent_checkpoint=ckpt)
-        with pytest.raises(store.StoreError, match="parent_checkpoint"):
-            store.plan_run(ID, "protocol", f)
-    store.plan_run(ID, "protocol", _protocol_fields(sha))
+    for ckpt, match in cases.items():
+        _refused(ID, _fields(sha, ckpt=ckpt), match)
+    f = _fields(sha)
+    f["parent_checkpoint"] = None
+    with pytest.raises(store.StoreError, match="names the checkpoint it reads"):
+        store.plan_run(ID, "protocol", f)
+    rid = store.parse_run_id(ID)
+    cfg = {"parent_run": NATIVE}
+    # The parent's run directory holds it too; a step-target label names
+    # B13's file; a label B13 does not write fails.
+    assert store._parent_problems(
+        rid, cfg, str(paths.run_dir(NATIVE) / "navigate_final.pt")) == []
+    at16 = store.parse_run_id(ID.replace("@final", "@16M"))
+    assert store._parent_problems(
+        at16, cfg, str(paths.run_dir(NATIVE) / "ckpts" / "navigate_s16M.pt")) == []
+    assert any("neither final nor a step target" in p for p in store._parent_problems(
+        store.parse_run_id(ID.replace("@final", "@u500")), cfg, good))
+    store.plan_run(ID, "protocol", _fields(sha))
     assert store.validate(ID, write=False).valid
-    text = _around_plan_run(ID, ID, parent_checkpoint=bad["another directory"])
-    assert "is not in the run directory or save_dir" in text
-    # The training's own run directory holds it too.
-    alt = str(paths.run_dir(pre) / "navigate_final.pt")
-    assert store._checkpoint_problems(store.parse_run_id(ID), alt) == []
-    # A step-target label names B13's file; a label B13 does not write fails.
-    at16 = ID.replace("@final", "@16M")
-    assert store._checkpoint_problems(
-        store.parse_run_id(at16), str(paths.run_dir(pre) / "ckpts" / "navigate_s16M.pt")) == []
-    assert any("neither final nor a step target" in p for p in store._checkpoint_problems(
-        store.parse_run_id(ID.replace("@final", "@u500")), good))
-    # When the store has a training under the id's own training part, only it counts.
-    own = "T2-iw-ewc-noxi-s42"
+
+
+def test_a_store_training_under_the_ids_training_part_is_the_parent():
+    """When the id's training part is itself a store training, that training
+    is the parent: parent_run may be left out, and must name it if given."""
+    sha = registered_testset()
+    store.plan_run(ID, "protocol", _protocol_fields(sha))  # before that training exists
+    own = "T2-iw-ewc-pre-noxi-s42"
     cfg = iw_config()
     cfg["save_dir"] = str(paths.run_dir(own) / "ckpts")
     store.plan_run(own, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
-    assert any("of the training T2-iw-ewc-noxi-s42" in p for p in
-               store._checkpoint_problems(store.parse_run_id(ID), good))
-    assert store._checkpoint_problems(
-        store.parse_run_id(ID), str(paths.run_dir(own) / "ckpts" / "navigate_final.pt")) == []
+    mine = str(paths.run_dir(own) / "ckpts" / "navigate_final.pt")
+    _refused(ID, _fields(sha, ckpt=mine), "own training T2-iw-ewc-pre-noxi-s42")
+    _refused(ID, _fields(sha, parent_run=None, ckpt=parent_checkpoint(ID)),
+             "of the parent training T2-iw-ewc-pre-noxi-s42")
+    v = store.validate(ID, write=False)                    # it named the native one
+    assert not v.valid and any("own training" in x for x in v.problems)
+    p1 = ID.replace("--p0", "--p1")
+    sha1 = registered_testset(seed=1)
+    store.plan_run(p1, "protocol", _fields(sha1, p1, parent_run=None, ckpt=mine))
+    assert store.validate(p1, write=False).valid
 
 
 def test_a_contract_kind_smoke_protocol_run_names_its_configs_test_set():
@@ -940,8 +1044,8 @@ def test_validator_on_a_missing_record_and_a_failed_run():
 
 def test_validator_checks_contract_runs_against_the_contract():
     sha = registered_testset()
-    cfg = protocol_config("iw", iw_config(), sha)
-    rid = "T2-iw-ewc-noxi-s42@final--10x100--p0"
+    rid = "T2-iw-ewc-pre-noxi-s42@final--10x100--p0"
+    cfg = protocol_config("iw", iw_config(), sha, parent_run=pretraining_id(rid))
     store.plan_run(rid, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
                                      "contract_kind": "iw-protocol",
                                      "parent_checkpoint": parent_checkpoint(rid)})
@@ -964,7 +1068,7 @@ def test_index_keeps_every_run_and_the_loader_reads_it(capsys):
     rid = contract_protocol_run()
     score.score(rid)
     store.validate(rid)
-    rid2 = contract_protocol_run("T2-iw-ewc-xi-s42@final--10x10--p0", complete=False)
+    rid2 = contract_protocol_run("T2-iw-ewc-pre-xi-s42@final--10x10--p0", complete=False)
     store.set_status(rid2, "killed", reason="preempted")
     store.validate(rid2)
     # Each protocol run planned its pretraining (T2-iw-pre-noxi-s42, -xi-s42).
@@ -1005,7 +1109,7 @@ def test_loader_reads_one_run_and_tidy_table():
 
 def test_the_table_reads_test_set_runs_unless_asked_for_tuning_runs():
     test = contract_protocol_run()
-    tune = contract_protocol_run("T2-iw-ewc-noxi-s42@final--10x10--p9001--g07")
+    tune = contract_protocol_run("T2-iw-ewc-pre-noxi-s42@final--10x10--p9001--g07")
     for rid in (test, tune):
         score.score(rid)
         assert store.validate(rid).valid, rid
@@ -1020,7 +1124,7 @@ def test_the_table_reads_test_set_runs_unless_asked_for_tuning_runs():
 def test_with_nonpaper_the_table_keeps_smoke_and_regression_runs_whatever_final():
     """B6 plans the Fig 3 regression as a regression run; table's test-set
     filter is for paper runs."""
-    paper_tune = contract_protocol_run("T2-iw-ewc-noxi-s42@final--10x10--p9001--g07")
+    paper_tune = contract_protocol_run("T2-iw-ewc-pre-noxi-s42@final--10x10--p9001--g07")
     smoke = complete_protocol_run("smoke--T2-iw-ewc-noxi-s42@final--3x2--p0", final=False)
     regr = complete_protocol_run("regression--T1-agenthash-noxi-s42@final--3x2--p0",
                                  final=False)
