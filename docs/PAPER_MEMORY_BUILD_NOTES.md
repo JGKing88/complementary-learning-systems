@@ -111,6 +111,8 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `T2-iw-ewc-pre-noxi-s42@final--10x200--p3` | an EWC test of the native pretraining |
 | `T2-iw-ewc-ahc-noxi-s42@final--10x200--p3` | the same test of the transplant |
 | `T2-iw-ewc-pre-noxi-s42@16M--10x100--p9001--g07` | a tuning-grid point on a tuning set, at a step target |
+| `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
+| `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
 - Naming rule: every training that parents method tests has a name after
   its family (`pre`, `ahc`, a meta-training's own name), and a test's model
@@ -204,7 +206,29 @@ block in `config.py` with a comment naming the build, and keep edits to
   as it is). A Slurm requeue runs the job script's argv again: a launcher
   whose requeued job should continue must pass `--continue_from` when the
   resume point exists. This holds for a run planned again too: a rerun
-  continues from the resume point, or someone moves it out of the save_dir.
+  continues from the resume point, or starts over through the store's
+  fresh route, `pm plan --rerun RUN --fresh --reason TEXT`
+  (`store.plan_run(..., reason=..., fresh=True)`, B7 wires the flag). It
+  plans the run again and renames each save_dir's `resume/` to
+  `resume.set_aside.<UTC time>`, never deleting it; a history entry records
+  each rename (`set_aside: [{from, to}]`) and the reason. It refuses a
+  protocol run, a run never planned, a running run, an empty reason, and a
+  run with a start claim. Nobody moves resume points by hand.
+  `ResumeRequired` names this route when the run is planned.
+- Every move to running with a resume point records
+  `resumed from <path> at u<N>` in the history entry's reason and
+  `resumed_from: {path, update}` in the entry (`set_status(...,
+  resume_from, resume_update)`; the hook passes the update train_navigate
+  read from the checkpoint). A training that ran before and moves to running
+  without one says `started again from update 0 without a resume point`,
+  and its recorded `checkpoints` move to `retired_checkpoints` (each entry
+  with its `name` and the time `retired`). A protocol run then cannot plan
+  on a file the new attempt will write again; the new attempt records it
+  again when it writes it.
+- `record_checkpoint` builds the training's directories from the run
+  directory it was given and the manifest it read, so a PM_ROOT that
+  differs from the run's store does not stop the training at its first step
+  target.
 - SIGINT marks the run killed, and an exception marks it failed. Either goes
   back to running only as a continuation from an existing resume point,
   with the planned config, after someone decided so:
@@ -219,7 +243,10 @@ block in `config.py` with a comment naming the build, and keep edits to
   `start.claim.takeover`, which holds a unique token and is removed only by
   its holder, or as stale after 10 minutes by the file server's clock. Under
   it the claim is renamed aside and compared with the claim judged; a
-  different one is put back with `os.link`. The history notes a claim taken
+  different one is put back with `os.link`; if that fails with anything
+  but FileExistsError the renamed claim stays at its aside path, named in the
+  RunBusy, and is never deleted. A lock whose token write fails (ENOSPC,
+  EDQUOT) is removed at once. The history notes a claim taken
   from a writer that died before its first heartbeat, and a start reads its
   own claim again just before the move to running. One race remains. A
   takeover can rename a live writer's new claim aside if its holder stalls
@@ -228,6 +255,36 @@ block in `config.py` with a comment naming the build, and keep edits to
   a claim in the moment before the claim is put back then holds the run, and
   the live writer runs too if it already passed its last claim check. That
   takes three starts of one run at once plus a stall or a stale lock.
+- `validate(write=True)` reads the manifest again just before it writes the
+  verdict and writes nothing if the manifest changed meanwhile (a marked
+  continuation moved the run to running); the verdict says so in its
+  `warnings`. `Verdict.warnings` also names a leftover `resume.mark` (the
+  run is not failed or killed, or the mark answers an earlier failure). A
+  warning never makes a run invalid; written verdicts keep them under
+  `validation.warnings`.
+- The aided arm (runbook §4.4 step 3, D6) trains under two contract kinds of
+  its own, and `xi-aided` trains under no other (`ictx-train` and
+  `ictx-ppo-train` take noxi, xi and grid-aided). `ictx-decode-pretrain` is
+  B15's `train_navigate --decode_pretrain_steps` run: 20000 steps of 256
+  sequences x 400 at lr 1e-3, aux_disp_weight 2.0, aux_goal_weight 0, no
+  step targets, no budget check, seed 42, and `decode_pretrain_exclude_streams`
+  naming exactly the store's stream files of the other served seeds (seed
+  43). It ends complete at 0 environment steps after recording
+  navigate_final.pt, and the validator reads its `decode_pretrain.json`
+  (steps, batch, seq, lr, grad_clip 1.0, two view columns zeroed). Its model
+  part ends in `-dpre`. `ictx-aided-train` is ictx-train's DAgger lifetimes
+  with aux_disp_weight 2.0, aux_goal_weight 0 (unused on the supervised path,
+  so any other value is refused), decode_pretrain_steps 0, and
+  `decode_pretrain_parent` / `_sha256` naming the pretraining's
+  navigate_final.pt. check() reads that file's sha256; the store requires
+  the complete training `{thread}-{model}-dpre-{arm}-s42` of kind
+  `ictx-decode-pretrain`, its record, its recorded navigate_final.pt by real
+  path and sha256, and a seed in its `serves_seeds` (`decode_parent_id`).
+  `ictx-protocol` takes `ictx-aided-train` as a train kind. Whether
+  synthetic steps count in the 160M budget is the kind's
+  `synthetic_steps_in_budget` (false in the draft), a runbook §0.4 item for
+  Jack. The model token may not hold an arm token, so the ids are
+  `...-dpre-xi-aided-s42` and `...-xi-aided-s<seed>`, not `...-aided-xi-...`.
 
 ## Where code runs
 

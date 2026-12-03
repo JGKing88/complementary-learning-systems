@@ -7,8 +7,9 @@ import pytest
 
 from analysis.paper_memory import cli, contract, store
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
-    STEP_TARGETS, agenthash_config, iw_config, mint_fake_testset, protocol_config,
-    registered_testset, repo_contract, stream_file, train_config,
+    STEP_TARGETS, aided_config, agenthash_config, dpre_config, dpre_file, iw_config,
+    mint_fake_testset, protocol_config, registered_testset, repo_contract, stream_file,
+    train_config,
 )
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
@@ -83,6 +84,22 @@ KIND_MODEL = {"iw-pretrain": "iw", "meta-train": "meta", "ictx-train": "ictx",
 NOT_PPO = ("iw-pretrain", "meta-train", "ictx-train")
 
 
+def kind_cases():
+    """Every (trainer kind, arm, passing config) the contract allows: each
+    kind's own arms (its ``arms``, else its model's), the xi-aided kinds with
+    their own fixtures."""
+    c = contract.load()
+    out = []
+    for kind, spec in c["kinds"].items():
+        if spec["stage"] != "train" or "source" in spec:
+            continue
+        model = spec["model"]
+        for arm in spec.get("arms", c["models"][model]["arms"]):
+            cfg = dpre_config() if kind == "ictx-decode-pretrain" else train_config(model, arm)
+            out.append((kind, arm, cfg))
+    return out
+
+
 def test_the_fixture_is_agenthash_runs_config():
     src = contract.load()["source"]
     assert store.config_hash(agenthash_config()) == src["config_sha256"]
@@ -116,13 +133,27 @@ def test_agenthash_protocol_run_passes_whole():
 # ---------------------------------------------------------------------------
 
 def test_every_models_config_passes_for_each_of_its_arms():
-    models = contract.load()["models"]
-    n = 0
-    for kind, model in KIND_MODEL.items():
-        for arm in models[model]["arms"]:
-            assert check(kind, arm, train_config(model, arm)), (kind, arm)
-            n += 1
-    assert n == 2 + 2 + 4 + 4
+    cases = kind_cases()
+    for kind, arm, cfg in cases:
+        assert check(kind, arm, cfg), (kind, arm)
+    # iw and meta: noxi, xi; ictx-train and ictx-ppo-train: noxi, xi,
+    # grid-aided; the decode pretraining and the aided lifetimes: xi-aided.
+    assert len(cases) == 2 + 2 + 3 + 3 + 1 + 1
+    assert {(k, a) for k, a, _ in cases if a == "xi-aided"} == {
+        ("ictx-decode-pretrain", "xi-aided"), ("ictx-aided-train", "xi-aided")}
+
+
+def test_xi_aided_trains_only_under_its_own_kinds():
+    """The aided arm cannot skip its pretraining checks by naming ictx-train
+    or ictx-ppo-train, and the aided kinds take no other arm."""
+    cfg = train_config("ictx", "xi-aided")
+    for kind in ("ictx-train", "ictx-ppo-train"):
+        ms = contract.mismatches(kind, "xi-aided", cfg)
+        assert [(m.group, m.key) for m in ms][:1] == [(f"kind ({kind})", "arm")], kind
+        assert "does not train as" in str(ms[0])
+    for kind in ("ictx-aided-train", "ictx-decode-pretrain"):
+        with pytest.raises(contract.ContractError, match="arm 'xi' does not train as"):
+            check(kind, "xi", train_config("ictx", "xi"))
 
 
 def test_the_arms_are_the_contracts():
@@ -170,7 +201,8 @@ def test_every_mismatch_is_listed_not_only_the_first():
 
 def test_the_xi_arm_needs_unit_variance():
     for model, arm in (("iw", "xi"), ("ictx", "xi"), ("ictx", "xi-aided")):
-        kind = "iw-pretrain" if model == "iw" else "ictx-train"
+        kind = {"iw": "iw-pretrain", "xi": "ictx-train"}.get(
+            model if model == "iw" else arm, "ictx-aided-train")
         cfg = train_config(model, arm)
         assert check(kind, arm, cfg)
         del cfg["agent"]["encoded_state_unit_var"]
@@ -211,10 +243,10 @@ def test_memory_readouts_and_the_grid_code_are_forbidden_outside_agenthash():
     assert ms == {"agent.input_grid_code", "agent.input_q_magnitude",
                   "agent.input_chart_frac"}
     # Only the labelled fallback arm may feed the grid code.
-    for arm in ("xi", "xi-aided"):
+    for arm, kind in (("xi", "ictx-train"), ("xi-aided", "ictx-aided-train")):
         cfg = train_config("ictx", arm)
         cfg["agent"]["input_grid_code"] = True
-        assert [m.key for m in contract.mismatches("ictx-train", arm, cfg)] == [
+        assert [m.key for m in contract.mismatches(kind, arm, cfg)] == [
             "agent.input_grid_code"], arm
     assert check("ictx-train", "grid-aided", train_config("ictx", "grid-aided"))
 
@@ -227,12 +259,12 @@ def test_memory_imposing_auxiliary_losses_only_in_the_aided_arms():
         keys = {m.key for m in contract.mismatches(kind, arm, cfg)}
         assert keys == {"agent.aux_goal_weight", "agent.aux_disp_weight",
                         "agent.aux_visited_weight"}, (model, arm)
-    for arm in ("xi-aided", "grid-aided"):
+    for arm, kind in (("xi-aided", "ictx-aided-train"), ("grid-aided", "ictx-train")):
         cfg = train_config("ictx", arm)
-        assert cfg["agent"]["aux_goal_weight"] > 0 and cfg["agent"]["aux_disp_weight"] > 0
-        assert check("ictx-train", arm, cfg)
+        assert cfg["agent"]["aux_disp_weight"] > 0
+        assert check(kind, arm, cfg)
         cfg["agent"]["aux_visited_weight"] = 0.5          # never allowed
-        assert [m.key for m in contract.mismatches("ictx-train", arm, cfg)] == [
+        assert [m.key for m in contract.mismatches(kind, arm, cfg)] == [
             "agent.aux_visited_weight"], arm
 
 
@@ -561,11 +593,15 @@ def test_contract_kinds_cover_the_brief():
     kinds = c["kinds"]
     assert set(kinds) == {"agenthash-protocol", "iw-pretrain", "iw-transplant",
                           "iw-protocol", "meta-train", "meta-protocol", "ictx-train",
-                          "ictx-ppo-train", "ictx-protocol"}
+                          "ictx-ppo-train", "ictx-decode-pretrain", "ictx-aided-train",
+                          "ictx-protocol"}
     assert {k: v["learner"] for k, v in kinds.items() if v["stage"] == "train"} == {
         "iw-pretrain": "cloning", "iw-transplant": None, "meta-train": "cloning",
-        "ictx-train": "dagger", "ictx-ppo-train": "ppo"}
+        "ictx-train": "dagger", "ictx-ppo-train": "ppo",
+        "ictx-decode-pretrain": "synthetic", "ictx-aided-train": "dagger"}
     assert kinds["iw-protocol"]["train_kinds"] == ["iw-pretrain", "iw-transplant"]
+    assert kinds["ictx-protocol"]["train_kinds"] == ["ictx-train", "ictx-ppo-train",
+                                                     "ictx-aided-train"]
     assert c["budget"]["step_targets"] == STEP_TARGETS
     assert c["evaluation"]["protocol"]["store_cap"] == 200
     assert c["ppo_returns"]["config"]["novelty_reward"] == 0.3
@@ -626,15 +662,13 @@ def test_the_oracles_are_off_for_every_kind():
 def test_the_xi_encoder_is_e4(tmp_path):
     """The xi arms and Agent-HaSH's memory read E4, by path and by bytes."""
     e4 = contract.load()["xi_encoder"]
-    for kind, model in KIND_MODEL.items():
-        for arm in ("xi", "xi-aided"):
-            if arm not in contract.load()["models"][model]["arms"]:
-                continue
-            assert contract.mismatches(kind, arm, train_config(model, arm)) == [], (kind, arm)
-            cfg = train_config(model, arm)
-            cfg["encoder_checkpoint"] = "/pool/encoders/E5_r9_t0.5_n1024/encoder_final.pt"
-            assert [(m.group, m.key) for m in contract.mismatches(kind, arm, cfg)] == [
-                (f"xi encoder ({arm} arm)", "encoder_checkpoint")], (kind, arm)
+    for kind, arm, cfg in kind_cases():
+        if arm not in ("xi", "xi-aided"):
+            continue
+        assert contract.mismatches(kind, arm, cfg) == [], (kind, arm)
+        cfg["encoder_checkpoint"] = "/pool/encoders/E5_r9_t0.5_n1024/encoder_final.pt"
+        assert [(m.group, m.key) for m in contract.mismatches(kind, arm, cfg)] == [
+            (f"xi encoder ({arm} arm)", "encoder_checkpoint")], (kind, arm)
     # Same path suffix, other bytes: refused by the file's sha256.
     fake = tmp_path / "E4_r7.5_t0.64_n1024" / "encoder_final.pt"
     fake.parent.mkdir()
@@ -849,3 +883,127 @@ def test_an_iw_protocol_run_reads_its_learners_groups_on_a_transplant():
     assert [m.key for m in contract.mismatches("iw-protocol", "noxi", cloning)] == [
         "agent.init_log_std"]
     assert [m.key for m in contract.mismatches("iw-protocol", "noxi", ppo)] == ["ppo.gamma"]
+
+
+# ---------------------------------------------------------------------------
+# The aided arm: decode pretraining and lifetimes (round 9, items 6 and 7)
+# ---------------------------------------------------------------------------
+
+def test_the_decode_pretraining_kind_pins_b15s_recipe():
+    """ictx-decode-pretrain: 20k Adam steps of 256 x 400 at lr 1e-3, the aided
+    lifetimes' own displacement loss, no step targets; each value is checked."""
+    spec = contract.load()["kinds"]["ictx-decode-pretrain"]
+    assert (spec["seed"], spec["serves_seeds"], spec["env_steps"]) == (42, [42, 43], 0)
+    assert spec["budget"] is False and spec["synthetic_steps_in_budget"] is False
+    assert spec["record"]["values"] == {"steps": 20000, "batch": 256, "seq": 400,
+                                        "lr": 0.001, "grad_clip": 1.0}
+    assert check("ictx-decode-pretrain", "xi-aided", dpre_config())
+    for key, bad in (("decode_pretrain_steps", 10000), ("decode_pretrain_batch", 128),
+                     ("decode_pretrain_seq", 200), ("decode_pretrain_lr", 3e-4)):
+        cfg = dpre_config()
+        cfg[key] = bad
+        assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided",
+                                                   cfg)] == [key], key
+        del cfg[key]        # missing today; B15's TrainConfig default once it lands
+        assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided",
+                                                   cfg)] == [key], key
+    cfg = dpre_config()
+    cfg["agent"]["aux_disp_weight"] = 1.0
+    assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)] == [
+        "agent.aux_disp_weight"]
+
+
+def test_the_decode_pretraining_has_no_budget_and_no_step_targets():
+    cfg = dpre_config()
+    assert cfg["ckpt_step_targets"] == []                 # the budget check would refuse it
+    assert check("ictx-decode-pretrain", "xi-aided", cfg)
+    cfg.update(ckpt_step_targets=list(STEP_TARGETS), stop_at_last_step_target=True)
+    assert {m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)} == {
+        "ckpt_step_targets", "stop_at_last_step_target"}
+    # The arena source is still checked: its own stream's validation arenas.
+    cfg = dpre_config()
+    cfg["arena_stream"] = stream_file(43)
+    assert "arena_stream" in {m.key for m in contract.mismatches(
+        "ictx-decode-pretrain", "xi-aided", cfg)}
+
+
+def test_the_decode_pretraining_runs_at_its_seed_clear_of_every_served_stream():
+    cfg = dpre_config(seed=43)
+    ms = contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)
+    assert [m.key for m in ms] == ["seed"]
+    assert "serves seeds [42, 43] runs at seed 42" in str(ms[0])
+    for bad in ([], [stream_file(42)], [stream_file(43), stream_file(44)], "s43.json",
+                [""], None):
+        cfg = dpre_config()
+        cfg["decode_pretrain_exclude_streams"] = bad
+        ms = contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)
+        assert [m.key for m in ms] == ["decode_pretrain_exclude_streams"], bad
+        assert "other seeds this pretraining serves" in str(ms[0])
+    cfg = dpre_config()
+    del cfg["decode_pretrain_exclude_streams"]
+    assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)] == [
+        "decode_pretrain_exclude_streams"]
+
+
+def test_the_aided_lifetimes_need_their_loss_settings():
+    assert check("ictx-aided-train", "xi-aided", aided_config())
+    for key, bad in (("aux_disp_weight", 1.0), ("aux_disp_weight", 0.0),
+                     ("aux_goal_weight", 0.5)):
+        cfg = aided_config()
+        cfg["agent"][key] = bad
+        assert [m.key for m in contract.mismatches("ictx-aided-train", "xi-aided", cfg)] == [
+            f"agent.{key}"], (key, bad)
+    cfg = aided_config()
+    cfg["decode_pretrain_steps"] = 20000           # a lifetime run that pretrains again
+    assert [m.key for m in contract.mismatches("ictx-aided-train", "xi-aided", cfg)] == [
+        "decode_pretrain_steps"]
+    # It is still a lifetimes training: the budget and the stream order hold.
+    cfg = aided_config()
+    cfg["ckpt_step_targets"] = []
+    assert [m.group for m in contract.mismatches("ictx-aided-train", "xi-aided", cfg)] == [
+        "budget"]
+
+
+def test_the_aided_lifetimes_name_the_pretraining_by_path_and_sha256(tmp_path):
+    good = aided_config()
+    assert good["decode_pretrain_parent"] == str(dpre_file())
+    cases = {
+        "relative": dict(decode_pretrain_parent="stand_in/navigate_final.pt"),
+        "other file": dict(decode_pretrain_parent=str(dpre_file().with_name("latest.pt"))),
+        "no parent": dict(decode_pretrain_parent=None),
+        "short sha": dict(decode_pretrain_parent_sha256="abc"),
+        "other sha": dict(decode_pretrain_parent_sha256="0" * 64),
+    }
+    for what, over in cases.items():
+        cfg = dict(good, **over)
+        ms = contract.mismatches("ictx-aided-train", "xi-aided", cfg)
+        assert [m.group for m in ms] == ["pretraining (ictx-aided-train)"], what
+    gone = tmp_path / "gone" / "navigate_final.pt"
+    cfg = dict(good, decode_pretrain_parent=str(gone))
+    assert "is not a readable file" in str(
+        contract.mismatches("ictx-aided-train", "xi-aided", cfg)[0])
+    for key in ("decode_pretrain_parent", "decode_pretrain_parent_sha256"):
+        cfg = dict(good)
+        del cfg[key]
+        assert [m.key for m in contract.mismatches("ictx-aided-train", "xi-aided", cfg)] == [
+            key], key
+    # Changing the file's bytes after the fork breaks the sha256.
+    dpre_file().write_bytes(b"retrained")
+    ms = contract.mismatches("ictx-aided-train", "xi-aided", good)
+    assert [m.key for m in ms] == ["decode_pretrain_parent_sha256"]
+    assert "has sha256" in str(ms[0])
+
+
+def test_an_aided_protocol_run_reads_the_aided_lifetimes():
+    sha = registered_testset()
+    tc = aided_config(seed=42)
+    cfg = protocol_config("ictx", tc, sha, train_kind="ictx-aided-train")
+    assert check("ictx-protocol", "xi-aided", cfg)
+    # The same train_config under ictx-train is refused for its arm.
+    cfg = protocol_config("ictx", tc, sha, train_kind="ictx-train")
+    assert [m.key for m in contract.mismatches("ictx-protocol", "xi-aided", cfg)] == ["arm"]
+    # And its pretraining file is read through the train_config too.
+    cfg = protocol_config("ictx", dict(tc, decode_pretrain_parent_sha256="0" * 64), sha,
+                          train_kind="ictx-aided-train")
+    assert [m.key for m in contract.mismatches("ictx-protocol", "xi-aided", cfg)] == [
+        "decode_pretrain_parent_sha256"]
