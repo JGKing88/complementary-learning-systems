@@ -88,11 +88,21 @@ def slurm(monkeypatch, tmp_path):
 
     monkeypatch.setattr(launcher, "snapshot", fake_snapshot)
     monkeypatch.setattr(launcher, "tree_code", lambda root=launcher.REPO_ROOT: dict(code))
-    monkeypatch.setenv("CLS_RUNS", str(tmp_path / "cls_runs"))
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     monkeypatch.delenv("SLURM_JOB_END_TIME", raising=False)
     fake.snapshots = snaps
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _runs_root(monkeypatch, tmp_path):
+    """Logs into tmp. cls_paths reads CLS_RUNS once at import, so the test
+    process needs RUNS_ROOT itself; the subprocesses get the variable."""
+    import cls_paths
+    root = tmp_path / "cls_runs"
+    monkeypatch.setenv("CLS_RUNS", str(root))
+    monkeypatch.setattr(cls_paths, "RUNS_ROOT", root)
+    return root
 
 
 @pytest.fixture(autouse=True)
@@ -681,6 +691,7 @@ def test_a_worker_runs_the_queue_k_at_a_time(tmp_path, ckpt, slurm):
         m = store.read_manifest(rid)
         assert m["status"] == "complete" and m["code"]["sha"] == SHA
         log = os.readlink(paths.run_dir(rid) / "log")
+        assert log.startswith(str(tmp_path / "cls_runs" / "logs"))
         assert log == str(launcher.worker_log_dir("7001") / f"{rid}.log")
         assert "[fake protocol]" in Path(log).read_text()
     assert store.read_manifest(ids[2])["status"] == "failed"
@@ -694,10 +705,12 @@ def test_a_worker_runs_the_queue_k_at_a_time(tmp_path, ckpt, slurm):
 def test_a_worker_returns_its_claims_before_its_time_limit(tmp_path, ckpt, slurm):
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2],
                          driver_args=["--fake-seconds", "120"], name="B7-time")
-    w = _worker("B7-time", end_in=6.0, margin=3.0)
+    # 17 s of work: both drivers start (a few seconds each on one CPU), then
+    # the worker stops them 3 s before its limit.
+    w = _worker("B7-time", end_in=20.0, margin=3.0)
     t0 = time.time()
     assert w.run() == 0
-    assert time.time() - t0 < 30
+    assert time.time() - t0 < 45
     assert sorted(p.name for p in launcher.todo_dir().iterdir()) == sorted(
         f"{r}.json" for r in ids)
     started = [r["run_id"] for r in w.records]
@@ -742,6 +755,9 @@ def test_a_worker_leaves_runs_of_other_code(tmp_path, ckpt, slurm):
     (-9, "running", False, 2, ("done", "crashed", "killed")),
     (1, "running", False, 0, ("done", "failed", "failed")),
     (2, "planned", False, 0, ("done", "refused", None)),
+    (-15, "planned", True, 0, ("todo", "killed", None)),      # stopped before it started
+    (-9, "planned", False, 0, ("todo", "crashed", None)),
+    (-9, None, False, 2, ("done", "crashed", None)),
     (1, None, False, 0, ("done", "refused", None)),
 ])
 def test_classify_run_end(rc, status, stopping, crashes, want):
