@@ -7,7 +7,8 @@ the resume file and lets only the link flags change; ``--pm_run_dir`` drives
 ends early writes ``<save_dir>/resume/latest.pt``, marks the hook's link exit,
 prints LINK_DONE and exits 0; the run's last update prints TRAINING_DONE after ``finish``. The resume
 file is JSON, not a torch checkpoint. ``--link_after N`` ends each link after
-N updates; ``--fail_at U`` raises at update U.
+N updates; ``--fail_at U`` raises at update U; ``--bad_bytes 1`` prints a
+line that is not UTF-8.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ class FakeConfig:
     updates: int = 4
     link_after: int = 1000
     fail_at: int = 0
+    bad_bytes: int = 0
     save_dir: str | None = None
     pm_run_dir: str | None = None
     device: str = "cpu"
@@ -40,7 +42,7 @@ SEGMENT = ("device", "exit_before_slurm_end_min", "resume_every")
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fake_trainer")
     for f in dataclasses.fields(FakeConfig):
-        typ = {"seed": int, "updates": int, "link_after": int, "fail_at": int,
+        typ = {"seed": int, "updates": int, "link_after": int, "fail_at": int, "bad_bytes": int,
                "resume_every": int, "exit_before_slurm_end_min": float}.get(f.name, str)
         p.add_argument(f"--{f.name}", type=typ, default=None)
     p.add_argument("--continue_from", default=None)
@@ -73,6 +75,9 @@ def main(argv=None) -> int:
         os.makedirs(cfg.save_dir, exist_ok=True)
         print(f"fake trainer: {'continuing from u' + str(start) if resume else 'fresh'}",
               flush=True)
+        if cfg.bad_bytes:
+            sys.stdout.buffer.write(b"fake trainer: bytes that are not UTF-8: \xff\xfe\x80\n")
+            sys.stdout.buffer.flush()
         for u in range(start + 1, cfg.updates + 1):
             hook.beat(u, 100 * u)
             print(f"  u{u}", flush=True)
