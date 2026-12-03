@@ -1445,7 +1445,7 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
             raise LaunchError(f"planned, but {paths.run_dir(rid) / 'ckpts'} already holds "
                               "checkpoints and no resume file; a fresh start would "
                               "overwrite them")
-        reason = "link 1" if not has_resume else "rerun from the resume file"
+        reason = "fresh start" if not has_resume else "rerun from the resume file"
         prof = batch_profile(batch, s.profile)
         if not has_resume:
             code_dir = REPO_ROOT if dry_run else Path(code["snapshot"])
