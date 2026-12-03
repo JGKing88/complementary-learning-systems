@@ -56,6 +56,11 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `--pm_run_dir <dir>` (heartbeat and manifest updates) | B5 |
 | `--ckpt_step_targets`, `--encoded_state_unit_var`, `--exit_before_slurm_end_min`, `--stop_at_gate_n` | B13 |
 | `--label_speed_frac` (the cloning and DAgger label speed as a fraction of the step range; the contract checks this name at 0.9) | B9 |
+| `--teacher_mode goal` (labels point straight at the goal from the first step; the default `search_then_goal` searches until the goal is found) | B9 |
+| `--sup_value_targets ppo` (the value head fits GAE returns at `--gae_lambda`, PPO's own targets; the default `mc` fits discounted returns) | B9 |
+| `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged) | B9 |
+| `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `navigate_s0.pt`, a zero-update checkpoint in the step-target format, and `controller_transplant.json`) | B12 |
+| `--warm_start_only` (with `--warm_start_controller`: writes `navigate_s0.pt` and `navigate_final.pt` and ends before the first update) | B12 |
 
 ## Where code runs
 

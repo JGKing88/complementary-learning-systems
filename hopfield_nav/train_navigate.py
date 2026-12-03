@@ -978,6 +978,9 @@ def run_navigate(
             }
             if gate is not None:
                 ckpt_payload["lifetime_gate"] = gate.state_dict()
+            _stream_rec = inweights.stream_record(refresher, update)    # B9
+            if _stream_rec is not None:
+                ckpt_payload["arena_stream"] = _stream_rec
             for _t in crossed:
                 _name = step_targets_io.filename(_t)
                 link.atomic_torch_save({**ckpt_payload, "step_target": _t},
@@ -1239,6 +1242,18 @@ def train_navigate(
                                 fresh=resume_ck is None)
     record_world = rw.record
     ckpt_world = record_world()
+
+    # B12: the transplanted controller as a zero-update checkpoint in the
+    # step-target format; --warm_start_only ends the run there.
+    if transplant_report is not None:
+        inweights.save_zero_update(cfg, agent, ckpt_world, refresher,
+                                   transplant_report)
+        if cfg.warm_start_only:
+            inweights.finish_warm_start_only(cfg, agent, ckpt_world)
+            if cfg.use_wandb:
+                import wandb
+                wandb.finish()
+            return
 
     outcome = run_navigate(
         cfg, stages, worlds, agent, embed_dim, device,
