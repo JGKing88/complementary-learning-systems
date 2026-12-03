@@ -921,10 +921,14 @@ def test_a_run_reads_only_a_checkpoint_its_parent_recorded(tmp_path):
     store.set_status(run, "failed", reason="NaN loss at update 900")
     with pytest.raises(P.ProtocolError, match=f"{run} is failed .NaN loss"):
         P.resolve_parent(smoke.replace("@final", "@16M"), pretraining=f"{run}@16M")
-    # Planned again after it stopped, the training still lists its 16M
-    # checkpoint, but only a running or complete parent is read (as B4/B5
-    # round 10's plan_run will require).
+    # Planned again after it stopped, with a resume point, the training still
+    # lists its 16M checkpoint (B4/B5 round 10 retires them only for a rerun
+    # without one), but only a running or complete parent is read (as round
+    # 10's plan_run also requires).
     m = store.read_manifest(run)
+    resume = store._save_dirs(m)[0] / "resume" / "latest.pt"
+    resume.parent.mkdir(parents=True, exist_ok=True)
+    resume.write_bytes(b"resume point of the failed attempt")
     store.plan_run(run, "training", {"config": m["config"], "contract_kind": "iw-pretrain"},
                    reason="test: rerun after a node failure")
     assert store.read_manifest(run)["status"] == "planned"
