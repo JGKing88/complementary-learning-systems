@@ -64,10 +64,11 @@ def _teacher_cfg(mode: str, *, steps=40, size=10):
 
 
 def _teacher_rollout(mode: str, *, beta: float, noise: float, goal=(7, 2),
-                     seed=0, steps=40):
+                     seed=0, steps=40, frac=0.9):
     from hopfield_nav.tests.fixtures import make_collector
     from hopfield_nav.world.env import make_env
     cfg = _teacher_cfg(mode, steps=steps)
+    cfg.label_speed_frac = frac
     collector, agent, _ = make_collector(cfg, seed=0)
     env = make_env(cfg.env, "continuous", seed=5)
     env.set_goal(goal)
@@ -81,28 +82,29 @@ def _teacher_rollout(mode: str, *, beta: float, noise: float, goal=(7, 2),
     return cfg, r
 
 
-def test_goal_labels_point_at_the_goal_from_the_first_step():
+@pytest.mark.parametrize("frac,speed", [(0.9, 0.95), (0.5, 0.75)])
+def test_goal_labels_point_at_the_goal_from_the_first_step(frac, speed):
     """Student driving (beta 0): every labelled step's label is the unit
-    vector to the goal times 0.95 cells, including step 0 and every step
+    vector to the goal times lo + label_speed_frac (hi - lo) cells (0.95 at
+    0.9, 0.75 at 0.5, steps of 0.5 to 1), including step 0 and every step
     before the row first touches the goal."""
-    cfg, r = _teacher_rollout("goal", beta=0.0, noise=30.0)
+    cfg, r = _teacher_rollout("goal", beta=0.0, noise=30.0, frac=frac)
+    assert cfg.label_speed_frac == frac
     lab = r.teacher_move_action                    # (B, T, 2)
     gd = r.goal_disp                               # (B, T, 2), goal - position
     m = (r.move_label_mask * r.alive_mask) > 0
     assert m[:, 0].all(), "every row's first step is labelled"
     norm = gd.norm(dim=-1, keepdim=True)
-    want = 0.95 * gd / norm
+    want = speed * gd / norm
     err = (lab - want).norm(dim=-1)[m]
     assert float(err.max()) <= LABEL_TOL, float(err.max())
     length = lab.norm(dim=-1)[m]
-    assert float((length - 0.95).abs().max()) <= LABEL_TOL
+    assert float((length - speed).abs().max()) <= LABEL_TOL
     # Steps before the first touch are labelled at the goal too: the rows
     # are never "known" on those steps.
     pre = m & (r.goal_known == 0)
     assert int(pre.sum()) > 0
     assert float((lab - want).norm(dim=-1)[pre].max()) <= LABEL_TOL
-    # The speed is lo + label_speed_frac (hi - lo).
-    assert 0.5 + cfg.label_speed_frac * 0.5 == pytest.approx(0.95)
 
 
 def test_search_then_goal_labels_differ_before_the_touch():
@@ -310,8 +312,26 @@ def test_check_refuses_a_label_speed_at_the_ends(frac):
 
 
 def test_check_refuses_teacher_knobs_without_a_sup_stage():
-    with pytest.raises(_Fail, match="sup=1"):
+    with pytest.raises(_Fail, match="--teacher_mode goal, --sup_value_targets ppo: "):
         _check(_b9_cfg(), "lifetime:3,envs=1,k=1")
+
+
+def test_a_fork_into_a_schedule_without_sup_drops_the_inherited_knobs():
+    """A --load_checkpoint fork of a B9 checkpoint into PPO (no sup=1 stage):
+    the inherited teacher knobs act on nothing, so they return to their
+    defaults; the same knobs typed on the fork's command line are refused."""
+    cfg = _b9_cfg()
+    cfg.label_speed_frac = 0.5
+    _check(cfg, "lifetime:3,envs=1,k=1", load_checkpoint="p.pt", typed=set())
+    assert (cfg.teacher_mode, cfg.label_speed_frac, cfg.sup_value_targets) == (
+        "search_then_goal", 0.9, "mc")
+    with pytest.raises(_Fail, match="--teacher_mode goal: "):
+        _check(_b9_cfg(), "lifetime:3,envs=1,k=1", load_checkpoint="p.pt",
+               typed={"teacher_mode"})
+    # A fork that keeps a sup=1 stage keeps them.
+    cfg = _b9_cfg()
+    _check(cfg, GOOD, load_checkpoint="p.pt", typed=set())
+    assert (cfg.teacher_mode, cfg.sup_value_targets) == ("goal", "ppo")
 
 
 @pytest.mark.parametrize("sched", ["lifetime:3,envs=2,k=1,sup=1,beta=0",
@@ -327,6 +347,32 @@ def test_check_refuses_xi_last_without_xi():
     cfg.agent.encoded_state_last = True
     with pytest.raises(_Fail, match="input_encoded_state"):
         _check(cfg, GOOD)
+
+
+@pytest.mark.parametrize("aux", ["aux_goal_weight", "aux_disp_weight"])
+def test_check_refuses_xi_last_with_the_grid_codes_aux_losses(aux):
+    """updates/ppo.py reads the grid code as the last ng input columns for the
+    auxiliary goal and displacement losses; xi last would put xi there."""
+    cfg = _b9_cfg()
+    cfg.agent.input_encoded_state = cfg.agent.encoded_state_last = True
+    cfg.agent.input_grid_code = True
+    _check(copy.deepcopy(cfg), GOOD)                  # no aux loss: accepted
+    setattr(cfg.agent, aux, 0.1)
+    with pytest.raises(_Fail, match="read xi"):
+        _check(copy.deepcopy(cfg), GOOD)
+    cfg.agent.encoded_state_last = False              # xi third: accepted
+    _check(cfg, GOOD)
+
+
+def test_xi_last_puts_xi_after_the_grid_code():
+    """Why the refusal above: with the grid code on, xi last is after it."""
+    cfg = TrainConfig()
+    cfg.agent.memory_backend = "none"
+    cfg.agent.input_hopfield_signal = False
+    cfg.agent.input_grid_code, cfg.agent.grid_code_dim = True, 12
+    cfg.agent.input_encoded_state = cfg.agent.encoded_state_last = True
+    names = [sp.name for sp in channels.channel_specs(cfg.agent, EMBED, 60)]
+    assert names[-2:] == ["grid_code", "encoded_state"]
 
 
 def test_check_warm_start(tmp_path):
@@ -353,14 +399,15 @@ def test_check_warm_start_only(tmp_path):
         _check(copy.deepcopy(cfg), GOOD)
     cfg.warm_start_controller = str(ctrl)
     _check(copy.deepcopy(cfg), GOOD)
-    # A fork of a warm-start-only run (its navigate_s0.pt) trains.
+    # A fork of a warm-start-only run (its navigate_final.pt, the transplant
+    # at update 0) trains.
     fork = copy.deepcopy(cfg)
-    _check(fork, GOOD, load_checkpoint="s0.pt", typed=set())
+    _check(fork, GOOD, load_checkpoint="final.pt", typed=set())
     assert fork.warm_start_only is False and fork.warm_start_controller is None
     with pytest.raises(_Fail, match="nothing to transplant"):
         c = copy.deepcopy(cfg)
         c.warm_start_controller = None
-        _check(c, GOOD, load_checkpoint="s0.pt", typed={"warm_start_only"})
+        _check(c, GOOD, load_checkpoint="final.pt", typed={"warm_start_only"})
 
 
 class _FakeStream:
@@ -384,7 +431,14 @@ def test_stream_record_names_the_file_and_the_line():
                  "passes_completed": 2}
     r0 = inweights.stream_record(ref, 0)
     assert r0["line"] is None and r0["update"] == 0 and r0["passes_completed"] == 0
-    assert inweights.ZERO_UPDATE_NAME == "navigate_s0.pt"
+
+
+def test_file_sha256_reads_the_whole_file(tmp_path):
+    import hashlib
+    f = tmp_path / "x.pt"
+    data = bytes(range(256)) * 9000                   # past run_manifest's 1 MB
+    f.write_bytes(data)
+    assert inweights.file_sha256(str(f)) == hashlib.sha256(data).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -619,7 +673,10 @@ def test_transplant_refuses_an_agent_setting_outside_the_inputs(field, value):
 
 @pytest.mark.parametrize("field,value", [("max_action_norm", 2.0),
                                          ("goal_reward", 3.0),
-                                         ("distal_amp", 0.5)])
+                                         ("distal_amp", 0.5),
+                                         ("goal_radius", 2.0),
+                                         ("goals_active", False),
+                                         ("reset_state_on_teleport", True)])
 def test_transplant_refuses_an_environment_setting(field, value):
     src = _hash_cfg()
     tgt = _in_weights(src, False)
@@ -765,7 +822,7 @@ def b9_runs(tmp_path_factory):
         # The zero-update checkpoint trains: a 3-update fork of it.
         out["b12_fork"][xi] = _run(
             ["hopfield_nav.train_navigate", "--load_checkpoint",
-             str(root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME),
+             str(root / f"b12_{int(xi)}" / "navigate_final.pt"),
              "--schedule", "lifetime:3,envs=1,k=1,sup=1,beta=0",
              "--save_dir", str(root / f"b12f_{int(xi)}")], env)
     # A different width (argparse keeps the last --hidden_size).
@@ -837,29 +894,38 @@ def test_e2e_b12_warm_start_writes_its_report(b9_runs, xi):
     assert [d["channel"] for d in rep["added_at_zero"]] == (["encoded_state"] if xi else [])
     c = _ck(root / f"b12_{int(xi)}" / "navigate_final.pt")["config"]
     assert c["warm_start_controller"].endswith("navigate_final.pt")
+    # The source's path and sha256 beside the checkpoint.
+    src = root / "hash" / "navigate_final.pt"
+    assert rep["source"] == str(src)
+    assert rep["source_sha256"] == inweights.file_sha256(str(src))
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("xi", [False, True])
 def test_e2e_b12_warm_start_only_writes_the_zero_update_checkpoint(b9_runs, xi):
+    """The run's navigate_final.pt is the transplant as a zero-update
+    checkpoint: the step-target payload at update 0 and 0 env steps."""
     import json
+
+    import run_manifest
     d = b9_runs["root"] / f"b12_{int(xi)}"
     out = b9_runs["b12"][xi].stdout
     assert "TRAINING_DONE reason=warm_start_only u=0 cum_env_steps=0" in out
     assert "Zero-update checkpoint (the transplanted controller)" in out
     assert "u1(lifetime)" not in out                 # no update ran
-    names = sorted(p.name for p in d.glob("*.pt"))
-    assert names == ["navigate_final.pt", "navigate_s0.pt"]
-    ck = _ck(d / inweights.ZERO_UPDATE_NAME)
+    assert sorted(p.name for p in d.glob("*.pt")) == ["navigate_final.pt"]
+    assert (d / inweights.REPORT_NAME).is_file()
+    ck = _ck(d / "navigate_final.pt")
     assert (ck["update"], ck["step_target"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0, 0)
+    assert {"agent_state_dict", "config", "world_spec"} <= set(ck)
     assert ck["controller_transplant"] == json.loads((d / inweights.REPORT_NAME).read_text())
     c = ck["config"]
     assert c["warm_start_only"] is True and c["label_speed_frac"] == 0.9
     assert c["agent"]["encoded_state_last"] is xi
     assert ("encoded_state_scale" in ck["agent_state_dict"]) is xi
-    fin = _ck(d / "navigate_final.pt")["agent_state_dict"]
-    for k, v in ck["agent_state_dict"].items():
-        assert torch.equal(v, fin[k]), k
+    man = run_manifest.read(d)
+    assert man["checkpoints"] == [{"file": "navigate_final.pt", "update": 0}]
+    assert man["status"] == run_manifest.STATUS_DONE
 
 
 @pytest.mark.slow
@@ -872,7 +938,7 @@ def test_e2e_b12_zero_update_checkpoint_loads_as_the_controller(b9_runs, xi):
     root = b9_runs["root"]
     loaded = {}
     for name, path in (("src", root / "hash" / "navigate_final.pt"),
-                       ("tgt", root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME)):
+                       ("tgt", root / f"b12_{int(xi)}" / "navigate_final.pt")):
         ck = _ck(path)
         cfg = cfg_from_checkpoint(ck["config"])
         loaded[name] = (cfg, load_agent(cfg, ck["agent_state_dict"], EMBED, "cpu"))
@@ -888,11 +954,44 @@ def test_e2e_b12_zero_update_checkpoint_trains(b9_runs, xi):
     root = b9_runs["root"]
     out = b9_runs["b12_fork"][xi].stdout
     assert "TRAINING_DONE reason=schedule_end u=3" in out
-    s0 = _ck(root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME)["agent_state_dict"]
+    s0 = _ck(root / f"b12_{int(xi)}" / "navigate_final.pt")["agent_state_dict"]
     fk = _ck(root / f"b12f_{int(xi)}" / "navigate_final.pt")
     assert not torch.equal(s0["rnn.weight_hh_l0"], fk["agent_state_dict"]["rnn.weight_hh_l0"])
     assert fk["config"]["warm_start_only"] is False
     assert fk["config"]["warm_start_controller"] is None
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("targets,lam,keep", [("ppo", 0.95, True), ("mc", 1.0, False)])
+def test_run_navigate_passes_the_value_targets_to_pack_and_sup_update(
+        b9_runs, tmp_path, monkeypatch, targets, lam, keep):
+    """train_navigate's own loop, one update in this process, with spies on
+    lifetime.pack and sup_update: --sup_value_targets ppo packs each
+    one-trial lifetime with keep_bootstrap=True and hands sup_update PPO's
+    gae_lambda; mc keeps neither."""
+    import hopfield_nav.train_navigate as tn
+    seen = {"pack": [], "sup": []}
+    real_pack, real_sup = lifetime.pack, tn.sup_update
+
+    def pack(rs, *a, **kw):
+        seen["pack"].append(kw.get("keep_bootstrap", False))
+        return real_pack(rs, *a, **kw)
+
+    def sup(*a, **kw):
+        seen["sup"].append(kw["value_lambda"])
+        return real_sup(*a, **kw)
+
+    monkeypatch.setattr(lifetime, "pack", pack)
+    monkeypatch.setattr(tn, "sup_update", sup)
+    monkeypatch.setenv("CLS_RUNS", str(tmp_path))
+    monkeypatch.setenv("WANDB_MODE", "disabled")
+    monkeypatch.chdir(REPO_ROOT)
+    args = _b9_args(b9_runs["root"] / "enc.pt", tmp_path / "run", n=1)[1:]
+    args[args.index("--sup_value_targets") + 1] = targets
+    monkeypatch.setattr(sys, "argv", ["train_navigate", *args])
+    tn.main()
+    assert seen["sup"] == [lam]
+    assert len(seen["pack"]) >= 1 and all(k is keep for k in seen["pack"])
 
 
 @pytest.mark.slow

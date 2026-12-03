@@ -19,12 +19,16 @@ test starts from a critic of the returns it will train on.
 The second pretraining (B12) is Agent-HaSH's trained controller itself, in
 the in-weights agent's layout (``--warm_start_controller``,
 ``policy/controller_transplant.py``), with no native training after it ("the
-pretraining is identical", plan section 2.5). A warm-started run writes the
-transplanted agent as ``navigate_s0.pt``, a zero-update checkpoint in the
-step-target format, beside ``controller_transplant.json``, so a protocol run
-loads it as it loads a native ``navigate_s1M.pt``; ``--warm_start_only`` ends
-the run there. The xi arms put xi last (``--encoded_state_last``) so that
-B12's xi columns, at zero, leave the controller's outputs bit-identical.
+pretraining is identical", plan section 2.5). ``--warm_start_only`` makes
+that its own run: the run's ``navigate_final.pt`` is the transplanted agent
+as a zero-update checkpoint (the step-target payload at update 0 and 0 env
+steps), beside ``controller_transplant.json``, which names the source
+checkpoint's path and sha256; the run ends before its first update (the
+store's run ids are T2-iw-ahc-<arm>-s42; the native ones T2-iw-pre-<arm>-s42).
+The xi arms put xi last (``--encoded_state_last``) so that B12's xi columns,
+at zero, leave the controller's outputs bit-identical. xi last also means the
+grid code is no longer the last input columns, which the auxiliary goal and
+displacement losses assume, so ``check`` refuses that combination.
 
 Every step-target checkpoint of a run on ``--arena_stream`` also records the
 stream and how far along it the run is (``stream_record``).
@@ -43,8 +47,9 @@ import torch
 TEACHER_MODES = ("search_then_goal", "goal")
 VALUE_TARGETS = ("mc", "ppo")
 REPORT_NAME = "controller_transplant.json"
-# Not step_targets.filename(0), which reads "navigate_s0G.pt".
-ZERO_UPDATE_NAME = "navigate_s0.pt"
+# The values the sup=1 knobs take when they are off (TrainConfig's defaults).
+SUP_DEFAULTS = {"teacher_mode": "search_then_goal", "label_speed_frac": 0.9,
+                "sup_value_targets": "mc"}
 
 CFG_FIELDS = {
     "teacher_mode": ("teacher_mode",),
@@ -81,13 +86,14 @@ def add_args(p: argparse.ArgumentParser) -> None:
                         "dropped (zero for an agent without memory), xi's are "
                         "added at zero, and any other difference is refused "
                         "(policy/controller_transplant.py). A fresh run only. "
-                        "The transplanted agent is written as navigate_s0.pt, "
-                        "a zero-update checkpoint in the step-target format.")
+                        "controller_transplant.json, beside the checkpoints, "
+                        "names the source's path and sha256.")
     g.add_argument("--warm_start_only", action=argparse.BooleanOptionalAction,
                    default=None,
-                   help="With --warm_start_controller: write navigate_s0.pt, "
-                        "navigate_final.pt and controller_transplant.json and "
-                        "end the run before its first update (B12, the "
+                   help="With --warm_start_controller: write the transplanted "
+                        "agent as navigate_final.pt, a zero-update checkpoint "
+                        "(the step-target payload at update 0 and 0 env steps), "
+                        "and end the run before its first update (B12, the "
                         "transplanted controller with no native training). The "
                         "schedule is parsed and recorded but never runs.")
     g.add_argument("--encoded_state_last", action=argparse.BooleanOptionalAction,
@@ -101,17 +107,29 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
           continuing: bool = False) -> None:
     """Refuse B9/B12 settings that would be ignored or cannot run."""
     sup = [st for st in stages if st.sup]
+    if not sup and load_checkpoint is not None:
+        # A fork of a B9 checkpoint into a schedule with no sup=1 stage (a PPO
+        # fine-tune): the knobs it inherited act on nothing, so they return
+        # to their defaults. Knobs typed on this command line still fail below.
+        inherited = [k for k, d in SUP_DEFAULTS.items()
+                     if getattr(cfg, k) != d and k not in typed]
+        if inherited:
+            print("  (the parent's " + ", ".join(f"--{k} {getattr(cfg, k)}" for k in inherited)
+                  + " act on sup=1 stages; this schedule has none, so they "
+                  "return to their defaults)", flush=True)
+            for k in inherited:
+                setattr(cfg, k, SUP_DEFAULTS[k])
     if cfg.teacher_mode not in TEACHER_MODES:
         fail(f"--teacher_mode {cfg.teacher_mode!r} is not one of {TEACHER_MODES}")
     if not 0.0 < float(cfg.label_speed_frac) < 1.0:
         fail(f"--label_speed_frac {cfg.label_speed_frac} must lie strictly between "
              "0 and 1: a label at either end of the step range sits where the "
              "polar head's speed likelihood is clamped (runbook D8)")
-    if not sup and (cfg.teacher_mode != "search_then_goal"
-                    or cfg.label_speed_frac != 0.9
-                    or cfg.sup_value_targets != "mc"):
-        fail("--teacher_mode, --label_speed_frac and --sup_value_targets act on "
-             "sup=1 stages; the schedule has none")
+    off = [k for k, d in SUP_DEFAULTS.items() if getattr(cfg, k) != d]
+    if not sup and off:
+        fail(", ".join(f"--{k} {getattr(cfg, k)}" for k in off)
+             + ": --teacher_mode, --label_speed_frac and --sup_value_targets "
+             "act on sup=1 stages; the schedule has none")
     if cfg.sup_value_targets not in VALUE_TARGETS:
         fail(f"--sup_value_targets {cfg.sup_value_targets!r} is not one of "
              f"{VALUE_TARGETS}")
@@ -126,6 +144,11 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
                  + format_schedule(bad))
     if cfg.agent.encoded_state_last and not cfg.agent.input_encoded_state:
         fail("--encoded_state_last places xi; it needs --input_encoded_state")
+    if (cfg.agent.encoded_state_last and cfg.agent.input_grid_code
+            and (cfg.agent.aux_goal_weight > 0 or cfg.agent.aux_disp_weight > 0)):
+        fail("--encoded_state_last puts xi after the grid code, and "
+             "--aux_goal_weight / --aux_disp_weight read the grid code as the "
+             "last input columns (updates/ppo.py), so they would read xi")
     if cfg.warm_start_controller:
         if load_checkpoint is not None:
             if "warm_start_controller" in typed:
@@ -143,8 +166,8 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
             if "warm_start_only" in typed:
                 fail("--warm_start_only ends a warm-started run before its first "
                      "update; a --load_checkpoint fork has nothing to transplant")
-            # Inherited from a warm-start-only parent (navigate_s0.pt): a fork
-            # of it trains.
+            # Inherited from a warm-start-only parent (its navigate_final.pt,
+            # the transplant at update 0): a fork of it trains.
             cfg.warm_start_only = False
         elif not cfg.warm_start_controller:
             fail("--warm_start_only needs --warm_start_controller")
@@ -169,8 +192,20 @@ def warm_start(agent, cfg, embed_dim: int, device) -> dict:
     report = ct.transplant(agent, cfg, cfg_from_checkpoint(ck["config"]),
                            ck["agent_state_dict"], embed_dim=embed_dim,
                            source=str(path))
+    report["source_sha256"] = file_sha256(path)
     print(ct.describe(report), flush=True)
     return report
+
+
+def file_sha256(path: str) -> str:
+    """sha256 of the whole file (run_manifest.file_digest reads only its
+    first megabyte)."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 def write_report(save_dir: str, report: dict) -> None:
@@ -198,10 +233,14 @@ def stream_record(refresher, update: int) -> dict | None:
             "passes_completed": int(update) // n if n else None}
 
 
-def save_zero_update(cfg, agent, world_spec, refresher, report: dict) -> str:
-    """B12: the transplanted agent as ``navigate_s0.pt``, the step-target
-    checkpoint format at update 0 and 0 env steps, with the transplant report
-    inside it as well as beside it. Returns the path."""
+def finish_warm_start_only(cfg, agent, world_spec, refresher,
+                           report: dict) -> str:
+    """``--warm_start_only`` (B12): the transplanted agent as the run's
+    ``navigate_final.pt``, a zero-update checkpoint (the step-target payload
+    at update 0 and 0 env steps, so a protocol run loads it as it loads a
+    native step-target checkpoint), with the transplant report inside it as
+    well as beside it; the run marked finished; the trainer's end line.
+    Returns the path."""
     from dataclasses import asdict
 
     import run_manifest
@@ -221,31 +260,17 @@ def save_zero_update(cfg, agent, world_spec, refresher, report: dict) -> str:
     if rec is not None:
         payload["arena_stream"] = rec
     os.makedirs(cfg.save_dir, exist_ok=True)
-    path = os.path.join(cfg.save_dir, ZERO_UPDATE_NAME)
+    path = os.path.join(cfg.save_dir, "navigate_final.pt")
     link.atomic_torch_save(payload, path)
-    run_manifest.record_checkpoint(cfg.save_dir, ZERO_UPDATE_NAME, 0)
+    run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt", 0)
+    run_manifest.finish(cfg.save_dir)
     print(f"Zero-update checkpoint (the transplanted controller): {path}", flush=True)
+    print(f"{link.TRAINING_DONE} reason=warm_start_only u=0 cum_env_steps=0",
+          flush=True)
     return path
 
 
-def finish_warm_start_only(cfg, agent, world_spec) -> None:
-    """``--warm_start_only``: navigate_final.pt (the same weights), the run
-    marked finished, and the trainer's end line."""
-    from dataclasses import asdict
-
-    import run_manifest
-
-    from . import link
-    link.atomic_torch_save({"agent_state_dict": agent.state_dict(),
-                            "config": asdict(cfg), "world_spec": world_spec},
-                           os.path.join(cfg.save_dir, "navigate_final.pt"))
-    run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
-    run_manifest.finish(cfg.save_dir)
-    print(f"{link.TRAINING_DONE} reason=warm_start_only u=0 cum_env_steps=0",
-          flush=True)
-
-
-__all__ = ["CFG_FIELDS", "REPORT_NAME", "TEACHER_MODES", "VALUE_TARGETS",
-           "ZERO_UPDATE_NAME", "add_args", "check", "describe",
-           "finish_warm_start_only", "save_zero_update", "stream_record",
-           "warm_start", "write_report"]
+__all__ = ["CFG_FIELDS", "REPORT_NAME", "SUP_DEFAULTS", "TEACHER_MODES",
+           "VALUE_TARGETS", "add_args", "check", "describe", "file_sha256",
+           "finish_warm_start_only", "stream_record", "warm_start",
+           "write_report"]
