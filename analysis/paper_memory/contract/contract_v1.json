@@ -32,7 +32,7 @@
       "action_squash": false
     },
     "arenas": {
-      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must name its own seed's stream file (the file name in stream_file, with the config's seed), and the generator flags must hold these values. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
+      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must be the store's stream file for its own seed (stream_file under the store root, with the config's seed, compared as a resolved path), and the generator flags must hold these values. The store checks the same path for every paper training that sets arena_stream. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
       "stream_key": "arena_stream",
       "stream_file": "streams/stream_{seed}.jsonl.gz",
       "arenas_per_update": 20,

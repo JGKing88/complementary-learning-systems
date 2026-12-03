@@ -27,8 +27,8 @@ iw, meta, ictx). Every paper protocol run, and every paper training of iw,
 meta or ictx, names a contract kind whose model is the run id's and passes its
 check, or it is not planned and does not validate. A paper run's config must
 also say what its id says (seed, stream, protocol seed, arena count,
-schedule, final, grid point: ``_id_problems``), at plan_run, at validate and
-at the training hook's start.
+schedule, final, grid point, arena stream file, parent checkpoint:
+``_id_problems``), at plan_run, at validate and at the training hook's start.
 
 Smoke runs and the Fig 3 regression are not contract runs and not paper
 results. Their kinds keep them out of ``pm index`` and the loader unless asked
@@ -65,6 +65,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from hopfield_nav.training import step_targets
 
 from . import contract, paths
 
@@ -104,6 +106,12 @@ PLAN_FIELDS = frozenset({
 
 class StoreError(Exception):
     """A run id, manifest, record or status change the store refuses."""
+
+
+class RunBusy(StoreError):
+    """TrainingHook.start refused because another Slurm job may still be
+    training the run. The run belongs to that job: whoever catches this must
+    leave the manifest alone (train_navigate's main does not fail the run)."""
 
 
 def now_iso() -> str:
@@ -394,18 +402,141 @@ def _int_is(v: Any, want: int) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v == want
 
 
+def _same_path(a: Any, b: Any) -> bool:
+    return (isinstance(a, (str, os.PathLike)) and str(a).strip() != ""
+            and Path(a).resolve() == Path(b).resolve())
+
+
+def checkpoint_file(label: str | None) -> str | None:
+    """The file a training writes for a run id's checkpoint label:
+    ``navigate_final.pt`` for ``@final``, B13's ``navigate_s<label>.pt`` for
+    a step target written as B13 labels it (``@16M``); None for any other."""
+    if label == "final":
+        return "navigate_final.pt"
+    try:
+        n = step_targets.parse_target(label)
+    except (TypeError, ValueError):
+        return None
+    return step_targets.filename(n) if step_targets.label(n) == label else None
+
+
+def _training_dirs(training: str) -> list[Path]:
+    """Where a store training's checkpoints may be: its run directory, and
+    the save_dir its planned config names and its first link recorded."""
+    d = paths.run_dir(training)
+    out = [d]
+    try:
+        m = read_manifest(d)
+    except (OSError, ValueError, StoreError):
+        return out
+    cfg = m.get("config")
+    for v in ((cfg.get("save_dir") if isinstance(cfg, Mapping) else None),
+              (m.get("derived") or {}).get("save_dir")):
+        if isinstance(v, str) and v.strip():
+            out.append(Path(v))
+    return out
+
+
+def _checkpoint_problems(rid: RunId, ckpt: Any) -> list[str]:
+    """A paper protocol run's parent checkpoint must be the file its id's
+    checkpoint label names (``checkpoint_file``), directly inside a store
+    training's run directory or save_dir. That training is the one the id's
+    training part names when the store has it. Otherwise (an iw protocol run
+    ``T2-iw-ewc-noxi-s42`` reads the pretraining ``T2-iw-pre-noxi-s42``) it
+    is a store training with the id's thread, model, arm and seed."""
+    want = checkpoint_file(rid.checkpoint)
+    out = []
+    if want is None:
+        out.append(f"checkpoint label @{rid.checkpoint} is neither final nor a step "
+                   "target as B13 labels it (16M, 500K)")
+    if not (isinstance(ckpt, (str, os.PathLike)) and str(ckpt).strip()):
+        return out + [f"parent_checkpoint {ckpt!r}: a paper protocol run names the "
+                      "checkpoint it reads"]
+    p = Path(ckpt)
+    if want is not None and p.name != want:
+        out.append(f"parent_checkpoint {p} is not {want}, the file of the run id's "
+                   f"@{rid.checkpoint}")
+    if (paths.run_dir(rid.training_id) / MANIFEST).exists():
+        owners = [rid.training_id]
+    else:
+        owners = []
+        for d in all_runs():
+            try:
+                t = parse_run_id(d.name)
+            except StoreError:
+                continue
+            if (t.kind == "training" and t.thread == rid.thread and t.arm == rid.arm
+                    and t.seed == rid.seed and model_family(t.model) == model_family(rid.model)
+                    and (d / MANIFEST).exists()):
+                owners.append(d.name)
+    if not any(_same_path(p.parent, d) for t in owners for d in _training_dirs(t)):
+        where = (f"the training {owners[0]}" if owners == [rid.training_id] else
+                 f"any store training of thread {rid.thread}, model "
+                 f"{model_family(rid.model)}, arm {rid.arm} and seed {rid.seed} "
+                 f"({', '.join(owners) or 'the store has none'})")
+        out.append(f"parent_checkpoint {p} is not in the run directory or save_dir "
+                   f"of {where}")
+    return out
+
+
+def _testset_problems(m: Mapping, cfg: Mapping) -> tuple[list[str], dict | None]:
+    """The manifest's testset_hash is the config's and is in the registry;
+    returns the problems and the registry entry."""
+    out = []
+    sha = cfg.get("testset_hash")
+    if m.get("testset_hash") != sha:
+        out.append(f"manifest testset_hash {m.get('testset_hash')!r} is not the config's "
+                   f"{sha!r}")
+    entry = contract.testset_entry(sha) if isinstance(sha, str) else None
+    if entry is None:
+        out.append(f"testset_hash {sha!r} is not in the registry")
+    return out, entry
+
+
+def _nonpaper_testset_problems(rid: RunId, ckind: str | None, m: Mapping) -> list[str]:
+    """A smoke or regression protocol run that names a contract kind reads a
+    registered set, and its manifest names the set its config reads."""
+    if rid.kind not in NONPAPER_KINDS or rid.shape != "protocol" or ckind is None:
+        return []
+    cfg = m.get("config")
+    if not isinstance(cfg, Mapping):
+        return [f"{rid.run_id}: the config is not a mapping"]
+    return _testset_problems(m, cfg)[0]
+
+
+def _save_dir_problems(rid: RunId, config: Any) -> list[str]:
+    """A training the store manages names its save_dir. Without one,
+    train_navigate makes a new timestamped directory at every fresh start, so a
+    rerun could not resume, and the hook's record of the first link's save_dir
+    would refuse it. Smoke and regression trainings whose config has no
+    save_dir field (not a TrainConfig) are not checked."""
+    if rid.shape != "training" or not isinstance(config, Mapping):
+        return []
+    if rid.kind in NONPAPER_KINDS and "save_dir" not in config:
+        return []
+    sd = config.get("save_dir")
+    if isinstance(sd, str) and sd.strip():
+        return []
+    return [f"{rid.run_id}: a store training's config names its save_dir, not {sd!r}"]
+
+
 def _id_problems(rid: RunId, m: Mapping) -> list[str]:
     """Where a paper run's config, manifest or test set says something other
     than its run id (one experiment must not run under two ids).
 
-    ``m`` holds ``config`` and the manifest's ``stream``, ``final`` and
-    ``testset_hash``. A training's config seed is the id's seed (the contract
-    ties its arena stream file to that seed). A protocol run's config stream,
-    the stream of the test set it reads and its model's training seed are the
-    id's seed; the set's protocol seed is the id's; its arena count and
-    schedule are the id's; the manifest's final, the config's final and "the
-    set is a test set" agree; and an id with a grid point (--g) reads a tuning
-    set with final False. Smoke, regression and probe runs are not checked.
+    ``m`` holds ``config`` and the manifest's ``stream``, ``final``,
+    ``testset_hash`` and ``parent_checkpoint``. A training's config seed is
+    the id's seed, and its arena_stream, when set, is the store's stream file
+    for that seed (``contract.stream_path``; a contract kind requires one, and
+    Agent-HaSH's own trainings ran on the refresher the stream replays). A
+    protocol run's config stream, the stream of the test set it reads and its
+    model's training seed are the id's seed; the set's protocol seed is the
+    id's; its arena count and schedule are the id's; the manifest's final,
+    the config's final and "the set is a test set" agree; an id with a grid
+    point (--g) reads a tuning set with final False; and its parent checkpoint
+    is the file of the id's checkpoint label in the training it names
+    (``_checkpoint_problems``). Smoke, regression and probe runs are not
+    checked.
     """
     if rid.kind in NONPAPER_KINDS or rid.shape == "probe":
         return []
@@ -420,6 +551,10 @@ def _id_problems(rid: RunId, m: Mapping) -> list[str]:
         if not _int_is(cfg.get("seed"), rid.seed):
             out.append(f"config seed {cfg.get('seed', 'missing')!r}, but the run id's "
                        f"seed is {rid.seed}")
+        stream = cfg.get("arena_stream")
+        if stream is not None and not _same_path(stream, contract.stream_path(rid.seed)):
+            out.append(f"config arena_stream {stream!r} is not the store's stream file "
+                       f"for seed {rid.seed}, {contract.stream_path(rid.seed)}")
         return out
     if not _int_is(cfg.get("stream"), rid.seed):
         out.append(f"config stream {cfg.get('stream', 'missing')!r}, but the run id's "
@@ -438,13 +573,10 @@ def _id_problems(rid: RunId, m: Mapping) -> list[str]:
     final = cfg.get("final", "missing")
     if not (isinstance(final, bool) and final == bool(m.get("final"))):
         out.append(f"config final {final!r}, but the manifest's final is {m.get('final')!r}")
-    sha = cfg.get("testset_hash")
-    if m.get("testset_hash") != sha:
-        out.append(f"manifest testset_hash {m.get('testset_hash')!r} is not the config's "
-                   f"{sha!r}")
-    entry = contract.testset_entry(sha) if isinstance(sha, str) else None
+    out += _checkpoint_problems(rid, m.get("parent_checkpoint"))
+    problems, entry = _testset_problems(m, cfg)
+    out += problems
     if entry is None:
-        out.append(f"testset_hash {sha!r} is not in the registry")
         return out
     if not _int_is(entry.get("stream"), rid.seed):
         out.append(f"the test set {entry['file']} is stream {entry.get('stream')}'s, but "
@@ -474,7 +606,11 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
     TrainConfig mapping for a training, the protocol config for a protocol
     run. A paper run's model must be one the contract knows, and every paper
     protocol run and every paper training of iw, meta or ictx must name a
-    contract kind (``_paper_problems``).
+    contract kind (``_paper_problems``). The config must say what the id says
+    (``_id_problems``; a paper protocol run's ``parent_checkpoint`` included),
+    a training's config names its save_dir (``_save_dir_problems``), and a
+    smoke or regression protocol run with a contract kind names its config's
+    registered test set.
 
     Refuses an id that exists as complete, or exists with a different config
     hash. Planning a planned run again is a no-op; planning a failed or killed
@@ -507,10 +643,12 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
         if stage != want:
             raise StoreError(f"contract kind {ckind!r} is not a {rid.shape} kind")
         contract.check(ckind, rid.arm, config, run_model=model_family(rid.model))
-    problems = _id_problems(rid, {"config": config,
-                                  "stream": fields.get("stream", rid.seed),
-                                  "final": bool(fields.get("final", False)),
-                                  "testset_hash": fields.get("testset_hash")})
+    planned = {"config": config, "stream": fields.get("stream", rid.seed),
+               "final": bool(fields.get("final", False)),
+               "testset_hash": fields.get("testset_hash"),
+               "parent_checkpoint": fields.get("parent_checkpoint")}
+    problems = (_save_dir_problems(rid, config) + _id_problems(rid, planned)
+                + _nonpaper_testset_problems(rid, ckind, planned))
     if problems:
         raise StoreError(f"plan_run {run_id}: " + "; ".join(problems))
 
@@ -732,7 +870,8 @@ class Heartbeat:
                 sps = round((steps - self._ref[1]) / (t - self._ref[0]), 3)
             rec = {"time": datetime.fromtimestamp(t, timezone.utc).isoformat(
                        timespec="seconds"),
-                   "unix": t, "host": socket.gethostname(), "pid": os.getpid(),
+                   "unix": t, "every_s": self.every_s, "host": socket.gethostname(),
+                   "pid": os.getpid(),
                    "job": os.environ.get("SLURM_JOB_ID"), "state": None,
                    "update": None, "episode": None, "env_steps": None,
                    **self.latest, "steps_per_s": sps, **self._gpu.stats()}
@@ -785,6 +924,17 @@ DERIVED_FIELDS = ("encoder_gain", "hopfield.beta", "agent.encoded_state_dim", "s
 # A heartbeat this recent, in state running and from another Slurm job, means
 # another process may still be training the run (TrainingHook.start).
 LIVE_HEARTBEAT_S = 20 * 60
+# When squeue cannot answer, a running heartbeat older than this many of its
+# own intervals (its writer's every_s) is taken as a dead job's.
+STALE_HEARTBEATS = 3
+# The squeue states (%T) in which a job's process may still exist and so may
+# still write to the run. Every other state Slurm lists is an ended job's:
+# squeue keeps listing an ended job (COMPLETED, CANCELLED, TIMEOUT, FAILED,
+# NODE_FAIL, ...) for MinJobAge (120 s on this cluster) after it ends.
+SLURM_LIVE_STATES = frozenset({
+    "PENDING", "RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED",
+    "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD", "RESIZING", "SIGNALING", "STOPPED"})
+SQUEUE_RETRY_S = 5.0
 
 
 def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
@@ -823,30 +973,47 @@ def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) ->
     return out
 
 
-def _slurm_job_alive(job: str | None) -> bool | None:
-    """Whether Slurm still has ``job``: True, False, or None if it cannot tell."""
-    if not job:
-        return None
+def _squeue_states(job: str) -> list[str] | None:
+    """The states squeue lists for ``job`` ([] once Slurm has forgotten it),
+    or None if squeue failed or timed out."""
     try:
         r = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%T"],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
-        return False if "Invalid job id" in r.stderr else None
-    return bool(r.stdout.strip())
+        return [] if "Invalid job id" in r.stderr else None
+    return r.stdout.split()
+
+
+def _slurm_job_alive(job: str | None) -> bool | None:
+    """Whether ``job``'s process may still exist: True if squeue lists it in
+    one of SLURM_LIVE_STATES, False if it lists it in an ended state or not at
+    all, None if there is no job id or squeue failed twice."""
+    if not job:
+        return None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(SQUEUE_RETRY_S)
+        states = _squeue_states(job)
+        if states is not None:
+            return any(s.upper() in SLURM_LIVE_STATES for s in states)
+    return None
 
 
 class TrainingHook:
     """What ``train_navigate --pm_run_dir DIR`` does with the store (B5).
 
-    ``start`` checks the contract when the manifest names a contract kind (and
-    that the kind's model is the run id's), checks the config against the run
-    id (``_id_problems``), refuses a config that differs from the planned one
-    (``config_changes``: a resumed link must be the same run), refuses while
-    another Slurm job may still be training the run (a heartbeat in state
-    running, under LIVE_HEARTBEAT_S old, from another job that Slurm has not
-    reported gone), moves the run to running and starts the heartbeat thread.
+    ``start`` first raises RunBusy while another Slurm job may still be
+    training the run: a heartbeat in state running, under LIVE_HEARTBEAT_S
+    old, from another job that squeue lists in a live state, or that squeue
+    could not answer for while the heartbeat is under STALE_HEARTBEATS of its
+    intervals old. Nothing in the run changes then. Next it checks the
+    contract when the manifest names a contract kind (and that the kind's
+    model is the run id's), checks the config against the run id
+    (``_id_problems``), refuses a config that differs from the planned one
+    (``config_changes``: a resumed link must be the same run), moves the run
+    to running and starts the heartbeat thread.
     ``record_derived`` records the startup fills at the first link and
     compares later links with them. ``beat`` is called every update; the
     thread writes a heartbeat at least every two minutes whatever the update
@@ -857,7 +1024,9 @@ class TrainingHook:
     failed or killed with a reason. ``link_done`` (a chained link that ended
     before its Slurm time limit, B13's LINK_DONE) leaves the status running
     and the directory writable, and writes a heartbeat whose state is
-    ``link_done``, so the next link's ``start`` picks the run up. The
+    ``link_done``, so the next link's ``start`` picks the run up. The trainer
+    calls ``mark_link_exit`` on B13's link-return path first, and only then
+    does a return or a SystemExit(0) end a link (train_navigate's main). The
     heartbeat's ``state`` is running, link_done, complete, failed or killed.
 
     One hook per run directory per process, so the update loop and the start
@@ -880,6 +1049,7 @@ class TrainingHook:
         self.env_steps: int | None = None
         self.started = False
         self.ended = False
+        self.link_exit = False
 
     @property
     def open(self) -> bool:
@@ -888,6 +1058,9 @@ class TrainingHook:
 
     def start(self, config: Any) -> None:
         m = read_manifest(self.run_dir)
+        other = self._live_elsewhere()
+        if other:
+            raise RunBusy(f"{m['run_id']}: {other}")
         rid = parse_run_id(m["run_id"])
         ckind = (m.get("contract") or {}).get("kind")
         if ckind is not None:
@@ -903,16 +1076,14 @@ class TrainingHook:
                     f"(config hash {m['config_hash'][:12]}) in {changed}; a "
                     "resumed link must be the same run, and a different config "
                     "needs a different id")
-        other = self._live_elsewhere()
-        if other:
-            raise StoreError(f"{m['run_id']}: {other}")
         set_status(self.run_dir, "running", job=os.environ.get("SLURM_JOB_ID"),
                    host=socket.gethostname(), gpu=self.heartbeat._gpu.name())
-        self.started, self.ended = True, False
+        self.started, self.ended, self.link_exit = True, False, False
         self.heartbeat.beat(force=True, state="running")
         self.heartbeat.start_thread()
 
     def _live_elsewhere(self) -> str | None:
+        """Why another Slurm job may still be training the run, or None."""
         p = self.heartbeat.path
         if not p.exists():
             return None
@@ -921,13 +1092,32 @@ class TrainingHook:
         job, me = hb.get("job"), os.environ.get("SLURM_JOB_ID")
         if hb.get("state") != "running" or age >= LIVE_HEARTBEAT_S or job == me:
             return None
-        if _slurm_job_alive(job) is False:
+        alive = _slurm_job_alive(job)
+        if alive is False:
             return None
+        if alive is None:
+            every = float(hb.get("every_s") or HEARTBEAT_EVERY_S)
+            unknown = ("the heartbeat names no Slurm job" if not job else
+                       "squeue could not say whether that job is alive (asked twice)")
+            if age > STALE_HEARTBEATS * every:
+                print(f"pm: {unknown}, and heartbeat {p} is {age / 60:.1f} min old, "
+                      f"over {STALE_HEARTBEATS} of its {every:g} s intervals, so its "
+                      "writer is taken as gone", file=sys.stderr, flush=True)
+                return None
+            why = (f"{unknown}, and the heartbeat is under {STALE_HEARTBEATS} of its "
+                   f"{every:g} s intervals old")
+        else:
+            why = "squeue lists that job in a live state"
         return (f"heartbeat {p} says running {age / 60:.1f} min ago from Slurm job "
                 f"{job} (host {hb.get('host')}, pid {hb.get('pid')}), not this job "
-                f"({me}); another process may still be training this run. Wait "
-                f"until it is over {LIVE_HEARTBEAT_S // 60} min old, or until Slurm "
-                "no longer lists that job")
+                f"({me}), and {why}; another process may still be training this "
+                f"run. Wait until the heartbeat is over {LIVE_HEARTBEAT_S // 60} min "
+                "old, or until Slurm reports that job ended")
+
+    def mark_link_exit(self) -> None:
+        """The trainer is on B13's link-return path: the link ends early and the
+        run goes on in the next link (``link_done``)."""
+        self.link_exit = True
 
     def record_derived(self, config: Any) -> None:
         """At the first link, write the startup fills (DERIVED_FIELDS) into
@@ -1225,6 +1415,7 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
         except contract.ContractError as exc:
             problems += exc.problems
     problems += _id_problems(rid, m)
+    problems += _nonpaper_testset_problems(rid, c.get("kind"), m)
     return problems
 
 
