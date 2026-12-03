@@ -692,7 +692,10 @@ def b9_runs(tmp_path_factory):
           "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], env)
     out = {"root": root}
     out["ref"] = _run(_b9_args(enc, root / "ref", xi=True), env)
-    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time())))
+    # The job "ends" in a minute: a link exit after u1. (An end time in the
+    # past is not a usable end time; inside Slurm the trainer would read the
+    # real one from scontrol instead.)
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
     out["link1"] = _run(_b9_args(enc, root / "link", xi=True)
                         + ["--exit_before_slurm_end_min", "5"], near)
     far = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
