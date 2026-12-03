@@ -61,11 +61,11 @@ from .rollout import lifetime
 from .training.refresh import Cadence, Refresher
 from .training.refresh import ARENA_HASHES_NAME, StreamRefresher, stream_from_config
 from .training import resume as resume_io
+from .training import inweights  # B9 and B12, paper memory wave 1
 from .training import step_targets as step_targets_io
 from .training import link
 from .training.lifetime_gate import LifetimeGate
 from .world.arena_stream import ArenaSpec, specs_hash
-from .training import inweights  # B9 and B12, paper memory wave 1
 from .memory import backend as memory_backend
 from .training.stages import (
     Knobs, ScheduleError, Stage, format_schedule, parse_schedule, resolve,
