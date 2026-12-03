@@ -62,7 +62,28 @@ def clone_update(
     episode weighs in by its number of labelled steps, as in the old suite.
     Returns the per-step means of each term, the loss at the first step
     (before any parameter moved) and the number of steps.
+
+    The update runs with the agent in training mode, and the agent's mode is
+    restored afterwards. The collector leaves the agent in eval mode, and
+    cuDNN refuses an RNN backward in eval mode; `train_navigate` sets
+    training mode before its update for the same reason. The in-weights
+    agent has no dropout, so the mode changes no output.
     """
+    was_training = agent.training
+    agent.train()
+    try:
+        return _clone_update(agent, batches, optimizer, epochs=epochs,
+                             n_minibatches=n_minibatches,
+                             max_grad_norm=max_grad_norm,
+                             speed_weight=speed_weight, penalty_fn=penalty_fn,
+                             aux_loss_fn=aux_loss_fn, on_step=on_step)
+    finally:
+        agent.train(was_training)
+
+
+def _clone_update(agent, batches, optimizer, *, epochs, n_minibatches,
+                  max_grad_norm, speed_weight, penalty_fn, aux_loss_fn,
+                  on_step) -> dict[str, float]:
     obs, labels, mask, h0 = collate(batches)
     if labels is None:
         raise ValueError("clone_update needs teacher labels on every batch "
