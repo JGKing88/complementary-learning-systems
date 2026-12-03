@@ -21,10 +21,12 @@ the in-weights agent's layout (``--warm_start_controller``,
 ``policy/controller_transplant.py``), with no native training after it ("the
 pretraining is identical", plan section 2.5). ``--warm_start_only`` makes
 that its own run: the run's ``navigate_final.pt`` is the transplanted agent
-as a zero-update checkpoint (the step-target payload at update 0 and 0 env
-steps), beside ``controller_transplant.json``, which names the source
-checkpoint's path and sha256; the run ends before its first update (the
-store's run ids are T2-iw-ahc-<arm>-s42; the native ones T2-iw-pre-<arm>-s42).
+as a zero-update checkpoint (a step-target checkpoint's payload at update 0
+and 0 env steps, with no ``step_target``: 0 is outside step_targets' domain),
+beside ``controller_transplant.json``, which names the source checkpoint's
+absolute path and sha256; the run ends before its first update, so it takes
+no step targets (the store's run ids are T2-iw-ahc-<arm>-s42; the native ones
+T2-iw-pre-<arm>-s42).
 The xi arms put xi last (``--encoded_state_last``) so that B12's xi columns,
 at zero, leave the controller's outputs bit-identical. xi last also means the
 grid code is no longer the last input columns, which the auxiliary goal and
@@ -44,12 +46,14 @@ import os
 
 import torch
 
+from ..config import TrainConfig
+
 TEACHER_MODES = ("search_then_goal", "goal")
 VALUE_TARGETS = ("mc", "ppo")
 REPORT_NAME = "controller_transplant.json"
-# The values the sup=1 knobs take when they are off (TrainConfig's defaults).
-SUP_DEFAULTS = {"teacher_mode": "search_then_goal", "label_speed_frac": 0.9,
-                "sup_value_targets": "mc"}
+# The values the sup=1 knobs take when they are off: TrainConfig's defaults.
+SUP_DEFAULTS = {k: getattr(TrainConfig(), k)
+                for k in ("teacher_mode", "label_speed_frac", "sup_value_targets")}
 
 CFG_FIELDS = {
     "teacher_mode": ("teacher_mode",),
@@ -92,10 +96,11 @@ def add_args(p: argparse.ArgumentParser) -> None:
                    default=None,
                    help="With --warm_start_controller: write the transplanted "
                         "agent as navigate_final.pt, a zero-update checkpoint "
-                        "(the step-target payload at update 0 and 0 env steps), "
-                        "and end the run before its first update (B12, the "
-                        "transplanted controller with no native training). The "
-                        "schedule is parsed and recorded but never runs.")
+                        "(update 0 and 0 env steps), and end the run before its "
+                        "first update (B12, the transplanted controller with no "
+                        "native training). The schedule is parsed and recorded "
+                        "but never runs; --ckpt_step_targets and "
+                        "--stop_at_last_step_target are refused.")
     g.add_argument("--encoded_state_last", action=argparse.BooleanOptionalAction,
                    default=None,
                    help="Put the xi channel after every other input channel "
@@ -159,8 +164,13 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
             print(f"  (the parent was started from {cfg.warm_start_controller}; "
                   "its weights are loaded, not transplanted again)", flush=True)
             cfg.warm_start_controller = None
-        elif not continuing and not os.path.isfile(cfg.warm_start_controller):
-            fail(f"--warm_start_controller {cfg.warm_start_controller}: no such file")
+        elif not continuing:
+            # Absolute, so the config and controller_transplant.json never
+            # hold a path that depends on the cwd of whoever reads them.
+            cfg.warm_start_controller = os.path.abspath(cfg.warm_start_controller)
+            if not os.path.isfile(cfg.warm_start_controller):
+                fail(f"--warm_start_controller {cfg.warm_start_controller}: "
+                     "no such file")
     if cfg.warm_start_only:
         if load_checkpoint is not None:
             if "warm_start_only" in typed:
@@ -171,6 +181,10 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
             cfg.warm_start_only = False
         elif not cfg.warm_start_controller:
             fail("--warm_start_only needs --warm_start_controller")
+        elif cfg.ckpt_step_targets or cfg.stop_at_last_step_target:
+            fail("--warm_start_only ends the run before its first update, so "
+                 "--ckpt_step_targets and --stop_at_last_step_target would never "
+                 "act; leave them off (the transplant's run takes none)")
 
 
 def describe(cfg) -> str:
@@ -236,11 +250,12 @@ def stream_record(refresher, update: int) -> dict | None:
 def finish_warm_start_only(cfg, agent, world_spec, refresher,
                            report: dict) -> str:
     """``--warm_start_only`` (B12): the transplanted agent as the run's
-    ``navigate_final.pt``, a zero-update checkpoint (the step-target payload
-    at update 0 and 0 env steps, so a protocol run loads it as it loads a
-    native step-target checkpoint), with the transplant report inside it as
-    well as beside it; the run marked finished; the trainer's end line.
-    Returns the path."""
+    ``navigate_final.pt``, a zero-update checkpoint (a step-target
+    checkpoint's keys at update 0 and 0 env steps, so a protocol run loads it
+    as it loads a native one), with the transplant report inside it as well
+    as beside it; the run marked finished; the trainer's end line. It has no
+    ``step_target`` key: no step target was crossed, and 0 is outside
+    step_targets' domain (parse_target refuses it). Returns the path."""
     from dataclasses import asdict
 
     import run_manifest
@@ -253,7 +268,6 @@ def finish_warm_start_only(cfg, agent, world_spec, refresher,
         "update": 0,
         "cum_episodes": 0,
         "cum_env_steps": 0,
-        "step_target": 0,
         "controller_transplant": report,
     }
     rec = stream_record(refresher, 0)
