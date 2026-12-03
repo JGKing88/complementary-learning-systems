@@ -1,0 +1,245 @@
+"""GPU smoke of the continual-learning methods on an in-weights checkpoint (B10).
+
+From a B9 (or B12) checkpoint, each method runs a few cloning updates on the
+first arenas of the run's validation split, with the goal teacher's labels,
+in the order a protocol run calls the hooks (`CloneRunner`). One store-allowed
+episode (cap 200 steps) per update, the student driving. For every update it
+records the cloning NLL of that episode before and after the update, the
+method's extra terms, and the GPU time of the collection, the update and the
+block hooks; per method, the peak GPU memory and the bytes the method keeps.
+It also checks on the GPU that XdG's fused trunk matches its step loop.
+
+Each method is the grid configuration named in `METHODS`, built by
+`method_grid.runner_for` as a tuning run builds it. The grid's lr (1e-3) and
+epochs apply; nothing here is a tuning result.
+
+    python -m analysis.paper_memory.methods_smoke --ckpt <navigate_final.pt> \\
+        --out <smoke.json> [--arenas 2] [--updates 6] [--seed 0]
+
+It refuses a checkpoint that is not a one-layer ReLU RNN of width 1024 with
+the polar head and the goal teacher. It writes only `--out`.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from analysis.paper_memory import method_grid as mg
+from hopfield_nav.continual.policy_io import as_clone_batch, collate
+from hopfield_nav.training.clone_methods import load_inweights_agent
+from hopfield_nav.updates.clone_inweights import clone_nll
+
+#: One grid configuration per method, the costliest of its family where the
+#: family varies a cost knob (ER with 4 replayed episodes, naive with 4
+#: epochs), so the cost measured bounds the family's.
+METHODS = (
+    "R_none",
+    "A_lr1e-3_rst1_ep4",
+    "B_er_bufinf_rb4",
+    "D_clear_cc1.0",
+    "E_derpp_a1",
+    "C_ewc_lam100",
+    "F_si_lam10",
+    "G_lwf_a1",
+    "M_multihead",
+    "N_xdg_g0.5",
+    "N2_xdgsi_g0.5_lam100",
+)
+
+#: The architecture a B10 method run expects; anything else is refused.
+EXPECT = {"agent.hidden_size": 1024, "agent.num_rnn_layers": 1,
+          "agent.rnn_cell": "rnn", "agent.rnn_nonlinearity": "relu",
+          "agent.state_dependent_std": True, "agent.log_kappa_max": 2.5,
+          "teacher_mode": "goal"}
+
+
+def _sync(device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _episode_nll(policy, rollout) -> float:
+    with torch.no_grad():
+        return float(clone_nll(policy, *collate([as_clone_batch(rollout)])))
+
+
+def _world(cfg, ckpt_path: str, n_arenas: int, device):
+    from hopfield_nav.encoder_io import load_encoder
+    from hopfield_nav.world.generate import build_envs
+    from hopfield_nav.world.scaffold import VectorHash
+    from hopfield_nav.world.spec import WorldSpec
+    world = os.path.join(os.path.dirname(ckpt_path), "world.json")
+    specs = WorldSpec.read(world).split.base_val[:n_arenas]
+    if len(specs) < n_arenas:
+        raise ValueError(f"{world} has {len(specs)} validation arenas, "
+                         f"asked for {n_arenas}")
+    encoder, enc_cfg, _ = load_encoder(cfg.encoder_checkpoint, str(device))
+    torch.manual_seed(0)
+    np.random.seed(0)
+    vh = VectorHash(cfg.vectorhash)
+    vh.build_scaffold()
+    vh.precompute_encoded_phi(encoder, cfg.fwhm_ratio, device=str(device))
+    envs = build_envs(specs, cfg.env, cfg.agent.movement_mode)
+    for env in envs:
+        env.goals_active = True
+    offsets = [tuple(s.offset) for s in specs]
+    return vh, int(enc_cfg.out_dim), envs, offsets, world
+
+
+def _xdg_fused_vs_loop(policy, rollout) -> float:
+    """Max |fused - step loop| of XdG's trunk features on one episode."""
+    obs = as_clone_batch(rollout).obs
+    task = policy.task
+    with torch.no_grad():
+        fused = policy(obs)[0]
+        policy.set_task([int(task)] * obs.shape[0])
+        loop = policy(obs)[0]
+    policy.set_task(int(task))
+    return max(float((fused.theta - loop.theta).abs().max()),
+               float((fused.kappa - loop.kappa).abs().max()),
+               float((fused.speed_mu - loop.speed_mu).abs().max()))
+
+
+def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
+               updates: int, seed: int, device) -> dict:
+    config = next(c for c in mg.load()["configs"] if c["id"] == cid)
+    agent = copy.deepcopy(base_agent)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    policy, runner = mg.runner_for(config, agent, seed=seed, n_tasks=len(envs))
+    if device.type == "cuda":
+        _sync(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        mem0 = torch.cuda.memory_allocated(device)
+    rows, hooks = [], []
+    fused_diff = None
+    for k, env in enumerate(envs):
+        _sync(device)
+        t0 = time.perf_counter()
+        runner.block_start(k)
+        _sync(device)
+        hooks.append({"block": k, "hook": "block_start",
+                      "s": time.perf_counter() - t0})
+        for u in range(updates):
+            runner.set_task(k)
+            _sync(device)
+            t0 = time.perf_counter()
+            r = collector.collect_rollout(
+                env, policy, [None], allow_store=True, h_rnn=None,
+                env_offset=offsets[k], task_mode=True, store_fired_init=None,
+                ends_on_goal=True, freeze_done_state=True, teacher_beta=0.0)
+            _sync(device)
+            t_collect = time.perf_counter() - t0
+            before = _episode_nll(policy, r)
+            _sync(device)
+            t0 = time.perf_counter()
+            out = runner.learn(r, k)
+            _sync(device)
+            t_learn = time.perf_counter() - t0
+            after = _episode_nll(policy, r)
+            if fused_diff is None and getattr(policy, "fused", False):
+                fused_diff = _xdg_fused_vs_loop(policy, r)
+            alive = r.alive_mask.sum().item() if r.alive_mask is not None else None
+            rows.append({
+                "block": k, "update": u, "episode_steps": alive,
+                "reached": bool(r.goal_reached.sum().item() > 0),
+                "nll_before": before, "nll_after": after,
+                "clone_nll_first": out["clone_nll_first"],
+                "penalty": out.get("penalty"), "aux_loss": out.get("aux_loss"),
+                "grad_norm": out["grad_norm"], "n_labelled": out["n_labelled"],
+                "n_replay_batches": out["n_replay_batches"],
+                "clone_steps": out["clone_steps"],
+                "collect_s": t_collect, "learn_s": t_learn,
+            })
+            for v in (before, after, out["clone_nll_first"]):
+                if not np.isfinite(v):
+                    raise FloatingPointError(f"{cid}: non-finite loss {v} at "
+                                             f"block {k} update {u}")
+        _sync(device)
+        t0 = time.perf_counter()
+        runner.block_end(k)
+        _sync(device)
+        hooks.append({"block": k, "hook": "block_end",
+                      "s": time.perf_counter() - t0})
+    # Evaluation shape: every arena in one batch, one task id per row.
+    runner.set_task(list(range(len(envs))))
+    with torch.no_grad():
+        x = torch.zeros(len(envs), 3, int(policy.rnn.input_size), device=device)
+        policy(x)
+    res = {
+        "id": cid, "method": runner.describe()["method"],
+        "arch": runner.describe()["arch"], "updates": rows, "hooks": hooks,
+        "learn_s_mean": float(np.mean([r["learn_s"] for r in rows])),
+        "collect_s_mean": float(np.mean([r["collect_s"] for r in rows])),
+        "block_end_s_total": float(sum(h["s"] for h in hooks
+                                       if h["hook"] == "block_end")),
+        "nll_drop_mean": float(np.mean([r["nll_before"] - r["nll_after"]
+                                        for r in rows])),
+        "updates_where_nll_fell": int(sum(r["nll_after"] < r["nll_before"]
+                                          for r in rows)),
+        "method_state_bytes": int(runner.method.state_bytes())
+        if hasattr(runner.method, "state_bytes") else None,
+        "xdg_fused_vs_loop_max_abs": fused_diff,
+    }
+    if device.type == "cuda":
+        res["peak_mem_mb"] = torch.cuda.max_memory_allocated(device) / 2 ** 20
+        res["mem_before_mb"] = mem0 / 2 ** 20
+    return res
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--arenas", type=int, default=2)
+    p.add_argument("--updates", type=int, default=6,
+                   help="cloning updates (store-allowed episodes) per arena")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--methods", nargs="+", default=list(METHODS))
+    p.add_argument("--device", default="cuda")
+    a = p.parse_args(argv)
+    if os.path.exists(a.out):
+        raise SystemExit(f"{a.out} exists; refusing to overwrite")
+    device = torch.device(a.device)
+    cfg, base_agent, _ = load_inweights_agent(a.ckpt, device, expect=EXPECT)
+    base_agent.eval()
+    vh, embed_dim, envs, offsets, world = _world(cfg, a.ckpt, a.arenas, device)
+    from hopfield_nav.rollout.collector import RolloutCollector
+    ecfg = copy.deepcopy(cfg)
+    ecfg.batch_envs = 1
+    ecfg.steps_per_rollout = 200
+    collector = RolloutCollector(vh, ecfg, embed_dim, device)
+    results = {"ckpt": a.ckpt, "world": world, "arenas": a.arenas,
+               "updates_per_arena": a.updates, "seed": a.seed,
+               "xi": bool(cfg.agent.input_encoded_state),
+               "device": torch.cuda.get_device_name(device)
+               if device.type == "cuda" else "cpu",
+               "grid": mg.load()["name"], "methods": []}
+    for cid in a.methods:
+        t0 = time.perf_counter()
+        res = run_method(cid, base_agent, cfg, collector, envs, offsets,
+                         updates=a.updates, seed=a.seed, device=device)
+        res["wall_s"] = time.perf_counter() - t0
+        results["methods"].append(res)
+        print(f"{cid:<24} learn {res['learn_s_mean'] * 1e3:7.1f} ms/update  "
+              f"collect {res['collect_s_mean']:5.2f} s  "
+              f"block_end {res['block_end_s_total']:5.2f} s  "
+              f"peak {res.get('peak_mem_mb', float('nan')):7.0f} MB  "
+              f"nll drop {res['nll_drop_mean']:+.4f} "
+              f"({res['updates_where_nll_fell']}/{len(res['updates'])} fell)  "
+              f"xdg diff {res['xdg_fused_vs_loop_max_abs']}", flush=True)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "w") as f:
+        json.dump(results, f, indent=1)
+    print(f"wrote {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
