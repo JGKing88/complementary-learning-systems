@@ -837,9 +837,10 @@ def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
                                        [(3, 4), (3, 4)], updates=2, seed=0,
                                        device=torch.device("cpu"))
         assert len(res["updates"]) == 4, cid
-        assert (res["xdg_fused_vs_loop_max_abs"] is not None) == cid.startswith("N")
-        if res["xdg_fused_vs_loop_max_abs"] is not None:
-            assert res["xdg_fused_vs_loop_max_abs"] < 1e-4
+        x = res["xdg_fused_vs_loop"]
+        assert (x is not None) == cid.startswith("N")
+        if x is not None:
+            assert x["xdg_fused_vs_loop"] < 1e-4 and x["agent_full_vs_step"] < 1e-4
     res = methods_smoke.run_method("E_derpp_a1", agent, cfg, collector, envs,
                                    [(3, 4), (3, 4)], updates=1, seed=0,
                                    device=torch.device("cpu"), lr_override=1e-4)
@@ -852,6 +853,43 @@ def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
         # singular value is at most lr x hidden size.
         assert 0 < r["dW_hh_sigma_max_over_lr_x_hidden"] <= 1.0 + 1e-4
         assert r["first_nonfinite_step"] is None and r["nll_after"] is not None
+
+
+def test_a_survival_run_stops_at_the_first_diverged_update():
+    from analysis.paper_memory import methods_smoke
+    from hopfield_nav.rollout.collector import RolloutCollector
+    from hopfield_nav.tests.fixtures import StubVectorHash
+    from hopfield_nav.world.env import make_env
+    cfg = _collector_cfg(False)
+    collector = RolloutCollector(StubVectorHash(Npos=16, embed_dim=EMBED), cfg,
+                                 EMBED, torch.device("cpu"))
+    dim = compute_input_dim(cfg.agent, EMBED, cfg.env.observation_size)
+    torch.manual_seed(0)
+    agent = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+    with torch.no_grad():
+        agent.rnn.weight_hh_l0.mul_(0.5)
+    env = make_env(cfg.env, "continuous", seed=11)
+    env.set_goal((7, 2))
+    env.goals_active = True
+    calm = methods_smoke.run_method("R_none", agent, cfg, collector, [env],
+                                    [(3, 4)], updates=3, seed=0,
+                                    device=torch.device("cpu"), lr_override=1e-5,
+                                    stop_on_divergence=True)
+    assert calm["diverged"] is None and len(calm["updates"]) == 3
+    assert all(r["h_abs_max"] < methods_smoke.DIVERGED_H for r in calm["updates"])
+    old = methods_smoke.DIVERGED_H
+    try:
+        # A threshold below the state's size: the first update is a divergence.
+        methods_smoke.DIVERGED_H = 0.0
+        hot = methods_smoke.run_method("R_none", agent, cfg, collector, [env],
+                                       [(3, 4)], updates=3, seed=0,
+                                       device=torch.device("cpu"),
+                                       lr_override=1e-5, stop_on_divergence=True)
+    finally:
+        methods_smoke.DIVERGED_H = old
+    assert hot["diverged"] == {"block": 0, "update": 0, **{
+        k: hot["diverged"][k] for k in ("h_abs_max", "first_nonfinite_step")}}
+    assert hot["updates"] == []
 
 
 def test_trunk_stats_measure_a_blown_up_state_instead_of_raising():

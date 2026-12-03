@@ -23,9 +23,14 @@ first Adam step, lr times the sign of the gradient, can move them). It was
 added after the first smoke (job 31424817) found the state blowing up after
 one update at the grid's lr of 1e-3.
 
+`--survival_lr` then reruns every method at each listed lr and stops it at
+the first update after which the state on that update's episode is not
+finite or exceeds `DIVERGED_H`, recording where (or that it ran all its
+updates).
+
     python -m analysis.paper_memory.methods_smoke --ckpt <navigate_final.pt> \\
         --out <smoke.json> [--arenas 2] [--updates 6] [--seed 0] \\
-        [--probe_lr 1e-3 3e-4 1e-4] [--lr 1e-4]
+        [--probe_lr 1e-3 3e-4 1e-4] [--lr 1e-4] [--survival_lr 1e-3 3e-4]
 
 The agent loads the checkpoint's weights directly (no `--load_checkpoint`
 fork, no arena stream); the arenas are the run's validation split in the
@@ -107,18 +112,31 @@ def _world(cfg, ckpt_path: str, n_arenas: int, device):
     return vh, int(enc_cfg.out_dim), envs, offsets, world
 
 
-def _xdg_fused_vs_loop(policy, rollout) -> float:
-    """Max |fused - step loop| of XdG's trunk features on one episode."""
+def _xdg_fused_vs_loop(policy, rollout) -> dict:
+    """Max |fused - step loop| of XdG's trunk features on one episode, and
+    for scale, the same difference for the wrapped agent itself (one cuDNN
+    call over the sequence against one call per step). On the GPU cuDNN's
+    RNN uses TF32 by default, so neither difference is at float32 rounding;
+    the fused path is right if its difference is of the agent's own order."""
     obs = as_clone_batch(rollout).obs
     task = policy.task
+    base = policy.base
     with torch.no_grad():
-        fused = policy(obs)[0]
+        fused = policy(obs, return_features=True)[4]
         policy.set_task([int(task)] * obs.shape[0])
-        loop = policy(obs)[0]
+        loop = policy(obs, return_features=True)[4]
+        full = base(obs, return_features=True)[4]
+        h, steps = None, []
+        for t in range(obs.shape[1]):
+            out = base(obs[:, t:t + 1], h, return_features=True)
+            h = out[3]
+            steps.append(out[4])
+        step = torch.cat(steps, dim=1)
     policy.set_task(int(task))
-    return max(float((fused.theta - loop.theta).abs().max()),
-               float((fused.kappa - loop.kappa).abs().max()),
-               float((fused.speed_mu - loop.speed_mu).abs().max()))
+    return {"xdg_fused_vs_loop": float((fused - loop).abs().max()),
+            "agent_full_vs_step": float((full - step).abs().max()),
+            "feature_abs_max": float(full.abs().max()),
+            "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32)}
 
 
 def _trunk_stats(agent, obs) -> dict:
@@ -181,9 +199,21 @@ def probe_lr(base_agent, collector, env, offset, lrs, *, seed: int) -> list[dict
     return out
 
 
+#: A state larger than this after an update counts as diverged in a survival
+#: run. The checkpoints' own state stays below 5 over an episode (probe rows
+#: before any large step, job 31425609).
+DIVERGED_H = 1e4
+
+
 def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                updates: int, seed: int, device,
-               lr_override: float | None = None) -> dict:
+               lr_override: float | None = None,
+               stop_on_divergence: bool = False) -> dict:
+    """One method over the arenas. With `stop_on_divergence` (a survival
+    run), the trunk's state on the update's own episode is measured after
+    every update, and the run stops at the first update after which it is
+    not finite or exceeds `DIVERGED_H`, recording where; without it, a
+    non-finite loss raises."""
     config = next(c for c in mg.load()["configs"] if c["id"] == cid)
     if lr_override is not None:
         config = dict(config, lr=float(lr_override))
@@ -197,7 +227,10 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
         mem0 = torch.cuda.memory_allocated(device)
     rows, hooks = [], []
     fused_diff = None
+    diverged = None
     for k, env in enumerate(envs):
+        if diverged is not None:
+            break
         _sync(device)
         t0 = time.perf_counter()
         runner.block_start(k)
@@ -220,6 +253,13 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
             out = runner.learn(r, k)
             _sync(device)
             t_learn = time.perf_counter() - t0
+            if stop_on_divergence:
+                stats = _trunk_stats(policy, as_clone_batch(r).obs)
+                h_max = stats["h_abs_max"]
+                if (stats["first_nonfinite_step"] is not None
+                        or h_max is None or h_max > DIVERGED_H):
+                    diverged = {"block": k, "update": u, **stats}
+                    break
             after = _episode_nll(policy, r)
             if fused_diff is None and getattr(policy, "fused", False):
                 fused_diff = _xdg_fused_vs_loop(policy, r)
@@ -235,23 +275,33 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                 "clone_steps": out["clone_steps"],
                 "collect_s": t_collect, "learn_s": t_learn,
             })
+            if stop_on_divergence:
+                rows[-1]["h_abs_max"] = h_max
             for v in (before, after, out["clone_nll_first"]):
                 if not np.isfinite(v):
                     raise FloatingPointError(f"{cid}: non-finite loss {v} at "
                                              f"block {k} update {u}")
+        if diverged is not None:
+            break
         _sync(device)
         t0 = time.perf_counter()
         runner.block_end(k)
         _sync(device)
         hooks.append({"block": k, "hook": "block_end",
                       "s": time.perf_counter() - t0})
-    # Evaluation shape: every arena in one batch, one task id per row.
-    runner.set_task(list(range(len(envs))))
-    with torch.no_grad():
-        x = torch.zeros(len(envs), 3, int(policy.rnn.input_size), device=device)
-        policy(x)
+    if diverged is None:
+        # Evaluation shape: every arena in one batch, one task id per row.
+        runner.set_task(list(range(len(envs))))
+        with torch.no_grad():
+            x = torch.zeros(len(envs), 3, int(policy.rnn.input_size),
+                            device=device)
+            policy(x)
+    if not rows:
+        return {"id": cid, "lr": runner.lr, "lr_override": lr_override,
+                "updates": rows, "diverged": diverged}
     res = {
         "id": cid, "lr": runner.lr, "lr_override": lr_override,
+        "diverged": diverged,
         "method": runner.describe()["method"],
         "arch": runner.describe()["arch"], "updates": rows, "hooks": hooks,
         "learn_s_mean": float(np.mean([r["learn_s"] for r in rows])),
@@ -264,7 +314,7 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                                           for r in rows)),
         "method_state_bytes": int(runner.method.state_bytes())
         if hasattr(runner.method, "state_bytes") else None,
-        "xdg_fused_vs_loop_max_abs": fused_diff,
+        "xdg_fused_vs_loop": fused_diff,
     }
     if device.type == "cuda":
         res["peak_mem_mb"] = torch.cuda.max_memory_allocated(device) / 2 ** 20
@@ -286,6 +336,12 @@ def main(argv=None) -> int:
                    help="override every configuration's lr (recorded)")
     p.add_argument("--probe_lr", type=float, nargs="*", default=[],
                    help="lrs at which to measure one update first")
+    p.add_argument("--survival_lr", type=float, nargs="*", default=[],
+                   help="after the methods, run each again at each of these "
+                        "lrs, stopping at the first update after which the "
+                        "state diverges (DIVERGED_H), and record where")
+    p.add_argument("--skip_methods", action="store_true",
+                   help="run only the probe and the survival runs")
     a = p.parse_args(argv)
     if os.path.exists(a.out):
         raise SystemExit(f"{a.out} exists; refusing to overwrite")
@@ -316,7 +372,7 @@ def main(argv=None) -> int:
         results["probe_lr"] = probe_lr(base_agent, collector, envs[0],
                                        offsets[0], a.probe_lr, seed=a.seed)
         write()
-    for cid in a.methods:
+    for cid in ([] if a.skip_methods else a.methods):
         t0 = time.perf_counter()
         res = run_method(cid, base_agent, cfg, collector, envs, offsets,
                          updates=a.updates, seed=a.seed, device=device,
@@ -330,7 +386,24 @@ def main(argv=None) -> int:
               f"peak {res.get('peak_mem_mb', float('nan')):7.0f} MB  "
               f"nll drop {res['nll_drop_mean']:+.4f} "
               f"({res['updates_where_nll_fell']}/{len(res['updates'])} fell)  "
-              f"xdg diff {res['xdg_fused_vs_loop_max_abs']}", flush=True)
+              f"xdg {res['xdg_fused_vs_loop']}", flush=True)
+    if a.survival_lr:
+        results["survival"] = []
+    for lr in a.survival_lr:
+        for cid in a.methods:
+            res = run_method(cid, base_agent, cfg, collector, envs, offsets,
+                             updates=a.updates, seed=a.seed, device=device,
+                             lr_override=lr, stop_on_divergence=True)
+            results["survival"].append({
+                "id": cid, "lr": lr, "diverged": res["diverged"],
+                "updates_done": len(res["updates"]),
+                "h_abs_max": [r["h_abs_max"] for r in res["updates"]],
+                "nll_before": [r["nll_before"] for r in res["updates"]],
+                "nll_after": [r["nll_after"] for r in res["updates"]]})
+            write()
+            print(f"survival lr {lr:g} {cid:<24} updates done "
+                  f"{len(res['updates'])}/{a.updates * len(envs)}  diverged "
+                  f"{res['diverged']}", flush=True)
     print(f"wrote {a.out}")
     return 0
 
