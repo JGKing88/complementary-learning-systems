@@ -56,7 +56,11 @@ otherwise. When the trainer ends, ``classify_link_end`` reads its exit code,
 its LINK_DONE or TRAINING_DONE line, the manifest and the heartbeat. Only a
 link that printed LINK_DONE and left a resume file, a running manifest and a
 link_done heartbeat submits the next link, so nothing is resubmitted after
-TRAINING_DONE or a code error; anything else is left to the watchdog.
+TRAINING_DONE or a code error; anything else is left to the watchdog or an
+operator. A failed or killed training is continued (from its resume file)
+only after someone decided so with ``pm resume RUN --reason TEXT``
+(``store.mark_resume``); ``pm launch`` then submits its next link. A run that
+a dead link left running is resumed by ``pm launch --resume RUN``.
 
 Workers. A worker claims a run of its tranche and profile by renaming its
 queue file into ``queue/claimed/<job>/``; a rename succeeds for exactly one
@@ -971,8 +975,11 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
 
 def rerun(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> dict:
     """Plan a failed or killed run again, after an infrastructure failure,
-    with its own config and code (``store.plan_run`` logs the reason in its
-    history). A protocol run's queue file goes back to ``todo/``."""
+    with its own config and code (``store.plan_run`` logs "planned again
+    after <status> (<old reason>): <reason>" in its history). A protocol
+    run's queue file goes back to ``todo/``. A training planned again
+    continues from its resume file when it has one (``run_link``); `pm
+    resume` is the other way to continue a failed or killed training."""
     if not reason or not reason.strip():
         raise LaunchError("a rerun needs a reason (runbook §7.3: reruns are logged)")
     m = store.read_manifest(run_id)
@@ -988,7 +995,7 @@ def rerun(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> di
     if not training and q is None:
         raise LaunchError(f"{run_id} has no queue file to return; nothing changed (pm plan "
                           "its tranche to queue it)")
-    store.plan_run(run_id, m["kind"], fields)
+    store.plan_run(run_id, m["kind"], fields, reason=reason)
     if training:
         chain_event(run_id, "rerun", reason=reason, was=m["status"],
                     was_reason=m.get("reason"))
@@ -1319,35 +1326,13 @@ def batch_profile(batch: Mapping, name: str) -> Profile:
     return Profile(**d)
 
 
-def record_code(run_id: str, code: Mapping) -> dict:
-    """Write the launch's code (sha, snapshot, branch) into a run's manifest.
-
-    ``store.plan_run`` takes the code only when it first writes a manifest,
-    and ``pm plan`` runs before the snapshot exists. Until the store has its
-    own call for this, the launcher writes the field with the store's atomic
-    writer. Refuses a different sha once one is recorded ("a rerun reuses its
-    code", as plan_run says) and any run that is running or complete.
-    """
-    m = store.read_manifest(run_id)
-    old = m.get("code") or {}
-    if old.get("sha") == code["sha"]:
-        return m
-    if old.get("sha"):
-        raise LaunchError(f"{run_id} ran code {old['sha']}; a rerun reuses its code, "
-                          f"not {code['sha']}")
-    if m["status"] not in ("planned", "failed", "killed"):
-        raise LaunchError(f"{run_id} is {m['status']}; its code is not recorded now")
-    m["code"] = {"sha": code["sha"], "snapshot": code.get("snapshot"),
-                 "branch": code.get("branch")}
-    _write_json(store.manifest_path(run_id), m)
-    return m
-
-
 def unrecord_code(run_id: str, code: Mapping, previous: Mapping | None) -> None:
-    """Undo ``record_code`` when the driver it was recorded for never started
-    (its Popen failed), so the run is not pinned to code it never ran: the
-    manifest's code goes back to ``previous`` (plan_run's {"sha": None, ...}).
-    Only a run still planned, failed or killed, with that sha, is changed."""
+    """Undo ``store.record_code`` when the driver it was recorded for never
+    started (its Popen failed), so the run is not pinned to code it never
+    ran: the manifest's code goes back to ``previous`` (plan_run's {"sha":
+    None, ...}). The store has no call for this (B4/B5 round 8), so the
+    launcher writes the field with the store's atomic writer. Only a run
+    still planned, failed or killed, with that sha, is changed."""
     m = store.read_manifest(run_id)
     if (m.get("code") or {}).get("sha") == code.get("sha") and \
             m["status"] in ("planned", "failed", "killed"):
@@ -1440,6 +1425,33 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
     return job
 
 
+def resume_mark(run_id: str, m: Mapping | None = None) -> dict | None:
+    """The `pm resume` mark (``store.mark_resume``) that answers a failed or
+    killed training's last failure, or None. The launcher never continues a
+    failed or killed training without one; the trainer's TrainingHook.start
+    checks the mark again and consumes it. Read here only to decide whether
+    to submit or start a link: a mark for an earlier failure answers nothing
+    (the store's own rule, ``set_status``)."""
+    m = store.read_manifest(run_id) if m is None else m
+    if m["status"] not in ("failed", "killed"):
+        return None
+    try:
+        mark = _read_json(paths.run_dir(run_id) / store.RESUME_MARK)
+    except (OSError, ValueError):
+        return None
+    last = m["history"][-1]
+    answers = {"status": last.get("status"), "time": last.get("time"),
+               "reason": last.get("reason")}
+    return mark if isinstance(mark, dict) and mark.get("answers") == answers else None
+
+
+def _not_resumed(run_id: str, m: Mapping) -> str:
+    return (f"the run is {m['status']} ({str(m.get('reason'))[:200]}); the launcher never "
+            "continues a failed or killed training by itself: `pm resume "
+            f"{run_id} --reason TEXT` records that decision (the watchdog writes it for a "
+            "cause it classifies as transient), or pm plan --rerun plans it again")
+
+
 def read_training_spec(run_id: str) -> dict:
     p = trainings_dir() / _qfile(run_id)
     if not p.exists():
@@ -1506,10 +1518,16 @@ def _run_trainer(cmd: list[str], cwd: Path) -> tuple[int, bool, bool]:
 def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) -> int:
     """``pm worker --link``: one link of a training, inside its Slurm job.
 
-    Refuses to start a complete, failed or killed run, a run another live job
-    holds, and a fresh start into a ``ckpts/`` that already has checkpoints.
-    Continues from the resume file when it exists. At the end it classifies
-    the link and, on LINK_DONE only, submits the next link.
+    Refuses to start a complete run, a failed or killed run without a `pm
+    resume` mark that answers its last failure (``resume_mark``) and a resume
+    file, a run another live job holds, and a fresh start into a ``ckpts/``
+    that already has checkpoints. Whether the trainer continues is decided
+    here, at the link's start, from the files: ``--continue_from`` whenever
+    the resume file exists. So every start of a link job, a Slurm requeue of
+    the same batch script included, continues a run that has one, and the
+    store's ResumeRequired (a fresh start of a run that already ran and has
+    a resume point) is never met. At the end it classifies the link and, on
+    LINK_DONE only, submits the next link.
     """
     batch = read_batch(batch_id)
     spec = read_training_spec(run_id)
@@ -1528,12 +1546,17 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
                     rc=0, note="already complete; nothing run")
         out(f"{run_id} is complete (TRAINING_DONE); nothing to run")
         return 0
+    mark = None
     if m["status"] in ("failed", "killed"):
-        chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=3,
-                    note=f"the run is {m['status']}: {m.get('reason')}")
-        out(f"{run_id} is {m['status']} ({m.get('reason')}); a rerun goes through "
-            "pm plan --rerun")
-        return 3
+        mark = resume_mark(run_id, m)
+        why = (_not_resumed(run_id, m) if mark is None else None if resume_path(run_id).exists()
+               else f"the run is {m['status']} and has a resume mark, but no resume file "
+                    f"{resume_path(run_id)}; pm plan --rerun plans it again")
+        if why:
+            chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=3,
+                        note=why)
+            out(f"{run_id}: {why}")
+            return 3
     ran = (m.get("code") or {}).get("sha")
     if ran and ran != batch["code"].get("sha"):
         chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=5,
@@ -1550,8 +1573,8 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         return 3
     if not ran:
         try:
-            record_code(run_id, batch["code"])
-        except LaunchError as exc:
+            store.record_code(run_id, batch["code"])
+        except store.StoreError as exc:
             chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=5,
                         note=str(exc))
             out(f"{run_id}: {exc}")
@@ -1572,7 +1595,10 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
             return 4
         argv, mode = fresh_argv(spec_from_record(spec), prof, link), "fresh"
     cmd = [sys.executable, "-m", spec["entry"], *argv]
-    chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:])
+    extra = {} if mark is None else {"resume_mark": {k: mark.get(k) for k in
+                                                     ("by", "time", "reason")}}
+    chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:],
+                **extra)
     out(f"pm link {link} of {run_id} ({mode}): {' '.join(shlex.quote(c) for c in cmd[2:])}")
     rc, saw_link, saw_done = _run_trainer(cmd, REPO_ROOT)
     m = store.read_manifest(run_id)
@@ -1677,18 +1703,25 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     if m["status"] == "complete":
         out(f"skip       {rid}: complete (TRAINING_DONE)")
         return False
+    mark = None
     if m["status"] in ("failed", "killed"):
-        out(f"skip       {rid}: {m['status']} ({str(m.get('reason'))[:200]}); never "
-            "resubmitted after a code error; a rerun after an infrastructure failure "
-            "goes through pm plan --rerun")
-        return False
+        mark = resume_mark(rid, m)
+        if mark is None:
+            out(f"skip       {rid}: {_not_resumed(rid, m)}")
+            return False
     live = live_named(jobs, link_name(rid))
     if live:
         out(f"skip       {rid}: live job {live}")
         return False
     code = batch["code"]
     has_resume = resume_path(rid).exists()
-    if m["status"] == "running":
+    if mark is not None:
+        if not has_resume:
+            raise LaunchError(f"{m['status']} with a resume mark but no resume file "
+                              f"{resume_path(rid)}; pm plan --rerun plans it again")
+        reason = (f"pm resume after {m['status']}, by {mark.get('by')} at "
+                  f"{mark.get('time')}: {mark.get('reason')}")
+    elif m["status"] == "running":
         hb = _heartbeat(rid).get("state")
         if not has_resume:
             raise LaunchError("running with no live job and no resume file")
@@ -1725,8 +1758,8 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
         # Only now: a failed submit must not pin the run to code it never ran.
         # The link records the same sha itself if it starts first.
         try:
-            record_code(rid, code)
-        except LaunchError as exc:
+            store.record_code(rid, code)
+        except store.StoreError as exc:
             out(f"note       {rid}: job {job} is submitted, but its code was not recorded "
                 f"({exc}); the link records it or refuses to start")
     return job
@@ -1736,9 +1769,11 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
            k: int | None = None, workers: int | None = None,
            resume: Sequence[str] = (), out: Callable[[str], None] = print) -> int:
     """``pm launch``: snapshot the code once, then submit the tranche's
-    trainings (link 1, or the next link of a chain that broke between links)
-    and enough workers for its queued protocol runs. Safe to run twice: runs
-    with a live job, complete runs and failed runs are left alone."""
+    trainings (link 1, or the next link of a chain that broke between links,
+    or of a failed or killed training that has a `pm resume` mark) and
+    enough workers for its queued protocol runs. Safe to run twice: runs
+    with a live job, complete runs, and failed or killed runs without a mark
+    are left alone."""
     path = _resolve_tranche(tranche)
     t, _text = load_tranche(path)
     specs = expand(t)
@@ -2330,7 +2365,7 @@ class Worker:
         pinned = False
         previous = store.read_manifest(rid).get("code")
         if (self.code or {}).get("sha") and not (previous or {}).get("sha"):
-            record_code(rid, self.code)
+            store.record_code(rid, self.code)
             pinned = True
         try:
             ldir = worker_log_dir(self.job)
