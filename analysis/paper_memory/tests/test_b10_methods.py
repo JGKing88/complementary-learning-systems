@@ -787,3 +787,32 @@ def test_each_method_runs_on_collected_episodes_over_two_arenas(key, xi):
     with torch.no_grad():
         d = policy(x)[0]
     assert isinstance(d, PolarMove) and d.theta.shape == (2, 4)
+
+
+def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
+    """`methods_smoke.run_method`, on the CPU stub world, for every method
+    the GPU smoke runs (only `main`'s checkpoint and world loading differ)."""
+    from analysis.paper_memory import methods_smoke
+    from hopfield_nav.rollout.collector import RolloutCollector
+    from hopfield_nav.tests.fixtures import StubVectorHash
+    from hopfield_nav.world.env import make_env
+    cfg = _collector_cfg(True)
+    collector = RolloutCollector(StubVectorHash(Npos=16, embed_dim=EMBED), cfg,
+                                 EMBED, torch.device("cpu"))
+    dim = compute_input_dim(cfg.agent, EMBED, cfg.env.observation_size)
+    torch.manual_seed(0)
+    agent = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+    envs = []
+    for k, goal in enumerate([(7, 2), (2, 7)]):
+        env = make_env(cfg.env, "continuous", seed=11 + k)
+        env.set_goal(goal)
+        env.goals_active = True
+        envs.append(env)
+    for cid in methods_smoke.METHODS:
+        res = methods_smoke.run_method(cid, agent, cfg, collector, envs,
+                                       [(3, 4), (3, 4)], updates=2, seed=0,
+                                       device=torch.device("cpu"))
+        assert len(res["updates"]) == 4, cid
+        assert (res["xdg_fused_vs_loop_max_abs"] is not None) == cid.startswith("N")
+        if res["xdg_fused_vs_loop_max_abs"] is not None:
+            assert res["xdg_fused_vs_loop_max_abs"] < 1e-4
