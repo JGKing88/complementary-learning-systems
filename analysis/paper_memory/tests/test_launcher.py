@@ -171,6 +171,7 @@ def test_expand_gives_the_runbook_ids(ckpt):
         "protocol", "protocol", 42, "analysis.paper_memory.protocol")
     assert p0.protocol_args() == [
         "--run-id", "T1-agenthash-noxi-s42@final--30x100--p0", "--checkpoint", str(ckpt),
+        "--parent-run", "T1-agenthash-noxi-s42",
         "--stream", "42", "--protocol-seed", "0", "--n-arenas", "30", "--episodes", "100"]
     tr = specs[-1]
     assert (tr.kind, tr.shape, tr.entry, tr.args) == (
@@ -180,19 +181,22 @@ def test_expand_gives_the_runbook_ids(ckpt):
 
 def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
     t = {"tranche": "smoke-x", "profile": "smoke-worker", "runs": [
-        {"pretraining": "T2-iw-pre-noxi-s42@u125", "model": "iw", "method": "ewc",
+        {"pretraining": "T2-iw-pre-noxi-s42@16M", "model": "iw", "method": "ewc",
          "smoke": True, "driver": "fake", "schedules": [10], "n_arenas": 2,
          "protocol_seeds": [9001], "grid_points": {"07": ["--fake-seconds", "1"],
                                                    "08": []}},
     ]}
     specs = launcher.expand(t)
+    # B5 round 5: family, method, then the parent's name.
     assert [s.run_id for s in specs] == [
-        "smoke--T2-iw-ewc-noxi-s42@u125--2x10--p9001--g07",
-        "smoke--T2-iw-ewc-noxi-s42@u125--2x10--p9001--g08"]
+        "smoke--T2-iw-ewc-pre-noxi-s42@16M--2x10--p9001--g07",
+        "smoke--T2-iw-ewc-pre-noxi-s42@16M--2x10--p9001--g08"]
     assert specs[0].kind == "smoke" and specs[0].driver_args == ("--fake-seconds", "1")
-    # Without checkpoint_path the store's own checkpoint of the pretraining.
+    assert specs[0].parent_run == "T2-iw-pre-noxi-s42"
+    # Without checkpoint_path: the file of the label in the parent's save_dir
+    # (<run>/ckpts when the store has no plan of it).
     assert specs[0].checkpoint == str(paths.run_dir("T2-iw-pre-noxi-s42") / "ckpts"
-                                      / "navigate_u125.pt")
+                                      / "navigate_s16M.pt")
 
 
 @pytest.mark.parametrize("run, match", [
@@ -203,8 +207,16 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
     ({"training": "smoke--T4-ictx-gru512-xi-s42"}, "smoke: true adds it"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "arm": "xi", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "not the pretraining's arm"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "model": "meta", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "not the pretraining's model"),
+    ({"pretraining": "T1-agenthash-noxi-s42@final", "method": "ewc", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "no name after the family"),
+    ({"pretraining": "T1-agenthash-noxi-s42@u125", "schedules": [10], "n_arenas": 10,
+      "protocol_seeds": [0]}, "neither final nor a step target"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ewc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'iw'"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e-wc", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "driver": "fake", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "smoke runs only"),
     ({"pretraining": "T1-agenthash-noxi-s42", "schedules": [10], "n_arenas": 10,
@@ -258,6 +270,7 @@ def test_plan_writes_manifests_and_queue_and_is_idempotent(tmp_path, ckpt):
         assert q["module"] == "analysis.paper_memory.tests.fake_driver"
         assert q["config_hash"] == store.read_manifest(pid)["config_hash"]
         assert q["args"][:2] == ["--run-id", pid]
+        assert store.read_manifest(pid)["config"]["parent_run"] == "T0-fake-noxi-s0"
     before = _store_bytes()
     assert launcher.plan(tp, out=_quiet) == 0
     assert _store_bytes() == before
@@ -308,6 +321,35 @@ def test_plan_refuses_a_missing_checkpoint(tmp_path, ckpt):
     tp = _tranche(tmp_path, [_protocol(tmp_path / "nope.pt")])
     assert launcher.plan(tp, out=lines.append) == 1
     assert "does not exist" in "\n".join(lines)
+
+
+def test_a_paper_protocol_run_needs_the_drivers_plan_fields(tmp_path, ckpt):
+    """B6's driver must say what config it will plan (plan_fields); until it
+    does, pm plan refuses paper protocol runs and writes nothing."""
+    lines = []
+    tp = _tranche(tmp_path, [{"pretraining": "T1-agenthash-noxi-s42@final",
+                              "checkpoint_path": str(ckpt), "schedules": [100],
+                              "n_arenas": 30, "protocol_seeds": [0]}],
+                  name="T1-first", profile="worker")
+    assert launcher.plan(tp, out=lines.append) == 1
+    assert "analysis.paper_memory.protocol" in "\n".join(lines)
+    assert not paths.run_dir("T1-agenthash-noxi-s42@final--30x100--p0").exists()
+    assert not launcher.todo_dir().exists() or not list(launcher.todo_dir().iterdir())
+
+
+def test_the_default_checkpoint_is_in_the_parents_save_dir(monkeypatch):
+    real = store.read_manifest
+
+    def read(run):
+        if str(run) == "T2-iw-pre-noxi-s42":
+            return {"config": {"save_dir": "/pm/runs/T2-iw-pre-noxi-s42/elsewhere"}}
+        return real(run)
+
+    monkeypatch.setattr(launcher.store, "read_manifest", read)
+    (spec,) = launcher.expand({"tranche": "smoke-y", "profile": "smoke-worker", "runs": [
+        {"pretraining": "T2-iw-pre-noxi-s42@final", "smoke": True, "driver": "fake",
+         "schedules": [10], "n_arenas": 2, "protocol_seeds": [0]}]})
+    assert spec.checkpoint == "/pm/runs/T2-iw-pre-noxi-s42/elsewhere/navigate_final.pt"
 
 
 # ---------------------------------------------------------------------------
