@@ -742,8 +742,9 @@ def test_v2_is_v1_with_every_lr_times_128_over_1024():
     # Nothing else moved: the top level differs only in the fields that
     # name v2 and say how it was derived, and the lr entry of the knob map.
     own = {"name", "version", "note", "edge_rule", "derived_from", "configs",
-           "knob_map", "_path"}
-    assert set(v2) - set(v1) == {"version", "edge_rule", "derived_from"}
+           "knob_map", "registration", "_path"}
+    assert set(v2) - set(v1) == {"version", "edge_rule", "derived_from",
+                                 "registration"}
     assert {k: v for k, v in v1.items() if k not in own} == \
         {k: v for k, v in v2.items() if k not in own}
     assert {k: v for k, v in v1["knob_map"].items() if k != "--lr"} == \
@@ -754,6 +755,10 @@ def test_v2_is_v1_with_every_lr_times_128_over_1024():
     assert v2["edge_rule"] == rule and rule in v2["note"]
     for job in ("31425609", "31426109", "31427209"):
         assert job in v2["note"]
+    # Its own registration: the date and runbook 0.4's row (commit 6547383).
+    assert v2["registration"]["date"] == v2["registered"] == "2026-12-02"
+    assert v2["registration"]["runbook_commit"] == "6547383"
+    assert "6547383" in v2["note"] and "Registered 2026-12-02" in v2["note"]
 
 
 @pytest.mark.parametrize("xi", [False, True], ids=["noxi", "xi"])
