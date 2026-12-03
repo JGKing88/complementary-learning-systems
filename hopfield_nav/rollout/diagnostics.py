@@ -32,6 +32,16 @@ training-time number and a probe number mean the same thing:
                     `clip_frac > 0.5` AND realized speed `< 0.5`. This is the
                     clamp-immune one, and it is gate 1 in the plan: 100% of
                     episodes at u25/u50, 0% by u150.
+  * `pin_step_frac` -- share of live STEPS that are pinned: the step was
+                    clipped (`realized < 0.9 * commanded`) AND realized less
+                    than 0.5 cell, the row signature's two conditions on one
+                    step. Paper memory B16 logs it for every PPO run as the
+                    fraction of steps spent pinned against a wall (runbook
+                    D7 and 7.4). The arena clip is the only thing that
+                    shortens a step below 0.5 cell, so a pinned step is a
+                    step into a wall; like `pin_frac` it ignores a policy
+                    parked past the norm clamp, whose realized step is the
+                    clamp's.
 """
 from __future__ import annotations
 
@@ -72,7 +82,7 @@ class RegimeDiagnostics:
 
     __slots__ = ("_n_rows", "_cos_sum", "_cos_n", "_q_sum", "_q_n",
                  "_edge_sum", "_clip_sum", "_cmd_sum", "_real_sum", "_steps",
-                 "_row_clip", "_row_real", "_row_n")
+                 "_row_clip", "_row_real", "_row_n", "_pin_step_sum")
 
     def __init__(self, n_rows: int):
         self._n_rows = int(n_rows)
@@ -84,6 +94,7 @@ class RegimeDiagnostics:
         self._clip_sum = 0.0
         self._cmd_sum = 0.0
         self._real_sum = 0.0
+        self._pin_step_sum = 0.0
         self._steps = 0.0
         # Per-row, because the pin is an episode property. A rollout where
         # half the rows are pinned and half are free has the same pooled
@@ -134,6 +145,7 @@ class RegimeDiagnostics:
             self._real_sum += float(rn[live].sum())
             clipped = rn < CLIP_RATIO * np.maximum(an, 1e-8)
             self._clip_sum += float(clipped[live].sum())
+            self._pin_step_sum += float((clipped & (rn < PIN_SPEED))[live].sum())
             self._steps += float(live.sum())
 
             idx = np.flatnonzero(live)
@@ -165,6 +177,7 @@ class RegimeDiagnostics:
             "cmd_mag": self._cmd_sum / n,
             "realized_mag": self._real_sum / n,
             "pin_frac": pin,
+            "pin_step_frac": self._pin_step_sum / n,
             "steps": self._steps,
         }
 
