@@ -1206,13 +1206,17 @@ def links_run(run_id: str) -> int:
 
 
 def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
-                dry_run: bool = False, out: Callable[[str], None] = print) -> str | None:
+                after: str | None = None, dry_run: bool = False,
+                out: Callable[[str], None] = print) -> str | None:
     """Submit link ``link`` of a training under its batch's snapshot and
-    profile, fitted around the maintenance window."""
+    profile, fitted around the maintenance window. ``after``: the job that
+    submits it (the previous link), which it starts after (afterany)."""
     spec = read_training_spec(run_id)
     prof = batch_profile(batch, spec["profile"])
     fit = fit_window(prof.time_min, prof.min_time_min)
     args = sbatch_args(prof, link_name(run_id), fit)
+    if after:
+        args.append(f"--dependency=afterany:{after}")
     script = link_script(batch, run_id)
     if dry_run:
         out("sbatch " + " ".join(shlex.quote(a) for a in args) + "   # link "
@@ -1323,7 +1327,12 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
             "pm plan --rerun")
         return 3
     jobs = my_jobs()
-    others = [] if jobs is None else [j for j in live_named(jobs, link_name(run_id)) if j != job]
+    # A job whose link has ended (its link_end is in the chain) holds nothing,
+    # even while squeue still lists it: the previous link submits this one
+    # and is still finishing (RUNNING or COMPLETING) when this one starts.
+    ended = {str(e.get("job")) for e in chain_events(run_id) if e["event"] == "link_end"}
+    others = [] if jobs is None else [j for j in live_named(jobs, link_name(run_id))
+                                      if j != job and j not in ended]
     if others:
         chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=3,
                     note=f"live jobs {others} hold this run")
@@ -1355,7 +1364,8 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
                 status=m["status"], link_done_line=saw_link, training_done_line=saw_done)
     out(f"pm link {link} of {run_id}: exit {rc}, {outcome}")
     if outcome == "link_done":
-        submit_link(run_id, batch, link + 1, reason="LINK_DONE", out=out)
+        submit_link(run_id, batch, link + 1, reason="LINK_DONE",
+                    after=os.environ.get("SLURM_JOB_ID"), out=out)
     return rc
 
 
@@ -1414,10 +1424,6 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     id (None in a dry run), or False when nothing was submitted."""
     rid = s.run_id
     m = store.read_manifest(rid)
-    live = live_named(jobs, link_name(rid))
-    if live:
-        out(f"skip       {rid}: live job {live}")
-        return False
     if m["status"] == "complete":
         out(f"skip       {rid}: complete (TRAINING_DONE)")
         return False
@@ -1425,6 +1431,10 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
         out(f"skip       {rid}: {m['status']} ({str(m.get('reason'))[:200]}); never "
             "resubmitted after a code error; a rerun after an infrastructure failure "
             "goes through pm plan --rerun")
+        return False
+    live = live_named(jobs, link_name(rid))
+    if live:
+        out(f"skip       {rid}: live job {live}")
         return False
     code = batch["code"]
     has_resume = resume_path(rid).exists()

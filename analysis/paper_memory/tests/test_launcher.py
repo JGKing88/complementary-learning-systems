@@ -433,10 +433,11 @@ def _launch(tp, **kw):
     return rc, lines
 
 
-def _link(slurm, monkeypatch, batch_id) -> int:
+def _link(slurm, monkeypatch, batch_id, finishing: bool = False) -> int:
     """Run RID's newest pending link as its Slurm job would: the job turns
-    RUNNING, runs ``pm worker --link`` and is gone afterwards. With no pending
-    link it runs as a job submitted by hand. ``slurm.last`` is its job id."""
+    RUNNING, runs ``pm worker --link`` and is gone afterwards, or, with
+    ``finishing``, stays listed as COMPLETING. With no pending link it runs as
+    a job submitted by hand. ``slurm.last`` is its job id."""
     name = f"pm-{RID}"
     pending = [j for j, (n, st) in slurm.jobs.items() if n == name and st == "PENDING"]
     if pending:
@@ -451,7 +452,10 @@ def _link(slurm, monkeypatch, batch_id) -> int:
         return launcher.run_link(RID, batch_id, out=_quiet)
     finally:
         monkeypatch.delenv("SLURM_JOB_ID")
-        slurm.jobs.pop(job, None)
+        if finishing and job in slurm.jobs:
+            slurm.jobs[job] = (name, "COMPLETING")
+        else:
+            slurm.jobs.pop(job, None)
 
 
 def _heartbeat_state() -> str | None:
@@ -477,7 +481,9 @@ def test_a_chain_resumes_on_link_done_and_stops_at_training_done(tmp_path, slurm
     assert f"PM_ROOT={paths.root()}" in script
     assert store.read_manifest(RID)["code"]["sha"] == SHA
 
-    assert _link(slurm, monkeypatch, batch) == 0
+    # Link 1's job is still finishing when link 2 starts (cluster job
+    # 31422540 was refused for this before the fix).
+    assert _link(slurm, monkeypatch, batch, finishing=True) == 0
     job1 = slurm.last
     ev = launcher.chain_events(RID)
     start = [e for e in ev if e["event"] == "trainer_start"][-1]
@@ -486,6 +492,8 @@ def test_a_chain_resumes_on_link_done_and_stops_at_training_done(tmp_path, slurm
     assert start["argv"][start["argv"].index("--exit_before_slurm_end_min") + 1] == "13"
     assert [e for e in ev if e["event"] == "link_end"][-1]["outcome"] == "link_done"
     assert len(slurm.sbatches()) == 2                       # link 2 submitted by link 1
+    assert f"--dependency=afterany:{job1}" in slurm.sbatches()[1][0]
+    assert slurm.jobs[job1][1] == "COMPLETING"
     assert launcher.resume_path(RID).exists()
     assert store.read_manifest(RID)["status"] == "running"
     assert job1 == "5001"
