@@ -689,8 +689,8 @@ def resolve_parent(run_id: str, *, pretraining: str | None = None,
     parent is the run id's own training whenever the store has that one, and
     otherwise has the id's thread, model, arm and seed (the store adds its
     naming rule for paper runs, ``store._lineage_problems``). It must
-    be in the store (``PM_ROOT``), not failed or killed, and complete if the
-    label is ``final``. The file is the one it recorded for the label
+    be in the store (``PM_ROOT``), running or complete (not planned, failed or
+    killed), and complete if the label is ``final``. The file is the one it recorded for the label
     (``store.recorded_checkpoint``: a registered training's checkpoint_sha256,
     a store training's ``checkpoints``), and it must still have the recorded
     sha256. ``checkpoint``, if given, must be that file. A file the parent
@@ -746,6 +746,11 @@ def resolve_parent(run_id: str, *, pretraining: str | None = None,
     if status in store.STOPPED:
         raise ProtocolError(f"{run_id}: the parent training {training} is {status} "
                             f"({str(pm.get('reason'))[:200]}); its checkpoints are not tested")
+    if status not in ("running", "complete"):
+        # A training planned again after it stopped still lists the checkpoints
+        # it recorded before; B4/B5 round 10's plan_run refuses it as a parent.
+        raise ProtocolError(f"{run_id}: the parent training {training} is {status}; a "
+                            "protocol run reads a running or complete training")
     if label == "final" and status != "complete":
         raise ProtocolError(f"{run_id}: @final reads a complete training, and {training} "
                             f"is {status}")
