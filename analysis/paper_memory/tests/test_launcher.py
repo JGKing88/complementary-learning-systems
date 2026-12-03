@@ -250,6 +250,28 @@ def test_expand_gives_the_runbook_ids(ckpt):
         ("--hidden_size", "512", "--seed", "42"))
 
 
+@pytest.mark.parametrize("over, match", [
+    ({"pretraining": None}, "needs pretraining"),
+    ({"pretraining": ""}, "needs pretraining"),
+    ({"pretraining": "T0-fake-noxi-s0"}, "needs pretraining"),
+    ({"checkpoint": None}, "absolute path"),
+    ({"checkpoint": "rel/navigate_final.pt"}, "absolute path"),
+])
+def test_a_protocol_spec_without_its_pretraining_is_refused(ckpt, over, match):
+    """B6 part B: protocol_args passes --pretraining and --checkpoint as given,
+    and the driver refuses the string "None"; such a spec is never built."""
+    (spec,) = launcher.expand({"tranche": "p", "profile": "smoke-worker",
+                               "runs": [_protocol(ckpt, protocol_seeds=[0])]})
+    args = spec.protocol_args()
+    assert args[args.index("--pretraining") + 1] == "T0-fake-noxi-s0@u0"
+    assert args[args.index("--checkpoint") + 1] == str(ckpt) and "None" not in args
+    with pytest.raises(launcher.LaunchError, match=match):
+        dataclasses.replace(spec, **over)
+    # A training spec carries neither.
+    launcher.RunSpec(run_id=RID, kind="smoke", shape="training", tranche="t",
+                     profile="smoke-train")
+
+
 def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
     t = {"tranche": "smoke-x", "profile": "smoke-worker", "runs": [
         {"pretraining": "T2-iw-pre-noxi-s42@16M", "model": "iw", "method": "ewc",
