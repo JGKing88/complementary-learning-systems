@@ -161,18 +161,14 @@ def _decode_parent_problems(cfg: TrainConfig, parent_cfg: dict) -> list[str]:
     A pretraining that ran in the store (its config has pm_run_dir) is read
     only through the file it recorded: the run is complete, it recorded the
     file cfg.decode_pretrain_parent resolves to (record_checkpoint, by name and
-    path), and the file still has the sha256 it recorded. A fork that is itself
-    a store run (--pm_run_dir) reads only such a pretraining. A fork outside
-    the store from a pretraining outside the store has nothing to check.
+    path), and the file still has the sha256 it recorded. A pretraining outside
+    the store has nothing to check here; a paper ictx-aided-train run's plan
+    refuses one (the store ties the file to the store pretraining of the
+    kind's id), and a smoke run may fork it.
     """
     parent_run = parent_cfg.get("pm_run_dir")
     real = cfg.decode_pretrain_parent
     if not parent_run:
-        if getattr(cfg, "pm_run_dir", None):
-            return [f"the decode pretraining {real} did not run in the results "
-                    "store (its config has no pm_run_dir), so no store run "
-                    "recorded the file; a --pm_run_dir run reads a pretraining "
-                    "the store recorded"]
         return []
     from analysis.paper_memory.store import (StoreError, read_manifest,
                                              recorded_checkpoint)
