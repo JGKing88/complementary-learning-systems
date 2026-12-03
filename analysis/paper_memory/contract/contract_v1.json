@@ -240,9 +240,60 @@
     "iw-protocol": {"model": "iw", "stage": "protocol", "train_kinds": ["iw-pretrain", "iw-transplant"]},
     "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
     "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
-    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "config": {"lifetime_order": "stream"}},
-    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true, "config": {"lifetime_order": "stream"}},
-    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train"]}
+    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
+    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
+    "ictx-decode-pretrain": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "synthetic",
+      "returns": false,
+      "arms": ["xi-aided"],
+      "budget": false,
+      "env_steps": 0,
+      "about": "The aided arm's decode pretraining (runbook 4.4 step 3, D6; B15): train_navigate --decode_pretrain_steps with the aided lifetimes' own flags trains the trunk and the displacement head on synthetic single-arena sequences (GRID_MLP_NAV_PLAN 7.6) and writes a zero-update navigate_final.pt (update 0, 0 environment steps, a decode_pretrain record). Its recipe: 20000 Adam steps of 256 sequences x 400 steps at lr 1e-3, xi as the position code, views zero, gradient clip 1.0. The clip and the zero views are B15's module constants, not config fields, so check() cannot read them; the store reads them from the run's decode_pretrain.json ('record'). One pretraining, at seed 'seed', serves the aided lifetimes of every seed in 'serves_seeds', so its synthetic arenas keep clear of all their streams' validation arenas: its own stream through its split, the others through decode_pretrain_exclude_streams, which must name exactly the store's stream files of the other served seeds. It has no step targets and no budget check ('budget' false), and it ends complete at 0 environment steps ('env_steps' 0). Whether its synthetic steps count in the 160M budget is 'synthetic_steps_in_budget', a runbook 0.4 decision for Jack; the draft says they do not.",
+      "config": {
+        "decode_pretrain_steps": 20000,
+        "decode_pretrain_batch": 256,
+        "decode_pretrain_seq": 400,
+        "decode_pretrain_lr": 0.001,
+        "aux_disp_weight": 2.0,
+        "aux_goal_weight": 0.0,
+        "lifetime_order": "stream",
+        "ckpt_step_targets": [],
+        "stop_at_last_step_target": false
+      },
+      "record": {
+        "file": "decode_pretrain.json",
+        "values": {"steps": 20000, "batch": 256, "seq": 400, "lr": 0.001, "grad_clip": 1.0},
+        "views_zeroed_key": "view_columns_zeroed"
+      },
+      "seed": 42,
+      "serves_seeds": [42, 43],
+      "exclude_streams_key": "decode_pretrain_exclude_streams",
+      "synthetic_steps_in_budget": false
+    },
+    "ictx-aided-train": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "dagger",
+      "returns": false,
+      "arms": ["xi-aided"],
+      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0. Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
+      "config": {
+        "lifetime_order": "stream",
+        "aux_disp_weight": 2.0,
+        "aux_goal_weight": 0.0,
+        "decode_pretrain_steps": 0
+      },
+      "pretraining": {
+        "kind": "ictx-decode-pretrain",
+        "model_suffix": "dpre",
+        "file": "navigate_final.pt",
+        "config_key": "decode_pretrain_parent",
+        "sha256_key": "decode_pretrain_parent_sha256"
+      }
+    },
+    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train", "ictx-aided-train"]}
   },
   "evaluation": {
     "about": "Sampled actions; one store-allowed episode per update with a 200-step cap, then one evaluation episode per seen arena with a 100-step cap; 20 block-end episodes per seen arena; trials end on arrival; every start cell from testsets.start_cell. Schedules are store-allowed episodes per arena. A protocol run of iw, meta or ictx names its model's training kind as train_kind, and its train_config passes that kind's training check.",

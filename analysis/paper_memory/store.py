@@ -477,21 +477,33 @@ def checkpoint_label(name: str, thread: str | None = None) -> str | None:
     return label if checkpoint_file(label, thread) == name else None
 
 
+def _save_dirs(m: Mapping, config: Any = None) -> list[Path]:
+    """The save_dirs a training's manifest names: its planned config's, the
+    one its first link recorded (``derived``) and, if given, ``config``'s."""
+    out: list[Path] = []
+    for v in (_flatten(m.get("config")).get("save_dir"),
+              (m.get("derived") or {}).get("save_dir"),
+              _flatten(config).get("save_dir") if config is not None else None):
+        if isinstance(v, str) and v.strip() and Path(v) not in out:
+            out.append(Path(v))
+    return out
+
+
+def _training_dirs_of(d: Path, m: Mapping) -> list[Path]:
+    """Where the training in run directory ``d``, with manifest ``m``, keeps
+    its checkpoints: ``d`` and its save_dirs (``_save_dirs``)."""
+    return [Path(d), *_save_dirs(m)]
+
+
 def _training_dirs(training: str) -> list[Path]:
     """Where a store training's checkpoints may be: its run directory, and
     the save_dir its planned config names and its first link recorded."""
     d = paths.run_dir(training)
-    out = [d]
     try:
         m = read_manifest(d)
     except (OSError, ValueError, StoreError):
-        return out
-    cfg = m.get("config")
-    for v in ((cfg.get("save_dir") if isinstance(cfg, Mapping) else None),
-              (m.get("derived") or {}).get("save_dir")):
-        if isinstance(v, str) and v.strip():
-            out.append(Path(v))
-    return out
+        return [d]
+    return _training_dirs_of(d, m)
 
 
 def _name_after_family(model_part: str) -> list[str]:
@@ -844,7 +856,7 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
         if stream is not None and not _same_path(stream, contract.stream_path(rid.seed)):
             out.append(f"config arena_stream {stream!r} is not the store's stream file "
                        f"for seed {rid.seed}, {contract.stream_path(rid.seed)}")
-        return out
+        return out + _decode_parent_problems(rid, cfg, m)
     if not _int_is(cfg.get("stream"), rid.seed):
         out.append(f"config stream {cfg.get('stream', 'missing')!r}, but the run id's "
                    f"seed is {rid.seed}")
@@ -883,7 +895,110 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     return out
 
 
-def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None) -> dict:
+def decode_parent_id(rid: RunId, kind_spec: Mapping) -> str:
+    """The pretraining a training of a kind with a ``pretraining`` entry
+    forks: ``{thread}-{model}-{model_suffix}-{arm}-s{seed}``, the seed being
+    the pretraining kind's (``T4-ictx-gru512-xi-aided-s43`` forks
+    ``T4-ictx-gru512-dpre-xi-aided-s42``)."""
+    pre = kind_spec["pretraining"]
+    pspec = contract.load()["kinds"][pre["kind"]]
+    return f"{rid.thread}-{rid.model}-{pre['model_suffix']}-{rid.arm}-s{pspec['seed']}"
+
+
+def _decode_record_problems(m: Mapping, spec: Mapping) -> list[str]:
+    """A decode pretraining's record (B15's decode_pretrain.json in its
+    save_dir) shows the recipe the contract names: the values check() reads
+    from the config and those it cannot (the gradient clip), and the view
+    columns zeroed."""
+    rec = spec.get("record")
+    if not rec:
+        return []
+    found = [sd / rec["file"] for sd in _save_dirs(m) if (sd / rec["file"]).is_file()]
+    if not found:
+        return [f"{m['run_id']} has no {rec['file']} in its save_dir; the decode "
+                "pretraining writes its record there"]
+    try:
+        got = json.loads(found[0].read_text())
+    except (OSError, ValueError) as exc:
+        return [f"{found[0]} cannot be read ({exc})"]
+    out = [f"{found[0]}: {k} is {got.get(k)!r}, not {want!r}"
+           for k, want in rec["values"].items() if not _same_value(want, got.get(k))]
+    cols = got.get(rec["views_zeroed_key"])
+    if not (isinstance(cols, list) and len(cols) == 2):
+        out.append(f"{found[0]}: {rec['views_zeroed_key']} is {cols!r}; the view input "
+                   "columns are zeroed when the pretraining ends")
+    return out
+
+
+def _same_value(want: Any, got: Any) -> bool:
+    if isinstance(want, bool) or isinstance(got, bool):
+        return want is got
+    if isinstance(want, (int, float)) and isinstance(got, (int, float)):
+        return float(want) == float(got)
+    return want == got
+
+
+def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
+    """A paper training whose contract kind has a ``pretraining`` entry (the
+    aided lifetimes) forks the complete store training ``decode_parent_id``,
+    of the entry's kind and meeting its recipe record: its config's
+    ``config_key`` is that training's recorded navigate_final.pt (symlinks
+    resolved) and ``sha256_key`` the sha256 it recorded, which the file still
+    has. The id's seed is one the pretraining serves. A pretraining's own
+    model ends in the ``model_suffix`` the trainings it serves look for."""
+    ckind = (m.get("contract") or {}).get("kind")
+    kinds = contract.load()["kinds"]
+    spec = kinds.get(ckind) if ckind else None
+    if spec and "serves_seeds" in spec:
+        sufs = sorted({k["pretraining"]["model_suffix"] for k in kinds.values()
+                       if (k.get("pretraining") or {}).get("kind") == ckind})
+        if sufs and not any(rid.model.endswith(f"-{x}") for x in sufs):
+            return [f"a {ckind} training's model part ends in -{sufs[0]}, not "
+                    f"{rid.model!r}: the trainings it serves find it by that name"]
+        return []
+    if not spec or "pretraining" not in spec:
+        return []
+    pre = spec["pretraining"]
+    pspec = kinds[pre["kind"]]
+    parent = decode_parent_id(rid, spec)
+    out = []
+    if rid.seed not in pspec["serves_seeds"]:
+        out.append(f"the decode pretraining serves seeds {pspec['serves_seeds']}, not the "
+                   f"run id's seed {rid.seed}")
+    try:
+        pm = read_manifest(parent)
+    except (StoreError, OSError, ValueError):
+        return out + [f"{ckind} forks the store training {parent}, which does not exist"]
+    pkind = (pm.get("contract") or {}).get("kind")
+    if pkind != pre["kind"]:
+        out.append(f"{parent} ran under contract kind {pkind!r}, not {pre['kind']!r}")
+    if pm.get("status") != "complete":
+        out.append(f"the decode pretraining {parent} is {pm.get('status')}; a fork reads "
+                   "a complete one")
+    else:
+        out += [f"the decode pretraining {parent}: {x}"
+                for x in _decode_record_problems(pm, pspec)]
+    rec = recorded_checkpoint(pm, pre["file"])
+    if rec is None:
+        return out + [f"the decode pretraining {parent} recorded no sha256 for "
+                      f"{pre['file']}"]
+    path, sha = cfg.get(pre["config_key"]), cfg.get(pre["sha256_key"])
+    if not (isinstance(path, str) and _same_path(os.path.realpath(path), rec[0])):
+        out.append(f"config {pre['config_key']} {path!r} is not {rec[0]}, the "
+                   f"{pre['file']} that {parent} recorded")
+    if sha != rec[1]:
+        out.append(f"config {pre['sha256_key']} {sha!r} is not {rec[1]}, the sha256 "
+                   f"{parent} recorded for {pre['file']}")
+    got = contract._cached_sha256(str(rec[0]))
+    if got != rec[1]:
+        out.append(f"{rec[0]} " + ("no longer exists" if got is None else
+                                   f"has sha256 {got}, not {rec[1]}, which {parent} "
+                                   "recorded"))
+    return out
+
+
+def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
+             fresh: bool = False) -> dict:
     """Write the planned manifest of ``run_id`` and return it.
 
     ``fields`` holds the manifest's identity (see PLAN_FIELDS); ``config`` is
@@ -908,6 +1023,12 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
     sets it back to planned and logs that in its history, with ``reason``; a
     running run is refused. The code of a run planned before its snapshot
     existed goes in later through ``record_code``.
+
+    ``fresh`` (`pm plan --rerun RUN --fresh`), for a training planned again or
+    still planned after a rerun, with a reason: its rerun starts from update
+    0. Each save_dir's resume/ is renamed aside, never deleted
+    (``set_aside_resume``), and the history records the rename and why, so a
+    start without --continue_from is no longer ResumeRequired.
     """
     if kind not in KINDS:
         raise StoreError(f"kind {kind!r} is not one of {KINDS}")
@@ -918,6 +1039,15 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
         raise StoreError(f"plan_run: unknown fields {sorted(unknown)}")
     if "config" not in fields:
         raise StoreError("plan_run: fields must include the run's config")
+    if fresh:
+        if rid.shape != "training":
+            raise StoreError(f"{run_id}: fresh starts a training over from update 0; "
+                             f"this is a {rid.shape} run")
+        if not (paths.run_dir(run_id) / MANIFEST).exists():
+            raise StoreError(f"{run_id}: fresh plans a run that ran again from update 0; "
+                             "this run has never been planned")
+        if not (isinstance(reason, str) and reason.strip()):
+            raise StoreError(f"{run_id}: a fresh rerun needs a reason (runbook §7.3)")
     problems = _check_fields_agree(rid, fields)
     if problems:
         raise StoreError(f"plan_run {run_id}: " + "; ".join(problems))
@@ -938,7 +1068,8 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
     planned = {"config": config, "stream": fields.get("stream", rid.seed),
                "final": bool(fields.get("final", False)),
                "testset_hash": fields.get("testset_hash"),
-               "parent_checkpoint": fields.get("parent_checkpoint")}
+               "parent_checkpoint": fields.get("parent_checkpoint"),
+               "contract": {"kind": ckind}}
     # Planned again (a rerun): the parent its manifest recorded, not a fresh
     # resolution, so a training planned since cannot make it ambiguous.
     d = paths.run_dir(run_id)
@@ -964,15 +1095,18 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
             raise StoreError(f"{run_id} ran code {old_sha}; a rerun reuses its code, "
                              f"not {new_sha}")
         if old["status"] == "planned":
-            return old
+            return set_aside_resume(run_id, reason) if fresh else old
         if old["status"] == "running":
             raise StoreError(f"{run_id} is running; mark it failed or killed first")
         if old.get("parent") != resolved["parent"]:
             raise StoreError(f"{run_id} was planned to read {old.get('parent')}, not "
                              f"{resolved['parent']}")
         why = f"planned again after {old['status']} ({old.get('reason')})"
-        return set_status(run_id, "planned",
-                          reason=f"{why}: {reason}" if reason else why)
+        if fresh and (d / CLAIM).exists():
+            raise RunBusy(f"{run_id}: a start claim {d / CLAIM} exists; a fresh rerun "
+                          "waits until no link is starting")
+        m = set_status(run_id, "planned", reason=f"{why}: {reason}" if reason else why)
+        return set_aside_resume(run_id, reason) if fresh else m
 
     m = {
         "schema": SCHEMA,
@@ -1023,17 +1157,86 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
     return m
 
 
+def _resume_points(m: Mapping, config: Any = None) -> list[str]:
+    """The run's resume points that exist: RESUME_POINT under each of its
+    save_dirs (``_save_dirs``)."""
+    return sorted(str(Path(x, *RESUME_POINT)) for x in _save_dirs(m, config)
+                  if Path(x, *RESUME_POINT).is_file())
+
+
+def _ran(m: Mapping) -> bool:
+    """Whether the run has been running before (a link of it started)."""
+    return any(h.get("status") == "running" for h in m.get("history") or [])
+
+
+def _retire_checkpoints(m: dict, t: str) -> list[str]:
+    """Move a training's recorded checkpoints to ``retired_checkpoints`` (a
+    fresh start will write those files again from update 0, so no protocol
+    run may plan on them); return their names."""
+    cks = dict(m.get("checkpoints") or {})
+    if not cks:
+        return []
+    m["retired_checkpoints"] = [*(m.get("retired_checkpoints") or []),
+                                *({"name": k, "retired": t, **v}
+                                  for k, v in sorted(cks.items()))]
+    m["checkpoints"] = {}
+    return sorted(cks)
+
+
+def set_aside_resume(run_id: str, reason: str) -> dict:
+    """Rename each save_dir's resume/ of planned training ``run_id`` to
+    resume.set_aside.<UTC time> (never deleted), record the renames and
+    ``reason`` in a history entry, and return the manifest. Its next start
+    trains from update 0 (``plan_run(..., fresh=True)``)."""
+    if not (isinstance(reason, str) and reason.strip()):
+        raise StoreError(f"{run_id}: setting the resume point aside needs a reason")
+    d = paths.run_dir(run_id)
+    m = read_manifest(d)
+    if m["status"] != "planned" or shape_of(m) != "training":
+        raise StoreError(f"{run_id} is a {m['status']} {shape_of(m)} run; only a "
+                         "planned training's resume point is set aside")
+    if (d / CLAIM).exists():
+        raise RunBusy(f"{run_id}: a start claim {d / CLAIM} exists; the resume point "
+                      "is set aside only while no link is starting")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    moved = []
+    for sd in _save_dirs(m):
+        src = sd / RESUME_POINT[0]
+        if not src.exists():
+            continue
+        dst, n = sd / f"{RESUME_POINT[0]}.set_aside.{stamp}", 1
+        while dst.exists():
+            dst, n = sd / f"{RESUME_POINT[0]}.set_aside.{stamp}.{n}", n + 1
+        os.rename(src, dst)
+        moved.append({"from": str(src), "to": str(dst)})
+    note = ("set aside for a fresh start: " + ", ".join(
+        f"{x['from']} -> {x['to']}" for x in moved) if moved else
+        "a fresh start: no resume point to set aside")
+    m["history"].append({"status": m["status"], "time": now_iso(),
+                         "reason": f"{note}: {reason.strip()}", "job": None,
+                         "env_steps": None, "set_aside": moved})
+    atomic_write_json(d / MANIFEST, m)
+    return m
+
+
 def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                env_steps: int | None = None, job: str | None = None,
                host: str | None = None, gpu: str | None = None,
-               resume_from: str | os.PathLike | None = None) -> dict:
+               resume_from: str | os.PathLike | None = None,
+               resume_update: int | None = None) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
     reason. failed or killed -> running is a decision someone made: it needs
     ``resume_from``, an existing resume point, and the run's resume mark
     answering its last failure (``mark_resume``); the mark is consumed and
-    its author, time and reason go in the history entry. Running records the
+    its author, time and reason go in the history entry. Every move to
+    running with ``resume_from`` records "resumed from <path> at u<N>"
+    (``resume_update``, the resume point's update) in its reason and the
+    entry's ``resumed_from``. A training that ran before and moves to running
+    without one starts from update 0: the reason says so, and its recorded
+    checkpoints move to ``retired_checkpoints``, so no protocol run plans on
+    a file the new attempt will write again. Running records the
     Slurm job (one per segment), host and GPU and the first start, and for a
     protocol run that reads a checkpoint, the sha256 of the real file
     (``parent_checkpoint_sha256``); a later move to running refuses a file
@@ -1052,13 +1255,23 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if status in ("failed", "killed") and not reason:
         raise StoreError(f"{m['run_id']}: {status} needs a reason")
     mark = None
+    t = now_iso()
+    where = None if resume_from is None else os.path.abspath(resume_from)
+    at = "" if resume_update is None else f" at u{int(resume_update)}"
+    why = None
     if status == "running" and old in STOPPED:
         mark = _resume_mark_for(d, m, resume_from)
-        why = (f"resumed from {os.path.abspath(resume_from)} after it was {old} "
+        why = (f"resumed from {where}{at} after it was {old} "
                f"({str(m.get('reason'))[:300]}); pm resume by {mark['by']} at "
                f"{mark['time']}: {mark['reason']}")
-        reason = f"{why}; {reason}" if reason and reason != why else why
-    t = now_iso()
+    elif status == "running" and where is not None:
+        why = f"resumed from {where}{at}"
+    elif status == "running" and _ran(m) and shape_of(m) == "training":
+        retired = _retire_checkpoints(m, t)
+        why = ("started again from update 0 without a resume point"
+               + (f"; its recorded checkpoints {retired} are retired" if retired else ""))
+    if why is not None:
+        reason = f"{reason}; {why}" if reason else why
     if status == "running":
         _record_parent_sha(m)
         m["started"] = m["started"] or t
@@ -1075,8 +1288,11 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     entry = {"status": status, "time": t, "reason": reason,
              "job": str(job) if job else None,
              "env_steps": None if env_steps is None else int(env_steps)}
+    if status == "running" and where is not None:
+        entry["resumed_from"] = {"path": where, "update": (
+            None if resume_update is None else int(resume_update))}
     if mark is not None:
-        entry["resume"] = {"from": os.path.abspath(resume_from), "by": mark["by"],
+        entry["resume"] = {"from": where, "by": mark["by"],
                            "job": mark.get("job"), "time": mark["time"],
                            "reason": mark["reason"]}
     m["history"].append(entry)
@@ -1244,7 +1460,10 @@ def record_checkpoint(run: str | os.PathLike, path: str | os.PathLike,
     real = Path(os.path.realpath(path))
     if checkpoint_label(real.name, rid.thread) is None:
         raise StoreError(f"{m['run_id']}: {real.name} is not a checkpoint a run id can name")
-    if not any(_same_path(real.parent, x) for x in _training_dirs(m["run_id"])):
+    # The directory given and the manifest read, never a path rebuilt from
+    # PM_ROOT: a PM_ROOT that differs from where the run directory is would
+    # otherwise stop the training at its first step target.
+    if not any(_same_path(real.parent, x) for x in _training_dirs_of(d, m)):
         raise StoreError(f"{m['run_id']}: {real} is not in its run directory or save_dir")
     sha = contract._cached_sha256(str(real))
     if sha is None:
@@ -1912,12 +2131,15 @@ def writer_may_be_live(rec: Mapping, me: Mapping | None = None,
 
 
 def _trains_nothing(contract_kind: str | None) -> bool:
-    """Whether runs of this contract kind train nothing (a kind with no
-    learner: iw-transplant), so 0 environment steps is their complete count."""
+    """Whether runs of this contract kind take no environment step, so 0 is
+    their complete count: a kind with no learner (iw-transplant), or one whose
+    entry says ``env_steps`` 0 (ictx-decode-pretrain, which trains on
+    synthetic sequences)."""
     if contract_kind is None:
         return False
     spec = contract.load()["kinds"].get(contract_kind, {})
-    return spec.get("stage") == "train" and "learner" in spec and spec["learner"] is None
+    return spec.get("stage") == "train" and (
+        ("learner" in spec and spec["learner"] is None) or spec.get("env_steps") == 0)
 
 
 def _env_steps_problems(m: Mapping) -> list[str]:
@@ -1934,11 +2156,12 @@ def _env_steps_problems(m: Mapping) -> list[str]:
         return ["complete training without environment steps"]
     if _trains_nothing(kind):
         return [] if steps == 0 else [
-            f"a {kind} training trains nothing, so its environment steps are 0, "
-            f"not {steps}"]
+            f"a {kind} training takes no environment step, so its environment steps "
+            f"are 0, not {steps}"]
     if steps <= 0:
         return [f"complete training with {steps} environment steps; only a kind that "
-                "trains nothing (iw-transplant) ends at 0"]
+                "takes no environment step (iw-transplant, ictx-decode-pretrain) ends "
+                "at 0"]
     return []
 
 
@@ -2139,6 +2362,13 @@ class TrainingHook:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(token)
+        except BaseException:
+            # TAKEOVER is ours by O_EXCL; a lock without our token (ENOSPC,
+            # EDQUOT) would block every takeover for TAKEOVER_STALE_S.
+            with contextlib.suppress(OSError):
+                lock.unlink()
+            raise
+        try:
             try:
                 got = self._read_claim(self.claim_path)
             except FileNotFoundError:
@@ -2148,16 +2378,32 @@ class TrainingHook:
                               "changed while this process judged it")
             aside = self.run_dir / f"{CLAIM}.taken.{token}"
             os.rename(self.claim_path, aside)
+            keep = False
             try:
-                if _record_key(self._read_claim(aside)) != _record_key(seen):
-                    with contextlib.suppress(FileExistsError):
+                try:
+                    same = _record_key(self._read_claim(aside)) == _record_key(seen)
+                except Exception:                        # noqa: BLE001 (unreadable: not ours)
+                    same = False
+                if not same:
+                    try:
                         os.link(aside, self.claim_path)
+                    except FileExistsError:
+                        pass                             # a claim made since stands
+                    except OSError as exc:
+                        # The renamed file is a live writer's claim: never
+                        # deleted when it could not be put back.
+                        keep = True
+                        raise RunBusy(f"{self.run_dir.name}: the start claim changed "
+                                      f"while this process took it over, and putting "
+                                      f"it back failed ({exc!r}); it is left at "
+                                      f"{aside}") from exc
                     raise RunBusy(f"{self.run_dir.name}: the start claim "
                                   f"{self.claim_path} changed while this process took "
                                   "it over; put back")
             finally:
-                with contextlib.suppress(FileNotFoundError):
-                    aside.unlink()
+                if not keep:
+                    with contextlib.suppress(FileNotFoundError):
+                        aside.unlink()
         finally:
             if _file_token(lock) == token:
                 with contextlib.suppress(FileNotFoundError):
@@ -2253,34 +2499,18 @@ class TrainingHook:
 
     def _start_reason(self, m: Mapping, resume_from: str | None) -> str | None:
         """The takeover notes the move to running records: a claim or a
-        running heartbeat of a writer that stopped, and where this start
-        resumes. A failed or killed run needs its resume point and a resume
-        mark (``_resume_mark_for``; set_status writes that part)."""
-        status = m["status"]
+        running heartbeat of a writer that stopped. set_status adds where the
+        start resumes, or that it starts from update 0. A failed or killed
+        run needs its resume point and a resume mark (``_resume_mark_for``)."""
         where = None
         if resume_from is not None:
             where = os.path.abspath(resume_from)
             if not os.path.isfile(where):
                 raise StoreError(f"{m['run_id']}: the resume point {where} does not exist")
-        if status in STOPPED:
+        if m["status"] in STOPPED:
             _resume_mark_for(self.run_dir, m, where)
         notes = [n for n in (self._claim_why, self._ended_why) if n]
-        if not notes:
-            return None
-        if status == "running":
-            notes.append(f"resumed from {where}" if where else
-                         "started again without a resume point")
-        return "; ".join(notes)
-
-    def _resume_points(self, m: Mapping, config: Any) -> list[str]:
-        """The run's resume points that exist (RESUME_POINT under the
-        save_dirs its planned config, its first link and this config name)."""
-        dirs = {v for v in (_flatten(m.get("config")).get("save_dir"),
-                            (m.get("derived") or {}).get("save_dir"),
-                            _flatten(config).get("save_dir"))
-                if isinstance(v, str) and v.strip()}
-        return sorted(str(Path(x, *RESUME_POINT)) for x in dirs
-                      if Path(x, *RESUME_POINT).is_file())
+        return "; ".join(notes) if notes else None
 
     def start(self, config: Any, resume_from: str | os.PathLike | None = None,
               update: int | None = None, env_steps: int | None = None) -> None:
@@ -2296,15 +2526,19 @@ class TrainingHook:
             m = read_manifest(self.run_dir)
             rid = parse_run_id(m["run_id"])
             reason = self._start_reason(m, None if resume_from is None else str(resume_from))
-            if resume_from is None and any(h.get("status") == "running"
-                                           for h in m["history"]):
-                points = self._resume_points(m, config)
+            if resume_from is None and _ran(m):
+                points = _resume_points(m, config)
                 if points:
+                    fresh = ("" if m["status"] != "planned" else
+                             f", or start it over from update 0: `pm plan --rerun "
+                             f"{m['run_id']} --fresh --reason TEXT` "
+                             "(store.plan_run(..., fresh=True)) sets the resume "
+                             "point aside and logs why")
                     raise ResumeRequired(
                         f"{m['run_id']} already ran and has the resume point "
                         f"{points[0]}; a fresh start would train from update 0 in "
                         "the same save_dir. Continue it (--continue_from "
-                        f"{points[0]}); the run is left as it is")
+                        f"{points[0]}){fresh}; the run is left as it is")
             ckind = (m.get("contract") or {}).get("kind")
             if ckind is not None:
                 contract.check(ckind, m["arm"], config, run_model=model_family(rid.model))
@@ -2328,7 +2562,8 @@ class TrainingHook:
                               f"{self.claim_path} is gone or another's; another "
                               "process took the run while this one started")
             set_status(self.run_dir, "running", reason=reason, job=self.me["job"],
-                       host=self.me["host"], gpu=gpu, resume_from=resume_from)
+                       host=self.me["host"], gpu=gpu, resume_from=resume_from,
+                       resume_update=update)
         except BaseException:
             self._release_claim()
             raise
@@ -2630,11 +2865,16 @@ class Verdict:
     run_id: str
     valid: bool
     problems: list[str]
+    # Things worth a look that do not make the run invalid (a leftover
+    # resume mark).
+    warnings: list[str] = dataclasses.field(default_factory=list)
 
     def __str__(self) -> str:
+        warn = "".join(f"\n    ~ {w}" for w in self.warnings)
         if self.valid:
-            return f"valid    {self.run_id}"
-        return f"INVALID  {self.run_id}\n" + "\n".join(f"    - {p}" for p in self.problems)
+            return f"valid    {self.run_id}{warn}"
+        return (f"INVALID  {self.run_id}\n" + "\n".join(f"    - {p}" for p in self.problems)
+                + warn)
 
 
 def _manifest_problems(d: Path, m: Mapping) -> list[str]:
@@ -2709,6 +2949,10 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
         if not m["ended"]:
             problems.append("complete without an end time")
         problems += _env_steps_problems(m)
+        ckind = (m.get("contract") or {}).get("kind")
+        if shape == "training" and ckind:
+            problems += _decode_record_problems(
+                m, contract.load()["kinds"].get(ckind, {}))
         w = writable_paths(d)
         if w:
             problems.append(f"complete but writable: {w[:3]}{' ...' if len(w) > 3 else ''}")
@@ -2727,13 +2971,42 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
             problems += score_mod.summary_problems(d)
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
-    verdict = Verdict(m["run_id"], not problems, problems)
+    verdict = Verdict(m["run_id"], not problems, problems, _mark_warnings(d, m))
     if write and m["status"] in ("complete", "failed", "killed"):
+        # Hashing the checkpoints takes a while: a marked continuation may
+        # have moved the run to running since, and writing the old manifest
+        # back would undo that. Write only if it is unchanged.
+        try:
+            unchanged = read_manifest(d) == m
+        except (StoreError, json.JSONDecodeError):
+            unchanged = False
+        if not unchanged:
+            verdict.warnings.append("the manifest changed while it was validated; "
+                                    "the verdict was not written")
+            return verdict
         m["validation"] = {"verdict": "valid" if verdict.valid else "invalid",
                            "time": now_iso(), "problems": problems,
+                           "warnings": verdict.warnings,
                            "contract_sha256": contract.CONTRACT_V1_SHA256}
         write_into_run(d, MANIFEST, lambda p: atomic_write_json(p, m))
     return verdict
+
+
+def _mark_warnings(d: Path, m: Mapping) -> list[str]:
+    """A resume mark that waits for nothing: the run is not failed or killed,
+    or the mark answers an earlier failure."""
+    try:
+        mark = _read_mark(d)
+    except StoreError as exc:
+        return [str(exc)]
+    if mark is None:
+        return []
+    who = f"{RESUME_MARK} by {mark.get('by')} at {mark.get('time')}"
+    if m.get("status") not in STOPPED:
+        return [f"{who} is left over: the run is {m.get('status')}"]
+    if mark.get("answers") != _failure_of(m):
+        return [f"{who} answers an earlier failure, not the run's last"]
+    return []
 
 
 def all_runs() -> list[Path]:

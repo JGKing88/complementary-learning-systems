@@ -45,9 +45,12 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
     B2's arena_stream and B13's ckpt_step_targets and stop_at_last_step_target
     at the top level, B13's encoded_state_unit_var in the agent block. The
     in-context agent gets its three-layer GRU at width 512 and B13's
-    lifetime_order "stream"; the aided arms use
-    what they are allowed (the auxiliary losses, and the grid code for
-    grid-aided)."""
+    lifetime_order "stream". grid-aided uses what it is allowed (the
+    auxiliary losses and the grid code). xi-aided is an aided lifetimes
+    config (contract kind ictx-aided-train): the displacement loss at 2.0, the
+    goal loss off, and the stand-in decode pretraining file ``dpre_file()`` by
+    path and sha256; a store test that ties it to a real pretraining
+    overrides those two fields (``aided_parent``)."""
     cfg = copy.deepcopy(agenthash_config())
     ag = cfg["agent"]
     xi = arm in ("xi", "xi-aided")
@@ -58,10 +61,13 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
     if model == "ictx":
         ag.update(rnn_cell="gru", num_rnn_layers=3, hidden_size=512)
         cfg["lifetime_order"] = "stream"            # B13's field; frozen for ictx
-    if arm in ("xi-aided", "grid-aided"):
-        ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0)
     if arm == "grid-aided":
-        ag["input_grid_code"] = True
+        ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0, input_grid_code=True)
+    if arm == "xi-aided":
+        ag.update(aux_goal_weight=0.0, aux_disp_weight=2.0)
+        f = dpre_file()
+        cfg.update(decode_pretrain_steps=0, decode_pretrain_parent=str(f),
+                   decode_pretrain_parent_sha256=contract.file_sha256(f))
     cfg["arena_stream"] = stream_file(42)
     cfg["ckpt_step_targets"] = list(STEP_TARGETS)
     cfg["stop_at_last_step_target"] = True
@@ -70,6 +76,76 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
 
 def iw_config(arm: str = "noxi") -> dict:
     return train_config("iw", arm)
+
+
+DPRE_ID = "T4-ictx-gru512-dpre-xi-aided-s42"
+AIDED_ID = "T4-ictx-gru512-xi-aided-s43"
+
+
+def dpre_file() -> Path:
+    """A stand-in for a decode pretraining's navigate_final.pt, outside any
+    run directory of the temporary store."""
+    f = paths.root() / "stand_in" / "navigate_final.pt"
+    if not f.exists():
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"a decode pretraining's zero-update checkpoint")
+    return f
+
+
+def dpre_config(seed: int = 42) -> dict:
+    """B15's decode pretraining (contract kind ictx-decode-pretrain): the
+    aided lifetimes' own flags with the contract's recipe, at the kind's seed
+    42, keeping clear of seed 43's stream, with no step targets."""
+    cfg = train_config("ictx", "xi-aided")
+    for k in ("decode_pretrain_parent", "decode_pretrain_parent_sha256"):
+        cfg.pop(k)
+    cfg.update(seed=seed, arena_stream=stream_file(seed), decode_pretrain_steps=20000,
+               decode_pretrain_batch=256, decode_pretrain_seq=400,
+               decode_pretrain_lr=1e-3,
+               decode_pretrain_exclude_streams=[stream_file(43)],
+               ckpt_step_targets=[], stop_at_last_step_target=False)
+    return cfg
+
+
+DPRE_RECORD = {"steps": 20000, "batch": 256, "seq": 400, "lr": 1e-3, "grad_clip": 1.0,
+               "view_columns_zeroed": [40, 72]}
+
+
+def make_dpre(tid: str = DPRE_ID, status: str = "complete", record: dict | None = None,
+              body: bytes = b"decode pretraining checkpoint") -> Path:
+    """The decode pretraining ``tid`` as B15's train_navigate leaves it: its
+    save_dir the run's ckpts/, decode_pretrain.json there (``record``, or
+    DPRE_RECORD), navigate_final.pt written and recorded, ended at 0
+    environment steps. Returns navigate_final.pt."""
+    t = store.parse_run_id(tid)
+    ckpts = paths.run_dir(tid) / "ckpts"
+    cfg = dpre_config(t.seed)
+    cfg["save_dir"] = str(ckpts)
+    store.plan_run(tid, "training", {"config": cfg,
+                                      "contract_kind": "ictx-decode-pretrain"})
+    store.set_status(tid, "running", job="100")
+    ckpts.mkdir(parents=True, exist_ok=True)
+    (ckpts / "decode_pretrain.json").write_text(json.dumps(
+        DPRE_RECORD if record is None else record))
+    f = ckpts / "navigate_final.pt"
+    f.write_bytes(body)
+    store.record_checkpoint(tid, f)
+    if status == "complete":
+        store.set_status(tid, "complete", env_steps=0)
+    elif status != "running":
+        store.set_status(tid, status, reason="test: an infrastructure failure")
+    return f
+
+
+def aided_config(seed: int = 43, parent: Path | None = None) -> dict:
+    """An aided lifetimes config (ictx-aided-train) at ``seed`` whose
+    decode_pretrain_parent is ``parent`` (by default the stand-in file) by
+    path and sha256."""
+    cfg = train_config("ictx", "xi-aided")
+    f = dpre_file() if parent is None else Path(parent)
+    cfg.update(seed=seed, arena_stream=stream_file(seed), decode_pretrain_parent=str(f),
+               decode_pretrain_parent_sha256=contract.file_sha256(f))
+    return cfg
 
 
 TRAIN_KINDS = {"iw": "iw-pretrain", "meta": "meta-train", "ictx": "ictx-train"}

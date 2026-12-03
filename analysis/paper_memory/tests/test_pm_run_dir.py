@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -319,7 +320,12 @@ def test_a_requeue_that_continues_from_its_resume_point_ends_the_run(env, tmp_pa
     why = m["history"][2]["reason"]
     assert "Slurm job 777" in why and "stopped without LINK_DONE" in why
     assert "Slurm requeued job 777 since it wrote (restart 0 -> 1)" in why
-    assert why.endswith(f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'}")
+    # Round 9 item 1: the reason names the resume point's update, which
+    # train_navigate passes from the checkpoint it loaded.
+    at = m["history"][2]["resumed_from"]
+    assert at["path"] == str(d / "ckpts" / "resume" / "latest.pt")
+    assert isinstance(at["update"], int) and at["update"] > 0
+    assert why.endswith(f"resumed from {at['path']} at u{at['update']}")
 
 
 def test_a_link_killed_hard_is_resumed_by_another_job(env, tmp_path):
@@ -370,9 +376,9 @@ def test_an_interrupted_link_is_killed_and_continues_from_its_resume_point(env, 
     _continue(env, d, SLURM_JOB_ID="779")
     m = _ends_complete(rid, d, ["planned", "running", "killed", "running", "complete"],
                        ["777", "779"])
-    assert m["history"][3]["reason"].startswith(
-        f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'} after it was killed "
-        "(KeyboardInterrupt")
+    assert re.match(re.escape(f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'}")
+                    + r" at u\d+ after it was killed \(KeyboardInterrupt",
+                    m["history"][3]["reason"]), m["history"][3]["reason"]
     assert m["history"][3]["resume"]["reason"] == "test: interrupted by hand"
     assert not (d / store.RESUME_MARK).exists()
 

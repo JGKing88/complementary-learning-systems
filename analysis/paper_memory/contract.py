@@ -21,12 +21,18 @@ Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
 Agent-HaSH has ``noxi`` only.
 
 Trainer kinds (``iw-pretrain``, ``iw-transplant``, ``meta-train``,
-``ictx-train``, ``ictx-ppo-train``) take a TrainConfig, as the dataclass or
-as the mapping ``asdict`` makes. ``iw-transplant`` (Agent-HaSH's controller in
-the in-weights layout, no training) has no learner, and is read below with
-the differences its entry's ``about`` lists: its source checkpoint by path
-and sha256 in place of the arena source and the budget. Every one is checked against the environment, reward-input,
-input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
+``ictx-train``, ``ictx-ppo-train``, ``ictx-decode-pretrain``,
+``ictx-aided-train``) take a TrainConfig, as the dataclass or as the mapping
+``asdict`` makes. ``iw-transplant`` (Agent-HaSH's controller in the in-weights
+layout, no training) has no learner, and is read below with the differences
+its entry's ``about`` lists: its source checkpoint by path and sha256 in place
+of the arena source and the budget. A kind with ``arms`` takes only those
+arms: the in-context agent's xi-aided arm trains only as
+``ictx-decode-pretrain`` (B15's decode pretraining: its recipe, its seed and
+the streams it keeps clear of, no budget) and ``ictx-aided-train`` (the
+lifetimes, which name the pretraining's file by path and sha256 under the
+kind's ``pretraining`` entry). Every one is checked against the environment,
+reward-input, input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
 network groups, the kind's own entries (``lifetime_order`` for the in-context
 kinds), the arena source (``arena_stream``, ``place_region`` and the other
 generator flags; arena_stream must be the store's stream file for the config
@@ -95,7 +101,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "6104b977e77c12afdf6590f5963dcb176ed1a24f9972fd947a39385648ada9f3"
+CONTRACT_V1_SHA256 = "94f9d2faaa407bd56b67e1c4cf951101c146d2d9ee89ba79a36b127e37baf5af"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -690,18 +696,83 @@ def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
     return out
 
 
+def _check_serves(spec: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
+    """A pretraining shared by several seeds' trainings: its own seed is the
+    kind's ``seed``, and it keeps clear of the other served seeds' streams,
+    naming exactly their store stream files under ``exclude_streams_key``."""
+    group = f"kind ({kind})"
+    out = []
+    seed = cfg.get("seed", _MISSING)
+    if not _same(spec["seed"], seed):
+        out.append(Mismatch(group, "seed", spec["seed"], seed, note=(
+            f"seed = {seed!r}, but the pretraining that serves seeds "
+            f"{spec['serves_seeds']} runs at seed {spec['seed']}")))
+    key = spec["exclude_streams_key"]
+    want = sorted(str(stream_path(s)) for s in spec["serves_seeds"] if s != spec["seed"])
+    hits = _lookup(cfg, key)
+    if not hits:
+        out.append(Mismatch(group, key, want, _MISSING))
+    for path, got in hits:
+        ok = (isinstance(got, (list, tuple)) and len(got) == len(want)
+              and all(isinstance(x, (str, Path)) and str(x).strip() for x in got)
+              and sorted(str(Path(x).resolve()) for x in got)
+              == sorted(str(Path(w).resolve()) for w in want))
+        if not ok:
+            out.append(Mismatch(group, path, want, got, note=(
+                f"{path} = {got!r}; it must name exactly the store's stream files of "
+                f"the other seeds this pretraining serves ({want})")))
+    return out
+
+
+def _check_pretraining(pre: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
+    """A training forked from a pretraining names its file (``config_key``,
+    an absolute path to ``file``) and that file's sha256 (``sha256_key``);
+    the file must have it. The store ties the file to the pretraining's own
+    record (``store._decode_parent_problems``)."""
+    group = f"pretraining ({kind})"
+    key, skey, name = pre["config_key"], pre["sha256_key"], pre["file"]
+    want = f"the absolute path of a {pre['kind']} training's {name}"
+    hits = _lookup(cfg, key) or [(key, _MISSING)]
+    shas = _lookup(cfg, skey) or [(skey, _MISSING)]
+    out = []
+    for path, got in hits:
+        if not (isinstance(got, str) and os.path.isabs(got)
+                and os.path.basename(got) == name):
+            out.append(Mismatch(group, path, want, got))
+            continue
+        sha = _cached_sha256(got)
+        for spath, recorded in shas:
+            if not (isinstance(recorded, str) and len(recorded) == 64):
+                out.append(Mismatch(group, spath, f"the sha256 of {got}", recorded))
+            elif sha != recorded:
+                out.append(Mismatch(group, spath, recorded, sha, note=(
+                    f"{path} = {got!r} is not a readable file" if sha is None else
+                    f"{path} = {got!r} has sha256 {sha}, not {recorded}, which "
+                    f"{spath} names")))
+    return out
+
+
 def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[Mismatch]:
     spec = c["kinds"][kind]
-    out = _model_groups(c, spec["model"], arm, cfg, returns=bool(spec["returns"]),
-                        learner=spec["learner"])
+    out = []
+    if "arms" in spec and arm not in spec["arms"]:
+        out.append(Mismatch(f"kind ({kind})", "arm", spec["arms"], arm, note=(
+            f"arm {arm!r} does not train as {kind}, whose arms are {spec['arms']}")))
+    out += _model_groups(c, spec["model"], arm, cfg, returns=bool(spec["returns"]),
+                         learner=spec["learner"])
     full = _with_defaults(cfg)
     out += _check_fields(f"kind ({kind})", spec.get("config", {}), full)
     if "source" in spec:
         # A transplant trains nothing: its source, not an arena source or a
         # budget; the kind's own entries hold its empty step targets.
         return out + _check_source(spec["source"], full, kind)
+    if "serves_seeds" in spec:
+        out += _check_serves(spec, full, kind)
+    if "pretraining" in spec:
+        out += _check_pretraining(spec["pretraining"], full, kind)
     out += _check_arenas(c["environment"]["arenas"], full)
-    out += _check_budget(c["budget"], full)
+    if spec.get("budget", True) is not False:
+        out += _check_budget(c["budget"], full)
     return out
 
 
