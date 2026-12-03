@@ -6,9 +6,12 @@ subprocesses, so the store sees what a real link or run writes.
 """
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import multiprocessing as mp
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -37,13 +40,23 @@ RID = f"smoke--{TRAIN_ID}"
 
 class FakeSlurm:
     """sbatch and squeue as the launcher calls them. ``jobs`` maps a job id to
-    (name, state); sbatch adds a PENDING job."""
+    (name, state); sbatch adds a PENDING job.
+
+    ``squeue -j`` fails as Slurm 26.05.4's does (measured on the cluster,
+    B7 round 2): any non-numeric id fails the whole call with rc 1 and no
+    output, live ids included; one unknown numeric id gives rc 1 "Invalid
+    job id specified"; several ids give rc 0 and a line per known job.
+    ``accept_then_timeout``: this many sbatch calls take the job, then time
+    out in the client. ``fail_multi``: this many ``squeue -j`` calls of
+    several ids fail with a transient error."""
 
     def __init__(self):
         self.calls: list[tuple[list[str], str | None]] = []
         self.jobs: dict[str, tuple[str, str]] = {}
         self.next = 5000
         self.fail_squeue = False
+        self.accept_then_timeout = 0
+        self.fail_multi = 0
 
     def __call__(self, cmd, input=None, timeout=120):
         self.calls.append((list(cmd), input))
@@ -52,6 +65,9 @@ class FakeSlurm:
             jid = str(self.next)
             name = next(a.split("=", 1)[1] for a in cmd if a.startswith("--job-name="))
             self.jobs[jid] = (name, "PENDING")
+            if self.accept_then_timeout > 0:
+                self.accept_then_timeout -= 1
+                raise subprocess.TimeoutExpired(cmd, timeout)
             return subprocess.CompletedProcess(cmd, 0, f"{jid}\n", "")
         if cmd[0] == "squeue":
             if self.fail_squeue:
@@ -61,8 +77,15 @@ class FakeSlurm:
                 return subprocess.CompletedProcess(cmd, 0, out, "")
             ids = cmd[cmd.index("-j") + 1].split(",")
             fmt = cmd[cmd.index("-o") + 1]
+            bad = [j for j in ids if not j.isdigit()]
+            if bad:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", f"squeue: error: Invalid job id: {bad[0]}\n")
+            if len(ids) > 1 and self.fail_multi > 0:
+                self.fail_multi -= 1
+                return subprocess.CompletedProcess(cmd, 1, "", "Socket timed out")
             known = [j for j in ids if j in self.jobs]
-            if not known:
+            if not known and len(ids) == 1:
                 return subprocess.CompletedProcess(
                     cmd, 1, "", "slurm_load_jobs error: Invalid job id specified")
             if fmt == "%e":
@@ -73,6 +96,11 @@ class FakeSlurm:
 
     def sbatches(self) -> list[tuple[list[str], str]]:
         return [(c, i) for c, i in self.calls if c[0] == "sbatch"]
+
+    def squeue_ids(self) -> list[list[str]]:
+        """The ids of every ``squeue -j`` call."""
+        return [c[c.index("-j") + 1].split(",") for c, _ in self.calls
+                if c[0] == "squeue" and "-j" in c]
 
 
 @pytest.fixture
@@ -146,6 +174,39 @@ def _store_bytes() -> dict[str, bytes]:
 
 def _quiet(_line):
     pass
+
+
+def _clean_tree(root=None):
+    return {"sha": SHA, "branch": "test", "snapshot": None, "dirty": False}
+
+
+_STUB = """\
+VERSION = {version}
+
+
+def plan_fields(run_id, *, checkpoint, pretraining, stream, protocol_seed, n_arenas,
+                episodes, driver_args=()):
+    config = {{"driver": "stub", "version": VERSION, "stream": stream,
+              "protocol_seed": protocol_seed, "n_arenas": n_arenas, "schedule": episodes,
+              "checkpoint": checkpoint, "pretraining": pretraining, "final": False}}
+    return {{"config": config, "model": "fake", "method": "stub", "stream": stream,
+            "protocol_seed": protocol_seed, "schedule": episodes, "n_arenas": n_arenas,
+            "parent_checkpoint": checkpoint, "final": False}}
+"""
+STUB_MODULE = "pm_b7_stub_driver"
+
+
+def _stub_code(tmp_path, monkeypatch, version: int, plan: bool = True,
+               driver: str = "stub", models=None) -> Path:
+    """A code directory that holds only a top-level driver module (not
+    importable from the test process), registered as driver ``driver``."""
+    d = tmp_path / f"code_v{version}{'' if plan else '_noplan'}"
+    d.mkdir(exist_ok=True)
+    body = _STUB.format(version=version) if plan else f"VERSION = {version}\n"
+    (d / f"{STUB_MODULE}.py").write_text(body)
+    monkeypatch.setitem(launcher.DRIVERS, driver, launcher.Driver(
+        STUB_MODULE, models=models, smoke_only=models is None))
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +321,9 @@ def test_profiles_match_their_runs(ckpt):
     for p in launcher.PROFILES.values():
         assert p.source and p.time_min <= 360           # runbook §8.1: 6 h or less
         assert (p.role == "train") == (not p.requeue)    # links never requeue; workers do
+        # The coordinator's decision (B7 round 2): no launcher profile asks for an
+        # A100; link_start records the GPU each link got.
+        assert p.gres == "gpu:1"
 
 
 # ---------------------------------------------------------------------------
@@ -336,18 +400,59 @@ def test_plan_refuses_a_missing_checkpoint(tmp_path, ckpt):
     assert "does not exist" in "\n".join(lines)
 
 
-def test_a_paper_protocol_run_needs_the_drivers_plan_fields(tmp_path, ckpt):
-    """B6's driver must say what config it will plan (plan_fields); until it
-    does, pm plan refuses paper protocol runs and writes nothing."""
+def _paper_protocol_tranche(tmp_path, ckpt) -> Path:
+    return _tranche(tmp_path, [{"pretraining": "T1-agenthash-noxi-s42@final",
+                                "checkpoint_path": str(ckpt), "schedules": [100],
+                                "n_arenas": 30, "protocol_seeds": [0]}],
+                    name="T1-first", profile="worker")
+
+
+def test_a_paper_protocol_run_needs_the_drivers_plan_fields(tmp_path, ckpt, monkeypatch):
+    """A driver must say what config it will plan (plan_fields); a driver
+    without it (here a stub module) gets no paper protocol run planned, and
+    nothing is written."""
+    code = _stub_code(tmp_path, monkeypatch, 1, plan=False, driver="agenthash",
+                      models=("agenthash",))
+    monkeypatch.setattr(launcher, "tree_code", _clean_tree)
     lines = []
-    tp = _tranche(tmp_path, [{"pretraining": "T1-agenthash-noxi-s42@final",
-                              "checkpoint_path": str(ckpt), "schedules": [100],
-                              "n_arenas": 30, "protocol_seeds": [0]}],
-                  name="T1-first", profile="worker")
-    assert launcher.plan(tp, out=lines.append) == 1
-    assert "analysis.paper_memory.protocol" in "\n".join(lines)
+    assert launcher.plan(_paper_protocol_tranche(tmp_path, ckpt), code_dir=code,
+                         out=lines.append) == 1
+    text = "\n".join(lines)
+    assert f"the driver {STUB_MODULE} has no plan_fields" in text, text
     assert not paths.run_dir("T1-agenthash-noxi-s42@final--30x100--p0").exists()
     assert not launcher.todo_dir().exists() or not list(launcher.todo_dir().iterdir())
+
+
+def test_plan_refuses_paper_runs_from_a_dirty_tree(tmp_path, ckpt, monkeypatch):
+    """Item 6: a paper run's config is built by the code dir's code, so pm plan
+    takes only committed code for paper kinds; smoke runs plan anyway."""
+    monkeypatch.setattr(launcher, "tree_code", lambda root=None: dict(_clean_tree(), dirty=True))
+    lines = []
+    before = _store_bytes()
+    assert launcher.plan(_paper_protocol_tranche(tmp_path, ckpt), out=lines.append) == 1
+    assert "uncommitted changes" in "\n".join(lines) and "nothing written" in lines[0]
+    assert _store_bytes() == before
+    assert launcher.plan(_tranche(tmp_path, [_protocol(ckpt)]), out=_quiet) == 0
+
+
+def test_protocol_runs_are_planned_by_the_code_dirs_driver_in_a_child(tmp_path, ckpt,
+                                                                      monkeypatch):
+    """Item 6: the plan comes from the code dir's driver, run in a child
+    process; the module exists only in that directory."""
+    code = _stub_code(tmp_path, monkeypatch, 7)
+    tp = _tranche(tmp_path, [_protocol(ckpt, driver="stub", protocol_seeds=[0])],
+                  name="B7-stub", profile="smoke-worker")
+    assert launcher.plan(tp, code_dir=code, out=_quiet) == 0
+    (rid,) = [s.run_id for s in launcher.expand(yaml.safe_load(tp.read_text()))]
+    m = store.read_manifest(rid)
+    assert m["config"]["version"] == 7 and m["config"]["driver"] == "stub"
+    assert STUB_MODULE not in sys.modules
+    # From the working tree, which has no such module, nothing is planned.
+    lines = []
+    tp2 = _tranche(tmp_path, [_protocol(ckpt, driver="stub", protocol_seeds=[1])],
+                   name="B7-stub2", profile="smoke-worker")
+    assert launcher.plan(tp2, out=lines.append) == 1
+    assert f"cannot import the driver {STUB_MODULE}" in "\n".join(lines)
 
 
 def test_t1_update_labels_read_navigate_u(monkeypatch):
@@ -448,13 +553,85 @@ def test_dead_and_requeued_claims_go_back_to_todo(tmp_path, ckpt, slurm):
 
 
 def test_claims_stay_when_squeue_cannot_answer(tmp_path, ckpt, slurm):
-    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0])
-    d = launcher.claimed_dir("111")
-    d.mkdir(parents=True)
-    os.rename(launcher.todo_dir() / f"{ids[0]}.json", d / f"{ids[0]}.json")
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1])
+    for job, rid in (("111", ids[0]), ("112", ids[1])):
+        d = launcher.claimed_dir(job)
+        d.mkdir(parents=True)
+        os.rename(launcher.todo_dir() / f"{rid}.json", d / f"{rid}.json")
     slurm.fail_squeue = True
     assert launcher.return_dead_claims("999", out=_quiet) == []
-    assert (d / f"{ids[0]}.json").exists()
+    assert (launcher.claimed_dir("111") / f"{ids[0]}.json").exists()
+    assert (launcher.claimed_dir("112") / f"{ids[1]}.json").exists()
+
+
+def _claim(job: str, rid: str, age_s: float = 0.0) -> Path:
+    d = launcher.claimed_dir(job)
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{rid}.json"
+    os.rename(launcher.todo_dir() / f"{rid}.json", f)
+    if age_s:
+        t = time.time() - age_s
+        os.utime(f, (t, t))
+        os.utime(d, (t, t))
+    return f
+
+
+def test_a_launch_never_steals_a_live_workers_claim(tmp_path, ckpt, slurm):
+    """Item 1, the review's reproduction: pm launch staged its returns in
+    claimed/launcher-<host>-<pid>/ and left it; the next return sent that
+    name to squeue, the real squeue failed the whole call, and the failure
+    read as "every job ended", so RUNNING job 222's claim went back to todo."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B7-steal")
+    slurm.jobs["222"] = ("pm-worker-B7-steal-1", "RUNNING")
+    held = _claim("222", ids[0])
+    _claim("launcher-oldhost-1", ids[1], age_s=2 * launcher.STAGING_STALE_S)
+    fresh = _claim("local-somehost-5", ids[2])
+    tp = tmp_path / "B7-steal.yaml"
+    for _ in range(2):
+        rc, lines = _launch(tp, k=1)
+        assert rc == 0
+        assert held.exists(), lines
+        assert sorted(d.name for d in launcher.claimed_dir().iterdir()) == [
+            "222", "local-somehost-5"]
+    assert (launcher.todo_dir() / f"{ids[1]}.json").exists()      # an idle staging dir
+    assert fresh.exists()                                        # a fresh local one
+    assert slurm.squeue_ids() and all(j.isdigit() for ids_ in slurm.squeue_ids()
+                                      for j in ids_)
+
+
+def test_job_states_never_reads_an_error_as_ended(slurm):
+    slurm.jobs.update({"222": ("w", "RUNNING"), "333": ("w", "PENDING")})
+    assert launcher.job_states(["111", "222", "333", "launcher-x-1"]) == {
+        "222": "RUNNING", "333": "PENDING"}
+    assert launcher.job_states(["111"]) == {}                  # one unknown id: ended
+    assert launcher.job_states(["111", "112"]) == {}            # several: rc 0, no lines
+    slurm.fail_multi = 1                                         # a transient error
+    assert launcher.job_states(["111", "222"]) == {"222": "RUNNING"}
+    slurm.fail_squeue = True
+    assert launcher.job_states(["111", "222"]) == {"111": launcher.UNKNOWN_STATE,
+                                                  "222": launcher.UNKNOWN_STATE}
+    assert all(launcher.holding(s) for s in launcher.job_states(["111"]).values())
+
+
+def test_move_claim_never_recreates_a_file_another_process_took(tmp_path):
+    """Item 2: a claim file is moved to a private name before it is written,
+    so a file another process took (returned) is not written back."""
+    mine = tmp_path / "claimed" / "7001"
+    mine.mkdir(parents=True)
+    todo, done = tmp_path / "todo", tmp_path / "done"
+    todo.mkdir()
+    f = mine / "r.json"
+    f.write_text('{"run_id": "r"}')
+    os.rename(f, todo / "r.json")                        # another process returned it
+    assert launcher.move_claim(f, {"run_id": "r", "x": 1}, done / "r.json") is False
+    assert not f.exists() and not (done / "r.json").exists()
+    assert json.loads((todo / "r.json").read_text()) == {"run_id": "r"}
+    f.write_text('{"run_id": "r"}')                     # todo already holds the run
+    assert launcher.move_claim(f, {"run_id": "r", "x": 2}, todo / "r.json") is False
+    assert json.loads(f.read_text()) == {"run_id": "r"}
+    assert json.loads((todo / "r.json").read_text()) == {"run_id": "r"}
+    assert launcher.move_claim(f, {"run_id": "r", "x": 3}, f) is True
+    assert json.loads(f.read_text())["x"] == 3 and sorted(os.listdir(mine)) == ["r.json"]
 
 
 # ---------------------------------------------------------------------------
@@ -463,12 +640,14 @@ def test_claims_stay_when_squeue_cannot_answer(tmp_path, ckpt, slurm):
 
 @pytest.mark.parametrize("now, time_min, min_min, want", [
     (datetime(2026, 12, 14, 12, 0), 330, 60, ("unchanged", 330, None)),
-    (datetime(2026, 12, 14, 18, 0), 330, 60, ("unchanged", 330, None)),   # ends 23:45 with slack
-    (datetime(2026, 12, 14, 20, 0), 330, 60, ("shortened", 225, None)),
+    (datetime(2026, 12, 14, 17, 30), 330, 60, ("unchanged", 330, None)),  # ends 23:45 with slack
+    (datetime(2026, 12, 14, 18, 0), 330, 60, ("shortened", 315, None)),   # 00:15 with slack
+    (datetime(2026, 12, 14, 20, 0), 330, 60, ("shortened", 195, None)),
     (datetime(2026, 12, 14, 23, 30), 330, 60, ("held", 330, datetime(2026, 12, 15, 21, 0))),
     (datetime(2026, 12, 15, 3, 0), 330, 60, ("held", 330, datetime(2026, 12, 15, 21, 0))),
     (datetime(2026, 12, 15, 21, 0), 330, 60, ("unchanged", 330, None)),
-    (datetime(2026, 12, 14, 22, 0), 240, 45, ("shortened", 105, None)),
+    (datetime(2026, 12, 14, 22, 0), 240, 45, ("shortened", 75, None)),
+    (datetime(2026, 12, 14, 23, 0), 240, 45, ("held", 240, datetime(2026, 12, 15, 21, 0))),
 ])
 def test_fit_window(now, time_min, min_min, want):
     f = launcher.fit_window(time_min, min_min, now=now)
@@ -541,12 +720,13 @@ def _only_batch() -> str:
 
 def test_a_chain_resumes_on_link_done_and_stops_at_training_done(tmp_path, slurm,
                                                                 monkeypatch):
+    monkeypatch.setattr(launcher, "_gpu_name", lambda: "NVIDIA A100 80GB PCIe")
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
     rc, lines = _launch(tp)
     assert rc == 0 and slurm.snapshots and len(slurm.sbatches()) == 1
     args, script = slurm.sbatches()[0]
-    assert f"--job-name=pm-{RID}" in args and "--no-requeue" in args
+    assert f"--job-name=pm-{RID}" in args and "--no-requeue" in args and "--gres=gpu:1" in args
     assert "--partition=ou_bcs_normal,pi_fiete" in args and "--time=0:15:00" in args
     batch = _only_batch()
     assert f"scripts/pm worker --link {RID} --batch {batch}" in script
@@ -581,6 +761,10 @@ def test_a_chain_resumes_on_link_done_and_stops_at_training_done(tmp_path, slurm
     assert start["argv"][start["argv"].index("--exit_before_slurm_end_min") + 1] == "3"
     assert [e for e in ev if e["event"] == "link_end"][-1]["outcome"] == "training_done"
     assert len(slurm.sbatches()) == 2                       # nothing after TRAINING_DONE
+    starts = [e for e in ev if e["event"] == "link_start"]
+    assert [(e["job"], e["gpu"], e["host"], e["code"]) for e in starts] == [
+        (job1, "NVIDIA A100 80GB PCIe", socket.gethostname(), SHA),
+        (job2, "NVIDIA A100 80GB PCIe", socket.gethostname(), SHA)]
     m = store.read_manifest(RID)
     assert job2 == "5002"
     assert m["status"] == "complete" and m["slurm_jobs"] == [job1, job2]
@@ -620,6 +804,77 @@ def test_a_second_link_job_for_a_live_run_does_not_start(tmp_path, slurm, monkey
     assert end["outcome"] == "refused" and live in end["note"]
 
 
+def test_a_link_refuses_a_run_that_ran_other_code(tmp_path, slurm, monkeypatch):
+    """Item 4: a link runs only the code its run ran."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    launcher.record_code(RID, {"sha": "f" * 40, "snapshot": "/elsewhere"})
+    rc, lines = _launch(tp)
+    assert slurm.sbatches() == [] and any("it ran code" in ln for ln in lines)
+    assert _link(slurm, monkeypatch, _only_batch()) == 5        # a hand submission
+    assert launcher.links_run(RID) == 0 and store.read_manifest(RID)["status"] == "planned"
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == "refused" and end["rc"] == 5 and "f" * 40 in end["note"]
+
+
+def test_a_failed_submit_leaves_the_code_unrecorded(tmp_path, slurm, monkeypatch):
+    """Item 10: the code is recorded after a successful submit; a link that
+    starts with none recorded records its batch's."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    with monkeypatch.context() as m:
+        m.setattr(launcher, "sbatch", lambda *a, **k: (_ for _ in ()).throw(
+            launcher.LaunchError("sbatch refused: test")))
+        rc, lines = _launch(tp)
+    assert any(ln.startswith("refuse") and "sbatch refused" in ln for ln in lines)
+    assert store.read_manifest(RID)["code"]["sha"] is None
+    assert _link(slurm, monkeypatch, _only_batch()) == 0
+    assert store.read_manifest(RID)["code"]["sha"] == SHA
+
+
+def test_a_timed_out_sbatch_that_slurm_took_is_not_submitted_again(slurm):
+    """Item 5: the client timed out, but Slurm took the job; squeue shows it,
+    so it is not submitted twice."""
+    slurm.accept_then_timeout = 1
+    args = ["--job-name=pm-T4-ictx-gru512-xi-s42"]
+    assert launcher.sbatch(args, "#!/bin/bash\n", sleep=lambda s: None) == "5001"
+    assert len(slurm.sbatches()) == 1 and list(slurm.jobs) == ["5001"]
+
+
+def test_of_two_links_of_one_run_the_lower_job_proceeds(tmp_path, slurm, monkeypatch):
+    """Item 5's tie-break: a retried sbatch that Slurm took twice (squeue did
+    not answer) gives two links; the lower job id runs, the other refuses."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    slurm.jobs["5002"] = (f"pm-{RID}", "PENDING")        # the duplicate
+    assert _link(slurm, monkeypatch, _only_batch()) == 3   # 5002 starts first: refused
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["job"] == "5002" and "5001" in end["note"]
+    assert _link(slurm, monkeypatch, _only_batch()) == 0   # 5001
+    assert launcher.links_run(RID) == 1
+    # A link that started the trainer holds the run against a lower job id.
+    launcher.chain_event(RID, "trainer_start", job="6000", link=2, mode="continue", argv=[])
+    jobs = [("6000", f"pm-{RID}", "RUNNING"), ("5999", f"pm-{RID}", "PENDING"),
+            ("6001", f"pm-{RID}", "PENDING"), ("5000", "pm-other", "RUNNING")]
+    assert launcher.link_holders(RID, "5999", jobs) == ["6000"]
+    assert launcher.link_holders(RID, "6001", jobs) == ["6000", "5999"]
+
+
+def test_a_torn_chain_line_is_skipped_and_reported(tmp_path, slurm, capsys):
+    """Item 8: a torn line never stops a chain or pm launch."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    launcher.chain_event(RID, "rerun", reason="test", was="failed", was_reason=None)
+    with open(launcher.chain_path(RID), "ab") as f:
+        f.write(b'{"time": "2026-12-02T10:00:00", "event": "link_st')
+    rc, lines = _launch(tp)
+    assert rc == 0 and len(slurm.sbatches()) == 1
+    ev = launcher.chain_events(RID)
+    assert [e["event"] for e in ev] == ["rerun", "submitted"]
+    assert "skipping torn line 2" in capsys.readouterr().err
+
+
 def test_a_fresh_start_into_checkpoints_is_refused(tmp_path, slurm, monkeypatch):
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
@@ -653,6 +908,16 @@ def test_a_broken_chain_resumes_only_after_link_done(tmp_path, slurm, monkeypatc
     assert any("chain resumed" in ln for ln in lines)
 
 
+def test_a_trainer_printing_bytes_that_are_not_utf8_does_not_break_its_link(
+        tmp_path, slurm, monkeypatch):
+    tp = _tranche(tmp_path, [_training(extra=["--bad_bytes", "1"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    assert _link(slurm, monkeypatch, _only_batch()) == 0
+    assert [e for e in launcher.chain_events(RID)
+            if e["event"] == "link_end"][-1]["outcome"] == "link_done"
+
+
 def test_launch_holds_a_job_that_would_cross_the_maintenance_window(tmp_path, slurm,
                                                                    monkeypatch):
     tp = _tranche(tmp_path, [_training()])
@@ -664,13 +929,20 @@ def test_launch_holds_a_job_that_would_cross_the_maintenance_window(tmp_path, sl
 
 
 def test_trainings_at_once_are_capped(tmp_path, slurm):
-    for i in range(launcher.MAX_TRAININGS):
+    assert not launcher._is_training_job("xx-T4-ictx-gru512-xi-s42")
+    assert launcher._is_training_job("pm-T4-ictx-gru512-xi-s42")
+    slurm.jobs["99"] = ("xx-T4-ictx-gru512-xi-s99", "RUNNING")   # not the launcher's
+    for i in range(launcher.MAX_TRAININGS - 1):
+        slurm.jobs[str(100 + i)] = (f"pm-T4-ictx-gru512-xi-s{i}", "RUNNING")
+    tp0 = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp0, out=_quiet) == 0
+    rc, lines = _launch(tp0, dry_run=True)
+    assert not any(ln.startswith("hold") for ln in lines)          # 11 of 12 live
+    for i in range(launcher.MAX_TRAININGS - 1, launcher.MAX_TRAININGS):
         slurm.jobs[str(100 + i)] = (f"pm-T4-ictx-gru512-xi-s{i}", "RUNNING")
     slurm.jobs["200"] = ("pm-worker-x-1", "RUNNING")
     slurm.jobs["201"] = ("pm-build-B7-smoke", "RUNNING")
-    tp = _tranche(tmp_path, [_training()])
-    assert launcher.plan(tp, out=_quiet) == 0
-    rc, lines = _launch(tp)
+    rc, lines = _launch(tp0)
     assert slurm.sbatches() == [] and any(ln.startswith("hold") for ln in lines)
 
 
@@ -691,6 +963,85 @@ def test_workers_are_named_per_tranche_and_launching_twice_adds_none(tmp_path, c
         in script
     _launch(tp, k=1)
     assert len(slurm.sbatches()) == 1                        # the first worker is live
+
+
+def test_live_workers_are_matched_by_their_exact_name(tmp_path, ckpt, slurm):
+    """Item 9: tranche T2 does not count pm-worker-T2-panelB-first-3."""
+    rx = launcher.worker_name_re("T2")
+    assert rx.match("pm-worker-T2-12") and not rx.match("pm-worker-T2-panelB-first-3")
+    assert not rx.match("pm-worker-T2-12x")
+    _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-r")
+    slurm.jobs["300"] = ("pm-worker-B7-r-panelB-first-3", "RUNNING")
+    rc, lines = _launch(tmp_path / "B7-r.yaml", k=1)
+    names = [next(a for a in c if a.startswith("--job-name=")) for c, _ in slurm.sbatches()]
+    assert names == ["--job-name=pm-worker-B7-r-1"]
+
+
+def test_a_run_of_old_code_gets_a_worker_from_its_batch(tmp_path, ckpt, slurm, monkeypatch):
+    """Item 7: a run that ran code before is run by a worker of that code,
+    submitted from the batch that recorded it; one worker group per code."""
+    monkeypatch.setitem(launcher.PROFILES, "smoke-worker", dataclasses.replace(
+        launcher.PROFILES["smoke-worker"], max_workers=4))
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B7-old")
+    tp = tmp_path / "B7-old.yaml"
+    old = "a" * 40
+    old_snap = tmp_path / "snap_old"
+    old_snap.symlink_to(launcher.REPO_ROOT)      # the old snapshot holds the same driver
+
+    def at(code, hour):
+        monkeypatch.setattr(launcher, "snapshot", lambda tag, root=None: dict(code))
+        monkeypatch.setattr(launcher, "_now", lambda: datetime(2026, 12, 2, hour, 0))
+
+    at({"sha": old, "branch": "t", "snapshot": str(old_snap), "dirty": False}, 10)
+    _launch(tp, k=1)
+    old_batch = "B7-old-20261202-100000"
+    assert len(slurm.sbatches()) == 2
+    # One of them ran ids[0] and died; the run went back to todo.
+    launcher.record_code(ids[0], {"sha": old, "snapshot": str(old_snap)})
+    slurm.jobs.clear()
+    at({"sha": SHA, "branch": "test", "snapshot": str(launcher.REPO_ROOT), "dirty": False}, 11)
+    rc, lines = _launch(tp, k=1)
+    new = slurm.sbatches()[2:]
+    assert len(new) == 2, lines
+    scripts = [s for _, s in new]
+    assert f"cd {launcher.REPO_ROOT}" in scripts[0] and "--batch B7-old-20261202-110000" \
+        in scripts[0]
+    assert f"cd {old_snap}" in scripts[1] and f"--batch {old_batch}" in scripts[1]
+    rec = json.loads((launcher.batches_dir() / "B7-old-20261202-110000.json").read_text())
+    assert [(j["sha"], j["code_batch"]) for j in rec["jobs"]] == [
+        (SHA, "B7-old-20261202-110000"), (old, old_batch)]
+    at({"sha": SHA, "branch": "test", "snapshot": str(launcher.REPO_ROOT), "dirty": False}, 12)
+    _launch(tp, k=1)
+    assert len(slurm.sbatches()) == 4                   # both groups have a live worker
+    # With the old snapshot gone, the old code's run waits and says why.
+    old_snap.unlink()
+    slurm.jobs.clear()
+    at({"sha": SHA, "branch": "test", "snapshot": str(launcher.REPO_ROOT), "dirty": False}, 13)
+    rc, lines = _launch(tp, k=1)
+    assert len(slurm.sbatches()) == 5 and "cd " + str(launcher.REPO_ROOT) in \
+        slurm.sbatches()[4][1]
+    assert any(ln.startswith("refuse") and old in ln and "snapshot on disk" in ln
+               for ln in lines)
+
+
+def test_launch_refuses_workers_whose_code_plans_another_config(tmp_path, ckpt, slurm,
+                                                                monkeypatch):
+    """Item 6: before submitting workers, pm launch has the worker code's
+    driver plan the queued runs again; a different config gets no worker."""
+    v1 = _stub_code(tmp_path, monkeypatch, 1)
+    tp = _tranche(tmp_path, [_protocol(ckpt, driver="stub", protocol_seeds=[0])],
+                  name="B7-recheck", profile="smoke-worker")
+    assert launcher.plan(tp, code_dir=v1, out=_quiet) == 0
+    v2 = _stub_code(tmp_path, monkeypatch, 2)
+    for code_dir, hour in ((v2, 10), (v1, 11)):
+        monkeypatch.setattr(launcher, "snapshot", lambda tag, root=None, d=code_dir: {
+            "sha": SHA, "branch": "test", "snapshot": str(d), "dirty": False})
+        monkeypatch.setattr(launcher, "_now", lambda h=hour: datetime(2026, 12, 2, h, 0))
+        rc, lines = _launch(tp, k=1)
+        if code_dir == v2:
+            assert slurm.sbatches() == [] and any("planned differently" in ln for ln in lines)
+            assert any("config hash" in ln for ln in lines)
+    assert len(slurm.sbatches()) == 1                    # the plan's own code: a worker
 
 
 def test_a_worker_profile_needs_k(tmp_path, ckpt, slurm, monkeypatch):
@@ -776,10 +1127,11 @@ def test_a_worker_returns_its_claims_before_its_time_limit(tmp_path, ckpt, slurm
     assert sorted(p.name for p in launcher.todo_dir().iterdir()) == sorted(
         f"{r}.json" for r in ids)
     started = [r["run_id"] for r in w.records]
-    assert len(started) == 2 and all(r["outcome"] == "killed" for r in w.records)
+    assert len(started) == 2 and all(r["outcome"] == "timed_out" for r in w.records)
     for rid in started:
         m = store.read_manifest(rid)
         assert m["status"] == "killed" and "signal" in m["reason"]
+        assert json.loads((launcher.todo_dir() / f"{rid}.json").read_text())["crashes"] == 1
     assert json.loads((launcher.workers_dir() / "7001" / "worker.json").read_text())[
         "state"] == "exited: time limit"
 
@@ -798,6 +1150,71 @@ def test_a_crashed_run_is_rerun_at_most_twice(tmp_path, ckpt, slurm):
     assert store.read_manifest(ids[0])["status"] == "killed"
 
 
+def test_a_run_stopped_at_the_time_limit_three_times_fails(tmp_path, ckpt, slurm):
+    """Item 11: time-limit stops count with the crashes; the third marks the
+    run failed (longer than a worker's time limit) before it is stopped."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
+                         driver_args=["--fake-seconds", "120"], name="B7-long")
+    outcomes = []
+    for i in range(3):
+        w = _worker("B7-long", k=1, job=f"81{i}", end_in=14.0, margin=3.0)
+        assert w.run() == 0
+        outcomes.append(w.records[0]["outcome"])
+    assert outcomes == ["timed_out", "timed_out", "failed"]
+    m = store.read_manifest(ids[0])
+    assert m["status"] == "failed" and m["reason"].startswith(launcher.TOO_LONG)
+    rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
+    assert rec["crashes"] == 2 and rec["attempts"] == 3 and rec["outcome"] == "failed"
+
+
+def test_an_error_in_the_worker_loop_stops_its_drivers_and_returns_claims(tmp_path, ckpt,
+                                                                          slurm):
+    """Item 3: an exception (here an NFS error from the heartbeat) stops
+    the drivers before the claims go back."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1],
+                         driver_args=["--fake-seconds", "120"], name="B7-err")
+    w = _worker("B7-err", end_in=120.0)
+    real = w._beat
+    t0 = time.time()
+
+    def beat(state, force=False):
+        if state == "running" and not force and len(w.running) == 2 and (all(
+                store.read_manifest(r)["status"] == "running" for r in w.running)
+                or time.time() - t0 > 30):
+            raise OSError("Stale file handle (test)")
+        return real(state, force)
+
+    w._beat = beat
+    with pytest.raises(OSError, match="Stale file handle"):
+        w.run()
+    assert w.running == {} and sorted(r["run_id"] for r in w.records) == sorted(ids)
+    assert all(r["outcome"] == "killed" for r in w.records)
+    for rid in ids:
+        assert store.read_manifest(rid)["status"] == "killed"
+        assert (launcher.todo_dir() / f"{rid}.json").exists()
+    assert not launcher.claimed_dir("7001").exists()
+    rec = json.loads((launcher.workers_dir() / "7001" / "worker.json").read_text())
+    assert rec["state"].startswith("exited: error: OSError")
+
+
+def test_a_driver_that_cannot_start_leaves_the_code_unrecorded(tmp_path, ckpt, slurm,
+                                                              monkeypatch):
+    """Item 10, the worker's half."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-popen")
+    w = _worker("B7-popen", code={"sha": SHA, "snapshot": str(launcher.REPO_ROOT)})
+
+    def boom(*a, **k):
+        raise OSError("no interpreter (test)")
+
+    before = store.read_manifest(ids[0])["code"]
+    assert before["sha"] is None                        # plan_run's empty code
+    with monkeypatch.context() as m, pytest.raises(OSError, match="no interpreter"):
+        m.setattr(launcher.subprocess, "Popen", boom)
+        w.run()
+    assert store.read_manifest(ids[0])["code"] == before
+    assert (launcher.todo_dir() / f"{ids[0]}.json").exists()
+
+
 def test_a_worker_leaves_runs_of_other_code(tmp_path, ckpt, slurm):
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-code")
     launcher.record_code(ids[0], {"sha": "f" * 40, "snapshot": "/elsewhere"})
@@ -808,22 +1225,28 @@ def test_a_worker_leaves_runs_of_other_code(tmp_path, ckpt, slurm):
         launcher.record_code(ids[0], {"sha": SHA})
 
 
-@pytest.mark.parametrize("rc, status, stopping, crashes, want", [
-    (0, "complete", False, 0, ("done", "complete", None)),
-    (1, "failed", False, 0, ("done", "failed", None)),
-    (143, "killed", True, 0, ("todo", "killed", None)),
-    (-9, "running", True, 0, ("todo", "killed", "killed")),
-    (-9, "running", False, 0, ("todo", "crashed", "killed")),
-    (-9, "running", False, 2, ("done", "crashed", "killed")),
-    (1, "running", False, 0, ("done", "failed", "failed")),
-    (2, "planned", False, 0, ("done", "refused", None)),
-    (-15, "planned", True, 0, ("todo", "killed", None)),      # stopped before it started
-    (-9, "planned", False, 0, ("todo", "crashed", None)),
-    (-9, None, False, 2, ("done", "crashed", None)),
-    (1, None, False, 0, ("done", "refused", None)),
+@pytest.mark.parametrize("rc, status, stop, crashes, want", [
+    (0, "complete", None, 0, ("done", "complete", None)),
+    (1, "failed", None, 0, ("done", "failed", None)),
+    (143, "killed", "signal 15", 0, ("todo", "killed", None)),
+    (-9, "running", "signal 15", 0, ("todo", "killed", "killed")),
+    (143, "killed", "error: OSError: x", 0, ("todo", "killed", None)),
+    (143, "killed", "time limit", 0, ("todo", "timed_out", None)),
+    (143, "killed", "time limit", 1, ("todo", "timed_out", None)),
+    (143, "killed", "time limit", 2, ("done", "timed_out", None)),
+    (1, "failed", "time limit", 2, ("done", "failed", None)),   # marked TOO_LONG first
+    (-9, "running", None, 0, ("todo", "crashed", "killed")),
+    (-9, "running", None, 2, ("done", "crashed", "killed")),
+    (1, "running", None, 0, ("done", "failed", "failed")),
+    (2, "planned", None, 0, ("done", "refused", None)),
+    (-15, "planned", "signal 15", 0, ("todo", "killed", None)),  # stopped before it started
+    (-15, "planned", "time limit", 0, ("todo", "timed_out", None)),
+    (-9, "planned", None, 0, ("todo", "crashed", None)),
+    (-9, None, None, 2, ("done", "crashed", None)),
+    (1, None, None, 0, ("done", "refused", None)),
 ])
-def test_classify_run_end(rc, status, stopping, crashes, want):
-    assert launcher.classify_run_end(rc, status, stopping=stopping, crashes=crashes) == want
+def test_classify_run_end(rc, status, stop, crashes, want):
+    assert launcher.classify_run_end(rc, status, stop=stop, crashes=crashes) == want
 
 
 def test_rerun_after_an_infrastructure_failure(tmp_path, ckpt, slurm):
@@ -838,6 +1261,31 @@ def test_rerun_after_an_infrastructure_failure(tmp_path, ckpt, slurm):
     assert m["status"] == "planned" and m["history"][-1]["status"] == "planned"
     rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
     assert rec["history"][-1]["reason"] == "node3807 lost its GPU (test)"
+
+
+def test_a_rerun_with_no_queue_file_changes_nothing(tmp_path, ckpt, slurm):
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
+                         driver_args=["--fake-mode", "fail"], name="B7-rerun2")
+    assert _worker("B7-rerun2").run() == 0
+    (launcher.done_dir() / f"{ids[0]}.json").unlink()
+    before = store.manifest_path(ids[0]).read_bytes()
+    with pytest.raises(launcher.LaunchError, match="no queue file"):
+        launcher.rerun(ids[0], "test", out=_quiet)
+    assert store.manifest_path(ids[0]).read_bytes() == before
+
+
+def test_planning_from_another_copy_of_the_tranche_changes_nothing(tmp_path, ckpt):
+    tp = _tranche(tmp_path, [_training(), _protocol(ckpt)])
+    assert launcher.plan(tp, out=_quiet) == 0
+    before = _store_bytes()
+    other = tmp_path / "elsewhere" / tp.name
+    other.parent.mkdir()
+    other.write_bytes(tp.read_bytes())
+    assert launcher.plan(other, out=_quiet) == 0
+    assert _store_bytes() == before
+    rec = json.loads((launcher.tranches_dir() / "B7-test.json").read_text())
+    assert rec["sha256"] == hashlib.sha256(tp.read_bytes()).hexdigest()
+    assert str(tmp_path) not in json.dumps(rec)
 
 
 def test_cli_routes_plan_launch_and_worker():
