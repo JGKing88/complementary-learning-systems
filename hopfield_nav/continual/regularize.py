@@ -210,10 +210,15 @@ class OnlineEWC(ContinualMethod):
         sample_seed = (int(self.rng.randint(2 ** 31 - 1))
                        if self.fisher == "true" else None)
 
+        # Eval mode, so no dropout enters the Fisher. cuDNN refuses an RNN
+        # backward in eval mode, so on the GPU the pass runs without cuDNN
+        # (torch's own RNN kernels; on the CPU the flag changes nothing). The
+        # old suite ran on the CPU and never met this.
         was_training = agent.training
         agent.eval()
         try:
-            with torch.random.fork_rng(devices=_forked_devices(device)):
+            with torch.random.fork_rng(devices=_forked_devices(device)), \
+                    torch.backends.cudnn.flags(enabled=False):
                 if sample_seed is not None:
                     torch.manual_seed(sample_seed)
                 for stored in self._block_rollouts:
