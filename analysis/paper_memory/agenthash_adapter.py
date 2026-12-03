@@ -41,6 +41,7 @@ zeroes the carried ones at every episode start.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -75,6 +76,34 @@ def scaffold_cache_dir(cfg, cache_root=None) -> Path:
             "`python -m analysis.continual.prep_scaffold --ckpt <ckpt> "
             "--cache_root $CLS_SCAFFOLD_CACHE --static_vectorhash`")
     return d
+
+
+def scaffold_cache_meta(cache_dir, cfg) -> dict:
+    """The prep_scaffold cache's ``meta.json``, refused unless the cache is
+    this config's scaffold: the lambdas, Npos, fwhm ratio and encoder path
+    that prep_scaffold's own cache check compares (``_cache_is_valid``). A
+    cache given by hand (``--scaffold-cache``) is checked as the
+    content-addressed one is, so a scaffold of another encoder is never read.
+    """
+    from analysis.continual.prep_scaffold import _cache_is_valid
+
+    lambdas = [int(x) for x in cfg.vectorhash.lambdas]
+    npos = (cfg.vectorhash.Npos if cfg.vectorhash.Npos is not None
+            else int(np.prod(lambdas)))
+    meta_path = Path(cache_dir) / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError(f"scaffold cache {cache_dir}: cannot read {meta_path} "
+                                f"({exc})") from None
+    if not _cache_is_valid(str(cache_dir), lambdas, float(cfg.fwhm_ratio), npos,
+                           cfg.encoder_checkpoint):
+        want = {"lambdas": lambdas, "Npos": int(npos), "fwhm_ratio": float(cfg.fwhm_ratio),
+                "encoder_path": str(cfg.encoder_checkpoint)}
+        got = {k: meta.get(k) for k in want}
+        raise ValueError(f"the scaffold cache {cache_dir} is not this checkpoint's "
+                         f"scaffold: its meta.json holds {got}, the config needs {want}")
+    return meta
 
 
 def check_supported(cfg) -> None:
@@ -156,6 +185,7 @@ class AgentHashModel:
         cfg = cfg_from_checkpoint(ck["config"])
         cfg.vectorhash.static_vectorhash = True
         cache = Path(scaffold_cache) if scaffold_cache else scaffold_cache_dir(cfg)
+        meta = scaffold_cache_meta(cache, cfg)
         vh = VectorHash(cfg.vectorhash)
         _load_scaffold_cache(vh, str(cache), cfg, mmap=True)
         embed_dim = int(vh.encoded_Phi.shape[2])
@@ -167,6 +197,7 @@ class AgentHashModel:
         model = cls(cfg=cfg, agent=agent, vh=vh, device=dev, raw_config=ck["config"],
                     checkpoint=checkpoint)
         model.scaffold_cache = str(cache)
+        model.scaffold_meta = meta
         return model
 
 
@@ -286,6 +317,13 @@ class AgentHashAdapter(Adapter):
 
     def describe(self) -> dict:
         return _description(self.cfg, self.model.checkpoint)
+
+    def run_record(self) -> dict:
+        """The scaffold cache this process read and its meta.json
+        (``scaffold_cache_meta`` checked it against the config)."""
+        return {"checkpoint": self.model.checkpoint,
+                "scaffold_cache": getattr(self.model, "scaffold_cache", None),
+                "scaffold_meta": getattr(self.model, "scaffold_meta", None)}
 
     def fingerprint(self) -> str:
         """See the module docstring."""

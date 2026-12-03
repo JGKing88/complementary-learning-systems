@@ -523,7 +523,8 @@ def test_the_cached_fingerprint_is_the_full_hash_and_sees_every_channel():
 def _plain_config(checkpoint, n=3, schedule=3):
     return {"stream": 42, "protocol_seed": 0, "n_arenas": n, "schedule": schedule,
             "store_cap": 200, "eval_cap": 100, "blockend_episodes": 3,
-            "goal_radius": 2.5, "checkpoint": str(checkpoint), **P.set_numerics()}
+            "goal_radius": 2.5, "checkpoint": str(checkpoint), "batched_eval": True,
+            **P.set_numerics()}
 
 
 @pytest.mark.usefixtures("repo_contract")
@@ -561,12 +562,31 @@ def test_a_failing_adapter_leaves_a_failed_run_with_its_reason(tmp_path):
     ck = tmp_path / "ck.pt"
     ck.write_bytes(b"x")
     rid = "smoke--T1-agenthash-broken-noxi-s42@final--2x2--p0"
+    cfg = _plain_config(ck, 2, 2)
     with pytest.raises(P.FingerprintChanged):
-        P.execute(rid, StoresWhileEvaluated(m), arenas_for(m, 2), _plain_config(ck, 2, 2),
+        P.execute(rid, StoresWhileEvaluated(m), arenas_for(m, 2, 2.5), cfg,
                   contract_kind=None, model="agenthash")
     man = store.read_manifest(rid)
     assert man["status"] == "failed" and "fingerprint changed" in man["reason"]
     assert not (paths.run_dir(rid) / store.BLOCKEND).exists()
+    from analysis.paper_memory import fig3_regression
+    with pytest.raises(store.StoreError, match="is failed, not complete"):
+        fig3_regression.history_from_run(rid)
+    # Round 3: the driver never plans a failed run again itself (runbook §9);
+    # the decision to rerun is `pm plan --rerun`, a plan with a reason.
+    with pytest.raises(P.ProtocolError, match=r"is failed \(FingerprintChanged.*pm plan "
+                       r"--rerun smoke--T1-agenthash-broken-noxi-s42@final--2x2--p0"):
+        P.execute(rid, AgentHashAdapter(m), arenas_for(m, 2, 2.5), cfg,
+                  contract_kind=None, model="agenthash")
+    assert store.read_manifest(rid)["status"] == "failed"
+    store.plan_run(rid, "smoke", P.protocol_fields(cfg, contract_kind=None,
+                                                   model="agenthash"),
+                   reason="test: the adapter is fixed")
+    m2 = P.execute(rid, AgentHashAdapter(m), arenas_for(m, 2, 2.5), cfg,
+                   contract_kind=None, model="agenthash")
+    assert m2["status"] == "complete"
+    assert [h["status"] for h in m2["history"]] == ["planned", "running", "failed",
+                                                    "planned", "running", "complete"]
 
 
 @pytest.mark.usefixtures("repo_contract")
@@ -618,6 +638,151 @@ def test_a_run_planned_without_code_records_the_code_that_runs_it(model, tmp_pat
                   contract_kind=None, model="agenthash")
     assert m["status"] == "complete" and m["config_hash"] == first["config_hash"]
     assert m["code"]["sha"] == code["sha"] and m["code"]["snapshot"] == code["snapshot"]
+
+
+class InterruptedWalk(RandomWalkAdapter):
+    """Ctrl-C at the first step."""
+
+    def act(self, obs):
+        raise KeyboardInterrupt
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_sigint_marks_the_run_killed_and_it_is_not_rerun(model, tmp_path):
+    contract.install()
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    rid = "smoke--T1-agenthash-fake-noxi-s42@final--1x1--p0"
+    cfg = _plain_config(ck, 1, 1)
+    with pytest.raises(KeyboardInterrupt):
+        P.execute(rid, InterruptedWalk(), arenas_for(model, 1, 2.5), cfg,
+                  contract_kind=None, model="agenthash")
+    m = store.read_manifest(rid)
+    assert m["status"] == "killed" and "SIGINT" in m["reason"]
+    with pytest.raises(P.ProtocolError, match="is killed .SIGINT.*pm plan --rerun"):
+        P.execute(rid, RandomWalkAdapter(), arenas_for(model, 1, 2.5), cfg,
+                  contract_kind=None, model="agenthash")
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_execute_checks_arenas_and_batching_against_the_config(model, tmp_path):
+    """Round 3: the arena count, order and goal radius, batched_eval, and the
+    specs of the config's test set (or of the Fig 3 rule), before anything is
+    planned."""
+    from types import SimpleNamespace
+
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    contract.install()
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    rid = "smoke--T1-agenthash-fake-noxi-s42@final--3x3--p0"
+    cfg = _plain_config(ck)
+    run = lambda arenas, c=cfg, **kw: P.execute(  # noqa: E731
+        rid, RandomWalkAdapter(), arenas, c, contract_kind=None, model="agenthash", **kw)
+    with pytest.raises(P.ProtocolError, match="2 arenas, but the config says n_arenas 3"):
+        run(arenas_for(model, 2, 2.5))
+    with pytest.raises(P.ProtocolError, match=r"goal radii \[1.0\], but the config says 2.5"):
+        run(arenas_for(model, 3, 1.0))
+    with pytest.raises(P.ProtocolError, match=r"arena indices \[2, 1, 0\]"):
+        run(arenas_for(model, 3, 2.5)[::-1])
+    with pytest.raises(P.ProtocolError, match="batched=False, but the config's batched_eval"):
+        run(arenas_for(model, 3, 2.5), batched=False)
+    # The config's test set: the arenas must be its specs, in order.
+    sha, specs = _registered_fake_set()
+    c10 = {**_plain_config(ck, 10, 3), "goal_radius": 1.0, "testset_hash": sha,
+           "testset_file": str(paths.testsets_dir(42) / "test_p0_n30.json")}
+    other = P.build_arenas(fake_specs(10, seed=1), model.cfg.env, "continuous", 1.0)
+    with pytest.raises(P.ProtocolError, match="arenas .* are not the specs of .*test_p0_n30"):
+        P.check_arenas(other, c10)
+    P.check_arenas(P.build_arenas(specs, model.cfg.env, "continuous", 1.0), c10)
+    with pytest.raises(P.ProtocolError, match="is not .*test_p0_n30.json, the test set"):
+        P.check_arenas(other, {**c10, "testset_file": str(tmp_path / "x.json")})
+    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+    # The Fig 3 rule, rebuilt from train_config.
+    fig = {"n_arenas": 5, "goal_radius": 0.5, "regression": "fig3", "protocol_seed": 3,
+           "train_config": agenthash_config()}
+    want = P.fig3_arena_specs(cfg_from_checkpoint(agenthash_config()), 3, 5)
+    ns = [SimpleNamespace(index=i, goal_radius=0.5, spec=s) for i, s in enumerate(want)]
+    P.check_arenas(ns, fig)
+    ns[1].spec, ns[2].spec = want[2], want[1]
+    with pytest.raises(P.ProtocolError, match=r"arenas \[1, 2\] are not the specs of the "
+                       "Fig 3 rule"):
+        P.check_arenas(ns, fig)
+
+
+def test_a_scaffold_cache_given_by_hand_must_be_the_configs(tmp_path):
+    """Round 3: --scaffold-cache is checked as prep_scaffold's own cache check
+    does (lambdas, Npos, fwhm ratio, encoder path), and its meta is what the
+    run's adapter.json records."""
+    from analysis.paper_memory.agenthash_adapter import scaffold_cache_meta
+
+    cfg = fake_cfg()
+    d = tmp_path / "cache"
+    d.mkdir()
+    (d / "encoded_Phi.npy").write_bytes(b"")
+    meta = {"lambdas": [3, 4, 5], "Npos": 60, "fwhm_ratio": float(cfg.fwhm_ratio),
+            "encoder_path": str(cfg.encoder_checkpoint)}
+    with pytest.raises(FileNotFoundError, match="cannot read"):
+        scaffold_cache_meta(d, cfg)
+    (d / "meta.json").write_text(json.dumps(meta))
+    assert scaffold_cache_meta(d, cfg) == meta
+    (d / "meta.json").write_text(json.dumps({**meta, "encoder_path": "/other/encoder.pt"}))
+    with pytest.raises(ValueError, match="not this checkpoint's scaffold.*/other/encoder.pt"):
+        scaffold_cache_meta(d, cfg)
+
+
+def _registered_fake_set(n: int = 10):
+    """Stream 42's test set p0 holding ``n`` arenas of the fake scaffold
+    (``fake_specs``), minted and registered; returns its sha256 and specs."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import mint_fake_testset
+
+    specs = fake_specs(n)
+    body = json.dumps({"stream": 42, "kind": "test", "protocol_seed": 0, "n": n,
+                       "arenas": [s.to_json() for s in specs]})
+    contract.install()
+    p = mint_fake_testset(42, "test", 0, 30, body=body)
+    contract.register_testsets(42)
+    return contract.file_sha256(p), specs
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_agenthash_run_end_to_end_from_the_launchers_plan(tmp_path, model, monkeypatch):
+    """Round 3, the whole driver path on CPU: the launcher plans a paper run
+    with plan_fields; agenthash_run plans it again (the same config),
+    checks the model against the plan, runs it from a clean commit only,
+    records the code and the adapter's record, and the validator and
+    scorer accept the run. The model is the fake one standing in for the
+    registered checkpoint (its file and config)."""
+    contract.install()
+    src = finished_agenthash_run(tmp_path / "agent_ckpts")
+    store.register_finished_training(src)
+    _registered_fake_set()
+    final = str(src / "navigate_final.pt")
+    args = dict(pretraining=f"{S42}@final", checkpoint=final, stream=42, protocol_seed=0,
+                n_arenas=10, episodes=10)
+    planned = store.plan_run(PAPER, "protocol", P.plan_fields(PAPER, **args))
+    assert planned["code"]["sha"] is None
+    stand_in = copy.copy(model)
+    stand_in.checkpoint = final
+    stand_in.raw_config = json.loads((src / "run.json").read_text())["config"]
+    dirty = {"sha": "0123456789abcdef", "snapshot": None, "dirty": True}
+    monkeypatch.setattr(P, "_git_code", lambda: dict(dirty))
+    with pytest.raises(P.ProtocolError, match="a paper protocol run runs from a clean commit"):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    assert store.read_manifest(PAPER)["status"] == "planned"
+    clean = {"sha": "0123456789abcdef", "snapshot": "/snapshots/x", "dirty": False}
+    monkeypatch.setattr(P, "_git_code", lambda: dict(clean))
+    m = P.agenthash_run(PAPER, model=stand_in, **args)
+    assert m["status"] == "complete" and m["config_hash"] == planned["config_hash"]
+    assert m["code"]["sha"] == clean["sha"] and m["parent"] == S42
+    assert m["parent_checkpoint_sha256"] == store.file_sha256(final)
+    rec = json.loads((paths.run_dir(PAPER) / "adapter.json").read_text())
+    assert rec["record"]["checkpoint"] == final and rec["adapter"]["name"] == "agenthash"
+    v = store.validate(PAPER)
+    assert v.valid, v.problems
+    s = score.score(PAPER)
+    assert {"P", "ACC", "forgetting", "spl_own", "spl_final"} <= set(s)
 
 
 def test_execute_takes_only_protocol_shaped_ids(model, tmp_path):
@@ -753,6 +918,15 @@ def test_a_run_reads_only_a_checkpoint_its_parent_recorded(tmp_path):
     store.set_status(run, "failed", reason="NaN loss at update 900")
     with pytest.raises(P.ProtocolError, match=f"{run} is failed .NaN loss"):
         P.resolve_parent(smoke.replace("@final", "@16M"), pretraining=f"{run}@16M")
+    # Round 3: a named parent is the id's own training when the store has it,
+    # and otherwise of the id's lineage (thread, model, arm, seed).
+    store.register_finished_training(finished_agenthash_run(tmp_path / "s43", seed=43))
+    reg = "regression--T1-agenthash-noxi-s42@final--5x200--p1"
+    with pytest.raises(P.ProtocolError, match=f"not the run id's training {S42}, which "
+                       "the store has"):
+        P.resolve_parent(reg, pretraining="T1-agenthash-noxi-s43@final")
+    with pytest.raises(P.ProtocolError, match="lineage .seed 43"):
+        P.resolve_parent(smoke, pretraining="T2-iw-pre-noxi-s43@final")
 
 
 @pytest.mark.usefixtures("repo_contract")
