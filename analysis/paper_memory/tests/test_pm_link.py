@@ -135,7 +135,7 @@ def test_a_system_exit_after_start(monkeypatch, tmp_path):
                            "link-return path")
     assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
 
-    store.plan_run(RID, "smoke", planned)                  # the rerun
+    store.plan_run(RID, "smoke", planned, reason="test: the rerun")
     _new_process()
     monkeypatch.setattr(tn, "train_navigate", _fake_train(False, 1, 1, exit_code=0))
     with pytest.raises(SystemExit):

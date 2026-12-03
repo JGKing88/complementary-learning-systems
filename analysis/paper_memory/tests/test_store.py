@@ -1035,7 +1035,10 @@ def test_plan_run_refuses_a_complete_id_and_a_different_config():
     with pytest.raises(store.StoreError, match="is running"):
         store.plan_run(rid, "smoke", {"config": {"lr": 1}})
     store.set_status(rid, "failed", reason="node failure")
-    m = store.plan_run(rid, "smoke", {"config": {"lr": 1}})
+    # Round 9 item 8: planning a failed run again needs the caller's reason.
+    with pytest.raises(store.StoreError, match="planning it again is a decision"):
+        store.plan_run(rid, "smoke", {"config": {"lr": 1}})
+    m = store.plan_run(rid, "smoke", {"config": {"lr": 1}}, reason="node1 failed")
     assert m["status"] == "planned"
     assert [h["status"] for h in m["history"]] == ["planned", "running", "failed", "planned"]
     store.set_status(rid, "running", job="2")
@@ -1639,7 +1642,7 @@ def test_fail_before_start_leaves_a_live_writers_run_alone(monkeypatch):
     hook.fail("ValueError: bad config")                    # nobody else: recorded
     assert store.read_manifest(rid)["status"] == "failed"
     # A running heartbeat the claim judged ended does not hold the failure back.
-    store.plan_run(rid, "smoke", {"config": {"anything": 1}})
+    store.plan_run(rid, "smoke", {"config": {"anything": 1}}, reason="test: rerun")
     store.atomic_write_json(d / store.HEARTBEAT, {
         "unix": time.time(), "every_s": 120.0, "state": "running", "job": "111"})
     monkeypatch.setattr(store, "_squeue_states", lambda job: ["CANCELLED"])
@@ -1990,7 +1993,7 @@ def test_record_code_writes_the_launch_code_once():
     rid = "smoke--T0-toy-noxi-s7"
     store.plan_run(rid, "smoke", {"config": {}})
     assert store.read_manifest(rid)["code"] == {"sha": None, "snapshot": None}
-    code = {"sha": "a" * 40, "snapshot": "/snap/pm-a", "branch": "pm-wave1"}
+    code = {"sha": "a" * 40, "snapshot": "/snap/pm-a", "branch": "pm-wave1", "dirty": False}
     m = store.record_code(rid, code)
     assert m["code"] == code and store.read_manifest(rid)["code"] == code
     assert store.record_code(rid, dict(code, snapshot="/elsewhere"))["code"] == code
@@ -3081,3 +3084,119 @@ def test_an_aided_protocol_run_plans_on_the_aided_lifetimes():
                                        "contract_kind": "ictx-protocol",
                                        "parent_checkpoint": str(ck)})
     assert store.read_manifest(prot)["parent"] == rid
+
+
+# ---------------------------------------------------------------------------
+# Round 9 items 8 and 9: reruns need a reason and stop at two; clean code
+# ---------------------------------------------------------------------------
+
+def test_a_failed_or_killed_run_is_planned_again_only_with_a_reason():
+    """Item 8: plan_run on a failed or killed run needs the caller's reason,
+    for trainings and protocol runs alike (B6's probe re-planned a code-failed
+    run with no decision). set_status refuses failed -> planned without one."""
+    contract.install()
+    for rid in ("smoke--T0-toy-noxi-s7", "smoke--T0-toy-noxi-s7@final--2x2--p0"):
+        store.plan_run(rid, "smoke", {"config": {"a": 1}})
+        store.set_status(rid, "running", job="1")
+        for status in ("failed", "killed"):
+            store.set_status(rid, status, reason="RuntimeError: a code error")
+            for reason in (None, "", "   "):
+                with pytest.raises(store.StoreError, match=re.escape(
+                        f"`pm plan --rerun {rid} --reason TEXT`")):
+                    store.plan_run(rid, "smoke", {"config": {"a": 1}}, reason=reason)
+            with pytest.raises(store.StoreError, match="planned needs the reason it runs"):
+                store.set_status(rid, "planned")
+            assert store.read_manifest(rid)["status"] == status
+            if status == "failed":
+                m = store.plan_run(rid, "smoke", {"config": {"a": 1}},
+                                   reason="node1's GPU faulted (ticket 7)")
+                assert m["history"][-1]["reason"] == (
+                    "planned again after failed (RuntimeError: a code error): node1's GPU "
+                    "faulted (ticket 7)")
+                store.set_status(rid, "running", job="2")
+
+
+def test_a_run_is_resubmitted_at_most_twice_after_it_stopped(monkeypatch, tmp_path):
+    """Item 8, runbook §9: every move from failed or killed back to planned
+    (planned again) or to running (pm resume) counts; the third is refused by
+    plan_run, set_status and mark_resume alike."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save)
+    hook.fail("RuntimeError: CUDA error: an illegal memory access")
+    store.mark_resume(rid, "transient: node1")                      # 1: pm resume
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=3)
+    hook.fail("torch.OutOfMemoryError: CUDA out of memory")
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="node2 was shared")   # 2
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=3)
+    hook.fail("RuntimeError: again")
+    assert [e["status"] for e in store._resubmissions(store.read_manifest(rid))] == [
+        "running", "planned"]
+    before = store.read_manifest(rid)
+    with pytest.raises(store.StoreError, match=r"was resubmitted 2 times after it stopped "
+                       r".*runbook §9 allows at most 2, so this failed is reported"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="a third time")
+    with pytest.raises(store.StoreError, match="was resubmitted 2 times"):
+        store.mark_resume(rid, "a third time")
+    with pytest.raises(store.StoreError, match="was resubmitted 2 times"):
+        store.set_status(rid, "planned", reason="a third time")
+    assert store.read_manifest(rid) == before
+    assert not (d / store.RESUME_MARK).exists()
+    # A dead link's takeover is a continuation of a running run, not a
+    # resubmission after a stop, and is not counted.
+    assert len(store._resubmissions({"history": [
+        {"status": "planned"}, {"status": "running"}, {"status": "running"},
+        {"status": "running"}]})) == 0
+
+
+def _paper_training(tmp_path, code=None):
+    cfg = iw_config()
+    cfg["save_dir"] = str(tmp_path / "native_ckpts")
+    fields = {"config": cfg, "contract_kind": "iw-pretrain"}
+    if code is not None:
+        fields["code"] = code
+    return store.plan_run(NATIVE, "training", fields)
+
+
+def test_a_paper_run_records_only_clean_code(tmp_path):
+    """Item 9: record_code keeps ``dirty``; a paper run's code must say dirty
+    False, at record_code and at plan_run; smoke and regression runs may
+    record a dirty tree, which the validator warns about; a paper manifest
+    whose code is dirty fails the validator."""
+    contract.install()
+    clean = {"sha": "c" * 40, "snapshot": "/snap/pm-c", "branch": "pm-wave1",
+             "dirty": False}
+    for bad in (True, None):
+        with pytest.raises(store.StoreError, match=r"is a paper run, so its code must be "
+                           rf"a clean tree \(dirty False\), not dirty {bad}"):
+            _paper_training(tmp_path, dict(clean, dirty=bad))
+    unknown = {k: v for k, v in clean.items() if k != "dirty"}
+    with pytest.raises(store.StoreError, match="not dirty None"):
+        _paper_training(tmp_path, unknown)
+    assert not store.manifest_path(NATIVE).exists()
+    _paper_training(tmp_path)
+    with pytest.raises(store.StoreError, match="must be a clean tree"):
+        store.record_code(NATIVE, dict(clean, dirty=True))
+    with pytest.raises(store.StoreError, match="must be a clean tree"):
+        store.record_code(NATIVE, unknown)
+    assert store.read_manifest(NATIVE)["code"] == {"sha": None, "snapshot": None}
+    assert store.record_code(NATIVE, clean)["code"] == clean
+    assert store.validate(NATIVE, write=False).valid
+    # A dirty paper manifest (written by hand: the store never writes one).
+    m = store.read_manifest(NATIVE)
+    m["code"]["dirty"] = True
+    store.atomic_write_json(store.manifest_path(NATIVE), m)
+    assert (f"its recorded code {'c' * 40} is a dirty tree, so the sha does not say "
+            "which code ran") in store.validate(NATIVE, write=False).problems
+    # Smoke and regression runs may run a dirty tree; the validator warns.
+    for rid in ("smoke--T0-toy-noxi-s7", "regression--T0-toy-noxi-s7"):
+        store.plan_run(rid, rid.split("--")[0], {"config": {}})
+        dirty = dict(clean, dirty=True)
+        assert store.record_code(rid, dirty)["code"] == dirty
+        v = store.validate(rid, write=False)
+        assert v.valid and v.warnings == [f"its recorded code {'c' * 40} is a dirty tree"]
+    store.plan_run("smoke--T0-toy-noxi-s9", "smoke", {"config": {}, "code": dict(
+        clean, dirty=True)})

@@ -58,9 +58,11 @@ its records, as it does for a paper run.
 A manifest's status moves planned -> running -> complete, failed or killed.
 Failed and killed take a reason. A failed or killed run may be planned again
 (a rerun after an infrastructure failure reuses its id, config and code;
-``plan_run(..., reason=...)`` logs why), or, for a training, continued from
-its resume point (``TrainingHook.start(..., resume_from=...)``) once someone
-decided so (``pm resume RUN --reason TEXT``, ``mark_resume``). A training
+``plan_run(..., reason=...)`` requires the caller's reason and logs it), or,
+for a training, continued from its resume point
+(``TrainingHook.start(..., resume_from=...)``) once someone decided so
+(``pm resume RUN --reason TEXT``, ``mark_resume``). A run is resubmitted
+after it stopped at most RESUBMIT_LIMIT times (runbook §9). A training
 link that dies without LINK_DONE leaves the run running, and the next link
 takes it over (``TrainingHook``). A complete run never changes, and its
 directory is made read-only. Every file is written under a temporary name and
@@ -654,6 +656,43 @@ def _parent_model_problems(cfg: Mapping, pm: Mapping) -> list[str]:
 
 
 STOPPED = ("failed", "killed")
+# Runbook §9: a failed or killed run is resubmitted at most twice (planned
+# again, or continued after pm resume); a code error is reported, not
+# resubmitted, which the caller decides from the cause.
+RESUBMIT_LIMIT = 2
+
+
+def _resubmissions(m: Mapping) -> list[Mapping]:
+    """The history entries that resubmitted the run after it stopped: a move
+    from failed or killed to planned (planned again) or to running (continued
+    after pm resume)."""
+    h = m.get("history") or []
+    return [b for a, b in zip(h, h[1:])
+            if a.get("status") in STOPPED and b.get("status") in ("planned", "running")]
+
+
+def _resubmit_problem(m: Mapping) -> str | None:
+    """Why the stopped run ``m`` may not be resubmitted again, or None."""
+    done = _resubmissions(m)
+    if len(done) < RESUBMIT_LIMIT:
+        return None
+    seen = "; ".join(f"{e.get('time')}: {str(e.get('reason'))[:200]}" for e in done)
+    return (f"{m['run_id']} was resubmitted {len(done)} times after it stopped ({seen}); "
+            f"runbook §9 allows at most {RESUBMIT_LIMIT}, so this {m.get('status')} is "
+            "reported, not resubmitted")
+
+
+def _dirty_problem(rid: RunId, code: Mapping | None) -> str | None:
+    """A paper run's code is a clean tree: a recorded sha whose ``dirty`` is
+    not False does not say which code ran. Smoke and regression runs may run
+    a dirty tree."""
+    code = code or {}
+    if rid.kind in NONPAPER_KINDS or not code.get("sha") or code.get("dirty") is False:
+        return None
+    return (f"{rid.run_id} is a paper run, so its code must be a clean tree (dirty "
+            f"False), not dirty {code.get('dirty')!r}: the sha {code.get('sha')} of a "
+            "dirty or unknown tree does not say which code ran; launch from a snapshot "
+            "(scripts/snapshot_code.sh)")
 
 
 def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = False,
@@ -1019,10 +1058,13 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
 
     Refuses an id that exists as complete, or exists with a different config
     hash. Planning a planned run again is a no-op; planning a failed or killed
-    run again (a rerun after an infrastructure failure, ``pm plan --rerun``)
-    sets it back to planned and logs that in its history, with ``reason``; a
-    running run is refused. The code of a run planned before its snapshot
-    existed goes in later through ``record_code``.
+    run again (a rerun after an infrastructure failure, ``pm plan --rerun RUN
+    --reason TEXT``) needs the caller's ``reason``, sets it back to planned and
+    logs that in its history; a run already resubmitted RESUBMIT_LIMIT times
+    after it stopped is refused (runbook §9), and so is a running run. A paper
+    run's ``code`` must be a clean tree (``dirty`` False). The code of a run
+    planned before its snapshot existed goes in later through
+    ``record_code``.
 
     ``fresh`` (`pm plan --rerun RUN --fresh`), for a training planned again or
     still planned after a rerun, with a reason: its rerun starts from update
@@ -1049,6 +1091,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
         if not (isinstance(reason, str) and reason.strip()):
             raise StoreError(f"{run_id}: a fresh rerun needs a reason (runbook §7.3)")
     problems = _check_fields_agree(rid, fields)
+    dirty = _dirty_problem(rid, fields.get("code"))
+    if dirty:
+        problems.append(dirty)
     if problems:
         raise StoreError(f"plan_run {run_id}: " + "; ".join(problems))
     config = fields["config"]
@@ -1101,11 +1146,21 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
         if old.get("parent") != resolved["parent"]:
             raise StoreError(f"{run_id} was planned to read {old.get('parent')}, not "
                              f"{resolved['parent']}")
+        if not (isinstance(reason, str) and reason.strip()):
+            raise StoreError(
+                f"{run_id} is {old['status']} ({str(old.get('reason'))[:300]}); planning "
+                f"it again is a decision with a reason: `pm plan --rerun {run_id} --reason "
+                "TEXT` (store.plan_run(..., reason=...)). Runbook §9: a code error is "
+                "reported, not resubmitted; an infrastructure failure is resubmitted at "
+                f"most {RESUBMIT_LIMIT} times")
+        busy = _resubmit_problem(old)
+        if busy:
+            raise StoreError(busy)
         why = f"planned again after {old['status']} ({old.get('reason')})"
         if fresh and (d / CLAIM).exists():
             raise RunBusy(f"{run_id}: a start claim {d / CLAIM} exists; a fresh rerun "
                           "waits until no link is starting")
-        m = set_status(run_id, "planned", reason=f"{why}: {reason}" if reason else why)
+        m = set_status(run_id, "planned", reason=f"{why}: {reason.strip()}")
         return set_aside_resume(run_id, reason) if fresh else m
 
     m = {
@@ -1254,6 +1309,13 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                          + ("; a complete run never changes" if old == "complete" else ""))
     if status in ("failed", "killed") and not reason:
         raise StoreError(f"{m['run_id']}: {status} needs a reason")
+    if status == "planned" and old in STOPPED:
+        if not (isinstance(reason, str) and reason.strip()):
+            raise StoreError(f"{m['run_id']}: {old} -> planned needs the reason it runs "
+                             f"again (`pm plan --rerun {m['run_id']} --reason TEXT`)")
+        busy = _resubmit_problem(m)
+        if busy:
+            raise StoreError(busy)
     mark = None
     t = now_iso()
     where = None if resume_from is None else os.path.abspath(resume_from)
@@ -1331,7 +1393,8 @@ def mark_resume(run: str | os.PathLike, reason: str) -> dict:
     watchdog (B8) may write a mark for a cause it classifies as transient. A
     run left running by a dead link needs no mark. Refuses a run that is not
     failed or killed, a protocol run (planned again instead, `pm plan
-    --rerun`), an empty reason, and a second mark for the same failure.
+    --rerun`), an empty reason, a second mark for the same failure, and a run
+    already resubmitted RESUBMIT_LIMIT times after it stopped (runbook §9).
     """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError("pm resume needs a reason (runbook §7.3: reruns are logged)")
@@ -1343,6 +1406,9 @@ def mark_resume(run: str | os.PathLike, reason: str) -> dict:
     if m["status"] not in STOPPED:
         raise StoreError(f"{m['run_id']} is {m['status']}; pm resume answers a failed "
                          "or killed run (a run a dead link left running needs none)")
+    busy = _resubmit_problem(m)
+    if busy:
+        raise StoreError(busy)
     failure = _failure_of(m)
     old = _read_mark(d)
     if old is not None and old.get("answers") == failure:
@@ -1496,18 +1562,23 @@ def _checkpoint_problems(m: Mapping) -> list[str]:
 
 
 def record_code(run_id: str, code: Mapping) -> dict:
-    """Write the launch's code (``sha``, ``snapshot``, ``branch``) into a
-    run's manifest and return it.
+    """Write the launch's code (``sha``, ``snapshot``, ``branch``, ``dirty``)
+    into a run's manifest and return it.
 
     ``plan_run`` takes the code only when it first writes a manifest, and
     ``pm plan`` runs before the launch's snapshot exists, so the launcher
     records it here when it submits. The same sha again is a no-op. A
     different sha once one is recorded is refused (a rerun reuses its code),
-    and so is a run that is running or complete.
+    and so is a run that is running or complete. A paper run's code must be
+    a clean tree (``dirty`` False); smoke and regression runs may record a
+    dirty one, which the validator warns about.
     """
     sha = code.get("sha")
     if not (isinstance(sha, str) and sha.strip()):
         raise StoreError(f"{run_id}: record_code needs the code's sha, not {sha!r}")
+    dirty = _dirty_problem(validate_run_id(run_id), code)
+    if dirty:
+        raise StoreError(dirty)
     m = read_manifest(run_id)
     old = (m.get("code") or {}).get("sha")
     if old == sha:
@@ -1516,7 +1587,8 @@ def record_code(run_id: str, code: Mapping) -> dict:
         raise StoreError(f"{run_id} ran code {old}; a rerun reuses its code, not {sha}")
     if m["status"] not in ("planned", "failed", "killed"):
         raise StoreError(f"{run_id} is {m['status']}; its code is recorded before it runs")
-    m["code"] = {"sha": sha, "snapshot": code.get("snapshot"), "branch": code.get("branch")}
+    m["code"] = {"sha": sha, "snapshot": code.get("snapshot"), "branch": code.get("branch"),
+                 "dirty": code.get("dirty")}
     atomic_write_json(run_path(run_id) / MANIFEST, m)
     return m
 
@@ -2922,6 +2994,9 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     problems += _nonpaper_testset_problems(rid, c.get("kind"), m)
     problems += _registered_problems(m)
     problems += _checkpoint_problems(m)
+    if (m.get("code") or {}).get("dirty") is True and rid.kind not in NONPAPER_KINDS:
+        problems.append(f"its recorded code {m['code'].get('sha')} is a dirty tree, so the "
+                        "sha does not say which code ran")
     return problems
 
 
@@ -2971,7 +3046,11 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
             problems += score_mod.summary_problems(d)
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
-    verdict = Verdict(m["run_id"], not problems, problems, _mark_warnings(d, m))
+    warnings = _mark_warnings(d, m)
+    if (m.get("code") or {}).get("dirty") is True and shape is not None and \
+            parse_run_id(m["run_id"]).kind in NONPAPER_KINDS:
+        warnings.append(f"its recorded code {m['code'].get('sha')} is a dirty tree")
+    verdict = Verdict(m["run_id"], not problems, problems, warnings)
     if write and m["status"] in ("complete", "failed", "killed"):
         # Hashing the checkpoints takes a while: a marked continuation may
         # have moved the run to running since, and writing the old manifest
