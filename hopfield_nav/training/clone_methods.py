@@ -50,13 +50,18 @@ class CloneRunner:
     as the old suite started every arm from its checkpoint.
     `reset_optimizer_each_block` clears Adam's moments at each boundary after
     the first (the old suite's tier-1 knob).
+    `grid` is the record of the grid configuration the runner was built from
+    (`analysis.paper_memory.method_grid.runner_for` sets it: the grid's name,
+    version, file sha256 and the configuration id); `describe()` reports it,
+    so a run's config says which grid version it used.
     """
 
     def __init__(self, agent, method: ContinualMethod | None = None, *,
                  lr: float, epochs: int = 1, n_minibatches: int = 1,
                  max_grad_norm: float = 1.0,
                  reset_optimizer_each_block: bool = False,
-                 speed_weight: float = SPEED_WEIGHT) -> None:
+                 speed_weight: float = SPEED_WEIGHT,
+                 grid: dict | None = None) -> None:
         self.agent = agent
         self.method = method or NoMethod()
         check_compatible(self.method, agent)
@@ -72,6 +77,7 @@ class CloneRunner:
         self.max_grad_norm = float(max_grad_norm)
         self.reset_optimizer_each_block = bool(reset_optimizer_each_block)
         self.speed_weight = float(speed_weight)
+        self.grid = dict(grid) if grid is not None else None
         self.optimizer = torch.optim.Adam(
             [p for p in agent.parameters() if p.requires_grad], lr=self.lr)
         self.block: int | None = None
@@ -122,7 +128,8 @@ class CloneRunner:
                 "n_minibatches": self.n_minibatches,
                 "max_grad_norm": self.max_grad_norm,
                 "reset_optimizer_each_block": self.reset_optimizer_each_block,
-                "speed_weight": self.speed_weight}
+                "speed_weight": self.speed_weight,
+                "grid": self.grid}
 
 
 def _cfg_value(cfg, path: str):
