@@ -9,9 +9,9 @@ checkpoint with only a NOTE, gets tests here too.
 
 The agent is a small in-weights NavAgent (memory off, polar head with
 state-dependent spread, one-layer ReLU RNN), without and with xi. Each
-method is built from its configuration in the committed grid
-(`grids/inweights_methods_grid_v1.json`) by `method_grid.runner_for`, the
-path a tuning run takes.
+method is built from its configuration in the committed default grid
+(`grids/inweights_methods_grid_v2.json`, v1 with every lr times 128/1024) by
+`method_grid.runner_for`, the path a tuning run takes.
 """
 from __future__ import annotations
 
@@ -553,7 +553,7 @@ def test_reset_optimizer_each_block_clears_adams_moments_only_after_block_0():
     runner.block_end(0)
     runner.block_start(1)
     assert len(runner.optimizer.state) == 0
-    assert runner.optimizer.param_groups[0]["lr"] == 1e-3
+    assert runner.optimizer.param_groups[0]["lr"] == 1.25e-4
 
 
 # ---------------------------------------------------------------------------
@@ -699,7 +699,7 @@ def test_check_inweights_cfg_refuses_a_memory_agent():
 # ---------------------------------------------------------------------------
 
 def test_the_grid_file_is_the_old_scripts_grid():
-    grid = mg.load()
+    grid = mg.load(mg.GRID_V1_PATH)
     assert grid["source"]["lines_sha256"] == mg.old_lines_sha256()
     old = mg.expand_old_grid()
     cfgs = grid["configs"]
@@ -719,6 +719,66 @@ def test_the_grid_file_is_the_old_scripts_grid():
     assert grid["fixed"]["speed_weight"] == SPEED_WEIGHT
 
 
+def test_the_default_grid_is_v2():
+    assert mg.GRID_PATH == mg.GRID_V2_PATH
+    grid = mg.load()
+    assert grid["name"] == "inweights_methods_grid_v2" and grid["version"] == 2
+
+
+def test_v2_is_v1_with_every_lr_times_128_over_1024():
+    v1, v2 = mg.load(mg.GRID_V1_PATH), mg.load(mg.GRID_V2_PATH)
+    d = v2["derived_from"]
+    assert d["sha256"] == mg.file_sha256(mg.GRID_V1_PATH)
+    assert d["file"] == "analysis/paper_memory/grids/inweights_methods_grid_v1.json"
+    assert d["lr_scale"] == mg.LR_SCALE_V2 == 128 / 1024 == 0.125
+    # Every lr exactly: 0.125 is a power of two, so the product is exact.
+    pairs = {(a["lr"], b["lr"]) for a, b in zip(v1["configs"], v2["configs"])}
+    assert pairs == {(3e-4, 3.75e-5), (1e-3, 1.25e-4), (3e-3, 3.75e-4)}
+    assert len(v1["configs"]) == len(v2["configs"])
+    for a, b in zip(v1["configs"], v2["configs"]):
+        assert b["lr"] == a["lr"] * 0.125
+        assert {**b, "lr": a["lr"]} == a, a["id"]
+    assert v2["counts"] == v1["counts"]
+    # Nothing else moved: the top level differs only in the fields that
+    # name v2 and say how it was derived, and the lr entry of the knob map.
+    own = {"name", "version", "note", "edge_rule", "derived_from", "configs",
+           "knob_map", "_path"}
+    assert set(v2) - set(v1) == {"version", "edge_rule", "derived_from"}
+    assert {k: v for k, v in v1.items() if k not in own} == \
+        {k: v for k, v in v2.items() if k not in own}
+    assert {k: v for k, v in v1["knob_map"].items() if k != "--lr"} == \
+        {k: v for k, v in v2["knob_map"].items() if k != "--lr"}
+    rule = ("if the naive method's selected lr is the lowest or highest of its "
+            "three values, every method's configurations are rerun at that lr "
+            "before the panel B set")
+    assert v2["edge_rule"] == rule and rule in v2["note"]
+    for job in ("31425609", "31426109", "31427209"):
+        assert job in v2["note"]
+
+
+@pytest.mark.parametrize("xi", [False, True], ids=["noxi", "xi"])
+def test_a_runner_records_its_grid_in_describe(xi):
+    agent = _agent(xi)
+    c = _grid_config("A_lr1e-3_rst1_ep4")
+    _, runner = mg.runner_for(c, agent, seed=0, n_tasks=3)
+    rec = runner.describe()["grid"]
+    assert rec == {"name": "inweights_methods_grid_v2", "version": 2,
+                   "file": "analysis/paper_memory/grids/inweights_methods_grid_v2.json",
+                   "sha256": mg.file_sha256(mg.GRID_V2_PATH),
+                   "config_id": "A_lr1e-3_rst1_ep4", "lr_override": None}
+    _, ro = mg.runner_for(c, agent, seed=0, n_tasks=3, lr_override=1e-5)
+    assert ro.lr == 1e-5 and ro.describe()["grid"]["lr_override"] == 1e-5
+    # A v1 configuration is not v2's: it needs its own grid, and then the
+    # runner says v1.
+    v1 = mg.load(mg.GRID_V1_PATH)
+    c1 = next(x for x in v1["configs"] if x["id"] == "A_lr1e-3_rst1_ep4")
+    with pytest.raises(ValueError, match="not in grid"):
+        mg.runner_for(c1, agent, seed=0, n_tasks=3)
+    _, r1 = mg.runner_for(c1, agent, seed=0, n_tasks=3, grid=v1)
+    assert r1.describe()["grid"]["version"] == 1 and r1.lr == 1e-3
+    assert r1.describe()["grid"]["sha256"] == mg.file_sha256(mg.GRID_V1_PATH)
+
+
 def test_r_none_is_a_duplicate_of_its_a_configuration():
     by_id = {c["id"]: c for c in mg.load()["configs"]}
     r, a = by_id["R_none"], by_id[by_id["R_none"]["duplicate_of"]]
@@ -732,6 +792,7 @@ def test_every_ported_configuration_builds(xi):
     for c in mg.configs():
         policy, runner = mg.runner_for(c, agent, seed=0, n_tasks=3)
         assert runner.lr == c["lr"] and runner.epochs == c["epochs"]
+        assert runner.describe()["grid"]["config_id"] == c["id"]
         if c["arch"] == "xdg":
             assert policy.gating == c["xdg_gating"]
         if c["method"] != "none":
@@ -837,6 +898,8 @@ def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
                                        [(3, 4), (3, 4)], updates=2, seed=0,
                                        device=torch.device("cpu"))
         assert len(res["updates"]) == 4, cid
+        assert res["grid"]["version"] == 2 and res["grid"]["config_id"] == cid
+        assert all(r["param_change_l2"] > 0 for r in res["updates"]), cid
         x = res["xdg_fused_vs_loop"]
         assert (x is not None) == cid.startswith("N")
         if x is not None:
@@ -845,6 +908,7 @@ def test_the_gpu_smoke_runs_each_method_on_the_stub_world():
                                    [(3, 4), (3, 4)], updates=1, seed=0,
                                    device=torch.device("cpu"), lr_override=1e-4)
     assert res["lr"] == 1e-4 and res["lr_override"] == 1e-4
+    assert res["grid"]["lr_override"] == 1e-4
     rows = methods_smoke.probe_lr(agent, collector, envs[0], (3, 4),
                                   [1e-3, 1e-4], seed=0)
     assert [r["lr"] for r in rows] == [1e-3, 1e-4]
@@ -907,6 +971,54 @@ def test_a_survival_run_stops_at_the_first_diverged_update():
         methods_smoke.run_method("A_lr1e-3_rst1_ep4", fresh, cfg, collector,
                                  [env], [(3, 4)], updates=3, seed=0,
                                  device=torch.device("cpu"), lr_override=30.0)
+
+
+def test_survival_grid_runs_every_distinct_ported_configuration_at_its_own_lr(
+        tmp_path, monkeypatch):
+    """`main --survival_grid` on the CPU stub world, with a two-configuration
+    grid file: the checkpoint and world loading are replaced by the stub."""
+    import json
+    from analysis.paper_memory import methods_smoke
+    from hopfield_nav.tests.fixtures import StubVectorHash
+    from hopfield_nav.world.env import make_env
+    cfg = _collector_cfg(False)
+    dim = compute_input_dim(cfg.agent, EMBED, cfg.env.observation_size)
+    torch.manual_seed(0)
+    agent = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env))
+    env = make_env(cfg.env, "continuous", seed=11)
+    env.set_goal((7, 2))
+    env.goals_active = True
+    seen = {}
+
+    def fake_world(c, ckpt, n, device, world=None):
+        seen["world"] = world
+        return StubVectorHash(Npos=16, embed_dim=EMBED), EMBED, [env], [(3, 4)], "stub"
+
+    monkeypatch.setattr(methods_smoke, "load_inweights_agent",
+                        lambda path, device, expect=None: (cfg, agent, None))
+    monkeypatch.setattr(methods_smoke, "_world", fake_world)
+    v2 = json.loads(mg.GRID_V2_PATH.read_text())
+    keep = {"R_none", "A_lr3e-4_rst0_ep1", "C_ewc_lam100", "J_hnet_b10000"}
+    v2["configs"] = [c for c in v2["configs"] if c["id"] in keep]
+    gpath = tmp_path / "grid.json"
+    gpath.write_text(json.dumps(v2))
+    out = tmp_path / "s.json"
+    methods_smoke.main(["--ckpt", "x.pt", "--out", str(out), "--arenas", "1",
+                        "--updates", "2", "--device", "cpu", "--skip_methods",
+                        "--survival_grid", "--grid", str(gpath),
+                        "--world", "w.json"])
+    res = json.loads(out.read_text())
+    assert seen["world"] == "w.json"
+    assert res["grid"]["name"] == "inweights_methods_grid_v2"
+    assert res["grid"]["sha256"] == mg.file_sha256(gpath)
+    rows = {r["id"]: r for r in res["survival_grid"]}
+    # R_none is a duplicate and the hypernetwork is not ported.
+    assert set(rows) == {"A_lr3e-4_rst0_ep1", "C_ewc_lam100"}
+    assert rows["A_lr3e-4_rst0_ep1"]["lr"] == 3.75e-5
+    assert rows["C_ewc_lam100"]["lr"] == 1.25e-4
+    for r in rows.values():
+        assert r["lr_override"] is None and r["updates_done"] == 2
+        assert len(r["nll_before"]) == len(r["param_change_l2"]) == 2
 
 
 def test_trunk_stats_measure_a_blown_up_state_instead_of_raising():

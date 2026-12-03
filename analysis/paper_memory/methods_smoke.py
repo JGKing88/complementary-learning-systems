@@ -10,9 +10,12 @@ block hooks; per method, the peak GPU memory and the bytes the method keeps.
 It also checks on the GPU that XdG's fused trunk matches its step loop.
 
 Each method is the grid configuration named in `METHODS`, built by
-`method_grid.runner_for` as a tuning run builds it. The grid's lr and epochs
-apply unless `--lr` overrides the lr for every method; the JSON records the
-override. Nothing here is a tuning result.
+`method_grid.runner_for` as a tuning run builds it, from `--grid` (default:
+the default grid, v2). The grid's lr and epochs apply unless `--lr`
+overrides the lr for every method; the JSON records the grid (name, version,
+sha256) and the override. Nothing here is a tuning result. Every update row
+records how far the update moved the policy's trainable weights
+(`param_change_l2`, the L2 norm of the change over all of them).
 
 `--probe_lr` first measures what one cloning update from the checkpoint does
 at each listed lr, on one collected episode: the NLL before and after, the
@@ -26,15 +29,17 @@ one update at the grid's lr of 1e-3.
 `--survival_lr` then reruns every method at each listed lr and stops it at
 the first update after which the state on that update's episode is not
 finite or exceeds `DIVERGED_H`, recording where (or that it ran all its
-updates).
+updates). `--survival_grid` does the same for every distinct ported
+configuration of the grid at its own lr.
 
     python -m analysis.paper_memory.methods_smoke --ckpt <navigate_final.pt> \\
         --out <smoke.json> [--arenas 2] [--updates 6] [--seed 0] \\
-        [--probe_lr 1e-3 3e-4 1e-4] [--lr 1e-4] [--survival_lr 1e-3 3e-4]
+        [--probe_lr 1e-3 3e-4 1e-4] [--lr 1e-4] [--survival_lr 1e-3 3e-4] \\
+        [--survival_grid] [--grid <grid.json>] [--world <world.json>]
 
 The agent loads the checkpoint's weights directly (no `--load_checkpoint`
 fork, no arena stream); the arenas are the run's validation split in the
-`world.json` beside the checkpoint.
+`world.json` beside the checkpoint, or in `--world`.
 
 It refuses a checkpoint that is not a one-layer ReLU RNN of width 1024 with
 the polar head and the goal teacher. It writes only `--out`.
@@ -89,12 +94,12 @@ def _episode_nll(policy, rollout) -> float:
         return float(clone_nll(policy, *collate([as_clone_batch(rollout)])))
 
 
-def _world(cfg, ckpt_path: str, n_arenas: int, device):
+def _world(cfg, ckpt_path: str, n_arenas: int, device, world: str | None = None):
     from hopfield_nav.encoder_io import load_encoder
     from hopfield_nav.world.generate import build_envs
     from hopfield_nav.world.scaffold import VectorHash
     from hopfield_nav.world.spec import WorldSpec
-    world = os.path.join(os.path.dirname(ckpt_path), "world.json")
+    world = world or os.path.join(os.path.dirname(ckpt_path), "world.json")
     specs = WorldSpec.read(world).split.base_val[:n_arenas]
     if len(specs) < n_arenas:
         raise ValueError(f"{world} has {len(specs)} validation arenas, "
@@ -205,22 +210,29 @@ def probe_lr(base_agent, collector, env, offset, lrs, *, seed: int) -> list[dict
 DIVERGED_H = 1e4
 
 
+def _flat_params(policy) -> torch.Tensor:
+    return torch.cat([q.detach().reshape(-1).float()
+                      for q in policy.parameters() if q.requires_grad])
+
+
 def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                updates: int, seed: int, device,
                lr_override: float | None = None,
-               stop_on_divergence: bool = False) -> dict:
+               stop_on_divergence: bool = False,
+               grid: dict | None = None) -> dict:
     """One method over the arenas. With `stop_on_divergence` (a survival
     run), the trunk's state on the update's own episode is measured after
     every update, and the run stops at the first update after which it is
     not finite or exceeds `DIVERGED_H`, recording where; without it, a
-    non-finite loss raises."""
-    config = next(c for c in mg.load()["configs"] if c["id"] == cid)
-    if lr_override is not None:
-        config = dict(config, lr=float(lr_override))
+    non-finite loss raises. `grid` is the loaded grid (default: the
+    default grid)."""
+    grid = grid or mg.load()
+    config = next(c for c in grid["configs"] if c["id"] == cid)
     agent = copy.deepcopy(base_agent)
     torch.manual_seed(seed)
     np.random.seed(seed)
-    policy, runner = mg.runner_for(config, agent, seed=seed, n_tasks=len(envs))
+    policy, runner = mg.runner_for(config, agent, seed=seed, n_tasks=len(envs),
+                                   grid=grid, lr_override=lr_override)
     if device.type == "cuda":
         _sync(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -248,6 +260,7 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
             _sync(device)
             t_collect = time.perf_counter() - t0
             before = _episode_nll(policy, r)
+            w_before = _flat_params(policy)
             _sync(device)
             t0 = time.perf_counter()
             try:
@@ -278,6 +291,7 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                     diverged = {"block": k, "update": u, **stats}
                     break
             after = _episode_nll(policy, r)
+            moved = float((_flat_params(policy) - w_before).norm())
             if fused_diff is None and getattr(policy, "fused", False):
                 fused_diff = _xdg_fused_vs_loop(policy, r)
             alive = r.alive_mask.sum().item() if r.alive_mask is not None else None
@@ -290,6 +304,7 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
                 "grad_norm": out["grad_norm"], "n_labelled": out["n_labelled"],
                 "n_replay_batches": out["n_replay_batches"],
                 "clone_steps": out["clone_steps"],
+                "param_change_l2": moved,
                 "collect_s": t_collect, "learn_s": t_learn,
             })
             if stop_on_divergence:
@@ -315,10 +330,10 @@ def run_method(cid: str, base_agent, cfg, collector, envs, offsets, *,
             policy(x)
     if not rows:
         return {"id": cid, "lr": runner.lr, "lr_override": lr_override,
-                "updates": rows, "diverged": diverged}
+                "grid": runner.grid, "updates": rows, "diverged": diverged}
     res = {
         "id": cid, "lr": runner.lr, "lr_override": lr_override,
-        "diverged": diverged,
+        "grid": runner.grid, "diverged": diverged,
         "method": runner.describe()["method"],
         "arch": runner.describe()["arch"], "updates": rows, "hooks": hooks,
         "learn_s_mean": float(np.mean([r["learn_s"] for r in rows])),
@@ -357,15 +372,26 @@ def main(argv=None) -> int:
                    help="after the methods, run each again at each of these "
                         "lrs, stopping at the first update after which the "
                         "state diverges (DIVERGED_H), and record where")
+    p.add_argument("--survival_grid", action="store_true",
+                   help="after the methods, run every distinct ported "
+                        "configuration of the grid at its own lr, stopping "
+                        "at the first update after which the state diverges")
     p.add_argument("--skip_methods", action="store_true",
                    help="run only the probe and the survival runs")
+    p.add_argument("--grid", default=str(mg.GRID_PATH),
+                   help="grid file (default: the default grid, v2)")
+    p.add_argument("--world", default=None,
+                   help="world.json whose validation arenas to use (default: "
+                        "the one beside --ckpt)")
     a = p.parse_args(argv)
     if os.path.exists(a.out):
         raise SystemExit(f"{a.out} exists; refusing to overwrite")
+    grid = mg.load(a.grid)
     device = torch.device(a.device)
     cfg, base_agent, _ = load_inweights_agent(a.ckpt, device, expect=EXPECT)
     base_agent.eval()
-    vh, embed_dim, envs, offsets, world = _world(cfg, a.ckpt, a.arenas, device)
+    vh, embed_dim, envs, offsets, world = _world(cfg, a.ckpt, a.arenas, device,
+                                                 a.world)
     from hopfield_nav.rollout.collector import RolloutCollector
     ecfg = copy.deepcopy(cfg)
     ecfg.batch_envs = 1
@@ -376,7 +402,9 @@ def main(argv=None) -> int:
                "xi": bool(cfg.agent.input_encoded_state),
                "device": torch.cuda.get_device_name(device)
                if device.type == "cuda" else "cpu",
-               "grid": mg.load()["name"], "lr_override": a.lr, "methods": []}
+               "grid": {k: v for k, v in mg.grid_record(grid, None).items()
+                        if k not in ("config_id", "lr_override")},
+               "lr_override": a.lr, "methods": []}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 
     def write():
@@ -393,7 +421,7 @@ def main(argv=None) -> int:
         t0 = time.perf_counter()
         res = run_method(cid, base_agent, cfg, collector, envs, offsets,
                          updates=a.updates, seed=a.seed, device=device,
-                         lr_override=a.lr)
+                         lr_override=a.lr, grid=grid)
         res["wall_s"] = time.perf_counter() - t0
         results["methods"].append(res)
         write()
@@ -404,23 +432,42 @@ def main(argv=None) -> int:
               f"nll drop {res['nll_drop_mean']:+.4f} "
               f"({res['updates_where_nll_fell']}/{len(res['updates'])} fell)  "
               f"xdg {res['xdg_fused_vs_loop']}", flush=True)
+        for r in res["updates"]:
+            print(f"  block {r['block']} update {r['update']}: nll "
+                  f"{r['nll_before']:.4f} -> {r['nll_after']:.4f}  penalty "
+                  f"{r['penalty']}  |dW| {r['param_change_l2']:.4g}", flush=True)
+
+    def survive(key, lr, cid):
+        res = run_method(cid, base_agent, cfg, collector, envs, offsets,
+                         updates=a.updates, seed=a.seed, device=device,
+                         lr_override=lr, stop_on_divergence=True, grid=grid)
+        ups = res["updates"]
+        fell = sum(r["nll_after"] < r["nll_before"] for r in ups)
+        results[key].append({
+            "id": cid, "lr": res["lr"], "lr_override": lr,
+            "diverged": res["diverged"], "updates_done": len(ups),
+            "updates_where_nll_fell": int(fell),
+            "h_abs_max": [r["h_abs_max"] for r in ups],
+            "nll_before": [r["nll_before"] for r in ups],
+            "nll_after": [r["nll_after"] for r in ups],
+            "param_change_l2": [r["param_change_l2"] for r in ups]})
+        write()
+        print(f"{key} lr {res['lr']:g} {cid:<34} updates done "
+              f"{len(ups)}/{a.updates * len(envs)}  nll fell {fell}/{len(ups)}"
+              f"  first->last nll "
+              f"{(ups[0]['nll_before'] if ups else float('nan')):.3f} -> "
+              f"{(ups[-1]['nll_after'] if ups else float('nan')):.3f}  "
+              f"diverged {res['diverged']}", flush=True)
+
     if a.survival_lr:
         results["survival"] = []
     for lr in a.survival_lr:
         for cid in a.methods:
-            res = run_method(cid, base_agent, cfg, collector, envs, offsets,
-                             updates=a.updates, seed=a.seed, device=device,
-                             lr_override=lr, stop_on_divergence=True)
-            results["survival"].append({
-                "id": cid, "lr": lr, "diverged": res["diverged"],
-                "updates_done": len(res["updates"]),
-                "h_abs_max": [r["h_abs_max"] for r in res["updates"]],
-                "nll_before": [r["nll_before"] for r in res["updates"]],
-                "nll_after": [r["nll_after"] for r in res["updates"]]})
-            write()
-            print(f"survival lr {lr:g} {cid:<24} updates done "
-                  f"{len(res['updates'])}/{a.updates * len(envs)}  diverged "
-                  f"{res['diverged']}", flush=True)
+            survive("survival", lr, cid)
+    if a.survival_grid:
+        results["survival_grid"] = []
+        for c in mg.configs(grid, dedupe=True):
+            survive("survival_grid", None, c["id"])
     print(f"wrote {a.out}")
     return 0
 

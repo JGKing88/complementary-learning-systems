@@ -40,7 +40,7 @@ temporary directory so no test touches the real store.
 | `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
 | `xi_tables.py` | B18 | `pm xi`: per-arena ξ tables for the test and tuning sets, and the lookup that gives a worker the env's ξ without the scaffold |
 | `capacity/` (a subpackage) | B19 | the Hebbian capacity test; results go to the store, not to Figure 6 |
-| `method_grid.py`, `grids/inweights_methods_grid_v1.json` | B10 | the in-weights methods' tuning grid, registered before tuning (runbook 4.2 step 2, 7.4): `configs(ported_only=True, dedupe=False)`; `runner_for(config, agent, seed=, n_tasks=)` gives `(policy, CloneRunner)` |
+| `method_grid.py`, `grids/inweights_methods_grid_v2.json` (v1 kept as the record) | B10 | the in-weights methods' tuning grid, registered before tuning (runbook 4.2 step 2, 7.4): `configs(ported_only=True, dedupe=False)`; `runner_for(config, agent, seed=, n_tasks=, grid=None)` gives `(policy, CloneRunner)`, and `CloneRunner.describe()["grid"]` records the grid's name, version, file sha256 and the configuration id |
 | `methods_smoke.py` | B10 | GPU smoke: every method for a few cloning updates on a B9 or B12 checkpoint, with time and memory per method |
 | `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
 | `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
@@ -65,6 +65,36 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged; refused with `--input_grid_code` and an auxiliary goal or displacement loss, which read the grid code as the last columns) | B9 |
 | `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `controller_transplant.json`, with the source's absolute path and sha256) | B12 |
 | `--warm_start_only` (with `--warm_start_controller`: the run's `navigate_final.pt` is the transplant as a zero-update checkpoint, update 0 and 0 env steps, no `step_target` key; the run ends before its first update and refuses `--ckpt_step_targets` and `--stop_at_last_step_target`. Run ids T2-iw-ahc-<arm>-s42) | B12 |
+
+**B10: the in-weights methods.**
+
+- The tuning grid is `grids/inweights_methods_grid_v2.json`, the default of
+  `method_grid`. It is v1 with every lr times 128/1024 (3e-4, 1e-3, 3e-3
+  become 3.75e-5, 1.25e-4, 3.75e-4) and nothing else changed, so one Adam
+  step moves W_hh by the same spectral norm per step as the old suite's did
+  at width 128 (B10 jobs 31425609, 31426109, 31427209; v2's note gives the
+  numbers). v1 stays committed. A tuning run's config must carry
+  `CloneRunner.describe()["grid"]`, which names the grid version, so the
+  store can tell v1 and v2 runs apart.
+- Pre-registered edge rule (v2's `edge_rule`): if the naive method's
+  selected lr is the lowest or highest of its three values, every method's
+  configurations are rerun at that lr before the panel B set.
+- For B11: an episode with no labelled steps still takes an Adam step in
+  `CloneRunner.learn`. Its cloning term is zero, but Adam's moments and any
+  method term (penalty, replay, distillation) still move the weights. B11's
+  adapter skips the update for such an episode.
+- Three B10 changes reach the old suite (`train_rnn.py`,
+  `analysis/continual/`); its numbers would change if rerun:
+  - EWC's true-Fisher actions come from a forked torch generator seeded by
+    the method's seed, so the global torch stream after a Fisher pass is no
+    longer the one the old runs drew from.
+  - CLEAR's, LwF's, DER++'s and EWC's forwards start from each stored
+    batch's initial state, so an old in-context rollout that carries a state
+    into its episode gets different targets and penalties.
+  - A typed flag that contradicts the checkpoint is refused with one error
+    listing every mismatch (`restore_arch_from_ckpt`), where the old code
+    overrode it with a NOTE; an old command that relied on the override no
+    longer runs. `run_wave_prev.sh` passes matching values.
 
 ## Where code runs
 
