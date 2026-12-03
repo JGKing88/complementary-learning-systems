@@ -48,21 +48,27 @@ def _fill(cfg):
 
 
 def _fake_train(finish: bool, update: int, steps: int, resumed: bool = False,
-                exit_code=None):
+                exit_code=None, link: bool | None = None):
     """train_navigate's store calls without the training: start, the startup
     fills and their record, beat, and finish only when the run really ends.
     ``resumed`` mimics a later link, whose config comes from a checkpoint with
-    the fills already in it. ``exit_code`` raises SystemExit after start."""
+    the fills already in it. ``link`` (by default, when not ``finish``) marks
+    the hook as B13's link return does. ``exit_code`` raises SystemExit
+    after that."""
+    link = (not finish) if link is None else link
+
     def train_navigate(cfg, stages, load_checkpoint=None, resume_ck=None):
         if resumed:
             _fill(cfg)
         pm = tn._pm_run(cfg)
         pm.start(cfg)
-        if exit_code is not None:
-            raise SystemExit(exit_code)
         _fill(cfg)
         pm.record_derived(cfg)
         tn._pm_beat(cfg, update, steps)
+        if link:
+            pm.mark_link_exit()
+        if exit_code is not None:
+            raise SystemExit(exit_code)
         if finish:
             pm.finish()
     return train_navigate
@@ -110,26 +116,89 @@ def test_a_link_with_a_changed_config_fails_the_run(monkeypatch, tmp_path):
 
 
 def test_a_system_exit_after_start(monkeypatch, tmp_path):
-    """A preflight's SystemExit (a message, so a nonzero code) fails the run;
-    SystemExit(0) is a normal exit and, like a return, ends a link."""
+    """SystemExit(0) ends a link only after B13's link return marked the hook;
+    without the mark it fails the run with a reason that says so. A
+    preflight's SystemExit (a message, so a nonzero code) fails the run."""
     contract.install()
     d = store.run_path(RID)
     argv = _argv(d, tmp_path)
-    store.plan_run(RID, "smoke", {"config": asdict(tn.build_run(argv)[0])})
+    planned = {"config": asdict(tn.build_run(argv)[0])}
+    store.plan_run(RID, "smoke", planned)
+    _new_process()
+    monkeypatch.setattr(tn, "train_navigate",
+                        _fake_train(False, 1, 1, exit_code=0, link=False))
+    with pytest.raises(SystemExit):
+        tn.main(argv)
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed"
+    assert m["reason"] == ("SystemExit(0) before the run finished, and not on B13's "
+                           "link-return path")
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
+
+    store.plan_run(RID, "smoke", planned)                  # the rerun
     _new_process()
     monkeypatch.setattr(tn, "train_navigate", _fake_train(False, 1, 1, exit_code=0))
     with pytest.raises(SystemExit):
         tn.main(argv)
     assert store.read_manifest(RID)["status"] == "running"
     assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "link_done"
+
     _new_process()
     monkeypatch.setattr(tn, "train_navigate",
-                        _fake_train(False, 1, 1, exit_code="ERROR [train]: preflight"))
+                        _fake_train(False, 1, 1, resumed=True, link=False,
+                                    exit_code="ERROR [train]: preflight"))
     with pytest.raises(SystemExit):
         tn.main(argv)
     m = store.read_manifest(RID)
     assert m["status"] == "failed" and m["reason"] == "SystemExit: ERROR [train]: preflight"
     assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
+
+
+def test_a_return_without_the_link_mark_fails_the_run(monkeypatch, tmp_path):
+    """train_navigate returns without finish only on B13's link-return path;
+    a return without the mark leaves nothing that says the run can go on."""
+    contract.install()
+    d = store.run_path(RID)
+    argv = _argv(d, tmp_path)
+    store.plan_run(RID, "smoke", {"config": asdict(tn.build_run(argv)[0])})
+    _new_process()
+    monkeypatch.setattr(tn, "train_navigate", _fake_train(False, 2, 20, link=False))
+    tn.main(argv)
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed" and "not on B13's link-return path" in m["reason"]
+
+
+def test_a_second_job_is_refused_and_the_first_job_finishes(monkeypatch, tmp_path):
+    """The reviewer's reproduction: job 222 starts while job 111 trains the
+    run. 222 is refused with RunBusy, the manifest stays running under 111,
+    and 111's finish then completes the run."""
+    contract.install()
+    d = store.run_path(RID)
+    argv = _argv(d, tmp_path)
+    cfg = tn.build_run(argv)[0]
+    store.plan_run(RID, "smoke", {"config": asdict(cfg)})
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    try:
+        first.beat(3, 300)
+        monkeypatch.setenv("SLURM_JOB_ID", "222")
+        monkeypatch.setattr(store, "_squeue_states", lambda job: ["RUNNING"])
+        _new_process()
+        monkeypatch.setattr(tn, "train_navigate", _fake_train(True, 1, 1))
+        with pytest.raises(store.RunBusy, match="Slurm job 111"):
+            tn.main(argv)
+        m = store.read_manifest(RID)
+        assert (m["status"], m["slurm_jobs"]) == ("running", ["111"])
+        hb = json.loads((d / store.HEARTBEAT).read_text())
+        assert (hb["state"], hb["job"]) == ("running", "111")
+        monkeypatch.setenv("SLURM_JOB_ID", "111")
+        first.finish()
+    finally:
+        first.heartbeat.stop_thread()
+    m = store.read_manifest(RID)
+    assert (m["status"], m["slurm_jobs"]) == ("complete", ["111"])
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
 
 
 def test_without_the_flag_main_never_touches_the_store(monkeypatch, tmp_path):

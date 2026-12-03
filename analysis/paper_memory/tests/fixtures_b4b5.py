@@ -32,7 +32,10 @@ def agenthash_config() -> dict:
     return json.loads((DATA / "agenthash_s42_config.json").read_text())
 
 
-STREAM = "/pm/streams/stream_42.jsonl.gz"
+def stream_file(seed: int = 42) -> str:
+    """The temporary store's stream file for ``seed``: the path the contract
+    and the store require of a training's arena_stream."""
+    return str(contract.stream_path(seed))
 
 
 def train_config(model: str = "iw", arm: str = "noxi") -> dict:
@@ -59,7 +62,7 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
         ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0)
     if arm == "grid-aided":
         ag["input_grid_code"] = True
-    cfg["arena_stream"] = STREAM
+    cfg["arena_stream"] = stream_file(42)
     cfg["ckpt_step_targets"] = list(STEP_TARGETS)
     cfg["stop_at_last_step_target"] = True
     return cfg
@@ -182,15 +185,16 @@ def synthetic_per_update(K: int = 3, schedule: int = 2) -> dict[str, np.ndarray]
     return rec
 
 
-def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p0") -> str:
+def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p0",
+                          final: bool = True) -> str:
     """A complete, non-contract protocol-shaped run with both records written:
     a smoke or regression id, since a paper protocol run needs a contract kind
-    (contract_protocol_run). Marked final, so results.table reads it."""
+    (contract_protocol_run)."""
     contract.install()
     rid = store.parse_run_id(run_id)
     store.plan_run(run_id, rid.kind, {"config": {"blockend_episodes": 4},
                                        "model": rid.model.split("-")[0],
-                                       "method": "ewc", "final": True})
+                                       "method": "ewc", "final": final})
     store.write_record(run_id, store.BLOCKEND, synthetic_blockend())
     store.write_record(run_id, store.PER_UPDATE, synthetic_per_update())
     store.set_status(run_id, "running", job="101")
@@ -199,6 +203,25 @@ def complete_protocol_run(run_id: str = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p
 
 
 PAPER_RUN = "T2-iw-ewc-noxi-s42@final--10x10--p0"
+
+
+def pretraining_id(protocol_run: str) -> str:
+    """The iw pretraining an iw protocol run reads: ``T2-iw-pre-{arm}-s{seed}``."""
+    rid = store.parse_run_id(protocol_run)
+    return store.training_id(rid.thread, "iw-pre", rid.arm, rid.seed)
+
+
+def parent_checkpoint(protocol_run: str) -> str:
+    """Plan the protocol run's iw pretraining (contract kind iw-pretrain, its
+    save_dir the run's ckpts/) and return the checkpoint the protocol run's
+    label names there."""
+    rid = store.parse_run_id(protocol_run)
+    tid = pretraining_id(protocol_run)
+    cfg = iw_config(rid.arm)
+    cfg["seed"], cfg["arena_stream"] = rid.seed, stream_file(rid.seed)
+    cfg["save_dir"] = str(paths.run_dir(tid) / "ckpts")
+    store.plan_run(tid, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
+    return str(paths.run_dir(tid) / "ckpts" / store.checkpoint_file(rid.checkpoint))
 
 
 def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str:
@@ -214,7 +237,8 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
                           schedule=rid.schedule, final=final, stream=rid.seed)
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
                                          "final": final, "method": "ewc",
-                                         "contract_kind": "iw-protocol"})
+                                         "contract_kind": "iw-protocol",
+                                         "parent_checkpoint": parent_checkpoint(run_id)})
     if complete:
         store.write_record(run_id, store.BLOCKEND, patterned_blockend(rid.n_arenas, 20))
         store.write_record(run_id, store.PER_UPDATE,

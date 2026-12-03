@@ -8,7 +8,7 @@ import pytest
 from analysis.paper_memory import cli, contract, store
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     STEP_TARGETS, agenthash_config, iw_config, mint_fake_testset, protocol_config,
-    registered_testset, repo_contract, train_config,
+    registered_testset, repo_contract, stream_file, train_config,
 )
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
@@ -735,11 +735,27 @@ def test_agenthash_recall_is_seed_42s():
 def test_the_arena_stream_is_the_config_seeds():
     for kind, model in KIND_MODEL.items():
         cfg = train_config(model)
-        cfg["arena_stream"] = "/pm/streams/stream_43.jsonl.gz"
+        cfg["arena_stream"] = stream_file(43)
         ms = contract.mismatches(kind, "noxi", cfg)
         assert [m.key for m in ms] == ["arena_stream"], kind
-        assert "stream_42.jsonl.gz" in str(ms[0])
+        assert str(contract.stream_path(42)) in str(ms[0])
         cfg["seed"] = 43
+        assert contract.mismatches(kind, "noxi", cfg) == [], kind
+
+
+def test_the_arena_stream_is_the_stores_file_not_just_its_name(tmp_path):
+    """A stream_42.jsonl.gz outside the store (a scratch copy, an older
+    export) is not the store's stream file."""
+    for kind, model in KIND_MODEL.items():
+        cfg = train_config(model)
+        assert contract.mismatches(kind, "noxi", cfg) == [], kind
+        cfg["arena_stream"] = str(tmp_path / "elsewhere" / "streams" / "stream_42.jsonl.gz")
+        assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == \
+            ["arena_stream"], kind
+        # The same file through a symlinked directory is the same file.
+        link = tmp_path / f"link_{kind}"
+        link.symlink_to(contract.paths.root())
+        cfg["arena_stream"] = str(link / "streams" / "stream_42.jsonl.gz")
         assert contract.mismatches(kind, "noxi", cfg) == [], kind
 
 

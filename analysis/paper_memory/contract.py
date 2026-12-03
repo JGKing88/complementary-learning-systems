@@ -26,8 +26,9 @@ Trainer kinds (``iw-pretrain``, ``meta-train``, ``ictx-train``,
 input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
 network groups, the kind's own entries (``lifetime_order`` for the in-context
 kinds), the arena source (``arena_stream``, ``place_region`` and the other
-generator flags; the stream file must be the config seed's) and the budget
-(``ckpt_step_targets`` and ``stop_at_last_step_target``). Where the arm feeds
+generator flags; arena_stream must be the store's stream file for the config
+seed) and the budget (``ckpt_step_targets`` and ``stop_at_last_step_target``).
+Where the arm feeds
 xi, or the memory is
 Agent-HaSH's, the encoder must be E4 by path and by the file's sha256. Where
 the kind's learner is not PPO (cloning, DAgger) the head's initial spread and
@@ -91,7 +92,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "bf70882fa9a3831726b5ce7455ee546acaef832c06a2fa1183b5e2c518a0cda5"
+CONTRACT_V1_SHA256 = "d21bb18bbd586fec3b66a1ba692dab831924ed22c2a3e079d8cf828d10b3f351"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -536,17 +537,26 @@ def _check_budget(budget: Mapping, cfg: Mapping) -> list[Mismatch]:
     return out + _check_fields("budget", budget["config"], cfg)
 
 
+def stream_path(seed: Any, arenas: Mapping | None = None) -> Path:
+    """The store's arena stream file for a training seed, the one
+    ``pm stream export --seed`` writes (B2): the contract's stream_file under
+    the store root."""
+    arenas = arenas if arenas is not None else load()["environment"]["arenas"]
+    return paths.root() / arenas["stream_file"].format(seed=seed)
+
+
 def _check_arenas(arenas: Mapping, cfg: Mapping) -> list[Mismatch]:
-    """A training's arena source: its own seed's stream file (B2) and the
-    generator flags."""
+    """A training's arena source: the store's stream file for its own seed
+    (B2), compared as a resolved path, and the generator flags."""
     key = arenas["stream_key"]
     seed = cfg.get("seed")
-    name = Path(arenas["stream_file"].format(seed=seed)).name
-    want = f"a stream file named {name}, from `pm stream export --seed {seed}`"
+    want_path = stream_path(seed, arenas)
+    want = f"{want_path}, from `pm stream export --seed {seed}`"
     hits = _lookup(cfg, key)
     out = [] if hits else [Mismatch("arena source", key, want, _MISSING)]
     for path, got in hits:
-        if not (isinstance(got, str) and got.strip() and Path(got).name == name):
+        if not (isinstance(got, (str, Path)) and str(got).strip()
+                and Path(got).resolve() == want_path.resolve()):
             out.append(Mismatch("arena source", path, want, got))
     return out + _check_fields("arena source", arenas["generator"], cfg)
 
