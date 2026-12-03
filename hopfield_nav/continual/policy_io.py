@@ -8,7 +8,16 @@ values, h)`, its movement head is the polar head (`PolarMove`: heading from a
 von Mises, speed from a Beta on the step range), and the collector hands back a
 `RolloutBatch` whose steps after an arrival are marked not alive. This module
 holds the few places where the two differ, so that each method reads both the
-same way and the old suite's behaviour is unchanged.
+same way.
+
+The old suite's behaviour is not unchanged, and its numbers would change if
+rerun. EWC draws a seed from its own generator at each block end and samples
+the true Fisher's actions under a forked torch state seeded with it, so the
+global stream after a Fisher pass differs from the old runs'. LwF, CLEAR,
+DER++ and EWC now pass an `RNNRolloutBatch`'s `initial_h` to their forwards
+(`distill.py`, `regularize.py`), where they used to start from a zero state,
+so an old in-context rollout that carries a state into its episode gets
+different targets and penalties.
 
 `CloneBatch` is what the in-weights cloning loss needs from one episode, and
 nothing else: the inputs, the teacher's labels, the mask of labelled alive

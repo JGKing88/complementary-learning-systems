@@ -118,6 +118,12 @@ class CloneRunner:
         return losses
 
     def block_end(self, block: int) -> None:
+        # The task again, as in block_start and learn: a batched evaluation
+        # in between leaves one task id per row, and a method that runs a
+        # forward here (EWC's Fisher) must run under this block's task.
+        if self.block != int(block):
+            raise RuntimeError(f"block_end({block}) without block_start({block})")
+        self.set_task(block)
         self.method.on_block_end(block, self.agent, None)
 
     def describe(self) -> dict:
