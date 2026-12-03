@@ -669,6 +669,8 @@ def _b9_args(enc, save, *, xi=False, n=5):
            "--sup_value_targets", "ppo",
            "--ckpt_every", "0", "--resume_every", "2",
            "--ckpt_step_targets", "40", "80", "120",
+           # xi's unit-variance scale needs a rect training region (B13).
+           "--place_region", "rect:0,0,20,40",
            "--print_every", "1", "--save_dir", str(save)]
     if xi:
         out += ["--input_encoded_state", "--encoded_state_unit_var",
