@@ -99,6 +99,35 @@ def check_supported(cfg) -> None:
                          + "; ".join(problems))
 
 
+def _description(cfg, checkpoint) -> dict:
+    """The adapter's entry in the run's config (``AgentHashAdapter.describe``)."""
+    return {"name": AgentHashAdapter.name, "version": ADAPTER_VERSION,
+            "checkpoint": str(checkpoint),
+            "memory": "Hopfield, one per protocol run, never reset",
+            "storage_rule": cfg.hopfield.storage_rule,
+            "allow_offcell_store": bool(getattr(cfg.env, "allow_offcell_store", True)),
+            "controller_state": "reset to zeros at every episode",
+            "sampling": "numpy Generator.vonmises / .beta per episode stream",
+            "config_keys": {"oracle_store_at_goal": True,
+                            "lock_store_after_goal": True,
+                            "oracle_lock_store_not_at_goal": True}}
+
+
+def describe_model(train_config: dict, checkpoint) -> dict:
+    """What ``AgentHashAdapter(AgentHashModel.load(checkpoint)).describe()``
+    gives for a checkpoint whose config is ``train_config``, without the
+    scaffold, the weights or a GPU, so the launcher can plan the run
+    (``protocol.plan_fields``). Refuses a configuration the adapter does not
+    implement (``check_supported``)."""
+    import copy
+
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    cfg = cfg_from_checkpoint(copy.deepcopy(dict(train_config)))
+    check_supported(cfg)
+    return _description(cfg, checkpoint)
+
+
 class AgentHashModel:
     """A loaded Agent-HaSH checkpoint: config, frozen controller, scaffold."""
 
@@ -256,16 +285,7 @@ class AgentHashAdapter(Adapter):
     # -- what the run records -------------------------------------------
 
     def describe(self) -> dict:
-        return {"name": self.name, "version": ADAPTER_VERSION,
-                "checkpoint": self.model.checkpoint,
-                "memory": "Hopfield, one per protocol run, never reset",
-                "storage_rule": self.cfg.hopfield.storage_rule,
-                "allow_offcell_store": bool(getattr(self.cfg.env, "allow_offcell_store", True)),
-                "controller_state": "reset to zeros at every episode",
-                "sampling": "numpy Generator.vonmises / .beta per episode stream",
-                "config_keys": {"oracle_store_at_goal": True,
-                                "lock_store_after_goal": True,
-                                "oracle_lock_store_not_at_goal": True}}
+        return _description(self.cfg, self.model.checkpoint)
 
     def fingerprint(self) -> str:
         """See the module docstring."""

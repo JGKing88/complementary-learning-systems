@@ -11,15 +11,21 @@ at the first arrival, locked after. Its histories are
 
 ``run`` plays the same eight protocol seeds through this driver
 (``protocol.agenthash_run(..., regression="fig3")``) into the store under
-``PM_ROOT``, as runs outside the contract. ``compare`` turns each run's
-``per_update.npz`` into a history in Fig 3's schema and scores both sets with
-Fig 3's own scorer (``cosyne2027/cl_results.summarise``: success within 100
-steps, a[k, j] over the last 20% of block k's updates, P, ACC, F = P - ACC,
-path ratio on the last block's successes), then reports each difference
-against one standard error over the eight seeds. The start cells and action
-noise come from other generators, so the two agree in distribution only.
+``PM_ROOT``, as runs outside the contract under ``regression--`` ids. They
+read ``navigate_final.pt`` as the registered training
+``T1-agenthash-noxi-s42`` recorded it (``scripts/pm register-finished``);
+its agent weights and config are those of the job's ``navigate_u1000.pt``.
+``compare`` turns each run's ``per_update.npz`` into a history in Fig 3's
+schema and scores both sets with Fig 3's own scorer
+(``cosyne2027/cl_results.summarise``: success within 100 steps, a[k, j] over
+the last 20% of block k's updates, P, ACC, F = P - ACC, path ratio on the last
+block's successes). It reports each difference against one standard error
+over the eight seeds (the pre-registered criterion) and, since a seed's five
+arenas are the same in both sets, the mean of the per-seed differences with
+its standard error (the paired comparison). The start cells and action noise
+come from other generators, so the two agree in distribution only.
 
-    python -m analysis.paper_memory.fig3_regression run --checkpoint <ckpt>
+    python -m analysis.paper_memory.fig3_regression run [--checkpoint <ckpt>]
     python -m analysis.paper_memory.fig3_regression compare --out <dir>
 """
 from __future__ import annotations
@@ -42,8 +48,11 @@ STREAM = 42
 METRICS = ("P", "ACC", "F")
 
 
+TRAINING = f"T1-agenthash-noxi-s{STREAM}"
+
+
 def run_id(seed: int) -> str:
-    return f"T1-agenthash-fig3reg-noxi-s{STREAM}@final--5x200--p{int(seed)}"
+    return f"regression--{TRAINING}@final--5x200--p{int(seed)}"
 
 
 def _cl_results():
@@ -119,10 +128,17 @@ def compare(out_dir: Path, seeds=SEEDS) -> dict:
         _c, a_new, _r = cl.seed_record(json.loads(p.read_text()))
         _c, a_ref, _r = cl.seed_record(json.loads(
             (REFERENCE_DIR / f"agenthash_s{s}.json").read_text()))
-        per_seed[s] = {"P_ref": float(np.mean(np.diag(a_ref))),
-                       "P_driver": float(np.mean(np.diag(a_new))),
-                       "ACC_ref": float(np.mean(a_ref[-1])),
-                       "ACC_driver": float(np.mean(a_new[-1]))}
+        r = {"P_ref": float(np.mean(np.diag(a_ref))),
+             "P_driver": float(np.mean(np.diag(a_new))),
+             "ACC_ref": float(np.mean(a_ref[-1])),
+             "ACC_driver": float(np.mean(a_new[-1]))}
+        r["F_ref"], r["F_driver"] = r["P_ref"] - r["ACC_ref"], r["P_driver"] - r["ACC_driver"]
+        per_seed[s] = r
+    for k in METRICS:
+        d = np.array([per_seed[s][f"{k}_driver"] - per_seed[s][f"{k}_ref"] for s in seeds])
+        rows[k].update(paired_mean=float(d.mean()),
+                       paired_se=float(np.std(d, ddof=1) / np.sqrt(len(d))),
+                       paired_per_seed=[float(v) for v in d])
     result = {"reference_job": REFERENCE_JOB, "reference_dir": str(REFERENCE_DIR),
               "driver_runs": [run_id(s) for s in seeds], "metrics": rows,
               "per_seed": per_seed, "reference_matrix": ref["matrix"],
@@ -134,13 +150,14 @@ def compare(out_dir: Path, seeds=SEEDS) -> dict:
 def _print(result: dict) -> None:
     print(f"reference: job {result['reference_job']}  {result['reference_dir']}")
     print(f"{'metric':8s} {'reference':>18s} {'driver':>18s} {'diff':>9s}  "
-          "within: ref SE / driver SE / SE of diff")
+          "within: ref SE / driver SE / SE of diff   paired mean +- paired SE")
     for k in METRICS:
         r = result["metrics"][k]
         print(f"{k:8s} {r['reference']:9.4f} +- {r['reference_se']:.4f} "
               f"{r['driver']:9.4f} +- {r['driver_se']:.4f} {r['diff']:+9.4f}  "
               f"{r['within_reference_se']} / {r['within_driver_se']} / "
-              f"{r['within_se_of_difference']}")
+              f"{r['within_se_of_difference']}   {r['paired_mean']:+.4f} +- "
+              f"{r['paired_se']:.4f}")
     for k in ("retained", "current", "path_ratio_median", "path_ratio_mean"):
         r = result["metrics"][k]
         print(f"{k:18s} reference {r['reference']}  driver {r['driver']}")
@@ -153,7 +170,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m analysis.paper_memory.fig3_regression")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--checkpoint", required=True)
+    r.add_argument("--checkpoint", default=None,
+                   help="must be the file the registered training recorded, if given")
     r.add_argument("--seeds", default="1-8")
     r.add_argument("--device", default="cuda")
     r.add_argument("--unbatched", action="store_true")
@@ -165,7 +183,8 @@ def main(argv=None) -> int:
     seeds = parse_seeds(args.seeds)
     if args.cmd == "run":
         from .agenthash_adapter import AgentHashModel
-        model = AgentHashModel.load(args.checkpoint, device=args.device)
+        parent = protocol.resolve_parent(run_id(seeds[0]), checkpoint=args.checkpoint)
+        model = AgentHashModel.load(parent.path, device=args.device)
         for s in seeds:
             t0 = time.time()
             m = protocol.agenthash_run(run_id(s), checkpoint=args.checkpoint, stream=STREAM,
