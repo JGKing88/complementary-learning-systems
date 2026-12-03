@@ -90,9 +90,12 @@ block in `config.py` with a comment naming the build, and keep edits to
   label. It may be left out only when the id's training part is itself a
   store training (Agent-HaSH's T1 runs). The store never guesses the parent,
   and plan_run records it in the manifest (`parent`); the validator checks
-  the recorded parent, so a training planned later changes no verdict.
+  the recorded parent, and so does plan_run when the run is planned again,
+  so a training planned later changes no verdict and no rerun.
   `parent_checkpoint` is an absolute path to the label's file in the parent's
-  run directory or save_dir, and a training's save_dir is absolute.
+  run directory or save_dir, and a training's save_dir is absolute. The path
+  is resolved first (symlinks followed), and the real file's name, directory
+  and sha256 are the ones checked.
 - The model under test is the parent's: the protocol config's `train_kind`
   is the parent's contract kind (none for Agent-HaSH's), and its
   `train_config` is the parent manifest's config, up to segment fields and
@@ -103,6 +106,19 @@ block in `config.py` with a comment naming the build, and keep edits to
   move to running records the file's sha256 (`parent_checkpoint_sha256`); a
   later move to running refuses a changed file, and the validator checks the
   file still has that sha256 and the parent has not failed or been killed.
+- A protocol run reads only a file its parent recorded, with the sha256 the
+  parent recorded: a registered training's `registered.checkpoint_sha256`,
+  or a store training's manifest field `checkpoints`
+  (`{name: {sha256, path, update, time, previous}}`). A store training's
+  trainer records each file a run id can name as it writes it:
+  `TrainingHook.record_checkpoint(path, update)` (`store.record_checkpoint`).
+  train_navigate does so after each step-target file, each navigate_final.pt
+  (the warm-start-only one included), and each periodic navigate_u<N>.pt that
+  a T1 id can name (`if_named=True` skips the rest). A trainer other than
+  train_navigate that writes such files must call it too, or no protocol run
+  can read them. plan_run, the move to running and the validator all compare
+  the protocol run's file with the parent's record, and the validator checks
+  the parent's recorded files again.
 - `iw-transplant` pins the source, seed 42's Agent-HaSH
   `navigate_final.pt`, by path, sha256 and seed (the run id's seed must be
   42), requires `warm_start_only` and no step targets, and reads no arena
@@ -142,11 +158,39 @@ block in `config.py` with a comment naming the build, and keep edits to
   with a heartbeat in state running. `pm launch --resume RUN` or a requeue
   under the same job id continues from `resume/latest.pt`; the next start
   judges the old writer ended, takes the run over, and its history entry
-  says which writer stopped and why the store judged it ended. SIGINT marks
-  the run killed, and an exception marks it failed. Either goes back to
-  running only on a continuation from an existing resume point whose config
-  is the planned one; otherwise the run is planned again first, a logged
-  rerun.
+  says which writer stopped and why the store judged it ended. It needs no
+  decision. A continuation passes the resume point's update and environment
+  steps to `TrainingHook.start(config, resume_from, update, env_steps)`, so a
+  link that resumes at the last update and runs none still finishes.
+- Once a run has `<save_dir>/resume/latest.pt`, a start without
+  `--continue_from` raises `ResumeRequired` (a `RunBusy`, so the run is left
+  as it is). A Slurm requeue runs the job script's argv again: a launcher
+  whose requeued job should continue must pass `--continue_from` when the
+  resume point exists. This holds for a run planned again too: a rerun
+  continues from the resume point, or someone moves it out of the save_dir.
+- SIGINT marks the run killed, and an exception marks it failed. Either goes
+  back to running only as a continuation from an existing resume point,
+  with the planned config, after someone decided so:
+  `pm resume RUN --reason TEXT` (`store.mark_resume`) writes a one-shot
+  `resume.mark` naming who, when, why and which failure it answers. The
+  move to running consumes it and its history entry records it under
+  `resume`. set_status enforces this, so failed or killed to running
+  without the mark is refused, with a message naming the command. The
+  watchdog (B8) may write the mark for a cause it classifies as transient.
+  Otherwise the run is planned again first, a logged rerun.
+- Taking over a dead writer's start claim goes through
+  `start.claim.takeover`, which holds a unique token and is removed only by
+  its holder, or as stale after 10 minutes by the file server's clock. Under
+  it the claim is renamed aside and compared with the claim judged; a
+  different one is put back with `os.link`. The history notes a claim taken
+  from a writer that died before its first heartbeat, and a start reads its
+  own claim again just before the move to running. One race remains. A
+  takeover can rename a live writer's new claim aside if its holder stalls
+  more than 10 minutes between reading the claim and renaming it, or if two
+  processes remove the same stale lock at once. A third start that creates
+  a claim in the moment before the claim is put back then holds the run, and
+  the live writer runs too if it already passed its last claim check. That
+  takes three starts of one run at once plus a stall or a stale lock.
 
 ## Where code runs
 

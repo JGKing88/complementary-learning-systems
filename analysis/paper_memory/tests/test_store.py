@@ -334,13 +334,24 @@ def _named(cfg):
 
 
 def _refused(rid, fields, match, at_validate=SAME):
-    """plan_run refuses ``fields`` for ``rid``, and validate refuses the same
-    manifest written around plan_run (on top of the planned ``ID``) with
-    ``at_validate`` (by default ``match``; None: not checked). The manifest
-    written around plan_run records the parent the config names, as plan_run
-    would have, or the planned ``ID``'s when it names none."""
-    with pytest.raises(store.StoreError, match=match):
-        store.plan_run(rid, "protocol", fields)
+    """plan_run, planning ``rid`` for the first time, refuses ``fields``, and
+    validate refuses the same manifest written around plan_run (on top of the
+    planned ``ID``) with ``at_validate`` (by default ``match``; None: not
+    checked). An existing manifest of ``rid`` is set aside for the plan_run
+    check (planned again, a run reads its recorded parent; see
+    test_a_store_training_under_the_ids_training_part_is_the_parent). The
+    manifest written around plan_run records the parent the config names, as
+    plan_run would have, or the planned ``ID``'s when it names none."""
+    mf = paths.run_dir(rid) / store.MANIFEST
+    held = store.read_manifest(rid) if mf.exists() else None
+    if held is not None:
+        mf.unlink()
+    try:
+        with pytest.raises(store.StoreError, match=match):
+            store.plan_run(rid, "protocol", fields)
+    finally:
+        if held is not None:
+            store.atomic_write_json(mf, held)
     if at_validate is None:
         return
     if not (paths.run_dir(ID) / store.MANIFEST).exists():
@@ -492,16 +503,23 @@ def test_the_checkpoint_is_the_labels_file_in_the_parents_directories(tmp_path):
     rid = store.parse_run_id(ID)
     tc = f["config"]["train_config"]
     cfg = {"pretraining": NATIVE + "@final", "train_kind": "iw-pretrain", "train_config": tc}
-    # The parent's run directory holds it too; a step-target label names
-    # B13's file; a label B13 does not write fails (u<N> is T1's only).
+    # The parent's run directory is one of its directories, but the file read
+    # is the one the parent recorded (round 8 item 5); a step-target label
+    # names B13's file, read once recorded; a label B13 does not write fails
+    # (u<N> is T1's only).
+    in_run_dir = str(paths.run_dir(NATIVE) / "navigate_final.pt")
     assert store._parent_problems(
-        rid, cfg, {"parent": NATIVE,
-                   "parent_checkpoint": str(paths.run_dir(NATIVE) / "navigate_final.pt")}) == []
+        rid, cfg, {"parent": NATIVE, "parent_checkpoint": in_run_dir}) == [
+            f"parent_checkpoint {in_run_dir} is not the file {NATIVE} recorded, "
+            f"{os.path.realpath(good)}"]
     at16 = store.parse_run_id(ID.replace("@final", "@16M"))
     assert store._parent_problems(
         at16, {**cfg, "pretraining": NATIVE + "@16M"},
         {"parent": NATIVE,
-         "parent_checkpoint": str(paths.run_dir(NATIVE) / "ckpts" / "navigate_s16M.pt")}) == []
+         "parent_checkpoint": str(paths.run_dir(NATIVE) / "ckpts" / "navigate_s16M.pt")}) == [
+            f"the parent training {NATIVE} recorded no sha256 for navigate_s16M.pt; a "
+            "checkpoint is read once its training recorded it "
+            "(TrainingHook.record_checkpoint, or registration)"]
     assert any("neither final nor a step target" in p for p in store._parent_problems(
         store.parse_run_id(ID.replace("@final", "@u500")),
         {**cfg, "pretraining": NATIVE + "@u500"}, {"parent": NATIVE, "parent_checkpoint": good}))
@@ -517,6 +535,7 @@ def test_a_store_training_under_the_ids_training_part_is_the_parent():
     store.plan_run(ID, "protocol", _protocol_fields(sha))  # before that training exists
     own = "T2-iw-ewc-pre-noxi-s42"
     mine = make_parent(own)
+    # A first plan of the id now reads the own training.
     _refused(ID, _fields(sha, ckpt=mine), "own training T2-iw-ewc-pre-noxi-s42",
              at_validate=None)
     _refused(ID, _fields(sha, parent=None, ckpt=parent_checkpoint(ID)),
@@ -524,6 +543,21 @@ def test_a_store_training_under_the_ids_training_part_is_the_parent():
     v = store.validate(ID, write=False)                    # it recorded the native one
     assert v.valid, v.problems
     assert store.read_manifest(ID)["parent"] == NATIVE
+    # Round 8 item 6: planned again (after it failed), the run reads the parent
+    # it recorded, not a fresh resolution that would now find the own training.
+    with pytest.raises(store.StoreError, match=(
+            "config pretraining is missing, but the run was planned to read "
+            "T2-iw-pre-noxi-s42")):
+        store.plan_run(ID, "protocol", _fields(sha, parent=None, ckpt=mine))
+    with pytest.raises(store.StoreError, match=(
+            "is not in the run directory or save_dir of the parent training "
+            "T2-iw-pre-noxi-s42")):
+        store.plan_run(ID, "protocol", _fields(sha, ckpt=mine))
+    store.set_status(ID, "running", job="1")
+    store.set_status(ID, "failed", reason="test: a node failure")
+    m = store.plan_run(ID, "protocol", _protocol_fields(sha), reason="test: node failure")
+    assert m["status"] == "planned" and m["parent"] == NATIVE
+    assert store.validate(ID, write=False).valid
     p1 = ID.replace("--p0", "--p1")
     sha1 = registered_testset(seed=1)
     store.plan_run(p1, "protocol", _fields(sha1, p1, parent=None, ckpt=mine))
@@ -1745,7 +1779,8 @@ def test_a_takeover_that_cannot_be_judged_is_busy(monkeypatch):
     handling. Another process taking the claim over (TAKEOVER held) is busy;
     a TAKEOVER left by a dead holder is removed after TAKEOVER_STALE_S and
     the claim taken; a claim that changed while it was judged is left alone;
-    an OSError while removing it is busy. Nothing is ever put back."""
+    an OSError while removing it is busy. Round 8 item 4: a claim found
+    changed once renamed aside is put back."""
     import os
     import time
     rid, d, hook = _busy_case(monkeypatch, None, me="222")
@@ -1782,18 +1817,33 @@ def test_a_takeover_that_cannot_be_judged_is_busy(monkeypatch):
     with pytest.raises(store.RunBusy, match="changed while this process judged it"):
         hook.claim()
     assert json.loads(claim.read_text())["token"] == "t2" and not lock.exists()
+    # The claim changes between the re-read and the rename: put back.
+    calls["n"] = 0
+
+    def after_rename(path):
+        calls["n"] += 1
+        rec = real(path)
+        if calls["n"] == 3:                                # the renamed file
+            rec = dict(rec, token="t3")
+        return rec
+
+    monkeypatch.setattr(hook, "_read_claim", after_rename)
+    with pytest.raises(store.RunBusy, match="changed while this process took it over; put back"):
+        hook.claim()
+    assert json.loads(claim.read_text())["token"] == "t2" and not lock.exists()
+    assert sorted(x.name for x in d.iterdir() if x.name.startswith(store.CLAIM)) == [store.CLAIM]
     monkeypatch.setattr(hook, "_read_claim", real)
-    real_unlink = os.unlink
+    real_rename = os.rename
 
-    def eio(path, *a, **k):
-        if str(path) == str(claim):
+    def eio(src, dst, *a, **k):
+        if str(src) == str(claim):
             raise OSError(5, "Input/output error")
-        return real_unlink(path, *a, **k)
+        return real_rename(src, dst, *a, **k)
 
-    monkeypatch.setattr(os, "unlink", eio)
+    monkeypatch.setattr(os, "rename", eio)
     with pytest.raises(store.RunBusy, match="could not tell whether the start claim"):
         hook.claim()
-    monkeypatch.setattr(os, "unlink", real_unlink)
+    monkeypatch.setattr(os, "rename", real_rename)
     assert json.loads(claim.read_text())["token"] == "t2" and not lock.exists()
     assert store.read_manifest(rid)["status"] == "planned"
 
@@ -1861,30 +1911,65 @@ def test_a_link_killed_without_link_done_is_taken_over_and_resumed(monkeypatch, 
 
 
 def test_a_failed_or_killed_run_runs_again_only_from_its_resume_point(monkeypatch, tmp_path):
-    """Round 7 item 7: failed or killed -> running only for a continuation
-    whose resume point exists and whose config is the planned one; the
-    reason says so. Otherwise it is planned again first, a logged rerun."""
+    """Round 7 item 7 and round 8 item 2: failed or killed -> running only
+    for a continuation whose resume point exists, whose config is the planned
+    one, and that someone decided on (`pm resume RUN --reason`): a one-shot
+    mark naming who, when and why, which the next continuation consumes and
+    its history entry records. Otherwise the run is planned again first, a
+    logged rerun."""
+    import getpass
+    import socket
     rid, d, hook = _busy_case(monkeypatch, None, me="111")
     hook.start({"anything": 1})
     hook.fail("KeyboardInterrupt: ", status="killed")
     before = store.read_manifest(rid)
     monkeypatch.setenv("SLURM_JOB_ID", "222")
-    with pytest.raises(store.StoreError, match="is killed .*plan it again first"):
+    with pytest.raises(store.StoreError, match=r"is killed .*\(--continue_from\), and none "
+                       r"was given, or after it is planned again \(pm plan --rerun\)"):
         store.TrainingHook(d).start({"anything": 1})
     with pytest.raises(store.StoreError, match="the resume point .* does not exist"):
         store.TrainingHook(d).start({"anything": 1}, resume_from=tmp_path / "gone.pt")
     resume = tmp_path / "latest.pt"
     resume.write_bytes(b"resume point")
+    cmd = re.escape(f'`pm resume {rid} --reason "..."` first')
+    with pytest.raises(store.StoreError, match="running it again is a decision: record it "
+                       "with " + cmd):
+        store.TrainingHook(d).start({"anything": 1}, resume_from=resume)
+    # set_status itself enforces it (item 10), with or without the resume point.
+    with pytest.raises(store.StoreError, match="record it with " + cmd):
+        store.set_status(rid, "running", job="222", resume_from=resume)
+    with pytest.raises(store.StoreError, match="and none was given"):
+        store.set_status(rid, "running", job="222")
+    with pytest.raises(store.StoreError, match="needs a reason"):
+        store.mark_resume(rid, "  ")
+    assert cli.main(["resume", rid, "--reason", "Ctrl-C by mistake; same config"]) == 0
+    mark = json.loads((d / store.RESUME_MARK).read_text())
+    assert mark["by"] == f"{getpass.getuser()}@{socket.gethostname()}"
+    assert mark["job"] == "222" and mark["answers"]["status"] == "killed"
+    with pytest.raises(store.StoreError, match="already has a resume mark for this failure"):
+        store.mark_resume(rid, "again")
     with pytest.raises(store.StoreError, match="differs from the planned one"):
         store.TrainingHook(d).start({"anything": 2}, resume_from=resume)
     assert store.read_manifest(rid) == before and not (d / store.CLAIM).exists()
     nxt = store.TrainingHook(d)
     nxt.start({"anything": 1}, resume_from=resume)
     m = store.read_manifest(rid)
-    assert m["history"][-1]["reason"] == (f"resumed from {resume} after it was killed: "
-                                          "KeyboardInterrupt: ")
+    assert m["history"][-1]["reason"] == (
+        f"resumed from {resume} after it was killed (KeyboardInterrupt: ); pm resume by "
+        f"{mark['by']} at {mark['time']}: Ctrl-C by mistake; same config")
+    assert m["history"][-1]["resume"] == {
+        "from": str(resume), "by": mark["by"], "job": "222", "time": mark["time"],
+        "reason": "Ctrl-C by mistake; same config"}
+    assert not (d / store.RESUME_MARK).exists()            # consumed
+    with pytest.raises(store.StoreError, match="is running; pm resume answers a failed"):
+        store.mark_resume(rid, "not stopped")
     nxt.fail("RuntimeError: CUDA error: an illegal memory access")
-    with pytest.raises(store.StoreError, match="is failed .*plan it again first"):
+    # A new failure needs a new mark; an old mark answers the earlier failure.
+    store.atomic_write_json(d / store.RESUME_MARK, mark)
+    with pytest.raises(store.StoreError, match="answers an earlier failure, not this one"):
+        store.TrainingHook(d).start({"anything": 1}, resume_from=resume)
+    (d / store.RESUME_MARK).unlink()
+    with pytest.raises(store.StoreError, match="is failed .*pm plan --rerun"):
         store.TrainingHook(d).start({"anything": 1})
     m = store.plan_run(rid, "smoke", {"config": {"anything": 1}},
                        reason="the GPU on node1 is bad (ticket 123)")
@@ -2211,3 +2296,381 @@ def test_smoke_and_regression_runs_stay_out_of_the_index_and_loader(capsys):
     assert set(every["kind"]) == {"training", "protocol", "smoke", "regression"}
     assert results.table(model="iw")["run_id"].unique().tolist() == [paper]
     assert set(results.table(nonpaper=True)["run_id"]) == {paper, smoke, regr}
+
+
+# ---------------------------------------------------------------------------
+# Round 8: recovery, resume marks, the takeover lock, recorded checkpoints
+# ---------------------------------------------------------------------------
+
+def test_the_resume_point_is_train_navigates():
+    from hopfield_nav.training import resume
+    assert store.RESUME_POINT == (resume.RESUME_SUBDIR, resume.RESUME_NAME)
+
+
+def _save_dir_case(monkeypatch, tmp_path, me="111"):
+    """A planned smoke training whose config names save_dir ``tmp_path/save``,
+    and job ``me`` (restart 0) in the environment."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    save = tmp_path / "save"
+    cfg = {"anything": 1, "save_dir": str(save)}
+    store.plan_run(rid, "smoke", {"config": cfg})
+    monkeypatch.setenv("SLURM_JOB_ID", me)
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    return rid, store.run_path(rid), cfg, save
+
+
+def _resume_point(save, body=b"resume point"):
+    f = save / "resume" / "latest.pt"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(body)
+    return f
+
+
+def test_a_link_that_resumes_at_its_last_update_still_finishes(monkeypatch, tmp_path):
+    """Round 8 item 1, the hook's side: start puts the resume point's counters
+    in the first heartbeat, so a link that runs no update (its predecessor was
+    killed inside finish, after the last update) finishes with them. The
+    train_navigate-level reproduction is in test_pm_run_dir.py."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(40, 4000)
+    first.heartbeat.beat(force=True)
+    resume = _resume_point(save, b"update 40")             # then killed inside finish
+    monkeypatch.setenv("SLURM_JOB_ID", "778")
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])
+    nxt = store.TrainingHook(d)
+    nxt.start(cfg, resume_from=resume, update=40, env_steps=4000)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["update"], hb["env_steps"], hb["state"]) == (40, 4000, "running")
+    nxt.finish()
+    m = store.read_manifest(rid)
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    assert m["env_steps"] == 4000 and m["slurm_jobs"] == ["111", "778"]
+
+
+def test_a_fresh_start_of_a_run_with_a_resume_point_is_refused(monkeypatch, tmp_path):
+    """Round 8 item 3: a requeue runs the same argv again, without
+    --continue_from. A run that already ran and has a resume point under its
+    save_dir refuses that fresh start with ResumeRequired, a RunBusy, so
+    train_navigate leaves the run as it is: a fresh start would train from
+    update 0 over the run's checkpoints. A continuation goes ahead. A run
+    whose first link died before writing a resume point starts again."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(3, 300)
+    first.heartbeat.beat(force=True)
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")          # Slurm requeued job 111
+    again = store.TrainingHook(d)
+    again.start(cfg)                                       # no resume point yet
+    assert store.read_manifest(rid)["history"][-1]["reason"].endswith(
+        "started again without a resume point")
+    again.beat(5, 500)
+    again.heartbeat.beat(force=True)
+    resume = _resume_point(save, b"update 5")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    before = store.read_manifest(rid)
+    assert issubclass(store.ResumeRequired, store.RunBusy)
+    with pytest.raises(store.ResumeRequired, match=re.escape(f"(--continue_from {resume})")):
+        store.TrainingHook(d).start(cfg)
+    assert store.read_manifest(rid) == before and not (d / store.CLAIM).exists()
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=5, env_steps=500)
+    m = store.read_manifest(rid)
+    assert m["status"] == "running" and m["history"][-1]["reason"].endswith(
+        f"resumed from {resume}")
+
+
+def _dead_claim(claim, token="dead"):
+    import time
+    claim.write_text(json.dumps({"job": "111", "restart": 0, "host": "node1", "pid": 7,
+                                 "unix": time.time(), "every_s": 120.0, "token": token}))
+
+
+@pytest.mark.parametrize("stall_at", [2, 3])
+def test_two_takeovers_of_one_dead_claim_leave_one_holder(monkeypatch, stall_at):
+    """Round 8 item 4, the reviewer's simulation: with TAKEOVER_STALE_S at
+    0.3 s, hook A stalls 1.5 s inside its takeover of a dead claim, so hook B
+    judges A's TAKEOVER stale and takes the claim itself. A stalls after
+    re-reading the claim under TAKEOVER (2: it then renames B's new claim
+    aside, finds it is not the claim it judged, and puts it back) or after
+    renaming the dead claim aside (3: B makes its claim meanwhile). Either
+    way exactly one hook holds the claim, and it is B's."""
+    import threading
+    import time
+    rid, d, _ = _busy_case(monkeypatch, None, me="222")
+    claim, lock = d / store.CLAIM, d / store.TAKEOVER
+    _dead_claim(claim)
+    monkeypatch.setattr(store, "_squeue_states",
+                        lambda job: [] if job == "111" else ["RUNNING"])
+    monkeypatch.setattr(store, "TAKEOVER_STALE_S", 0.3)
+    a = store.TrainingHook(d)                              # job 222
+    monkeypatch.setenv("SLURM_JOB_ID", "333")
+    b = store.TrainingHook(d)
+    real, calls, stalled = a._read_claim, {"n": 0}, threading.Event()
+
+    def slow(path):
+        calls["n"] += 1
+        rec = real(path)
+        if calls["n"] == stall_at:
+            stalled.set()
+            time.sleep(1.5)
+        return rec
+
+    monkeypatch.setattr(a, "_read_claim", slow)
+    errors = []
+
+    def run_a():
+        try:
+            a.claim()
+        except store.RunBusy as exc:
+            errors.append(str(exc))
+
+    t = threading.Thread(target=run_a)
+    t.start()
+    assert stalled.wait(10)
+    if stall_at == 2:
+        assert lock.exists()
+    time.sleep(0.5)                                        # A's TAKEOVER is stale
+    b.claim()
+    t.join(10)
+    assert not t.is_alive()
+    assert b._claim is not None and a._claim is None
+    assert json.loads(claim.read_text())["token"] == b._claim
+    want = ("changed while this process took it over; put back" if stall_at == 2 else
+            "Slurm job 333 .* holds the start claim")
+    assert len(errors) == 1 and re.search(want, errors[0]), errors
+    assert sorted(x.name for x in d.iterdir() if x.name.startswith(store.CLAIM)) == [
+        store.CLAIM]
+
+
+def test_a_takeover_lock_is_removed_only_by_its_holder_and_by_the_servers_clock(
+        monkeypatch):
+    """Round 8 item 4: TAKEOVER holds its holder's token, and a holder whose
+    lock was replaced meanwhile leaves the new lock alone. A lock's age is
+    the file server's clock (the mtime of a file made now) minus its mtime,
+    so this host's clock running an hour fast does not make it stale."""
+    import socket
+    import time
+    rid, d, hook = _busy_case(monkeypatch, None, me="222")
+    claim, lock = d / store.CLAIM, d / store.TAKEOVER
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])
+    _dead_claim(claim)
+    real, calls = hook._read_claim, {"n": 0}
+
+    def replaced(path):
+        calls["n"] += 1
+        if calls["n"] == 2:                                # under TAKEOVER
+            assert lock.read_text().startswith(f"{socket.gethostname()}-{os.getpid()}-")
+            lock.unlink()
+            lock.write_text("another holder")
+        return real(path)
+
+    monkeypatch.setattr(hook, "_read_claim", replaced)
+    hook.claim()
+    assert lock.read_text() == "another holder"
+    assert json.loads(claim.read_text())["token"] == hook._claim
+    hook._release_claim()
+    lock.unlink()
+    monkeypatch.setattr(hook, "_read_claim", real)
+    _dead_claim(claim)
+    lock.write_text("a live holder")
+    real_time = time.time
+    monkeypatch.setattr(store.time, "time", lambda: real_time() + 3600)
+    try:
+        with pytest.raises(store.RunBusy, match="another process is taking the start claim"):
+            hook.claim()
+    finally:
+        monkeypatch.setattr(store.time, "time", real_time)
+    assert abs(store._server_now(d) - lock.stat().st_mtime) < 60
+    assert not [x for x in d.iterdir() if x.name.startswith(".clock.")]
+    mtime = lock.stat().st_mtime
+    monkeypatch.setattr(store, "_server_now", lambda run_dir: mtime + 601)
+    hook.claim()
+    assert not lock.exists() and json.loads(claim.read_text())["token"] == hook._claim
+
+
+def test_a_claim_taken_from_a_writer_that_died_before_its_first_heartbeat_is_noted(
+        monkeypatch):
+    """Round 8 item 9: the history of the move to running says whose start
+    claim was taken over and why."""
+    rid, d, hook = _busy_case(monkeypatch, None, me="222")
+    _dead_claim(d / store.CLAIM)
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])
+    hook.start({"anything": 1})
+    why = store.read_manifest(rid)["history"][-1]["reason"]
+    assert why.startswith("Slurm job 111 (host node1")
+    assert "held the start claim and stopped before its first heartbeat" in why
+    assert "Slurm job 111 has ended" in why and "resume point" not in why
+
+
+def test_a_protocol_run_reads_only_the_checkpoint_its_parent_recorded(tmp_path):
+    """Round 8 item 5, the reviewer's case: navigate_u50.pt of the registered
+    T1 s42 is changed after registration. Planning
+    T1-agenthash-noxi-s42@u50--10x100--p1 is refused, a run planned before
+    cannot start, and the validator fails it. Changed after a run started,
+    the validator fails the run (both its start sha256 and the parent's
+    record) and the parent."""
+    contract.install()
+    src = _finished_agenthash_run(tmp_path / "agent_ckpts")
+    store.register_finished_training(src)
+    rid = "T1-agenthash-noxi-s42"
+    rj = json.loads((src / "run.json").read_text())
+    u50 = src / "navigate_u50.pt"
+    good, recorded = u50.read_bytes(), contract.file_sha256(u50)
+
+    def fields(seed):
+        sha = registered_testset(seed=seed)
+        return {"config": protocol_config("agenthash", rj["config"], sha),
+                "testset_hash": sha, "final": True, "contract_kind": "agenthash-protocol",
+                "parent_checkpoint": str(u50)}
+
+    p0 = "T1-agenthash-noxi-s42@u50--10x100--p0"
+    p1 = p0.replace("--p0", "--p1")
+    store.plan_run(p0, "protocol", fields(0))
+    u50.write_bytes(b"tampered after registration")
+    changed = re.escape(f"which its training {rid} recorded")
+    with pytest.raises(store.StoreError, match=changed):
+        store.plan_run(p1, "protocol", fields(1))
+    with pytest.raises(store.StoreError, match=re.escape(f"but its training {rid} recorded "
+                                                         f"{recorded}")):
+        store.set_status(p0, "running", job="1")
+    assert store.read_manifest(p0)["status"] == "planned"
+    assert any(re.search(changed, x) for x in store.validate(p0, write=False).problems)
+    u50.write_bytes(good)
+    store.plan_run(p1, "protocol", fields(1))
+    assert store.set_status(p0, "running", job="1")["parent_checkpoint_sha256"] == recorded
+    assert store.validate(p0, write=False).valid
+    u50.write_bytes(b"tampered after the start")
+    problems = store.validate(p0, write=False).problems
+    assert any("which it had when the run started" in x for x in problems), problems
+    assert any(re.search(changed, x) for x in problems), problems
+    assert any("navigate_u50.pt has sha256" in x and "recorded at registration" in x
+               for x in store.validate(rid, write=False).problems)
+
+
+def test_a_store_training_records_each_checkpoint_it_writes(tmp_path):
+    """Round 8 item 5, store trainings: the trainer records the sha256 of each
+    file a run id can name when it writes it (record_checkpoint; train_navigate
+    calls TrainingHook.record_checkpoint). A step target of a running
+    training is read only once recorded. A file written again (a continuation
+    crossing the same target) replaces the entry and keeps the old one, and
+    the validator then fails a protocol run that started on the old file;
+    a recorded file that changes fails the training."""
+    sha = registered_testset()
+    rid16 = ID.replace("@final", "@16M")
+    f = Path(make_parent(NATIVE, label="16M", status="running", record=False))
+    fields = _fields(sha, rid16, ckpt=str(f))
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"the parent training {NATIVE} recorded no sha256 for navigate_s16M.pt")):
+        store.plan_run(rid16, "protocol", fields)
+    with pytest.raises(store.StoreError, match="is not a checkpoint a run id can name"):
+        store.record_checkpoint(NATIVE, f.with_name("navigate_u50.pt"))
+    outside = tmp_path / "elsewhere" / "navigate_s16M.pt"
+    outside.parent.mkdir()
+    outside.write_bytes(b"not the training's")
+    with pytest.raises(store.StoreError, match="is not in its run directory or save_dir"):
+        store.record_checkpoint(NATIVE, outside)
+    prot = "smoke--T0-toy-noxi-s7@final--2x2--p0"
+    store.plan_run(prot, "smoke", {"config": {}})
+    with pytest.raises(store.StoreError, match="only trainings record checkpoints"):
+        store.record_checkpoint(prot, f)
+    e = store.record_checkpoint(NATIVE, f, update=40)
+    assert (e["sha256"], e["path"], e["update"]) == (contract.file_sha256(f),
+                                                     os.path.realpath(f), 40)
+    assert store.read_manifest(NATIVE)["checkpoints"]["navigate_s16M.pt"] == e
+    store.plan_run(rid16, "protocol", fields)
+    assert store.set_status(rid16, "running", job="5")["parent_checkpoint_sha256"] == e["sha256"]
+    assert store.validate(rid16, write=False).valid
+    f.write_bytes(b"crossed again by a continuation")
+    e2 = store.record_checkpoint(NATIVE, f, update=40)
+    assert e2["previous"] == [{k: v for k, v in e.items()}]
+    problems = store.validate(rid16, write=False).problems
+    assert any("which it had when the run started" in x for x in problems), problems
+    assert any(f"is not {e2['sha256']}, the sha256 the parent training {NATIVE} recorded"
+               in x for x in problems), problems
+    f.write_bytes(b"changed after it was recorded")
+    assert any("recorded checkpoint" in x and "recorded when it was written" in x
+               for x in store.validate(NATIVE, write=False).problems)
+    store.set_status(NATIVE, "complete", env_steps=1_000_000)
+    with pytest.raises(store.StoreError, match="is complete; a checkpoint is recorded by"):
+        store.record_checkpoint(NATIVE, f)
+
+
+def test_the_checkpoint_is_judged_by_the_file_its_path_resolves_to(tmp_path):
+    """Round 8 item 8: parent_checkpoint is resolved, symlinks followed,
+    before its directory is checked and its sha256 taken. A link anywhere to
+    the parent's recorded file reads that file; a link to another training's
+    file is refused, also when repointed after the start."""
+    sha = registered_testset()
+    good = parent_checkpoint(ID)
+    tx = parent_checkpoint(FROM_TRANSPLANT, TRANSPLANT)
+    other = tmp_path / "a" / "navigate_final.pt"
+    other.parent.mkdir()
+    other.symlink_to(tx)
+    _refused(ID, _fields(sha, ckpt=str(other)),
+             re.escape(f"(the file {os.path.realpath(tx)}) is not in the run directory "
+                       f"or save_dir of the parent training {NATIVE}"), at_validate=None)
+    link = tmp_path / "b" / "navigate_final.pt"
+    link.parent.mkdir()
+    link.symlink_to(good)
+    store.plan_run(ID, "protocol", _fields(sha, ckpt=str(link)))
+    m = store.set_status(ID, "running", job="1")
+    assert m["parent_checkpoint_sha256"] == contract.file_sha256(Path(good))
+    assert store.validate(ID, write=False).valid
+    link.unlink()
+    link.symlink_to(tx)
+    problems = store.validate(ID, write=False).problems
+    assert any("is not in the run directory or save_dir" in x for x in problems), problems
+
+
+def test_a_trainer_records_a_periodic_file_only_when_a_run_id_can_name_it(monkeypatch,
+                                                                         tmp_path):
+    """Round 8 item 5: train_navigate passes each periodic navigate_u<N>.pt
+    with if_named=True. A T1 training records it (a T1 run id names @u<N>);
+    any other training skips it, and nothing is written."""
+    contract.install()
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    for rid, recorded in (("smoke--T1-toy-noxi-s7", True), ("smoke--T0-toy-noxi-s7", False)):
+        save = tmp_path / rid
+        store.plan_run(rid, "smoke", {"config": {"save_dir": str(save)}})
+        hook = store.TrainingHook(store.run_path(rid))
+        hook.start({"save_dir": str(save)})
+        save.mkdir()
+        (save / "navigate_u5.pt").write_bytes(b"update 5")
+        before = store.read_manifest(rid)
+        e = hook.record_checkpoint(save / "navigate_u5.pt", 5, if_named=True)
+        m = store.read_manifest(rid)
+        if recorded:
+            assert m["checkpoints"]["navigate_u5.pt"] == e and e["update"] == 5
+        else:
+            assert e is None and m == before
+            with pytest.raises(store.StoreError, match="is not a checkpoint a run id can name"):
+                hook.record_checkpoint(save / "navigate_u5.pt", 5)
+
+
+def test_a_start_whose_claim_was_taken_meanwhile_does_not_run(monkeypatch):
+    """Round 8 item 4: just before the move to running, the hook reads its
+    claim again; a claim gone or holding another token (a takeover renamed it
+    aside and a third start claimed meanwhile) is RunBusy, nothing changed,
+    and the other claim is left in place."""
+    rid, d, hook = _busy_case(monkeypatch, None, me="222")
+    claim = d / store.CLAIM
+    real_busy = hook._busy
+    calls = {"n": 0}
+
+    def taken():
+        calls["n"] += 1
+        if calls["n"] == 2:                                # the check before set_status
+            _dead_claim(claim, token="a third start")
+        return real_busy()
+
+    monkeypatch.setattr(hook, "_busy", taken)
+    with pytest.raises(store.RunBusy, match="another process took the run while this one "
+                       "started"):
+        hook.start({"anything": 1})
+    assert store.read_manifest(rid)["status"] == "planned"
+    assert json.loads(claim.read_text())["token"] == "a third start"
+

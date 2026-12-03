@@ -34,7 +34,11 @@ def _writable_tmp():
 
 @pytest.fixture
 def env(tmp_path, pm_root):
-    e = dict(os.environ, CLS_RUNS=str(tmp_path / "cls_runs"), PM_ROOT=str(pm_root),
+    """The links' environment: this process's, without any SLURM_* variable of
+    the shell running the tests (a Slurm job's restart count or end time would
+    change every link), and job 777."""
+    base = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    e = dict(base, CLS_RUNS=str(tmp_path / "cls_runs"), PM_ROOT=str(pm_root),
              WANDB_MODE="disabled", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
              SLURM_JOB_ID="777",
              PYTHONPATH=str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
@@ -75,6 +79,12 @@ def _plan(rid: str, env, save: str | None = "ckpts", *extra, **fields) -> Path:
     cfg = asdict(tn.build_run(_argv(env, d, d / (save or "ckpts"), *extra))[0])
     store.plan_run(rid, store.parse_run_id(rid).kind, {"config": cfg, **fields})
     return d
+
+
+def test_the_links_environment_holds_only_its_own_slurm_job(env):
+    """Round 8 item 11."""
+    assert sorted(k for k in env if k.startswith("SLURM_")) == ["SLURM_JOB_ID"]
+    assert env["SLURM_JOB_ID"] == "777"
 
 
 def test_the_flag_is_off_by_default():
@@ -261,12 +271,38 @@ def _ends_complete(rid, d, statuses, jobs):
     return m
 
 
-def test_a_link_killed_by_sigterm_is_requeued_under_its_job_id(env, tmp_path):
-    """Preemption with --requeue: SIGTERM, which train_navigate does not
-    catch, ends the link without LINK_DONE. The run stays running with a
-    running heartbeat. Slurm requeues the job under the same id; the next
-    link continues from resume/latest.pt, records the interruption, and ends
-    the run complete."""
+def test_a_requeue_that_runs_the_same_argv_again_is_refused(env, tmp_path):
+    """Round 8 item 3. Preemption with --requeue: SIGTERM, which
+    train_navigate does not catch, ends the link without LINK_DONE, and Slurm
+    runs the job's script again under the same job id: the same argv, without
+    --continue_from. The run already ran and has resume/latest.pt, so the
+    store refuses the fresh start (ResumeRequired) and leaves the run as it
+    was, running, for a continuation; the requeued link trains nothing."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s14"
+    env = _fake_squeue(tmp_path, env)
+    d = _plan(rid, env, None, *LONG)
+    proc = _signalled_link(env, d, signal.SIGTERM)
+    assert proc.returncode == -signal.SIGTERM, proc.stderr[-2000:]
+    before = store.read_manifest(rid)
+    resume = d / "ckpts" / "resume" / "latest.pt"
+    resume_bytes = resume.read_bytes()
+    requeued = _train(dict(env, SLURM_RESTART_COUNT="1"), d, d / "ckpts", *LONG,
+                      check=False)
+    assert requeued.returncode != 0
+    assert "ResumeRequired" in requeued.stderr
+    assert f"(--continue_from {resume})" in requeued.stderr
+    assert store.read_manifest(rid) == before and before["status"] == "running"
+    assert resume.read_bytes() == resume_bytes and not (d / store.CLAIM).exists()
+
+
+def test_a_requeue_that_continues_from_its_resume_point_ends_the_run(env, tmp_path):
+    """The continue path of a requeue (a job script that passes
+    --continue_from when the resume point exists): SIGTERM ends the link
+    without LINK_DONE, the run stays running with a running heartbeat, and
+    the requeued link (same job id, restart 1) continues from
+    resume/latest.pt, records the interruption, and ends the run complete."""
     import signal
     contract.install()
     rid = "smoke--T0-toy-noxi-s11"
@@ -308,10 +344,13 @@ def test_a_link_killed_hard_is_resumed_by_another_job(env, tmp_path):
 
 
 def test_an_interrupted_link_is_killed_and_continues_from_its_resume_point(env, tmp_path):
-    """SIGINT raises KeyboardInterrupt, and the run is marked killed. A
-    continuation from its resume point may run it again (killed -> running,
-    with the reason); a fresh start may not."""
+    """SIGINT raises KeyboardInterrupt, and the run is marked killed. Round 8
+    item 2: running it again is a decision, `pm resume RUN --reason`; then a
+    continuation from its resume point runs it (killed -> running, the
+    history naming who decided, when and why). A fresh start never does, and
+    a continuation without the mark is refused with the command to run."""
     import signal
+    from analysis.paper_memory import cli
     contract.install()
     rid = "smoke--T0-toy-noxi-s13"
     d = _plan(rid, env, None, *LONG)
@@ -320,11 +359,87 @@ def test_an_interrupted_link_is_killed_and_continues_from_its_resume_point(env, 
     m = store.read_manifest(rid)
     assert m["status"] == "killed" and m["reason"].startswith("KeyboardInterrupt")
     fresh = _train(dict(env, SLURM_JOB_ID="779"), d, d / "ckpts", *LONG, check=False)
-    assert fresh.returncode != 0 and "plan it again first" in fresh.stderr
-    assert store.read_manifest(rid)["status"] == "killed"
+    assert fresh.returncode != 0 and "pm plan --rerun" in fresh.stderr
+    unmarked = _run(["hopfield_nav.train_navigate", "--continue_from",
+                     str(d / "ckpts" / "resume" / "latest.pt")],
+                    dict(env, SLURM_JOB_ID="779"), check=False)
+    assert unmarked.returncode != 0
+    assert f'pm resume {rid} --reason "..."' in unmarked.stderr
+    assert store.read_manifest(rid) == m
+    assert cli.main(["resume", rid, "--reason", "test: interrupted by hand"]) == 0
     _continue(env, d, SLURM_JOB_ID="779")
     m = _ends_complete(rid, d, ["planned", "running", "killed", "running", "complete"],
                        ["777", "779"])
     assert m["history"][3]["reason"].startswith(
-        f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'} after it was killed: "
-        "KeyboardInterrupt")
+        f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'} after it was killed "
+        "(KeyboardInterrupt")
+    assert m["history"][3]["resume"]["reason"] == "test: interrupted by hand"
+    assert not (d / store.RESUME_MARK).exists()
+
+
+# ---------------------------------------------------------------------------
+# Round 8 item 1: a link that runs no update; item 5: recorded checkpoints
+# ---------------------------------------------------------------------------
+
+_KILL_IN_FINISH = """
+import os
+import signal
+
+from analysis.paper_memory import store
+
+
+def finish(self, env_steps=None):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+store.TrainingHook.finish = finish
+import hopfield_nav.train_navigate as tn  # noqa: E402
+
+tn.main()
+"""
+
+
+def test_a_link_killed_inside_finish_is_finished_by_the_next_link(env, tmp_path):
+    """The reviewer's reproduction of round 8 item 1: SIGKILL inside
+    TrainingHook.finish on the first link, after its last update, its last
+    resume point and navigate_final.pt. The next link (--continue_from, job
+    778) resumes at the last update and runs none; it ends the run complete
+    with the resume point's environment steps (before the fix: planned,
+    running, running, failed). Item 5: each link records the sha256 of every
+    step-target file and navigate_final.pt as it writes them."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s15"
+    env = _fake_squeue(tmp_path, env)
+    extra = ("--resume_every", "1", "--ckpt_step_targets", "1", "2")
+    d = _plan(rid, env, None, *extra)
+    script = tmp_path / "kill_in_finish.py"
+    script.write_text(_KILL_IN_FINISH)
+    proc = subprocess.run([sys.executable, str(script), *_argv(env, d, d / "ckpts", *extra)],
+                          cwd=REPO_ROOT, capture_output=True, text=True, timeout=600,
+                          env={k: v for k, v in env.items() if not k.startswith("_")})
+    assert proc.returncode == -signal.SIGKILL, proc.stderr[-3000:]
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert m["status"] == "running" and hb["state"] == "running"     # no LINK_DONE
+    ckpts = d / "ckpts"
+    assert sorted(m["checkpoints"]) == ["navigate_final.pt", "navigate_s1.pt",
+                                        "navigate_s2.pt"]
+    resume = torch.load(ckpts / "resume" / "latest.pt", map_location="cpu",
+                        weights_only=False)
+    assert resume["update"] == 3
+    _continue(env, d, SLURM_JOB_ID="778")
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    assert m["slurm_jobs"] == ["777", "778"]
+    assert (hb["state"], hb["update"], hb["job"]) == ("complete", 3, "778")
+    assert m["env_steps"] == resume["cum_env_steps"] == hb["env_steps"] > 0
+    for name, e in m["checkpoints"].items():
+        assert e["path"] == os.path.realpath(ckpts / name)
+        assert e["sha256"] == contract.file_sha256(ckpts / name)
+    assert m["checkpoints"]["navigate_final.pt"]["update"] == 3
+    assert {m["checkpoints"][n]["update"] for n in ("navigate_s1.pt", "navigate_s2.pt")} \
+        <= {1, 2, 3}
+    assert store.validate(rid).valid
