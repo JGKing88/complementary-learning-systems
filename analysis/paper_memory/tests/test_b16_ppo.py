@@ -475,26 +475,23 @@ def test_the_budget_must_be_a_step_target(monkeypatch, tmp_path):
     assert e.value.code == 2
 
 
-def _contract():
-    try:
-        from analysis.paper_memory import contract
-    except ImportError:
-        return None
-    return contract
+def test_the_grid_s_arms_are_arms_of_the_ppo_kind():
+    from analysis.paper_memory import contract
+    g = ppo_grid.load()
+    kind_arms = contract.load()["kinds"][g["contract_kind"]]["arms"]
+    assert set(g["arm_args"]) <= set(kind_arms) and set(g["arms"]) <= set(g["arm_args"])
 
 
-@pytest.mark.skipif(_contract() is None,
-                    reason="contract v1 (B4, analysis/paper_memory/contract.py) is not installed")
 @pytest.mark.skipif(not E4.exists(), reason="E4 is not here")
 @pytest.mark.parametrize("hidden", [512, 2048])
 @pytest.mark.parametrize("arm", ["xi", "noxi"])
 def test_every_grid_configuration_passes_the_ictx_ppo_train_check(hidden, arm, monkeypatch,
                                                                   tmp_path):
     """Tuning and final arguments of every configuration, at both sizes and
-    both arms, against contract v1's ictx-ppo-train kind. The stream path is
-    the store's for the seed (paths.root(), PM_ROOT in tests), as the
-    contract requires."""
-    contract = _contract()
+    both arms, pass contract v1's check() under ictx-ppo-train, for a run
+    whose id names the ictx model. The stream path is the store's for the
+    seed (paths.root(), PM_ROOT in tests), as the contract requires."""
+    from analysis.paper_memory import contract
     g = ppo_grid.load()
     for c in g["configs"]:
         for tuning in (True, False):
@@ -503,6 +500,7 @@ def test_every_grid_configuration_passes_the_ictx_ppo_train_check(hidden, arm, m
             cfg, _ = _validated_cfg(args, monkeypatch)
             bad = contract.mismatches("ictx-ppo-train", arm, cfg)
             assert not bad, (c["id"], tuning, [str(m) for m in bad])
+            assert contract.check("ictx-ppo-train", arm, cfg, "ictx") == contract.sha256()
 
 
 # ---------------------------------------------------------------------------
