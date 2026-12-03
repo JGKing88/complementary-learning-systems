@@ -344,6 +344,49 @@ def test_check_warm_start(tmp_path):
     assert inherited.warm_start_controller is None
 
 
+def test_check_warm_start_only(tmp_path):
+    ctrl = tmp_path / "ctrl.pt"
+    ctrl.write_bytes(b"")
+    cfg = _b9_cfg()
+    cfg.warm_start_only = True
+    with pytest.raises(_Fail, match="needs --warm_start_controller"):
+        _check(copy.deepcopy(cfg), GOOD)
+    cfg.warm_start_controller = str(ctrl)
+    _check(copy.deepcopy(cfg), GOOD)
+    # A fork of a warm-start-only run (its navigate_s0.pt) trains.
+    fork = copy.deepcopy(cfg)
+    _check(fork, GOOD, load_checkpoint="s0.pt", typed=set())
+    assert fork.warm_start_only is False and fork.warm_start_controller is None
+    with pytest.raises(_Fail, match="nothing to transplant"):
+        c = copy.deepcopy(cfg)
+        c.warm_start_controller = None
+        _check(c, GOOD, load_checkpoint="s0.pt", typed={"warm_start_only"})
+
+
+class _FakeStream:
+    path, meta, seed = "/x/stream_42.jsonl.gz", {"file_sha256": "abc"}, 42
+
+    def __len__(self):
+        return 1000
+
+    def line(self, u):
+        return (u - 1) % 1000 + 1
+
+
+def test_stream_record_names_the_file_and_the_line():
+    from types import SimpleNamespace
+    assert inweights.stream_record(None, 5) is None
+    assert inweights.stream_record(SimpleNamespace(), 5) is None
+    ref = SimpleNamespace(stream=_FakeStream())
+    r = inweights.stream_record(ref, 2501)
+    assert r == {"file": "/x/stream_42.jsonl.gz", "file_sha256": "abc", "seed": 42,
+                 "n_lines": 1000, "update": 2501, "line": 501,
+                 "passes_completed": 2}
+    r0 = inweights.stream_record(ref, 0)
+    assert r0["line"] is None and r0["update"] == 0 and r0["passes_completed"] == 0
+    assert inweights.ZERO_UPDATE_NAME == "navigate_s0.pt"
+
+
 # ---------------------------------------------------------------------------
 # xi last (--encoded_state_last)
 # ---------------------------------------------------------------------------
@@ -713,11 +756,18 @@ def b9_runs(tmp_path_factory):
                  "--rnn_nonlinearity", "relu", "--save_dir", str(root / "hash")]
     hash_args[hash_args.index("--schedule") + 1] = "task:1,visits=2"
     out["hash"] = _run(hash_args, env)
-    out["b12"] = {}
+    out["b12"], out["b12_fork"] = {}, {}
     for xi in (False, True):
         a = _b9_args(enc, root / f"b12_{int(xi)}", xi=xi, n=2)
-        a += ["--warm_start_controller", str(root / "hash" / "navigate_final.pt")]
+        a += ["--warm_start_controller", str(root / "hash" / "navigate_final.pt"),
+              "--warm_start_only"]
         out["b12"][xi] = _run(a, env)
+        # The zero-update checkpoint trains: a 3-update fork of it.
+        out["b12_fork"][xi] = _run(
+            ["hopfield_nav.train_navigate", "--load_checkpoint",
+             str(root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME),
+             "--schedule", "lifetime:3,envs=1,k=1,sup=1,beta=0",
+             "--save_dir", str(root / f"b12f_{int(xi)}")], env)
     # A different width (argparse keeps the last --hidden_size).
     bad = _b9_args(enc, root / "bad", n=2) + [
         "--hidden_size", "32",
@@ -787,6 +837,83 @@ def test_e2e_b12_warm_start_writes_its_report(b9_runs, xi):
     assert [d["channel"] for d in rep["added_at_zero"]] == (["encoded_state"] if xi else [])
     c = _ck(root / f"b12_{int(xi)}" / "navigate_final.pt")["config"]
     assert c["warm_start_controller"].endswith("navigate_final.pt")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("xi", [False, True])
+def test_e2e_b12_warm_start_only_writes_the_zero_update_checkpoint(b9_runs, xi):
+    import json
+    d = b9_runs["root"] / f"b12_{int(xi)}"
+    out = b9_runs["b12"][xi].stdout
+    assert "TRAINING_DONE reason=warm_start_only u=0 cum_env_steps=0" in out
+    assert "Zero-update checkpoint (the transplanted controller)" in out
+    assert "u1(lifetime)" not in out                 # no update ran
+    names = sorted(p.name for p in d.glob("*.pt"))
+    assert names == ["navigate_final.pt", "navigate_s0.pt"]
+    ck = _ck(d / inweights.ZERO_UPDATE_NAME)
+    assert (ck["update"], ck["step_target"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0, 0)
+    assert ck["controller_transplant"] == json.loads((d / inweights.REPORT_NAME).read_text())
+    c = ck["config"]
+    assert c["warm_start_only"] is True and c["label_speed_frac"] == 0.9
+    assert c["agent"]["encoded_state_last"] is xi
+    assert ("encoded_state_scale" in ck["agent_state_dict"]) is xi
+    fin = _ck(d / "navigate_final.pt")["agent_state_dict"]
+    for k, v in ck["agent_state_dict"].items():
+        assert torch.equal(v, fin[k]), k
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("xi", [False, True])
+def test_e2e_b12_zero_update_checkpoint_loads_as_the_controller(b9_runs, xi):
+    """Loaded the way a protocol run loads an agent (cfg_from_checkpoint and
+    checkpoint_io.load_agent), the zero-update checkpoint gives exactly the
+    controller's outputs at zero readouts, whatever xi is."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+    root = b9_runs["root"]
+    loaded = {}
+    for name, path in (("src", root / "hash" / "navigate_final.pt"),
+                       ("tgt", root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME)):
+        ck = _ck(path)
+        cfg = cfg_from_checkpoint(ck["config"])
+        loaded[name] = (cfg, load_agent(cfg, ck["agent_state_dict"], EMBED, "cpu"))
+    (src_cfg, src), (tgt_cfg, tgt) = loaded["src"], loaded["tgt"]
+    xs, xt = _inputs(src_cfg, tgt_cfg, EMBED)
+    d = _max_abs_diff(src, tgt, xs, xt)
+    assert all(v == 0.0 for v in d.values()), d
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("xi", [False, True])
+def test_e2e_b12_zero_update_checkpoint_trains(b9_runs, xi):
+    root = b9_runs["root"]
+    out = b9_runs["b12_fork"][xi].stdout
+    assert "TRAINING_DONE reason=schedule_end u=3" in out
+    s0 = _ck(root / f"b12_{int(xi)}" / inweights.ZERO_UPDATE_NAME)["agent_state_dict"]
+    fk = _ck(root / f"b12f_{int(xi)}" / "navigate_final.pt")
+    assert not torch.equal(s0["rnn.weight_hh_l0"], fk["agent_state_dict"]["rnn.weight_hh_l0"])
+    assert fk["config"]["warm_start_only"] is False
+    assert fk["config"]["warm_start_controller"] is None
+
+
+@pytest.mark.slow
+def test_e2e_step_target_checkpoint_loads_for_a_protocol_run(b9_runs):
+    """A native step-target checkpoint holds what a protocol run needs: the
+    config (teacher, label speed, xi placement and scaling) and weights that
+    load strictly with checkpoint_io.load_agent."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+    p = sorted((b9_runs["root"] / "ref").glob("navigate_s*.pt"))[0]
+    ck = _ck(p)
+    for key in ("agent_state_dict", "config", "world_spec", "update",
+                "cum_env_steps", "step_target"):
+        assert key in ck, key
+    cfg = cfg_from_checkpoint(ck["config"])
+    assert cfg.label_speed_frac == 0.9 and cfg.teacher_mode == "goal"
+    assert cfg.agent.encoded_state_last and cfg.agent.encoded_state_unit_var
+    assert cfg.agent.encoded_state_dim == EMBED
+    agent = load_agent(cfg, ck["agent_state_dict"], EMBED, "cpu")
+    scale = agent.encoded_state_scale
+    assert torch.equal(scale, ck["agent_state_dict"]["encoded_state_scale"])
+    assert not torch.equal(scale, torch.ones_like(scale))     # the computed scale
 
 
 @pytest.mark.slow
