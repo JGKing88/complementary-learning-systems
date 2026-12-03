@@ -181,7 +181,7 @@ def test_expand_gives_the_runbook_ids(ckpt):
         "protocol", "protocol", 42, "analysis.paper_memory.protocol")
     assert p0.protocol_args() == [
         "--run-id", "T1-agenthash-noxi-s42@final--30x100--p0", "--checkpoint", str(ckpt),
-        "--parent-run", "T1-agenthash-noxi-s42",
+        "--pretraining", "T1-agenthash-noxi-s42@final",
         "--stream", "42", "--protocol-seed", "0", "--n-arenas", "30", "--episodes", "100"]
     tr = specs[-1]
     assert (tr.kind, tr.shape, tr.entry, tr.args) == (
@@ -202,7 +202,7 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
         "smoke--T2-iw-ewc-pre-noxi-s42@16M--2x10--p9001--g07",
         "smoke--T2-iw-ewc-pre-noxi-s42@16M--2x10--p9001--g08"]
     assert specs[0].kind == "smoke" and specs[0].driver_args == ("--fake-seconds", "1")
-    assert specs[0].parent_run == "T2-iw-pre-noxi-s42"
+    assert specs[0].pretraining == "T2-iw-pre-noxi-s42@16M"
     # Without checkpoint_path: the file of the label in the parent's save_dir
     # (<run>/ckpts when the store has no plan of it).
     assert specs[0].checkpoint == str(paths.run_dir("T2-iw-pre-noxi-s42") / "ckpts"
@@ -221,8 +221,11 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
       "n_arenas": 10, "protocol_seeds": [0]}, "not the pretraining's model"),
     ({"pretraining": "T1-agenthash-noxi-s42@final", "method": "ewc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "no name after the family"),
-    ({"pretraining": "T1-agenthash-noxi-s42@u125", "schedules": [10], "n_arenas": 10,
-      "protocol_seeds": [0]}, "neither final nor a step target"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@u125", "smoke": True, "driver": "fake",
+      "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]},
+     "neither final nor a step target"),
+    ({"pretraining": "T1-agenthash-noxi-s42@final", "checkpoint_path": "rel/navigate_final.pt",
+      "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]}, "must be absolute"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ewc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'iw'"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e-wc", "schedules": [10],
@@ -280,7 +283,7 @@ def test_plan_writes_manifests_and_queue_and_is_idempotent(tmp_path, ckpt):
         assert q["module"] == "analysis.paper_memory.tests.fake_driver"
         assert q["config_hash"] == store.read_manifest(pid)["config_hash"]
         assert q["args"][:2] == ["--run-id", pid]
-        assert store.read_manifest(pid)["config"]["parent_run"] == "T0-fake-noxi-s0"
+        assert store.read_manifest(pid)["config"]["pretraining"] == "T0-fake-noxi-s0@u0"
     before = _store_bytes()
     assert launcher.plan(tp, out=_quiet) == 0
     assert _store_bytes() == before
@@ -345,6 +348,23 @@ def test_a_paper_protocol_run_needs_the_drivers_plan_fields(tmp_path, ckpt):
     assert "analysis.paper_memory.protocol" in "\n".join(lines)
     assert not paths.run_dir("T1-agenthash-noxi-s42@final--30x100--p0").exists()
     assert not launcher.todo_dir().exists() or not list(launcher.todo_dir().iterdir())
+
+
+def test_t1_update_labels_read_navigate_u(monkeypatch):
+    """B5 round 6: in thread T1, @u<N> is navigate_u<N>.pt in the save_dir
+    the registered training's manifest names."""
+    real = store.read_manifest
+    sd = "/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42"
+
+    def read(run):
+        return {"config": {"save_dir": sd}} if str(run) == "T1-agenthash-noxi-s42" else real(run)
+
+    monkeypatch.setattr(launcher.store, "read_manifest", read)
+    (spec,) = launcher.expand({"tranche": "T1-curve", "profile": "worker", "runs": [
+        {"pretraining": "T1-agenthash-noxi-s42@u500", "schedules": [100], "n_arenas": 10,
+         "protocol_seeds": [0]}]})
+    assert spec.run_id == "T1-agenthash-noxi-s42@u500--10x100--p0"
+    assert spec.checkpoint == f"{sd}/navigate_u500.pt"
 
 
 def test_the_default_checkpoint_is_in_the_parents_save_dir(monkeypatch):
