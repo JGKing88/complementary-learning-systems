@@ -40,6 +40,10 @@ temporary directory so no test touches the real store.
 | `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
 | `xi_tables.py` | B18 | `pm xi`: per-arena ξ tables for the test and tuning sets, and the lookup that gives a worker the env's ξ without the scaffold |
 | `capacity/` (a subpackage) | B19 | the Hebbian capacity test; results go to the store, not to Figure 6 |
+| `method_grid.py`, `grids/inweights_methods_grid_v1.json` | B10 | the in-weights methods' tuning grid, registered before tuning (runbook 4.2 step 2, 7.4): `configs(ported_only=True, dedupe=False)`; `runner_for(config, agent, seed=, n_tasks=)` gives `(policy, CloneRunner)` |
+| `methods_smoke.py` | B10 | GPU smoke: every method for a few cloning updates on a B9 or B12 checkpoint, with time and memory per method |
+| `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
+| `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
