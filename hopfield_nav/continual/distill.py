@@ -28,6 +28,18 @@ distillation loss. It earns its place because the replay data here is
 *self-generated*: DAgger collects under the student's own policy, so a replayed
 state came from a policy that no longer exists, and anchoring to the old
 policy's outputs rather than only to the oracle's labels is the standard fix.
+
+**On the in-weights agent's polar head (paper memory B10).** The KL there is
+the heading's von Mises KL plus 0.2 times the speed's Beta KL
+(`policy_io.step_kl`), the cloning loss's own weighting, where the old suite
+summed a Gaussian KL over its two axes. DER++'s anchor is the polar head's
+distribution parameters (`policy_io.polar_params`): the heading as a unit
+vector, log kappa, the speed's mu and log nu, with the speed's two weighted by
+0.2; the old suite used the Gaussian's mean and standard deviation. Every
+target is a set of distribution parameters the network computed, never a
+sample, and the live side of each comparison stays attached to the graph.
+CLEAR still has no value-cloning term: the cloning learner does not fit the
+value head.
 """
 from __future__ import annotations
 
@@ -36,10 +48,13 @@ import copy
 import torch
 
 from .cost import COUNTER
-from torch.distributions import kl_divergence
 
 from .base import ContinualMethod
+from .policy_io import (
+    SPEED_WEIGHT, as_clone_batch, batch_dist, masked_mean, polar_param_weights,
+    polar_params, restored, step_kl, stored_copy)
 from .replay import ExperienceReplay
+from ..policy.polar_head import PolarMove
 
 
 def _frozen_copy(agent):
@@ -52,12 +67,12 @@ def _frozen_copy(agent):
 
 
 def _masked_kl(old_dist, new_dist, mask: torch.Tensor,
-               movement_mode: str) -> torch.Tensor:
-    """KL(old || new), summed over action dims, averaged over supervised steps."""
-    kl = kl_divergence(old_dist, new_dist)
-    if movement_mode == "continuous":
-        kl = kl.sum(-1)                       # (B, T) after summing the 2 axes
-    return (kl * mask).sum() / mask.sum().clamp_min(1.0)
+               speed_weight: float = SPEED_WEIGHT) -> torch.Tensor:
+    """KL(old || new) per step, averaged over supervised steps.
+
+    `policy_io.step_kl` sums a Gaussian's KL over its two axes, as the old
+    suite did, and weights a polar head's speed term by `speed_weight`."""
+    return masked_mean(step_kl(old_dist, new_dist, speed_weight), mask)
 
 
 class LwF(ContinualMethod):
@@ -74,8 +89,10 @@ class LwF(ContinualMethod):
     needs_task_boundaries = True     # to know when to re-snapshot
     needs_task_id = False
 
-    def __init__(self, alpha: float = 1.0) -> None:
+    def __init__(self, alpha: float = 1.0,
+                 speed_weight: float = SPEED_WEIGHT) -> None:
         self.alpha = float(alpha)
+        self.speed_weight = float(speed_weight)
         self._old = None
         self._cache: dict[int, object] = {}
 
@@ -92,14 +109,15 @@ class LwF(ContinualMethod):
         if key not in self._cache:
             # The frozen model's outputs do not change within an update, but
             # `aux_loss` is called once per minibatch step -- so compute once.
+            batch = as_clone_batch(rollout)
             with torch.no_grad():
-                COUNTER.add(rollout.obs, backward=False)
-                self._cache = {key: self._old(rollout.obs)[0]}
-        old_dist = self._cache[key]
-        COUNTER.add(rollout.obs, backward=True)
-        new_dist, _ = agent(rollout.obs)
-        kl = _masked_kl(old_dist, new_dist, rollout.move_label_mask,
-                        agent.cfg.movement_mode)
+                COUNTER.add(batch.obs, backward=False)
+                self._cache = {key: (batch, batch_dist(self._old, batch))}
+        batch, old_dist = self._cache[key]
+        COUNTER.add(batch.obs, backward=True)
+        new_dist = batch_dist(agent, batch)
+        kl = _masked_kl(old_dist, new_dist, batch.move_label_mask,
+                        self.speed_weight)
         return self.alpha * kl
 
     def after_update(self, rollout, block: int, agent) -> None:
@@ -112,7 +130,7 @@ class LwF(ContinualMethod):
 
     def describe(self) -> dict:
         d = super().describe()
-        d.update({"alpha": self.alpha})
+        d.update({"alpha": self.alpha, "speed_weight": self.speed_weight})
         return d
 
 
@@ -141,10 +159,12 @@ class CLEAR(ExperienceReplay):
         sampling: str = "balanced",
         seed: int = 0,
         clone_coef: float = 0.01,
+        speed_weight: float = SPEED_WEIGHT,
     ) -> None:
         super().__init__(buffer_size=buffer_size, replay_batches=replay_batches,
                          sampling=sampling, seed=seed)
         self.clone_coef = float(clone_coef)
+        self.speed_weight = float(speed_weight)
         self._past = None
         self._cache: dict[int, object] = {}
 
@@ -160,11 +180,11 @@ class CLEAR(ExperienceReplay):
             if key not in self._cache:
                 with torch.no_grad():
                     COUNTER.add(r.obs, backward=False)
-                    self._cache[key] = self._past(r.obs)[0]
+                    self._cache[key] = batch_dist(self._past, r)
             COUNTER.add(r.obs, backward=True)
-            new_dist, _ = agent(r.obs)
+            new_dist = batch_dist(agent, r)
             kl = _masked_kl(self._cache[key], new_dist, r.move_label_mask,
-                            agent.cfg.movement_mode)
+                            self.speed_weight)
             total = kl if total is None else total + kl
         if total is None:
             return None
@@ -182,7 +202,8 @@ class CLEAR(ExperienceReplay):
 
     def describe(self) -> dict:
         d = super().describe()
-        d.update({"clone_coef": self.clone_coef})
+        d.update({"clone_coef": self.clone_coef,
+                  "speed_weight": self.speed_weight})
         return d
 
 
@@ -216,10 +237,12 @@ class DERpp(ExperienceReplay):
         sampling: str = "balanced",
         seed: int = 0,
         alpha: float = 0.5,
+        speed_weight: float = SPEED_WEIGHT,
     ) -> None:
         super().__init__(buffer_size=buffer_size, replay_batches=replay_batches,
                          sampling=sampling, seed=seed)
         self.alpha = float(alpha)
+        self.speed_weight = float(speed_weight)
         self._targets: list = []          # parallel to self._buf
         self._last_idx: list[int] = []
 
@@ -229,24 +252,30 @@ class DERpp(ExperienceReplay):
         if not self._buf or self.replay_batches == 0:
             return []
         self._last_idx = self._sample(self.replay_batches)
-        return [self._buf[i] for i in self._last_idx]
+        return [restored(self._buf[i], rollout) for i in self._last_idx]
 
     def after_update(self, rollout, block: int, agent) -> None:
+        batch = as_clone_batch(rollout)
         with torch.no_grad():
-            dist, _ = agent(rollout.obs)
+            dist = batch_dist(agent, batch)
             target = self._stored_params(dist, agent.cfg.movement_mode)
-        n_before = len(self._buf)
-        super().after_update(rollout, block, agent)
-        if len(self._buf) > n_before:
+        stored = stored_copy(batch)
+        if stored is not batch:
+            # The buffer keeps its episodes on the CPU (policy_io.stored_copy),
+            # and the anchors beside them.
+            target = (tuple(t.cpu() for t in target)
+                      if isinstance(target, tuple) else target.cpu())
+        # `_insert` names the slot it wrote, or None when the reservoir turned
+        # the episode away; the target goes into the same slot. (The first
+        # version searched the buffer for the rollout object, which a stored
+        # copy no longer is.)
+        slot = self._insert(stored, block)
+        if slot is None:
+            return
+        if slot == len(self._targets):
             self._targets.append(target)
         else:
-            # Reservoir replaced an entry; find which one and keep the targets
-            # aligned. `_insert` overwrote exactly the slot whose object is now
-            # this rollout.
-            for i, r in enumerate(self._buf):
-                if r is rollout:
-                    self._targets[i] = target
-                    break
+            self._targets[slot] = target
 
     @staticmethod
     def _live_params(dist, movement_mode: str):
@@ -259,7 +288,11 @@ class DERpp(ExperienceReplay):
         and contributed no gradient at all. It ran as plain ER, which is exactly
         what the results showed -- bit-identical across alpha spanning four
         orders of magnitude.
+
+        On the polar head the output is `policy_io.polar_params`, (B, T, 5).
         """
+        if isinstance(dist, PolarMove):
+            return polar_params(dist)
         if movement_mode == "discrete":
             return dist.logits
         return (dist.mean, dist.stddev)
@@ -267,6 +300,8 @@ class DERpp(ExperienceReplay):
     @staticmethod
     def _stored_params(dist, movement_mode: str):
         """The anchor, frozen at insertion time. Detached by design."""
+        if isinstance(dist, PolarMove):
+            return polar_params(dist).detach().clone()
         if movement_mode == "discrete":
             return dist.logits.detach().clone()
         return (dist.mean.detach().clone(), dist.stddev.detach().clone())
@@ -280,11 +315,16 @@ class DERpp(ExperienceReplay):
             if i >= len(self._targets):
                 continue
             COUNTER.add(r.obs, backward=True)
-            dist, _ = agent(r.obs)
+            dist = batch_dist(agent, r)
             cur = self._live_params(dist, movement_mode)
             tgt = self._targets[i]
             mask = r.move_label_mask.unsqueeze(-1)
-            if movement_mode == "discrete":
+            if isinstance(dist, PolarMove):
+                tgt = tgt.to(cur.device)
+                w = polar_param_weights(self.speed_weight, cur)
+                se = masked_mean(((cur - tgt) ** 2 * w).sum(-1),
+                                 r.move_label_mask)
+            elif movement_mode == "discrete":
                 se = ((cur - tgt) ** 2 * mask).sum() / mask.sum().clamp_min(1.0)
             else:
                 se = (((cur[0] - tgt[0]) ** 2 + (cur[1] - tgt[1]) ** 2) * mask
@@ -305,7 +345,7 @@ class DERpp(ExperienceReplay):
 
     def describe(self) -> dict:
         d = super().describe()
-        d.update({"alpha": self.alpha})
+        d.update({"alpha": self.alpha, "speed_weight": self.speed_weight})
         return d
 
 

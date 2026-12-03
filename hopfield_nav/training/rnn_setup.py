@@ -15,31 +15,74 @@ freshly parsed config. This is the RNN baseline's counterpart to
 """
 from __future__ import annotations
 
+import argparse
+from collections.abc import Iterable
+
 import numpy as np
 
 from ..config import RNNTrainConfig
 from ..world.env import GridEnv
 
 
-def restore_arch_from_ckpt(cfg: RNNTrainConfig, ckpt: dict) -> None:
+def typed_dests(parser: argparse.ArgumentParser, argv: list[str]) -> set[str]:
+    """The dests of the flags the caller actually typed in ``argv``.
+
+    A parsed Namespace holds a value for every flag whether it was typed or
+    not, so "typed" survives only in argv. ``--flag=value`` is split on '=',
+    and a unique abbreviation counts as the flag it abbreviates, as argparse
+    accepts it (these parsers keep ``allow_abbrev``). ``--no-flag`` of a
+    ``BooleanOptionalAction`` is one of that action's option strings.
+    """
+    options = {opt: a.dest for a in parser._actions for opt in a.option_strings}
+    out: set[str] = set()
+    for tok in argv:
+        if not tok.startswith("--"):
+            continue
+        name = tok.split("=", 1)[0]
+        if name in options:
+            out.add(options[name])
+            continue
+        hits = {d for opt, d in options.items() if opt.startswith(name)}
+        if len(hits) == 1:
+            out.add(hits.pop())
+    return out
+
+
+def restore_arch_from_ckpt(cfg: RNNTrainConfig, ckpt: dict,
+                           explicit: Iterable[str] = ()) -> None:
     """Auto-restore architecture-affecting fields from a saved ckpt's cfg dict.
 
-    Mutates ``cfg`` in place. Prints a NOTE for each field where the CLI value
-    is being overridden. Restores fields whose values affect either the agent's
-    parameter shapes (movement_mode, hidden_size, num_rnn_layers, rnn_cell,
-    input_prev_*, input_grid_state) or the gbook lookup encoding (lambdas,
-    fwhm_ratio). Fields the ckpt doesn't have (legacy ckpts) are left as-is --
-    which is why a checkpoint predating ``rnn_cell`` correctly finetunes as the
-    GRU it was trained as.
+    Mutates ``cfg`` in place. Restores fields whose values affect either the
+    agent's parameter shapes (movement_mode, hidden_size, num_rnn_layers,
+    rnn_cell, input_prev_*, input_grid_state) or the gbook lookup encoding
+    (lambdas, fwhm_ratio). Fields the ckpt doesn't have (legacy ckpts) are left
+    as-is -- which is why a checkpoint predating ``rnn_cell`` correctly
+    finetunes as the GRU it was trained as.
+
+    ``explicit`` names the flags the caller typed on its command line (by
+    their labels below, which are the flags' dests). A typed flag that differs
+    from the checkpoint raises ValueError, listing every such flag at once. A
+    flag not typed takes the checkpoint's value, with a NOTE where that differs
+    from the default. The function used to override typed flags too, with only
+    a NOTE: a run told ``--input_prev_action`` loaded a checkpoint without the
+    channel, ran without it, and wrote a history whose name claimed it
+    (``analysis/continual/run_wave_prev.sh`` checks the checkpoint by hand for
+    that reason; paper memory runbook 4.2).
     """
     saved = ckpt.get("cfg", {}) or {}
     saved_agent = saved.get("agent", {}) or {}
+    typed = set(explicit or ())
+    refused: list[str] = []
 
     def _restore(obj, attr: str, saved_value, label: str) -> None:
         if saved_value is None:
             return
         cur = getattr(obj, attr)
         if cur != saved_value:
+            if label in typed:
+                refused.append(f"--{label} {cur!r} (the checkpoint has "
+                               f"{saved_value!r})")
+                return
             print(f"  NOTE: --{label} {cur!r} ignored; using ckpt's {saved_value!r}")
         setattr(obj, attr, saved_value)
 
@@ -63,6 +106,11 @@ def restore_arch_from_ckpt(cfg: RNNTrainConfig, ckpt: dict) -> None:
     cfg.env.movement_mode = cfg.agent.movement_mode
     _restore(cfg, "lambdas",    saved.get("lambdas"),    "lambdas")
     _restore(cfg, "fwhm_ratio", saved.get("fwhm_ratio"), "fwhm_ratio")
+    if refused:
+        raise ValueError(
+            "the checkpoint's architecture differs from flags typed on the "
+            "command line; drop each flag to take the checkpoint's value, or "
+            "load a checkpoint that has it:\n  " + "\n  ".join(refused))
 
 
 def build_envs_from_config(cfg: RNNTrainConfig,
@@ -97,7 +145,7 @@ def build_envs_from_config(cfg: RNNTrainConfig,
         ))
     return envs
 
-__all__ = ["build_envs_from_config", "restore_arch_from_ckpt",
+__all__ = ["build_envs_from_config", "restore_arch_from_ckpt", "typed_dests",
            "rnn_world", "write_rnn_world_spec"]
 
 
