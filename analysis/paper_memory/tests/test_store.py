@@ -2739,8 +2739,8 @@ def test_a_fresh_rerun_sets_the_resume_point_aside_and_logs_it(monkeypatch, tmp_
     assert [x["status"] for x in h] == ["planned", "running", "failed", "planned", "planned"]
     assert h[-2]["reason"].startswith("planned again after failed")
     assert h[-1]["set_aside"] == [{"from": str(resume.parent), "to": str(aside)}]
-    assert h[-1]["reason"] == (f"set aside for a fresh start: {resume.parent} -> {aside}: "
-                               "the bug corrupted u5")
+    assert h[-1]["reason"] == "set aside for a fresh start: the bug corrupted u5"
+    assert h[-1]["retired_checkpoints"] == []
     monkeypatch.setenv("SLURM_JOB_ID", "222")
     store.TrainingHook(d).start(cfg)                       # no ResumeRequired
     last = store.read_manifest(rid)["history"][-1]
@@ -2797,8 +2797,9 @@ def test_a_fresh_start_retires_the_checkpoints_of_the_failed_attempt():
     fields = _fields(sha, rid16, ckpt=str(f))
     m = store.set_status(NATIVE, "running", job="101")     # the requeued link, at u0
     assert m["checkpoints"] == {}
-    assert m["retired_checkpoints"] == [{"name": "navigate_s16M.pt",
-                                         "retired": m["history"][-1]["time"], **e}]
+    assert m["retired_checkpoints"] == [{
+        "name": "navigate_s16M.pt", "retired": m["history"][-1]["time"],
+        "why": "started again from update 0 without a resume point", **e}]
     assert m["history"][-1]["reason"] == (
         "started again from update 0 without a resume point; its recorded checkpoints "
         "['navigate_s16M.pt'] are retired")
@@ -3186,11 +3187,18 @@ def test_a_paper_run_records_only_clean_code(tmp_path):
     assert store.record_code(NATIVE, clean)["code"] == clean
     assert store.validate(NATIVE, write=False).valid
     # A dirty paper manifest (written by hand: the store never writes one).
+    # Round 10 item 5: the validator applies plan_run's rule, so an unknown
+    # tree fails too.
+    for bad in (True, None):
+        m = store.read_manifest(NATIVE)
+        m["code"]["dirty"] = bad
+        store.atomic_write_json(store.manifest_path(NATIVE), m)
+        assert any(f"so its code must be a clean tree (dirty False), not dirty {bad}" in x
+                   for x in store.validate(NATIVE, write=False).problems), bad
     m = store.read_manifest(NATIVE)
-    m["code"]["dirty"] = True
+    del m["code"]["dirty"]
     store.atomic_write_json(store.manifest_path(NATIVE), m)
-    assert (f"its recorded code {'c' * 40} is a dirty tree, so the sha does not say "
-            "which code ran") in store.validate(NATIVE, write=False).problems
+    assert any("not dirty None" in x for x in store.validate(NATIVE, write=False).problems)
     # Smoke and regression runs may run a dirty tree; the validator warns.
     for rid in ("smoke--T0-toy-noxi-s7", "regression--T0-toy-noxi-s7"):
         store.plan_run(rid, rid.split("--")[0], {"config": {}})
@@ -3200,3 +3208,275 @@ def test_a_paper_run_records_only_clean_code(tmp_path):
         assert v.valid and v.warnings == [f"its recorded code {'c' * 40} is a dirty tree"]
     store.plan_run("smoke--T0-toy-noxi-s9", "smoke", {"config": {}, "code": dict(
         clean, dirty=True)})
+
+
+# ---------------------------------------------------------------------------
+# Round 10: retire when a rerun is planned, stale parent sha256s, the
+# override, dead claims, logged renames, decode segment field
+# ---------------------------------------------------------------------------
+
+def _native_with_16m(tmp_path, resume=True):
+    """NATIVE running with navigate_s16M.pt recorded (and a resume point in
+    its save_dir unless ``resume`` is False), and a paper protocol run of it
+    @16M planned and running on that file. Returns (file, protocol id,
+    protocol fields)."""
+    sha = registered_testset()
+    rid16 = ID.replace("@final", "@16M")
+    f = Path(make_parent(NATIVE, label="16M", status="running"))
+    if resume:
+        r = f.parent / "resume" / "latest.pt"
+        r.parent.mkdir(parents=True, exist_ok=True)
+        r.write_bytes(b"resume point at u40")
+    fields = _fields(sha, rid16, ckpt=str(f))
+    store.plan_run(rid16, "protocol", fields)
+    store.set_status(rid16, "running", job="5")
+    return f, rid16, fields
+
+
+def test_a_fresh_rerun_retires_the_checkpoints_while_it_waits(tmp_path):
+    """Item 1: set_aside_resume retires the training's recorded checkpoints
+    when the fresh rerun is planned, not at its start, so a protocol run
+    planned while the fresh job waits in the queue cannot read the abandoned
+    file."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                             "contract_kind": "iw-pretrain"},
+                       reason="the bug corrupted the run", fresh=True)
+    assert m["status"] == "planned" and m["checkpoints"] == {}
+    entry = m["history"][-1]
+    assert entry["retired_checkpoints"] == ["navigate_s16M.pt"]
+    assert entry["reason"] == ("set aside for a fresh start; its recorded checkpoints "
+                               "['navigate_s16M.pt'] are retired: the bug corrupted the run")
+    assert m["retired_checkpoints"][-1]["why"] == (
+        "set aside for a fresh start: the bug corrupted the run")
+    other = ID.replace("@final", "@16M").replace("--p0", "--p1")
+    sha1 = registered_testset(seed=1)
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"the parent training {NATIVE} recorded no sha256 for navigate_s16M.pt; it "
+            f"retired its navigate_s16M.pt (sha256 {contract.file_sha256(f)}) at")):
+        store.plan_run(other, "protocol", _fields(sha1, other, ckpt=str(f)))
+
+
+def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
+    """Item 1: planned again with no resume point, a training starts from
+    update 0, so set_status retires its checkpoints at the re-plan."""
+    f, rid16, fields = _native_with_16m(tmp_path, resume=False)
+    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ")
+    m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                             "contract_kind": "iw-pretrain"},
+                       reason="Ctrl-C by mistake")
+    assert m["checkpoints"] == {} and m["history"][-1]["reason"].endswith(
+        "Ctrl-C by mistake; it has no resume point, so it starts from update 0 and its "
+        "recorded checkpoints ['navigate_s16M.pt'] are retired")
+    assert m["retired_checkpoints"][-1]["why"] == (
+        "planned again with no resume point, so it starts from update 0")
+
+
+def test_a_rerun_with_a_resume_point_keeps_its_checkpoints(tmp_path):
+    f, rid16, fields = _native_with_16m(tmp_path)
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                             "contract_kind": "iw-pretrain"},
+                       reason="node1 Xid 79")
+    assert set(m["checkpoints"]) == {"navigate_s16M.pt"}
+    assert "retired_checkpoints" not in m
+
+
+def test_a_protocol_run_does_not_plan_on_a_planned_parent(tmp_path):
+    """Item 1, the decision: a protocol run plans on a checkpoint of a running
+    or complete training. A planned one's next start (from update 0, or from
+    a resume point before the file) may write the file again; plan once it
+    runs again."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                         "contract_kind": "iw-pretrain"},
+                   reason="node1 Xid 79")
+    other = rid16.replace("--p0", "--p1")
+    ofields = _fields(registered_testset(seed=1), other, ckpt=str(f))
+    with pytest.raises(store.StoreError, match=f"the parent training {NATIVE} is planned; "
+                       "a protocol run plans on a checkpoint of a running or complete"):
+        store.plan_run(other, "protocol", ofields)
+    store.set_status(NATIVE, "running", job="9", resume_from=f.parent / "resume" / "latest.pt",
+                     resume_update=40)
+    store.plan_run(other, "protocol", ofields)
+
+
+def test_a_protocol_rerun_forgets_a_sha256_its_parent_no_longer_records(tmp_path):
+    """Item 2: a protocol run that started on a file its parent later retired
+    (or wrote again) is planned again with parent_checkpoint_sha256 cleared
+    and a note, so its next start records the file the parent records then;
+    without the clear it could never run again."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    old = store.read_manifest(rid16)["parent_checkpoint_sha256"]
+    store.set_status(rid16, "failed", reason="RuntimeError: driver error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                         "contract_kind": "iw-pretrain"},
+                   reason="the bug corrupted the run", fresh=True)
+    # The fresh attempt runs, writes the file again and records it.
+    store.set_status(NATIVE, "running", job="10")
+    f.write_bytes(b"written again from update 0")
+    new = store.record_checkpoint(NATIVE, f, update=40)["sha256"]
+    m = store.plan_run(rid16, "protocol", fields, reason="the parent was rerun from u0")
+    assert m["parent_checkpoint_sha256"] is None
+    h = m["history"][-1]
+    assert h["parent_checkpoint_sha256_cleared"] == old
+    assert (f"parent_checkpoint_sha256 {old} cleared: the parent training {NATIVE} records "
+            f"sha256 {new} for it now (written again)") in h["reason"]
+    assert store.set_status(rid16, "running", job="11")["parent_checkpoint_sha256"] == new
+    # A parent that still records the sha256: nothing is cleared.
+    store.set_status(rid16, "failed", reason="RuntimeError: driver error")
+    m = store.plan_run(rid16, "protocol", fields, reason="again")
+    assert m["parent_checkpoint_sha256"] == new
+    assert "parent_checkpoint_sha256_cleared" not in m["history"][-1]
+
+
+def test_a_retired_file_is_named_with_when_it_was_retired(tmp_path):
+    """Item 2: the validator, plan_run and a protocol run's move to running
+    each say when the parent retired the file. A protocol run planned on it
+    before the retirement cannot start; one that ran on it is planned again
+    only once the parent runs again and records the file anew (the previous
+    test)."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    old = store.read_manifest(rid16)["parent_checkpoint_sha256"]
+    waiting = rid16.replace("--p0", "--p1")             # planned, not started
+    store.plan_run(waiting, "protocol",
+                   _fields(registered_testset(seed=1), waiting, ckpt=str(f)))
+    store.set_status(rid16, "killed", reason="signal 15")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
+                                         "contract_kind": "iw-pretrain"},
+                   reason="start over", fresh=True)
+    retired = f"it retired its navigate_s16M.pt (sha256 {old}) at"
+    problems = store.validate(rid16, write=False).problems
+    assert any(f"recorded no sha256 for navigate_s16M.pt; {retired}" in x
+               for x in problems), problems
+    with pytest.raises(store.StoreError, match=re.escape(retired)):
+        store.plan_run(rid16, "protocol", fields, reason="the parent starts over")
+    with pytest.raises(store.StoreError, match=re.escape(f"recorded no sha256 for it; "
+                                                         f"{retired}")):
+        store.set_status(waiting, "running", job="12")
+    # set_status itself (no parent check at the re-plan) forgets the sha256
+    # and says why.
+    m = store.set_status(rid16, "planned", reason="test: by hand")
+    assert m["parent_checkpoint_sha256"] is None
+    assert m["history"][-1]["parent_checkpoint_sha256_cleared"] == old
+    assert f"records no sha256 for it; {retired}" in m["history"][-1]["reason"]
+
+
+def test_a_person_may_resubmit_beyond_the_limit_logged(monkeypatch, tmp_path):
+    """Item 3: the limit binds without an explicit override; pm resume and
+    plan --rerun take --beyond-limit (beyond_limit=True) with a reason, and
+    the history records who went beyond it. The override is refused below
+    the limit, and every later resubmission needs it again."""
+    import getpass
+    import socket
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save)
+    hook.fail("RuntimeError: CUDA error: Xid 79")
+    with pytest.raises(store.StoreError, match="only for a run at the limit"):
+        store.mark_resume(rid, "too early", beyond_limit=True)
+    with pytest.raises(store.StoreError, match="only for a run at the limit"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="too early", beyond_limit=True)
+    for i in range(2):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason=f"infrastructure {i}")
+        hook = store.TrainingHook(d)
+        hook.start(cfg, resume_from=resume, update=3)
+        hook.fail("torch.OutOfMemoryError: CUDA out of memory")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"`pm plan --rerun {rid} --reason TEXT --beyond-limit`")):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="third")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"`pm resume {rid} --reason TEXT --beyond-limit`")):
+        store.mark_resume(rid, "third")
+    me = f"{getpass.getuser()}@{socket.gethostname()}"
+    assert cli.main(["resume", rid, "--reason", "read the report: NFS EIO, fixed",
+                     "--beyond-limit"]) == 0
+    mark = json.loads((d / store.RESUME_MARK).read_text())
+    assert mark["beyond_limit"] == {"by": me, "job": "111", "resubmission": 3, "limit": 2}
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=3)
+    h = store.read_manifest(rid)["history"][-1]
+    assert h["resume"]["beyond_limit"] == mark["beyond_limit"]
+    assert h["reason"].endswith("; beyond the runbook §9 limit of 2 resubmissions")
+    hook.fail("RuntimeError: again")
+    m = store.plan_run(rid, "smoke", {"config": cfg}, reason="read it again",
+                       beyond_limit=True)
+    h = m["history"][-1]
+    assert h["beyond_limit"] == {"by": me, "job": "111", "resubmission": 4, "limit": 2}
+    assert h["reason"].endswith(
+        f"read it again; beyond the runbook §9 limit of 2 resubmissions (this is number "
+        f"4), by {me}")
+    with pytest.raises(store.StoreError, match="is planned; --beyond-limit resubmits"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="x", beyond_limit=True)
+    with pytest.raises(store.StoreError, match="beyond_limit applies to failed or killed"):
+        store.set_status(rid, "running", job="1", beyond_limit=True)
+
+
+def test_a_dead_start_claim_does_not_block_a_fresh_rerun(monkeypatch, tmp_path):
+    """Item 4: plan --fresh and set_aside_resume judge the start claim with
+    writer_may_be_live: a dead writer's claim is left for the next start to
+    take over, a live one's refuses."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save)
+    hook.fail("RuntimeError: x")
+    _dead_claim(d / store.CLAIM)                           # Slurm job 111's
+    monkeypatch.setattr(store, "_squeue_states", lambda job: ["RUNNING"])
+    monkeypatch.setenv("SLURM_JOB_ID", "222")
+    with pytest.raises(store.RunBusy, match="squeue lists Slurm job 111 in a live state; "
+                       "a fresh rerun waits"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="x", fresh=True)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    with pytest.raises(store.RunBusy, match="is set aside only while no link"):
+        store.set_aside_resume(rid, "x")
+    assert resume.exists()
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])         # 111 ended
+    m = store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
+    assert not resume.exists() and len(m["history"][-1]["set_aside"]) == 1
+    assert (d / store.CLAIM).exists()                      # the next start takes it over
+    store.TrainingHook(d).start(cfg)
+    assert store.read_manifest(rid)["status"] == "running"
+
+
+def test_a_set_aside_that_fails_part_way_logs_each_rename(monkeypatch, tmp_path):
+    """Item 6: the history entry is written before the first rename and
+    again after each, so a failure part way leaves every rename made logged
+    and the rest in place."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    second = tmp_path / "derived_save"
+    m = store.read_manifest(rid)
+    m["derived"] = {"save_dir": str(second)}
+    store.atomic_write_json(d / store.MANIFEST, m)
+    a = _resume_point(save, b"a")
+    b = _resume_point(second, b"b")
+    real, calls = os.rename, {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(5, "Input/output error")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", flaky)
+    with pytest.raises(OSError, match="Input/output error"):
+        store.set_aside_resume(rid, "start over")
+    h = store.read_manifest(rid)["history"][-1]
+    assert h["reason"] == "set aside for a fresh start: start over"
+    assert [x["from"] for x in h["set_aside"]] == [str(a.parent)]
+    assert not a.parent.exists() and b.exists()
+
+
+def test_a_decode_continuation_may_change_its_resume_cadence():
+    """Item 7: decode_pretrain_resume_every is a segment field (B15's
+    _CONTINUE_LINK), so a decode continuation that changes it is the same run."""
+    assert "decode_pretrain_resume_every" in store.SEGMENT_FIELDS
+    planned = {"decode_pretrain_steps": 20000, "decode_pretrain_resume_every": 1000}
+    assert store.config_changes(planned, dict(planned, decode_pretrain_resume_every=250)) == []
+    assert store.config_changes(planned, dict(planned, decode_pretrain_steps=100)) == [
+        "decode_pretrain_steps (20000 -> 100)"]
