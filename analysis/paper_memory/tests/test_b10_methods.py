@@ -514,6 +514,30 @@ def test_runner_refuses_learning_outside_a_block():
         runner.learn(b, 1)
 
 
+@pytest.mark.parametrize("key", ["xdg_si", "lwf", "online_ewc"])
+def test_the_update_runs_in_training_mode_and_restores_the_mode(key):
+    """cuDNN refuses an RNN backward in eval mode (GPU smoke, job 31424304),
+    and the collector leaves the agent in eval mode. Every forward with a
+    backward behind it (the cloning loss, the penalty, the aux term) must
+    see training mode; the agent comes back in the mode it was in. EWC's
+    Fisher pass stays in eval mode and runs without cuDNN instead."""
+    policy, runner = _runner(key, False)
+    data = _data(_dim(policy))
+    seen = []
+    method = runner.method
+    pen, aux = method.penalty, method.aux_loss
+    method.penalty = lambda a: (seen.append(a.training), pen(a))[1]
+    method.aux_loss = lambda a, r, e: (seen.append(a.training), aux(a, r, e))[1]
+    for k in range(2):
+        runner.block_start(k)
+        for b in data[k]:
+            policy.eval()
+            runner.learn(b, k)
+            assert policy.training is False
+        runner.block_end(k)
+    assert seen and all(seen)
+
+
 def test_si_refuses_to_run_without_on_block_start():
     m = build_method("si", lam=1.0)
     with pytest.raises(RuntimeError, match="on_block_start"):
