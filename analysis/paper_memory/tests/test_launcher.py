@@ -25,6 +25,8 @@ import yaml
 
 from analysis.paper_memory import cli, contract, launcher, paths, store
 from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401
+from analysis.paper_memory.tests.fixtures_b4b5 import (AIDED_ID, DPRE_ID, aided_config,
+                                                       make_dpre)
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
 
@@ -475,6 +477,47 @@ def test_protocol_runs_are_planned_by_the_code_dirs_driver_in_a_child(tmp_path, 
                    name="B7-stub2", profile="smoke-worker")
     assert launcher.plan(tp2, out=lines.append) == 1
     assert f"cannot import the driver {STUB_MODULE}" in "\n".join(lines)
+
+
+def test_aided_lifetimes_are_planned_only_after_their_decode_pretraining(tmp_path,
+                                                                       monkeypatch):
+    """B4/B5 round 9: an aided lifetimes training (ictx-aided-train) forks
+    the complete decode pretraining its id names, and its config carries the
+    sha256 of the navigate_final.pt that training recorded. pm plan refuses
+    it, writing nothing, until that training is complete, and refuses a
+    config that forks another file."""
+    contract.install()
+    monkeypatch.setattr(launcher, "tree_code", _clean_tree)
+    tp = _tranche(tmp_path, [{"training": AIDED_ID, "contract_kind": "ictx-aided-train",
+                              "args": ["--updates", "4"]}],
+                  name="T4-aided", profile="train-ictx")
+    built = {}
+
+    def build(entry, argv, code_dir):
+        return dict(built["cfg"], save_dir=argv[argv.index("--save_dir") + 1])
+
+    monkeypatch.setattr(launcher, "build_training_config", build)
+    for state in (None, "running"):
+        if state:
+            make_dpre(status=state)
+        lines, before = [], _store_bytes()
+        assert launcher.plan(tp, out=lines.append) == 1
+        text = "\n".join(lines)
+        assert f"forks the decode pretraining {DPRE_ID}, which is " \
+               f"{state or 'not in the store'}" in text, text
+        assert "once" in text and _store_bytes() == before
+    store.set_status(DPRE_ID, "complete", env_steps=0)
+    final = paths.run_dir(DPRE_ID) / "ckpts" / "navigate_final.pt"
+    built["cfg"] = aided_config(43)                    # forks the stand-in file instead
+    lines, before = [], _store_bytes()
+    assert launcher.plan(tp, out=lines.append) == 1
+    assert f"the navigate_final.pt that {DPRE_ID} recorded" in "\n".join(lines)
+    assert _store_bytes() == before
+    built["cfg"] = aided_config(43, parent=final)
+    assert launcher.plan(tp, out=_quiet) == 0
+    m = store.read_manifest(AIDED_ID)
+    assert m["status"] == "planned" and m["contract"]["kind"] == "ictx-aided-train"
+    assert m["config"]["decode_pretrain_parent_sha256"] == contract.file_sha256(final)
 
 
 def test_t1_update_labels_read_navigate_u(monkeypatch):
@@ -936,6 +979,106 @@ def test_a_failed_training_continues_only_after_pm_resume(tmp_path, slurm, monke
     assert launcher.resume_mark(RID) is None
 
 
+def test_a_fresh_rerun_starts_a_training_over(tmp_path, slurm, monkeypatch):
+    """B4/B5 round 9: `pm plan --rerun RUN --fresh --reason TEXT` plans a
+    failed training again with its resume point set aside; the next link
+    starts fresh into a ckpts/ that holds checkpoints, and the store retires
+    the checkpoints the run recorded before."""
+    tp = _tranche(tmp_path, [_training(extra=["--transient_fail_at", "3"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    d = paths.run_dir(RID)
+    step = d / "ckpts" / "navigate_s500K.pt"                 # a step target it crossed
+    step.write_bytes(b"step target (test)")
+    store.record_checkpoint(d, step, update=2)
+    assert _link(slurm, monkeypatch, batch) != 0             # u3 fails
+    assert store.read_manifest(RID)["status"] == "failed"
+    resume = launcher.resume_path(RID)
+    assert resume.exists()
+    with pytest.raises(launcher.LaunchError, match="reason"):
+        launcher.rerun(RID, " ", fresh=True)
+    launcher.rerun(RID, "bad initialisation (test)", fresh=True, out=_quiet)
+    m = store.read_manifest(RID)
+    assert m["status"] == "planned" and not resume.exists()
+    (moved,) = m["history"][-1]["set_aside"]
+    assert moved["from"] == str(resume.parent)
+    assert Path(moved["to"]).name.startswith("resume.set_aside.")
+    assert (Path(moved["to"]) / "latest.pt").exists()        # renamed, not deleted
+    ev = launcher.chain_events(RID)[-1]
+    assert ev["event"] == "rerun" and ev["fresh"] is True and ev["set_aside"] == [moved]
+    assert launcher.fresh_rerun(m) == m["history"][-1]
+    rc, lines = _launch(tp)
+    sub = [e for e in launcher.chain_events(RID) if e["event"] == "submitted"][-1]
+    assert sub["reason"].startswith("fresh rerun (") and "bad initialisation" in sub["reason"]
+    assert _link(slurm, monkeypatch, batch) == 0             # fresh: u1-u2, LINK_DONE
+    start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
+    assert start["mode"] == "fresh" and "--continue_from" not in start["argv"]
+    assert "bad initialisation" in start["fresh_rerun"]["reason"]
+    m = store.read_manifest(RID)
+    assert m["status"] == "running" and launcher.fresh_rerun(m) is None
+    (again,) = [h for h in m["history"] if "started again from update 0" in str(h["reason"])]
+    assert again["status"] == "running" and "navigate_s500K.pt" in again["reason"]
+    assert [c["name"] for c in m["retired_checkpoints"]] == ["navigate_s500K.pt"]
+    assert "navigate_s500K.pt" not in (m.get("checkpoints") or {})
+    assert _link(slurm, monkeypatch, batch) == 0             # continues: u3, u4
+    assert launcher.chain_events(RID)[-1]["outcome"] == "training_done"
+    assert store.read_manifest(RID)["status"] == "complete"
+
+
+def test_a_plain_rerun_without_a_resume_file_names_the_fresh_route(tmp_path, slurm,
+                                                                   monkeypatch):
+    """Planned again without --fresh, a training whose ckpts/ holds
+    checkpoints but no resume file is not started fresh: pm launch and a
+    stray link both refuse and name `pm plan --rerun RUN --fresh`."""
+    tp = _tranche(tmp_path, [_training(extra=["--fail_at", "1"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) != 0             # fails at u1, no resume file
+    (paths.run_dir(RID) / "ckpts" / "navigate_s500K.pt").write_bytes(b"old (test)")
+    launcher.rerun(RID, "node lost (test)", out=_quiet)
+    assert store.read_manifest(RID)["status"] == "planned"
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n
+    assert any(f"pm plan --rerun {RID} --fresh" in ln for ln in lines), lines
+    assert _link(slurm, monkeypatch, batch) == 4             # a stray link: refused
+    end = launcher.chain_events(RID)[-1]
+    assert end["outcome"] == "refused" and "--fresh" in end["note"]
+
+
+def test_pm_plan_rerun_fresh_on_the_command_line(tmp_path, ckpt, slurm, monkeypatch, capsys):
+    import argparse
+    ap = argparse.ArgumentParser()
+    launcher.register(ap.add_subparsers())
+
+    def pm(*argv):
+        args = ap.parse_args(["plan", *argv])
+        return args.func(args)
+
+    assert pm("--fresh", "--reason", "x") == 1
+    assert "--fresh goes with --rerun" in capsys.readouterr().err
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
+                         driver_args=["--fake-mode", "fail"], name="B7-cli")
+    assert _worker("B7-cli").run() == 0
+    before = store.manifest_path(ids[0]).read_bytes()
+    assert pm("--rerun", ids[0], "--fresh", "--reason", "test") == 1
+    assert "a protocol run" in capsys.readouterr().err
+    assert store.manifest_path(ids[0]).read_bytes() == before
+    tp = _tranche(tmp_path, [_training(extra=["--fail_at", "1"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    assert _link(slurm, monkeypatch, _only_batch()) != 0
+    assert pm("--rerun", RID, "--fresh") == 1                # no reason
+    assert store.read_manifest(RID)["status"] == "failed"
+    assert pm("--rerun", RID, "--fresh", "--reason", "start over (test)") == 0
+    m = store.read_manifest(RID)
+    assert m["status"] == "planned" and "start over (test)" in m["history"][-1]["reason"]
+    assert "set_aside" in m["history"][-1]
+
+
 def test_a_mark_for_an_earlier_failure_answers_nothing(tmp_path, slurm, monkeypatch):
     tp = _tranche(tmp_path, [_training(extra=["--fail_at", "1"])])
     assert launcher.plan(tp, out=_quiet) == 0
@@ -1257,7 +1400,54 @@ def test_a_crashed_run_is_rerun_at_most_twice(tmp_path, ckpt, slurm):
     assert outcomes == ["crashed", "crashed", "crashed"]
     rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
     assert rec["crashes"] == 3 and rec["attempts"] == 3      # three crashes, two reruns
+    m = store.read_manifest(ids[0])
+    assert m["status"] == "killed"
+    # B4/B5 round 9: each rerun is planned again with the worker's reason.
+    again = [h["reason"] for h in m["history"] if h["status"] == "planned"][1:]
+    assert len(again) == 2 and all(r.startswith("planned again after killed (") for r in again)
+    assert [r.split("): ")[-1].split(" reruns it")[0] for r in again] == [
+        "pm worker 801", "pm worker 802"]
+    assert [e["event"] for e in rec["history"]].count("planned_again") == 2
+
+
+def test_the_store_refuses_a_third_resubmission_of_a_killed_run(tmp_path, ckpt, slurm,
+                                                               monkeypatch):
+    """B4/B5 round 9: the store counts every resubmission after a stop and
+    refuses a third (RESUBMIT_LIMIT 2), whatever the launcher's own count.
+    The worker that meets the refusal moves the run to done as refused."""
+    monkeypatch.setattr(launcher, "MAX_CRASHES", 5)
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
+                         driver_args=["--fake-mode", "crash"], name="B7-limit")
+    outcomes = []
+    for i in range(3):
+        w = _worker("B7-limit", job=f"82{i}")
+        assert w.run() == 0
+        outcomes.append(w.records[0]["outcome"])
+    assert outcomes == ["crashed", "crashed", "crashed"]
+    assert (launcher.todo_dir() / f"{ids[0]}.json").exists()   # 3 <= MAX_CRASHES 5
+    before = store.manifest_path(ids[0]).read_bytes()
+    w = _worker("B7-limit", job="823")
+    assert w.run() == 0 and w.records == []                    # no driver started
+    assert store.manifest_path(ids[0]).read_bytes() == before
+    rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
+    assert rec["outcome"] == "refused" and rec["history"][-1]["event"] == "refused"
+    assert f"allows at most {store.RESUBMIT_LIMIT}" in rec["history"][-1]["why"]
     assert store.read_manifest(ids[0])["status"] == "killed"
+
+
+def test_a_driver_that_refuses_a_killed_run_does_not_cycle(tmp_path, ckpt, slurm):
+    """A killed run that reaches a driver unplanned (B6 refuses it) ends in
+    done as refused, never back in todo for the next worker."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-cycle")
+    rid = ids[0]
+    store.set_status(rid, "running", job="1")
+    store.set_status(rid, "killed", reason="preempted (test)")
+    w = _worker("B7-cycle", job="830")
+    w._plan_again = lambda rid, mine, rec: True        # as if planned again elsewhere
+    assert w.run() == 0
+    assert [r["outcome"] for r in w.records] == ["refused"]
+    assert (launcher.done_dir() / f"{rid}.json").exists()
+    assert not (launcher.todo_dir() / f"{rid}.json").exists()
 
 
 def test_a_run_stopped_at_the_time_limit_three_times_fails(tmp_path, ckpt, slurm):
@@ -1321,7 +1511,9 @@ def test_a_driver_that_cannot_start_leaves_the_code_unrecorded(tmp_path, ckpt, s
     with monkeypatch.context() as m, pytest.raises(OSError, match="no interpreter"):
         m.setattr(launcher.subprocess, "Popen", boom)
         w.run()
-    assert store.read_manifest(ids[0])["code"] == before
+    # B4/B5 round 9: the four keys record_code writes, all empty again.
+    assert store.read_manifest(ids[0])["code"] == {
+        "sha": None, "snapshot": None, "branch": None, "dirty": None}
     assert (launcher.todo_dir() / f"{ids[0]}.json").exists()
 
 
@@ -1349,6 +1541,7 @@ def test_a_worker_leaves_runs_of_other_code(tmp_path, ckpt, slurm):
     (-9, "running", None, 2, ("done", "crashed", "killed")),
     (1, "running", None, 0, ("done", "failed", "failed")),
     (2, "planned", None, 0, ("done", "refused", None)),
+    (2, "killed", None, 0, ("done", "refused", None)),         # the driver refused it
     (-15, "planned", "signal 15", 0, ("todo", "killed", None)),  # stopped before it started
     (-15, "planned", "time limit", 0, ("todo", "timed_out", None)),
     (-9, "planned", None, 0, ("todo", "crashed", None)),
