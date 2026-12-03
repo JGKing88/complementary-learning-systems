@@ -4,6 +4,7 @@ and the index (runbook §6 and §9).
     scripts/pm validate <run_id> | --all
     scripts/pm index [--nonpaper]           # rebuild index/runs.csv from the manifests
     scripts/pm register-finished <dir> ...  # Agent-HaSH's finished trainings, as T1 trainings
+    scripts/pm resume <run_id> --reason TEXT  # a failed or killed training may continue
 
 One directory per run, ``runs/<run_id>/``, holding ``manifest.json`` and, by
 kind, ``heartbeat.json``, ``ckpts/``, ``blockend.npz``, ``per_update.npz``,
@@ -58,7 +59,8 @@ A manifest's status moves planned -> running -> complete, failed or killed.
 Failed and killed take a reason. A failed or killed run may be planned again
 (a rerun after an infrastructure failure reuses its id, config and code;
 ``plan_run(..., reason=...)`` logs why), or, for a training, continued from
-its resume point (``TrainingHook.start(..., resume_from=...)``). A training
+its resume point (``TrainingHook.start(..., resume_from=...)``) once someone
+decided so (``pm resume RUN --reason TEXT``, ``mark_resume``). A training
 link that dies without LINK_DONE leaves the run running, and the next link
 takes it over (``TrainingHook``). A complete run never changes, and its
 directory is made read-only. Every file is written under a temporary name and
@@ -108,7 +110,9 @@ SUMMARY = "summary.json"
 
 # Which status may follow which. "running" may follow itself: each segment of
 # a chained training starts again from "running", since a link that ends at
-# its time limit leaves the status where it was.
+# its time limit leaves the status where it was. failed or killed -> running
+# also needs the run's resume point and a resume mark (``mark_resume``, `pm
+# resume`), which set_status checks itself.
 TRANSITIONS: dict[str, frozenset[str]] = {
     "planned": frozenset({"running", "failed", "killed"}),
     "running": frozenset({"running", "complete", "failed", "killed"}),
@@ -134,6 +138,14 @@ class RunBusy(StoreError):
     """TrainingHook.start refused because another Slurm job may still be
     training the run. The run belongs to that job: whoever catches this must
     leave the manifest alone (train_navigate's main does not fail the run)."""
+
+
+class ResumeRequired(RunBusy):
+    """TrainingHook.start refused a fresh start of a run that already ran and
+    has a resume point: a requeue that reran a first link's command line
+    would start from update 0 in the same save_dir. The run is left as it is
+    (a RunBusy, so train_navigate's main does not fail it); continue it from
+    the resume point (``--continue_from``)."""
 
 
 def now_iso() -> str:
@@ -454,6 +466,17 @@ def checkpoint_file(label: str | None, thread: str | None = None) -> str | None:
     return step_targets.filename(n) if step_targets.label(n) == label else None
 
 
+def checkpoint_label(name: str, thread: str | None = None) -> str | None:
+    """The run-id label whose ``checkpoint_file`` is file ``name``, or None:
+    ``final`` for navigate_final.pt, ``16M`` for navigate_s16M.pt, and for a
+    T1 training ``u50`` for navigate_u50.pt."""
+    if not (name.startswith("navigate_") and name.endswith(".pt")):
+        return None
+    label = name[len("navigate_"):-len(".pt")]
+    label = label[1:] if label.startswith("s") else label
+    return label if checkpoint_file(label, thread) == name else None
+
+
 def _training_dirs(training: str) -> list[Path]:
     """Where a store training's checkpoints may be: its run directory, and
     the save_dir its planned config names and its first link recorded."""
@@ -645,8 +668,14 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     are the parent's (``_parent_model_problems``); and the parent is not
     failed or killed. At plan time the file exists, and ``@final`` reads a
     complete parent (a step-target or u<N> checkpoint may be read while its
-    training still runs). The move to running records the file's sha256
-    (``set_status``); the validator checks the file still has it.
+    training still runs). ``parent_checkpoint`` is judged by the file it
+    resolves to (symlinks followed): its name, its directory and its sha256.
+    That file is the one the parent recorded (``recorded_checkpoint``: a
+    registered training's checkpoint_sha256, a store training's
+    ``record_checkpoint``), with the sha256 recorded; a file the parent never
+    recorded is not read, whatever the parent's status. The move to running
+    records the file's sha256 (``set_status``); the validator checks the file
+    still has it and that it is the parent's recorded one.
     """
     out = []
     want = checkpoint_file(rid.checkpoint, rid.thread)
@@ -655,19 +684,21 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
                    "target as B13 labels it (16M, 500K)"
                    + (", nor u<N>" if rid.thread in UPDATE_LABEL_THREADS else ""))
     recorded = m.get("parent")
-    if planning:
-        parent, problems = _resolve_parent(rid, cfg)
-        out += problems
-        if resolved is not None:
-            resolved["parent"] = parent
-    elif isinstance(recorded, str):
+    if isinstance(recorded, str):
+        # The validator, and plan_run on an existing manifest (planned again):
+        # the recorded parent, never a fresh resolution.
         parent = recorded
         problems = _recorded_parent_problems(rid, cfg, parent)
         out += problems
         if problems:
             parent = None
+    elif planning:
+        parent, problems = _resolve_parent(rid, cfg)
+        out += problems
     else:
         return out + ["the manifest records no parent training (plan_run records it)"]
+    if resolved is not None:
+        resolved["parent"] = parent
     ckpt = m.get("parent_checkpoint")
     if not (isinstance(ckpt, (str, os.PathLike)) and str(ckpt).strip()):
         return out + [f"parent_checkpoint {ckpt!r}: a paper protocol run names the "
@@ -675,14 +706,19 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     p = Path(ckpt)
     if not p.is_absolute():
         return out + [f"parent_checkpoint {p} is not an absolute path"]
-    if want is not None and p.name != want:
-        out.append(f"parent_checkpoint {p} is not {want}, the file of the run id's "
-                   f"@{rid.checkpoint}")
+    # The real file, symlinks resolved: its own name and directory.
+    real = Path(os.path.realpath(p))
+    if want is not None and (p.name != want or real.name != want):
+        out.append(f"parent_checkpoint {p}"
+                   + (f" (the file {real})" if real != p else "")
+                   + f" is not {want}, the file of the run id's @{rid.checkpoint}")
     if parent is None:
         return out
-    if not any(_same_path(p.parent, d) for d in _training_dirs(parent)):
-        out.append(f"parent_checkpoint {p} is not in the run directory or save_dir "
-                   f"of the parent training {parent}")
+    if not any(_same_path(real.parent, d) for d in _training_dirs(parent)):
+        out.append(f"parent_checkpoint {p}"
+                   + (f" (the file {real})" if real != p else "")
+                   + f" is not in the run directory or save_dir of the parent "
+                   f"training {parent}")
     try:
         pm = read_manifest(parent)
     except (StoreError, OSError, ValueError) as exc:
@@ -696,20 +732,36 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
         if rid.checkpoint == "final" and status != "complete":
             out.append(f"@final reads a complete training, and {parent} is {status}")
         if not p.is_file():
-            out.append(f"parent_checkpoint {p} does not exist")
+            return out + [f"parent_checkpoint {p} does not exist"]
+    got = contract._cached_sha256(str(real))
+    # The training's side: the sha256 it recorded when it wrote the file (a
+    # registered training's, at registration).
+    rec = recorded_checkpoint(pm, real.name)
+    if rec is None:
+        out.append(f"the parent training {parent} recorded no sha256 for {real.name}; a "
+                   "checkpoint is read once its training recorded it "
+                   "(TrainingHook.record_checkpoint, or registration)")
     else:
-        sha = m.get("parent_checkpoint_sha256")
-        if sha is None:
-            if m.get("status") in ("running", "complete"):
-                out.append("the manifest records no parent_checkpoint_sha256, which the "
-                           "move to running records")
-        else:
-            got = contract._cached_sha256(str(p))
-            if got != sha:
-                out.append(f"parent_checkpoint {p} "
-                           + ("no longer exists" if got is None else
-                              f"has sha256 {got}, not {sha}, which it had when the run "
-                              "started"))
+        if not _same_path(rec[0], real):
+            out.append(f"parent_checkpoint {p} is not the file {parent} recorded, {rec[0]}")
+        if got is not None and got != rec[1]:
+            out.append(f"parent_checkpoint {p} has sha256 {got}, not {rec[1]}, which its "
+                       f"training {parent} recorded")
+    if planning:
+        return out
+    sha = m.get("parent_checkpoint_sha256")
+    if sha is None:
+        if m.get("status") in ("running", "complete"):
+            out.append("the manifest records no parent_checkpoint_sha256, which the "
+                       "move to running records")
+        return out
+    if got != sha:
+        out.append(f"parent_checkpoint {p} "
+                   + ("no longer exists" if got is None else
+                      f"has sha256 {got}, not {sha}, which it had when the run started"))
+    if rec is not None and sha != rec[1]:
+        out.append(f"parent_checkpoint_sha256 {sha} is not {rec[1]}, the sha256 the "
+                   f"parent training {parent} recorded for {real.name}")
     return out
 
 
@@ -887,6 +939,11 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
                "final": bool(fields.get("final", False)),
                "testset_hash": fields.get("testset_hash"),
                "parent_checkpoint": fields.get("parent_checkpoint")}
+    # Planned again (a rerun): the parent its manifest recorded, not a fresh
+    # resolution, so a training planned since cannot make it ambiguous.
+    d = paths.run_dir(run_id)
+    if (d / MANIFEST).exists():
+        planned["parent"] = read_manifest(run_id).get("parent")
     resolved = {"parent": None}
     problems = (_save_dir_problems(rid, config)
                 + _id_problems(rid, planned, planning=True, resolved=resolved)
@@ -894,7 +951,6 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
     if problems:
         raise StoreError(f"plan_run {run_id}: " + "; ".join(problems))
 
-    d = paths.run_dir(run_id)
     if (d / MANIFEST).exists():
         old = read_manifest(run_id)
         if old["status"] == "complete":
@@ -960,6 +1016,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
         "validation": None,
         "derived": None,
         "registered": None,
+        "checkpoints": {},
     }
     d.mkdir(parents=True, exist_ok=True)
     atomic_write_json(d / MANIFEST, m)
@@ -968,16 +1025,21 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None)
 
 def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                env_steps: int | None = None, job: str | None = None,
-               host: str | None = None, gpu: str | None = None) -> dict:
+               host: str | None = None, gpu: str | None = None,
+               resume_from: str | os.PathLike | None = None) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
-    reason. Running records the Slurm job (one per segment), host and GPU and
-    the first start, and for a protocol run that reads a checkpoint, the
-    file's sha256 (``parent_checkpoint_sha256``); a later move to running
-    refuses a file whose sha256 changed, and a paper protocol run whose file
-    is missing. Complete, failed and killed record the end. Complete makes
-    the directory read-only.
+    reason. failed or killed -> running is a decision someone made: it needs
+    ``resume_from``, an existing resume point, and the run's resume mark
+    answering its last failure (``mark_resume``); the mark is consumed and
+    its author, time and reason go in the history entry. Running records the
+    Slurm job (one per segment), host and GPU and the first start, and for a
+    protocol run that reads a checkpoint, the sha256 of the real file
+    (``parent_checkpoint_sha256``); a later move to running refuses a file
+    whose sha256 changed, and a paper protocol run whose file is missing or is
+    not the file its parent training recorded. Complete, failed and killed
+    record the end. Complete makes the directory read-only.
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
@@ -989,6 +1051,13 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                          + ("; a complete run never changes" if old == "complete" else ""))
     if status in ("failed", "killed") and not reason:
         raise StoreError(f"{m['run_id']}: {status} needs a reason")
+    mark = None
+    if status == "running" and old in STOPPED:
+        mark = _resume_mark_for(d, m, resume_from)
+        why = (f"resumed from {os.path.abspath(resume_from)} after it was {old} "
+               f"({str(m.get('reason'))[:300]}); pm resume by {mark['by']} at "
+               f"{mark['time']}: {mark['reason']}")
+        reason = f"{why}; {reason}" if reason and reason != why else why
     t = now_iso()
     if status == "running":
         _record_parent_sha(m)
@@ -1003,22 +1072,119 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if env_steps is not None:
         m["env_steps"] = int(env_steps)
     m["status"], m["reason"] = status, reason
-    m["history"].append({"status": status, "time": t, "reason": reason,
-                         "job": str(job) if job else None,
-                         "env_steps": None if env_steps is None else int(env_steps)})
+    entry = {"status": status, "time": t, "reason": reason,
+             "job": str(job) if job else None,
+             "env_steps": None if env_steps is None else int(env_steps)}
+    if mark is not None:
+        entry["resume"] = {"from": os.path.abspath(resume_from), "by": mark["by"],
+                           "job": mark.get("job"), "time": mark["time"],
+                           "reason": mark["reason"]}
+    m["history"].append(entry)
     atomic_write_json(d / MANIFEST, m)
+    if mark is not None:
+        with contextlib.suppress(FileNotFoundError):
+            (d / RESUME_MARK).unlink()
     if status == "complete":
         make_readonly(d)
     return m
 
 
+# ---------------------------------------------------------------------------
+# Resuming a failed or killed run: an explicit, logged decision
+# ---------------------------------------------------------------------------
+
+RESUME_MARK = "resume.mark"
+
+
+def _failure_of(m: Mapping) -> dict:
+    """The failure a resume mark answers: the run's last history entry."""
+    last = m["history"][-1]
+    return {"status": last.get("status"), "time": last.get("time"),
+            "reason": last.get("reason")}
+
+
+def mark_resume(run: str | os.PathLike, reason: str) -> dict:
+    """Decide that a failed or killed training may run again from its resume
+    point (`pm resume RUN --reason TEXT`); return the mark.
+
+    Writes a one-shot mark in the run directory naming who decided, when and
+    why, and which failure it answers. The next start that continues the run
+    from its resume point consumes it, and the history entry of that move to
+    running records it (``set_status``). A failure after that needs a new
+    mark. A code error is not resubmitted without one (runbook §9.3); the
+    watchdog (B8) may write a mark for a cause it classifies as transient. A
+    run left running by a dead link needs no mark. Refuses a run that is not
+    failed or killed, a protocol run (planned again instead, `pm plan
+    --rerun`), an empty reason, and a second mark for the same failure.
+    """
+    if not (isinstance(reason, str) and reason.strip()):
+        raise StoreError("pm resume needs a reason (runbook §7.3: reruns are logged)")
+    d = run_path(run)
+    m = read_manifest(d)
+    if shape_of(m) != "training":
+        raise StoreError(f"{m['run_id']} is a {shape_of(m)} run; a failed or killed "
+                         "protocol run is planned again (pm plan --rerun)")
+    if m["status"] not in STOPPED:
+        raise StoreError(f"{m['run_id']} is {m['status']}; pm resume answers a failed "
+                         "or killed run (a run a dead link left running needs none)")
+    failure = _failure_of(m)
+    old = _read_mark(d)
+    if old is not None and old.get("answers") == failure:
+        raise StoreError(f"{m['run_id']} already has a resume mark for this failure, by "
+                         f"{old.get('by')} at {old.get('time')}: {old.get('reason')}")
+    import getpass
+
+    mark = {"run_id": m["run_id"], "reason": reason.strip(),
+            "by": f"{getpass.getuser()}@{socket.gethostname()}",
+            "job": os.environ.get("SLURM_JOB_ID") or None, "time": now_iso(),
+            "answers": failure}
+    atomic_write_json(d / RESUME_MARK, mark)
+    return mark
+
+
+def _read_mark(d: Path) -> dict | None:
+    try:
+        rec = json.loads((d / RESUME_MARK).read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise StoreError(f"{d / RESUME_MARK} is not JSON ({exc})") from None
+    return rec if isinstance(rec, dict) else None
+
+
+def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
+    """The resume mark that lets failed or killed ``m`` run again from
+    ``resume_from``; StoreError naming `pm resume` otherwise."""
+    rid, status = m["run_id"], m["status"]
+    where = None if resume_from is None else os.path.abspath(resume_from)
+    if where is None or not os.path.isfile(where):
+        raise StoreError(
+            f"{rid} is {status} ({str(m.get('reason'))[:300]}); it runs again only "
+            "as a continuation from its resume point (--continue_from), "
+            + ("and none was given" if where is None else f"and {where} does not exist")
+            + ", or after it is planned again (pm plan --rerun)")
+    mark = _read_mark(d)
+    cmd = f"pm resume {rid} --reason \"...\""
+    if mark is None:
+        raise StoreError(f"{rid} is {status} ({str(m.get('reason'))[:300]}); running it "
+                         f"again is a decision: record it with `{cmd}` first")
+    if mark.get("answers") != _failure_of(m):
+        raise StoreError(f"{rid}: its resume mark (by {mark.get('by')} at "
+                         f"{mark.get('time')}) answers an earlier failure, not this one "
+                         f"({status} at {m['history'][-1].get('time')}); `{cmd}` again")
+    return mark
+
+
 def _record_parent_sha(m: dict) -> None:
-    """At a protocol run's move to running: record its checkpoint's sha256,
-    or check it against the one recorded at its first start."""
+    """At a protocol run's move to running: record the sha256 of its
+    checkpoint (the real file, symlinks resolved), or check it against the
+    one recorded at its first start. A paper protocol run's file must also
+    be the one its parent training recorded, with the same sha256."""
     ckpt = m.get("parent_checkpoint")
     if shape_of(m) != "protocol" or not isinstance(ckpt, (str, os.PathLike)):
         return
-    sha = contract._cached_sha256(str(ckpt)) if os.path.isabs(ckpt) else None
+    real = os.path.realpath(ckpt) if os.path.isabs(ckpt) else None
+    sha = contract._cached_sha256(real) if real else None
     old = m.get("parent_checkpoint_sha256")
     if sha is None:
         if m.get("kind") == "protocol":
@@ -1027,7 +1193,87 @@ def _record_parent_sha(m: dict) -> None:
     if old is not None and old != sha:
         raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, not "
                          f"{old}, which it had when the run first started")
+    if m.get("kind") == "protocol" and isinstance(m.get("parent"), str):
+        rec = recorded_checkpoint(read_manifest(m["parent"]), Path(real).name)
+        if rec is None or rec[1] != sha:
+            raise StoreError(
+                f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, but its "
+                f"training {m['parent']} recorded "
+                + ("no sha256 for it" if rec is None else f"{rec[1]}"))
     m["parent_checkpoint_sha256"] = sha
+
+
+# ---------------------------------------------------------------------------
+# A training's checkpoints, by sha256
+# ---------------------------------------------------------------------------
+
+def recorded_checkpoint(m: Mapping, name: str) -> tuple[Path, str] | None:
+    """(path, sha256) that training ``m`` recorded for checkpoint file
+    ``name``, or None: a registered training's ``registered``
+    checkpoint_sha256, a store training's ``checkpoints``
+    (``record_checkpoint``)."""
+    reg = m.get("registered")
+    if reg:
+        sha = (reg.get("checkpoint_sha256") or {}).get(name)
+        return None if sha is None else (Path(reg.get("source") or "") / name, sha)
+    e = (m.get("checkpoints") or {}).get(name)
+    return None if not isinstance(e, Mapping) else (Path(e.get("path") or ""), e.get("sha256"))
+
+
+def record_checkpoint(run: str | os.PathLike, path: str | os.PathLike,
+                      update: int | None = None) -> dict:
+    """Record the sha256 of a checkpoint a running training just wrote, a
+    file a run id can name (``checkpoint_file``: a step target, final, and
+    for T1 u<N>), in its run directory or save_dir; return the entry.
+
+    train_navigate calls it (``TrainingHook.record_checkpoint``) after each
+    step-target file and navigate_final.pt, the warm-start-only one included.
+    A protocol run reads a checkpoint only once its training recorded it, and
+    its file must still have the recorded sha256. A file written again (a
+    continuation that crossed the same step target) replaces the entry; the
+    old one stays under ``previous``.
+    """
+    d = run_path(run)
+    m = read_manifest(d)
+    rid = parse_run_id(m["run_id"])
+    if rid.shape != "training":
+        raise StoreError(f"{m['run_id']} is not a training; only trainings record checkpoints")
+    if m["status"] != "running":
+        raise StoreError(f"{m['run_id']} is {m['status']}; a checkpoint is recorded by the "
+                         "running training that wrote it")
+    real = Path(os.path.realpath(path))
+    if checkpoint_label(real.name, rid.thread) is None:
+        raise StoreError(f"{m['run_id']}: {real.name} is not a checkpoint a run id can name")
+    if not any(_same_path(real.parent, x) for x in _training_dirs(m["run_id"])):
+        raise StoreError(f"{m['run_id']}: {real} is not in its run directory or save_dir")
+    sha = contract._cached_sha256(str(real))
+    if sha is None:
+        raise StoreError(f"{m['run_id']}: {real} does not exist")
+    entry = {"sha256": sha, "path": str(real), "update": update, "time": now_iso()}
+    cks = dict(m.get("checkpoints") or {})
+    old = cks.get(real.name)
+    if old is not None and old.get("sha256") != sha:
+        entry["previous"] = [*old.get("previous", []), {k: v for k, v in old.items()
+                                                         if k != "previous"}]
+    cks[real.name] = entry
+    m["checkpoints"] = cks
+    atomic_write_json(d / MANIFEST, m)
+    return entry
+
+
+def _checkpoint_problems(m: Mapping) -> list[str]:
+    """A store training's recorded checkpoints still have their sha256."""
+    if m.get("registered"):
+        return []
+    out = []
+    for name, e in sorted((m.get("checkpoints") or {}).items()):
+        got = contract._cached_sha256(str(e.get("path")))
+        if got != e.get("sha256"):
+            out.append(f"recorded checkpoint {e.get('path')} "
+                       + ("no longer exists" if got is None else
+                          f"has sha256 {got}, not {e.get('sha256')}, recorded when it was "
+                          "written"))
+    return out
 
 
 def record_code(run_id: str, code: Mapping) -> dict:
@@ -1478,11 +1724,36 @@ SQUEUE_RETRY_S = 5.0
 # The start claim: created with O_EXCL when a job checks that nobody else is
 # training the run, and removed once its first running heartbeat is written.
 # A claim whose writer has ended is removed only while holding TAKEOVER, a
-# second O_EXCL file, so one process at a time takes a claim over. TAKEOVER is
-# held for milliseconds; one older than TAKEOVER_STALE_S is a dead holder's.
+# second O_EXCL file, so one process at a time takes a claim over
+# (TrainingHook._take_over).
 CLAIM = "start.claim"
 TAKEOVER = "start.claim.takeover"
-TAKEOVER_STALE_S = 60.0
+# A takeover takes milliseconds; a TAKEOVER older than this, by the file
+# server's clock, is a dead holder's.
+TAKEOVER_STALE_S = 600.0
+# train_navigate's rolling resume point under a save_dir
+# (hopfield_nav/training/resume.py: RESUME_SUBDIR / RESUME_NAME).
+RESUME_POINT = ("resume", "latest.pt")
+
+
+def _server_now(d: Path) -> float:
+    """The file server's clock: the mtime it gives a file created in ``d``
+    now. A file's age is judged against this, not the client's clock."""
+    p = d / f".clock.{socket.gethostname()}.{os.getpid()}.{time.time_ns()}"
+    fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        return os.fstat(fd).st_mtime
+    finally:
+        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            p.unlink()
+
+
+def _file_token(p: Path) -> str | None:
+    try:
+        return p.read_text()
+    except FileNotFoundError:
+        return None
 
 
 def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
@@ -1600,6 +1871,11 @@ def writer_may_be_live(rec: Mapping, me: Mapping | None = None,
     now = time.time() if now is None else now
     me = this_writer() if me is None else me
     job = rec.get("job")
+    # The requeue-count and squeue rules trust Slurm to have ended the old
+    # processes: a requeued job's earlier tasks, and a job squeue lists as
+    # ended or no longer lists. A NODE_FAIL node that is cut off from Slurm
+    # but still reaches the file system could keep writing; the store cannot
+    # see that.
     if job and me.get("job") and str(job) == str(me["job"]):
         if rec.get("restart") != me.get("restart"):
             return False, (f"Slurm requeued job {job} since it wrote (restart "
@@ -1681,11 +1957,16 @@ class TrainingHook:
     id's), checks the config against the run id (``_id_problems``), refuses a
     config that differs from the planned one (``config_changes``: a resumed
     link must be the same run), checks the heartbeat again, moves the run to
-    running and starts the heartbeat thread. The claim goes once the first
-    running heartbeat is written. ``record_derived`` records the startup
-    fills at the first link and compares later links with them. ``beat`` is
-    called every update; the thread writes a heartbeat at least every two
-    minutes whatever the update length.
+    running and starts the heartbeat thread. A continuation passes its resume
+    point and that point's update and environment steps, which the first
+    heartbeat carries. The claim goes once the first running heartbeat is
+    written. ``record_derived`` records the startup fills at the first link
+    and compares later links with them. ``beat`` is called every update; the
+    thread writes a heartbeat at least every two minutes whatever the update
+    length. ``record_checkpoint`` records the sha256 of each checkpoint file
+    a run id can name as the trainer writes it (step targets, navigate_final.pt,
+    a T1 training's navigate_u<N>.pt); a protocol run reads only a recorded
+    file.
 
     A run ends one of three ways. ``finish`` (the trainer's TRAINING_DONE
     path) marks it complete, which makes it read-only; it refuses a training
@@ -1705,10 +1986,15 @@ class TrainingHook:
     not catch, SIGKILL, the OOM killer, a node failure) leaves the run
     running with a heartbeat in state running. The next start judges that
     writer ended (squeue, or a requeue of the same job), takes the run over,
-    and records why in the history entry of its move to running. A failed or
+    and records why in the history entry of its move to running; no one has
+    to decide anything. That start must be a continuation once the run has a
+    resume point: a fresh start (no ``resume_from``) of a run that already
+    ran and has <save_dir>/resume/latest.pt is ResumeRequired, a RunBusy, and
+    changes nothing (a Slurm requeue runs the same argv again). A failed or
     killed run (an exception, or SIGINT) goes back to running only on a
-    continuation from its resume point (``start(..., resume_from=...)``, the
-    file must exist, and its config passes the same checks); otherwise it is
+    continuation from its resume point (the file must exist, and its config
+    passes the same checks) after someone decided so with `pm resume RUN
+    --reason TEXT` (``mark_resume``; set_status enforces it); otherwise it is
     planned again first, a logged rerun (``plan_run(..., reason=...)``).
 
     One hook per run directory per process, so the update loop and the start
@@ -1741,6 +2027,9 @@ class TrainingHook:
         # start records the interruption.
         self._ended_writer: tuple | None = None
         self._ended_why: str | None = None
+        # A start claim this hook took over from a writer that died before
+        # its first heartbeat, and why.
+        self._claim_why: str | None = None
 
     @property
     def open(self) -> bool:
@@ -1818,21 +2107,38 @@ class TrainingHook:
     def _take_over(self, seen: Mapping) -> None:
         """Remove the claim ``seen``, judged an ended writer's, while holding
         TAKEOVER, so one process at a time removes a claim and only the claim
-        it judged. RunBusy if another process holds TAKEOVER or the claim is no
-        longer the one judged; returns without removing anything if the claim
-        is gone or TAKEOVER was a dead holder's (removed; the caller tries
-        again)."""
+        it judged.
+
+        TAKEOVER holds a unique token, and a holder removes it only while it
+        still holds its own token. A TAKEOVER older than TAKEOVER_STALE_S by
+        the file server's clock (``_server_now``) is a dead holder's: removed
+        if it still holds the token judged stale, and the caller tries again.
+        Under TAKEOVER the claim is re-read and compared, then renamed aside
+        and compared again; if the renamed file is not the claim judged, it is
+        put back with ``os.link`` (which never replaces a claim made since)
+        and the takeover is RunBusy. Returns without removing anything if the
+        claim is gone.
+        """
         lock = self.run_dir / TAKEOVER
+        token = f"{socket.gethostname()}-{os.getpid()}-{time.time_ns()}"
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            if time.time() - lock.stat().st_mtime > TAKEOVER_STALE_S:
-                with contextlib.suppress(FileNotFoundError):
-                    lock.unlink()
+            held = _file_token(lock)
+            try:
+                age = _server_now(self.run_dir) - lock.stat().st_mtime
+            except FileNotFoundError:
+                return                                   # its holder let go
+            if age > TAKEOVER_STALE_S:
+                if _file_token(lock) == held:
+                    with contextlib.suppress(FileNotFoundError):
+                        lock.unlink()
                 return
             raise RunBusy(f"{self.run_dir.name}: another process is taking the start "
                           f"claim {self.claim_path} over") from None
         try:
+            with os.fdopen(fd, "w") as f:
+                f.write(token)
             try:
                 got = self._read_claim(self.claim_path)
             except FileNotFoundError:
@@ -1840,11 +2146,22 @@ class TrainingHook:
             if _record_key(got) != _record_key(seen):
                 raise RunBusy(f"{self.run_dir.name}: the start claim {self.claim_path} "
                               "changed while this process judged it")
-            os.unlink(self.claim_path)
+            aside = self.run_dir / f"{CLAIM}.taken.{token}"
+            os.rename(self.claim_path, aside)
+            try:
+                if _record_key(self._read_claim(aside)) != _record_key(seen):
+                    with contextlib.suppress(FileExistsError):
+                        os.link(aside, self.claim_path)
+                    raise RunBusy(f"{self.run_dir.name}: the start claim "
+                                  f"{self.claim_path} changed while this process took "
+                                  "it over; put back")
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    aside.unlink()
         finally:
-            os.close(fd)
-            with contextlib.suppress(FileNotFoundError):
-                lock.unlink()
+            if _file_token(lock) == token:
+                with contextlib.suppress(FileNotFoundError):
+                    lock.unlink()
 
     def claim(self) -> None:
         """Take the run's start claim and check its heartbeat; RunBusy, with
@@ -1870,6 +2187,9 @@ class TrainingHook:
                 print(f"pm: start claim {self.claim_path}: {why}; taking it over",
                       file=sys.stderr, flush=True)
                 self._take_over(rec)
+                if not _same_writer(rec, self.me):
+                    self._claim_why = (f"{_describe(rec)} held the start claim and "
+                                       f"stopped before its first heartbeat ({why})")
             except FileNotFoundError:
                 continue                                 # the holder just let go
             except RunBusy:
@@ -1887,6 +2207,15 @@ class TrainingHook:
         if busy:
             self._release_claim()
             raise RunBusy(f"{name}: {busy}")
+
+    def _holds_claim(self) -> bool:
+        """The claim file is still this hook's (its token), read just before
+        the move to running."""
+        try:
+            return (self._claim is not None and
+                    json.loads(self.claim_path.read_text()).get("token") == self._claim)
+        except (OSError, ValueError):
+            return False
 
     def _release_claim(self) -> None:
         if self._claim is None:
@@ -1923,38 +2252,59 @@ class TrainingHook:
     # -- the run's life ---------------------------------------------------
 
     def _start_reason(self, m: Mapping, resume_from: str | None) -> str | None:
-        """The reason the move to running records: a continuation of a failed
-        or killed run, or a takeover from a writer that stopped without
-        LINK_DONE. StoreError for a failed or killed run started without its
-        resume point."""
+        """The takeover notes the move to running records: a claim or a
+        running heartbeat of a writer that stopped, and where this start
+        resumes. A failed or killed run needs its resume point and a resume
+        mark (``_resume_mark_for``; set_status writes that part)."""
         status = m["status"]
         where = None
         if resume_from is not None:
             where = os.path.abspath(resume_from)
             if not os.path.isfile(where):
                 raise StoreError(f"{m['run_id']}: the resume point {where} does not exist")
-        if status in ("failed", "killed"):
-            if where is None:
-                raise StoreError(
-                    f"{m['run_id']} is {status} ({str(m.get('reason'))[:300]}); plan it "
-                    "again first (a logged rerun), or continue it from its resume "
-                    "point (--continue_from)")
-            return (f"resumed from {where} after it was {status}: "
-                    f"{str(m.get('reason'))[:500]}")
-        if self._ended_why:
-            return self._ended_why + (f"; resumed from {where}" if where else
-                                      "; started again without a resume point")
-        return None
+        if status in STOPPED:
+            _resume_mark_for(self.run_dir, m, where)
+        notes = [n for n in (self._claim_why, self._ended_why) if n]
+        if not notes:
+            return None
+        if status == "running":
+            notes.append(f"resumed from {where}" if where else
+                         "started again without a resume point")
+        return "; ".join(notes)
 
-    def start(self, config: Any, resume_from: str | os.PathLike | None = None) -> None:
+    def _resume_points(self, m: Mapping, config: Any) -> list[str]:
+        """The run's resume points that exist (RESUME_POINT under the
+        save_dirs its planned config, its first link and this config name)."""
+        dirs = {v for v in (_flatten(m.get("config")).get("save_dir"),
+                            (m.get("derived") or {}).get("save_dir"),
+                            _flatten(config).get("save_dir"))
+                if isinstance(v, str) and v.strip()}
+        return sorted(str(Path(x, *RESUME_POINT)) for x in dirs
+                      if Path(x, *RESUME_POINT).is_file())
+
+    def start(self, config: Any, resume_from: str | os.PathLike | None = None,
+              update: int | None = None, env_steps: int | None = None) -> None:
         """Move the run to running (see the class docstring). ``resume_from``
-        is the resume point a continuation (``--continue_from``) loaded."""
+        is the resume point a continuation (``--continue_from``) loaded, and
+        ``update`` and ``env_steps`` its counters: the first heartbeat carries
+        them, and a link that runs no update still finishes with them.
+        ResumeRequired, with nothing changed, for a fresh start (no
+        ``resume_from``) of a run that already ran and has a resume point."""
         read_manifest(self.run_dir)
         self.claim()
         try:
             m = read_manifest(self.run_dir)
             rid = parse_run_id(m["run_id"])
             reason = self._start_reason(m, None if resume_from is None else str(resume_from))
+            if resume_from is None and any(h.get("status") == "running"
+                                           for h in m["history"]):
+                points = self._resume_points(m, config)
+                if points:
+                    raise ResumeRequired(
+                        f"{m['run_id']} already ran and has the resume point "
+                        f"{points[0]}; a fresh start would train from update 0 in "
+                        "the same save_dir. Continue it (--continue_from "
+                        f"{points[0]}); the run is left as it is")
             ckind = (m.get("contract") or {}).get("kind")
             if ckind is not None:
                 contract.check(ckind, m["arm"], config, run_model=model_family(rid.model))
@@ -1973,14 +2323,34 @@ class TrainingHook:
             busy = self._busy()
             if busy:
                 raise RunBusy(f"{m['run_id']}: {busy}")
+            if not self._holds_claim():
+                raise RunBusy(f"{m['run_id']}: this process's start claim "
+                              f"{self.claim_path} is gone or another's; another "
+                              "process took the run while this one started")
             set_status(self.run_dir, "running", reason=reason, job=self.me["job"],
-                       host=self.me["host"], gpu=gpu)
+                       host=self.me["host"], gpu=gpu, resume_from=resume_from)
         except BaseException:
             self._release_claim()
             raise
         self.started, self.ended, self.link_exit = True, False, False
+        if update is not None:
+            self.update = self.heartbeat.latest["update"] = int(update)
+        if env_steps is not None:
+            self.env_steps = self.heartbeat.latest["env_steps"] = int(env_steps)
         self.heartbeat.beat(force=True, state="running")
         self.heartbeat.start_thread()
+
+    def record_checkpoint(self, path: str | os.PathLike, update: int | None = None,
+                          if_named: bool = False) -> dict | None:
+        """Record the sha256 of a checkpoint the trainer just wrote
+        (``record_checkpoint``). ``if_named``: a file no run id of this
+        training can name (a T2 training's periodic navigate_u<N>.pt) is
+        skipped, and None returned."""
+        if if_named:
+            rid = parse_run_id(read_manifest(self.run_dir)["run_id"])
+            if checkpoint_label(Path(os.path.realpath(path)).name, rid.thread) is None:
+                return None
+        return record_checkpoint(self.run_dir, path, update=update)
 
     def mark_link_exit(self) -> None:
         """The trainer is on B13's link-return path: the link ends early and the
@@ -2311,6 +2681,7 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     problems += _id_problems(rid, m)
     problems += _nonpaper_testset_problems(rid, c.get("kind"), m)
     problems += _registered_problems(m)
+    problems += _checkpoint_problems(m)
     return problems
 
 
@@ -2474,6 +2845,14 @@ def _cmd_register_finished(args) -> int:
     return 0
 
 
+def _cmd_resume(args) -> int:
+    mark = mark_resume(args.run_id, args.reason)
+    print(f"{args.run_id}: resume mark by {mark['by']} at {mark['time']} for its "
+          f"{mark['answers']['status']} ({mark['answers']['reason']}); the next "
+          "continuation from its resume point consumes it")
+    return 0
+
+
 def _cmd_index(args) -> int:
     df = build_index(nonpaper=args.nonpaper)
     path = write_index(df=df)
@@ -2503,3 +2882,9 @@ def register(subparsers) -> None:
     r.add_argument("source_dir", nargs="+", help="absolute path of a run directory "
                    "holding run.json and navigate_final.pt")
     r.set_defaults(func=_cmd_register_finished)
+    m = subparsers.add_parser(
+        "resume", help="decide that a failed or killed training may continue from its "
+        "resume point; the next continuation consumes the mark and logs it")
+    m.add_argument("run_id")
+    m.add_argument("--reason", required=True, help="why it may run again; logged")
+    m.set_defaults(func=_cmd_resume)

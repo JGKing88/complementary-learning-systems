@@ -216,12 +216,14 @@ def pretraining_id(protocol_run: str) -> str:
 
 
 def make_parent(tid: str, label: str = "final", status: str = "complete",
-                kind: str = "iw-pretrain", cfg: dict | None = None,
-                body: bytes | None = None) -> str:
+                kind: str | None = "iw-pretrain", cfg: dict | None = None,
+                body: bytes | None = None, record: bool = True) -> str:
     """Plan the training ``tid`` under contract kind ``kind`` (its save_dir
-    the run's ckpts/), write the checkpoint file of ``label`` there, move it
-    to ``status`` and return the file's path. Already planned: only the
-    file is written (if missing) and the path returned."""
+    the run's ckpts/), move it to running, write the checkpoint file of
+    ``label`` there and record its sha256 as the trainer does (unless
+    ``record`` is False), move it to ``status`` and return the file's path.
+    Already planned: the file is written and recorded while the training
+    can still record it, and the path returned."""
     t = store.parse_run_id(tid)
     ckpts = paths.run_dir(tid) / "ckpts"
     f = ckpts / store.checkpoint_file(label, t.thread)
@@ -232,13 +234,16 @@ def make_parent(tid: str, label: str = "final", status: str = "complete",
         cfg["save_dir"] = str(ckpts)
         store.plan_run(tid, "training", {"config": cfg, **(
             {"contract_kind": kind} if kind else {})})
-    if not f.exists() and store.read_manifest(tid)["status"] != "complete":
-        ckpts.mkdir(parents=True, exist_ok=True)
-        f.write_bytes(body if body is not None else f"checkpoint {tid} {label}".encode())
+    if store.read_manifest(tid)["status"] == "planned":
+        store.set_status(tid, "running", job="100")
+    if store.read_manifest(tid)["status"] == "running":
+        if not f.exists():
+            ckpts.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(body if body is not None else f"checkpoint {tid} {label}".encode())
+        if record:
+            store.record_checkpoint(tid, f)
     m = store.read_manifest(tid)
     if status != m["status"]:
-        if status in ("running", "complete", "failed", "killed") and m["status"] == "planned":
-            store.set_status(tid, "running", job="100")
         if status == "complete":
             store.set_status(tid, "complete",
                              env_steps=0 if kind == "iw-transplant" else 1_000_000)

@@ -112,6 +112,11 @@ def test_the_transplant_run_ends_complete_and_valid(tmp_path, pm_root, xi):
     assert (hb["state"], hb["env_steps"]) == ("complete", 0)
     final = d / "ckpts" / "navigate_final.pt"
     assert sorted(p.name for p in (d / "ckpts").glob("*.pt")) == ["navigate_final.pt"]
+    # Round 8 item 5: the warm-start-only run records its file's sha256.
+    rec = m["checkpoints"]["navigate_final.pt"]
+    assert (rec["path"], rec["sha256"], rec["update"]) == (
+        os.path.realpath(final), contract.file_sha256(final), 0)
+    assert sorted(m["checkpoints"]) == ["navigate_final.pt"]
     ck = torch.load(final, map_location="cpu", weights_only=False)
     assert ck["config"]["warm_start_only"] is True
     assert ck["config"]["agent"]["input_encoded_state"] is xi

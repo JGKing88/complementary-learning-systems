@@ -125,6 +125,16 @@ def _pm_beat(cfg: TrainConfig, update: int, env_steps: int) -> None:
         pm.beat(update, env_steps)
 
 
+def _pm_record_checkpoint(cfg: TrainConfig, path: str, update: int | None,
+                          if_named: bool = False) -> None:
+    """--pm_run_dir: record the sha256 of a checkpoint a protocol run may read
+    (a step target, navigate_final.pt, a T1 training's navigate_u<N>.pt) as
+    soon as it is written. ``if_named``: skip a file no run id names."""
+    pm = _pm_run(cfg)
+    if pm is not None:
+        pm.record_checkpoint(path, update, if_named=if_named)
+
+
 def _pm_link_done(cfg: TrainConfig) -> None:
     """`train_navigate` ended (a return, or SystemExit 0) and the hook is
     still open: only the run's real end (the TRAINING_DONE path) calls
@@ -1072,6 +1082,7 @@ def run_navigate(
                 link.atomic_torch_save({**ckpt_payload, "step_target": _t},
                                        os.path.join(cfg.save_dir, _name))
                 run_manifest.record_checkpoint(cfg.save_dir, _name, update)
+                _pm_record_checkpoint(cfg, os.path.join(cfg.save_dir, _name), update)
                 step_targets_saved.append(_t)
                 print(f"  step target {step_targets_io.label(_t)} reached at "
                       f"u{update} (cum_env_steps={cum_env_steps}): {_name}",
@@ -1081,6 +1092,8 @@ def run_navigate(
                 ckpt_payload, os.path.join(cfg.save_dir, f"navigate_u{update}.pt"))
             run_manifest.record_checkpoint(
                 cfg.save_dir, f"navigate_u{update}.pt", update)
+            _pm_record_checkpoint(cfg, os.path.join(cfg.save_dir, f"navigate_u{update}.pt"),
+                                  update, if_named=True)
         if resume_now:
             # The rolling resume point, beside the fork point rather than inside
             # it -- see training/resume.py for why the two are separate files.
@@ -1161,7 +1174,11 @@ def train_navigate(
         pm.claim()
     validate_train_config(cfg)
     if pm is not None:
-        pm.start(cfg, resume_from=(resume_ck or {}).get("_path"))
+        # A continuation's counters go in the first heartbeat, so a link that
+        # runs no update (it resumes at the last one) still finishes the run.
+        pm.start(cfg, resume_from=(resume_ck or {}).get("_path"),
+                 update=(resume_ck or {}).get("update"),
+                 env_steps=(resume_ck or {}).get("cum_env_steps"))
     warn_if_offcell_stores(cfg.env, where="train_navigate")
     # Before the encoder loads and the 12 GB scaffold builds: a refresh cadence
     # without --env_generator has nowhere to draw from, and finding that out
@@ -1350,6 +1367,7 @@ def train_navigate(
         if pm is not None:
             # --pm_run_dir: the run is complete, at 0 environment steps (the
             # contract's iw-transplant trains nothing).
+            pm.record_checkpoint(os.path.join(cfg.save_dir, "navigate_final.pt"), 0)
             pm.finish(env_steps=0)
         if cfg.use_wandb:
             import wandb
@@ -1395,7 +1413,10 @@ def train_navigate(
     run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
     run_manifest.finish(cfg.save_dir)
     if pm is not None:
-        pm.finish()
+        pm.record_checkpoint(os.path.join(cfg.save_dir, "navigate_final.pt"),
+                             outcome.get("update"))
+        # The outcome's count: a link that ran no update never beat.
+        pm.finish(env_steps=outcome.get("cum_env_steps"))
     print(f"\nDone. Saved to {cfg.save_dir}/navigate_final.pt", flush=True)
     print(f"{link.TRAINING_DONE} reason={outcome.get('reason')} "
           f"u={outcome.get('update')} cum_env_steps={outcome.get('cum_env_steps')}",
