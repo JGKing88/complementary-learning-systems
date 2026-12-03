@@ -532,6 +532,40 @@ no distractors.
   0.25, which also changes the scaffold the memory stores. A learned network can stand in for
   the hand-built E4 in Agent-HaSH.
 
+### 5.6 Sparsity
+
+`python -m analysis.learn_e4.sparsity` (2026-12-03), 20,000 random scaffold positions, 50 random
+20 x 20 arenas; results in `$CLS_RESULTS/learn_e4/sparsity.json` and `sparsity_att05.json`.
+Rates are each code with its floor removed (E4: the rectified drive); att0.5's tanh code has no
+floor, so its on-units count as active. TR is Treves-Rolls sparseness.
+
+| | E4 | Claim r4.5, s43 / s44 | Distilled E4 | att0.5 |
+|---|---|---|---|---|
+| Active units per code | 26.2% +- 1.3% | 26.2%, exact | 26.2%, exact | 49.9% on |
+| Population TR | 0.157 | 0.157 / 0.157 | 0.157 | 0.454 |
+| Unit active share, p5-p95 (min-max) | 23.7-28.6% (22.0-31.6) | 23.9-28.4 / 23.8-28.8% | 23.7-28.6% (21.9-31.5) | 43-57% (38-62) |
+| Dead (under 1%) / saturated (over 50%) units | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 509 |
+| Lifetime TR | 0.157 | 0.157 / 0.157 | 0.157 | 0.455 |
+| Units active anywhere in a 20 x 20 arena | 891 | 785 / 784 | 896 | 826 |
+| Fields per active unit in an arena (one-field share) | 1.28 (74%) | 1.16 / 1.15 (86%) | 1.37 (70%) | 1.06 (95%) |
+| Field area in an arena, median / mean (cells) | 60 / 95 | 85 / 118 | 51 / 87 | 261 / 234 |
+| Shared active units: far pairs / chance / at the 792 shift | 70 / 70 / 74 | 70 / 70 / 187 | 70 / 70 / 74 | 256 / 255 / 394 |
+
+- Population and lifetime sparsity match E4. The rank output fixes 268 of 1024 units active in
+  every code (E4 varies by 1.3 points around the same mean) with E4's graded profile, so both
+  TRs are 0.157. Homeostasis spreads use over units as evenly as E4's random rotation does: no
+  dead or saturated units and the same 5-95% range.
+- Single units differ. In an arena the claim's units have fewer, larger fields than E4's
+  (median 85 cells against 60; 86% single-field against 74%), and 12% fewer units are active
+  anywhere in a given arena. The near curve matches anyway, so the population kernel does not
+  pin down field size; nothing measured here explains the difference. The distilled E4 is
+  close to E4, slightly finer (51 cells), as it reads bump 0.10.
+- The alias appears as active-set overlap. Random far pairs share the chance number of active
+  units (70) in every code, but the claim code shares 187 of its 268 active units with the
+  position 792 cells away, against 74 for E4 and the distilled E4.
+- att0.5 is a dense binary code: half its units on in every code, fields covering most of an
+  arena, and half its units on at more than half of all positions.
+
 ## 6. Open items
 
 - Pairs aimed at the alias family. Section 5.4 explains the pair losses' failure by dilution:
