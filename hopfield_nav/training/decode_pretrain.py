@@ -222,16 +222,20 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
                  f"{gen.get('env.size')} is not this run's {cfg.env.size}")
 
 
-def note_parent(cfg, parent_ck: dict, path: str) -> None:
-    """On a fork: name the decode pretraining the parent checkpoint is (its
-    absolute path and sha256) in this run's config. A parent that is not a
-    decode pretraining run leaves the fields as inherited."""
+def note_parent(cfg, parent_ck: dict, path: str) -> bool:
+    """On a fork: name the decode pretraining the parent checkpoint is in this
+    run's config, by the file the path resolves to (symlinks followed, as the
+    results store judges a parent_checkpoint) and that file's sha256. Returns
+    whether the parent is a decode pretraining run; one that is not leaves the
+    fields as inherited. train_navigate checks a store-recorded parent."""
     if RECORD_KEY not in parent_ck:
-        return
-    cfg.decode_pretrain_parent = os.path.abspath(path)
-    cfg.decode_pretrain_parent_sha256 = inweights.file_sha256(path)
+        return False
+    real = os.path.realpath(path)
+    cfg.decode_pretrain_parent = real
+    cfg.decode_pretrain_parent_sha256 = inweights.file_sha256(real)
     print(f"  forking the decode pretraining {cfg.decode_pretrain_parent} "
           f"(sha256 {cfg.decode_pretrain_parent_sha256[:12]}...)", flush=True)
+    return True
 
 
 def _stream_meta(path: str) -> dict:
@@ -367,9 +371,14 @@ def _describe_eval(ev: dict) -> str:
 
 
 def run(cfg, agent, field, split, device, *, record_world, refresher,
-        resume_ck: dict | None = None) -> dict:
+        resume_ck: dict | None = None, beat=None) -> dict:
     """The pretraining. Returns ``{"status": "link"}`` when a Slurm link ends
-    before the last step, else ``{"status": "done", "path": ...}``."""
+    before the last step, else ``{"status": "done", "path": ...}``.
+
+    ``beat``, if given, is called after every Adam step with the step number
+    (train_navigate passes the results store's heartbeat under
+    ``--pm_run_dir``); the caller records the final checkpoint and ends the
+    store run from the returned status."""
     t_start = time.time()
     # It trains on no arena, so its record names none (a fork's parent union).
     split.used = {}
@@ -417,7 +426,10 @@ def run(cfg, agent, field, split, device, *, record_world, refresher,
         resume_io.save(cfg.save_dir, kind="navigate", agent=agent, optimizer=opt,
                        update=0, config=asdict(cfg), world_spec=world_spec,
                        extra={STATE_KEY: {"step": int(s), "history": history,
-                                          "generator": gen.get_state()}})
+                                          "generator": gen.get_state()},
+                              # The counters a continuation's store hook
+                              # starts from: no update, no environment step.
+                              "cum_env_steps": 0, "cum_episodes": 0})
 
     agent.train()
     cuda = torch.device(device).type == "cuda"
@@ -434,6 +446,8 @@ def run(cfg, agent, field, split, device, *, record_world, refresher,
         torch.nn.utils.clip_grad_norm_(agent.parameters(), GRAD_CLIP)
         opt.step()
         steps_seg += 1
+        if beat is not None:
+            beat(step)
         if step % every == 0 or step == N:
             ev = evaluate(agent, synth, B, T, int(cfg.seed))
             sps = (time.time() - t_seg) / max(steps_seg, 1)
