@@ -70,39 +70,83 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `T1-agenthash-noxi-s42@u500--10x100--p0` | a training-curve point (runbook §4.1) |
 | `T2-iw-pre-noxi-s42`, `T2-iw-pre-xi-s42` | the native pretraining (B9, contract kind `iw-pretrain`) |
 | `T2-iw-ahc-noxi-s42`, `T2-iw-ahc-xi-s42` | the transplanted controller (B12, contract kind `iw-transplant`) |
+| `T3-meta-pre-noxi-s42` | a meta-training, named after its family like every parent |
 | `T2-iw-ewc-pre-noxi-s42@final--10x200--p3` | an EWC test of the native pretraining |
 | `T2-iw-ewc-ahc-noxi-s42@final--10x200--p3` | the same test of the transplant |
 | `T2-iw-ewc-pre-noxi-s42@16M--10x100--p9001--g07` | a tuning-grid point on a tuning set, at a step target |
 
+- Naming rule: every training that parents method tests has a name after
+  its family (`pre`, `ahc`, a meta-training's own name), and a test's model
+  part ends in it after the method. When two store trainings of the same
+  thread, arm and seed both have names that end a test's id
+  (`T2-iw-pre-...` and `T2-iw-x-pre-...` both end `T2-iw-ewc-x-pre-...`),
+  plan_run refuses the test loudly rather than pick one. Name trainings so
+  that no name ends another.
 - A checkpoint label names one file: `final` is `navigate_final.pt`, a B13
   step target (`16M`, `500K`) is `navigate_s16M.pt`, and in thread T1 only
   `u<N>` is `navigate_u<N>.pt` (u50, u75, u125, u250, u500, u1000).
 - A protocol run names the training it reads in its config, as the tranche
   file does: `pretraining: T2-iw-pre-noxi-s42@final`, with the run id's
   label. It may be left out only when the id's training part is itself a
-  store training (Agent-HaSH's T1 runs). The store never guesses the parent.
+  store training (Agent-HaSH's T1 runs). The store never guesses the parent,
+  and plan_run records it in the manifest (`parent`); the validator checks
+  the recorded parent, so a training planned later changes no verdict.
   `parent_checkpoint` is an absolute path to the label's file in the parent's
   run directory or save_dir, and a training's save_dir is absolute.
+- The model under test is the parent's: the protocol config's `train_kind`
+  is the parent's contract kind (none for Agent-HaSH's), and its
+  `train_config` is the parent manifest's config, up to segment fields and
+  the startup fills its first link recorded.
+- The parent's status: plan_run refuses a failed or killed parent, `@final`
+  needs a complete one, and the file must exist (a step-target or u<N>
+  checkpoint may be read while its training still runs). The protocol run's
+  move to running records the file's sha256 (`parent_checkpoint_sha256`); a
+  later move to running refuses a changed file, and the validator checks the
+  file still has that sha256 and the parent has not failed or been killed.
 - `iw-transplant` pins the source, seed 42's Agent-HaSH
-  `navigate_final.pt`, by path and sha256, requires `warm_start_only` and no
-  step targets, and reads no arena source or budget. `iw-protocol` takes it as
-  a train kind. B12's `--warm_start_only` path returns from `train_navigate`;
-  merged with B5 it must call the hook's `finish()` after
-  `finish_warm_start_only`, or the store marks the run failed.
+  `navigate_final.pt`, by path, sha256 and seed (the run id's seed must be
+  42), requires `warm_start_only` and no step targets, and reads no arena
+  source or budget. `iw-protocol` takes it as a train kind. train_navigate's
+  `--warm_start_only` return comes after `pm.record_derived` and calls
+  `pm.finish(env_steps=0)`: the run ends complete at 0 environment steps.
+  A complete training's environment steps are 0 only for a kind that trains
+  nothing (iw-transplant), and more than 0 for every other kind, smoke runs
+  without a contract kind included.
 - `pm register-finished <dir> ...` (`store.register_finished_training`)
   registers Agent-HaSH's finished trainings
   (`/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s<seed>`,
   B6 part B, seeds 42, 43, 44) as complete store trainings
   `T1-agenthash-noxi-s<seed>`. It reads run.json (status done, a clean git
   sha, a save_dir equal to the directory) and writes nothing inside the
-  directory. The manifest's `registered` holds the source, the sha256 of
-  run.json and of `navigate_final.pt`, and the file its environment steps
-  came from. Registering the same directory again changes nothing.
+  directory. A resumed run (run.json `segments`) registers only if every
+  segment ran the same sha from a clean tree; each segment's job goes in
+  `slurm_jobs` and `registered.segments`. run.json's naive times are read in
+  America/New_York and stored in UTC. `registered` holds the sha256 of
+  run.json and of every checkpoint a T1 id can name (final, step targets,
+  u<N>), which the validator checks again. Registering the same directory
+  again changes nothing.
+- `store.record_code(run_id, code)` writes the launch's code (sha,
+  snapshot, branch) into a planned, failed or killed run: the same sha is a
+  no-op, another sha is refused. `plan_run(..., reason=...)` logs why a
+  failed or killed run is planned again (`pm plan --rerun`).
 - `train_navigate --pm_run_dir` claims the run (`start.claim`, created with
   O_EXCL) before it checks its config. While another writer may be live it
-  stops with `RunBusy` and changes nothing: squeue decides whenever it
-  answers, and only when it cannot does a record's age (3 of its intervals)
-  decide. Any error in that check counts as live.
+  stops with `RunBusy` and changes nothing. A writer is its Slurm job,
+  requeue count (SLURM_RESTART_COUNT), host and pid. squeue decides for
+  another job whenever it answers, and only when it cannot does a record's
+  age (3 of its intervals) decide. In the same job, a higher requeue count
+  means the old process is gone, and on the same host its pid is asked.
+  Any error in that check counts as live.
+- A link that dies without LINK_DONE (SIGTERM, which train_navigate does not
+  catch, SIGKILL, the OOM killer, a node failure) leaves the run running
+  with a heartbeat in state running. `pm launch --resume RUN` or a requeue
+  under the same job id continues from `resume/latest.pt`; the next start
+  judges the old writer ended, takes the run over, and its history entry
+  says which writer stopped and why the store judged it ended. SIGINT marks
+  the run killed, and an exception marks it failed. Either goes back to
+  running only on a continuation from an existing resume point whose config
+  is the planned one; otherwise the run is planned again first, a logged
+  rerun.
 
 ## Where code runs
 

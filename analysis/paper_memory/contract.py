@@ -95,7 +95,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "0cb4ab4e4141b199eb164ab6bb79f1c8bedeadd3dab5b348638f61f40deda96a"
+CONTRACT_V1_SHA256 = "6104b977e77c12afdf6590f5963dcb176ed1a24f9972fd947a39385648ada9f3"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -628,11 +628,17 @@ def _learner_groups(c: Mapping, learner: str | None, cfg: Mapping) -> list[Misma
 
 def _check_source(src: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
     """A transplant's source checkpoint: the pinned file, by resolved path and
-    by the file's sha256."""
+    by the file's sha256, and its seed, which must be the config's (the run
+    id's): a transplant from seed 42 cannot run under seed 43's id."""
     group = f"source checkpoint ({kind})"
     key, want = src["config_key"], src["path"]
     hits = _lookup(cfg, key)
     out = [] if hits else [Mismatch(group, key, want, _MISSING)]
+    seed = cfg.get("seed", _MISSING)
+    if not _same(src["seed"], seed):
+        out.append(Mismatch(group, "seed", src["seed"], seed, note=(
+            f"seed = {seed!r}, but the pinned source is seed {src['seed']}'s "
+            "checkpoint")))
     for path, got in hits:
         if not (isinstance(got, (str, Path)) and str(got).strip()
                 and Path(got).resolve() == Path(want).resolve()):
