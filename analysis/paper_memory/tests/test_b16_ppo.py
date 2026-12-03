@@ -598,6 +598,11 @@ def b16_runs(tmp_path_factory):
                                   str(root / "budget" / "resume" / "latest.pt")], env)
     out["bad_budget"] = _refused(_ppo_args(enc, SCHED.format(5), root / "bad")
                                  + ["--stop_at_env_steps", "50"], env)
+    # The final runs' cap: --stop_at_last_step_target at the target 80.
+    from analysis.paper_memory.tests.test_b13_lifetimes import _values
+    out["tgt"] = _run(_values(_ppo_args(enc, SCHED.format(5), root / "tgt"),
+                              "--ckpt_step_targets", "40", "80")
+                      + ["--stop_at_last_step_target"], env)
     return out
 
 
@@ -702,6 +707,22 @@ def test_e2e_the_budget_stops_a_tuning_run_at_its_step_target(b16_runs):
     assert bad.returncode == 2 and "must be one of --ckpt_step_targets" in bad.stderr
 
 
+@pytest.mark.slow
+def test_e2e_the_last_step_target_stops_a_ppo_run(b16_runs):
+    """The final runs' cap (B13's --stop_at_last_step_target) on the PPO arm:
+    training ends at the update that reaches the last target, which saves
+    it, and no update follows."""
+    root, out = b16_runs["root"], b16_runs["tgt"].stdout
+    rec = lifetime_ppo.read(str(root / "tgt" / lifetime_ppo.RECORD_NAME))
+    u = rec[-1]["update"]
+    assert rec[-1]["cum_env_steps"] >= 80
+    assert len(rec) == 1 or rec[-2]["cum_env_steps"] < 80
+    assert f"TRAINING_DONE reason=last_step_target u={u}" in out
+    assert _ck(root / "tgt" / "navigate_s80.pt")["update"] == u
+    assert (root / "tgt" / "navigate_final.pt").exists()
+    assert not (root / "tgt" / f"navigate_u{u + 1}.pt").exists()
+
+
 @pytest.fixture(scope="module")
 def b16_stream_run(tmp_path_factory):
     """B13's stream fixture with a PPO schedule: a drawn run, its stream, and
@@ -735,3 +756,49 @@ def test_e2e_ppo_lifetimes_follow_the_stream(b16_stream_run):
         assert envs == [list(range(0, n)), list(range(2, 2 + n))], u
         assert [m.group(6), m.group(7)] == [specs_hash(b[:n]) for b in stream.lifetimes(u, 2)]
     assert "lifetime ppo: arenas=" in run.stdout
+
+
+# ---------------------------------------------------------------------------
+# The results store (B5's --pm_run_dir hook) on a PPO lifetime run (slow, CPU)
+# ---------------------------------------------------------------------------
+
+from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: E402,F401
+
+
+@pytest.mark.slow
+@pytest.mark.usefixtures("repo_contract")
+def test_e2e_a_ppo_lifetime_run_records_its_checkpoints_in_the_store(tmp_path):
+    """A PPO lifetime tuning run planned in the store and stopped by its
+    env-step budget: the hook records the sha256 of every step-target file
+    the run wrote and of navigate_final.pt, and ends the run complete. The
+    PPO arm writes its checkpoints through the same code as the other paths;
+    this checks that the budget stop also reaches the hook's finish."""
+    from dataclasses import asdict
+
+    from analysis.paper_memory import contract, store
+    import hopfield_nav.train_navigate as tn
+
+    contract.install()
+    env = {k: v for k, v in _env(tmp_path / "cls_runs").items()
+           if not k.startswith("SLURM_")}
+    env["SLURM_JOB_ID"] = "777"
+    enc = _encoder(tmp_path, env)
+    rid = "smoke--T0-toy-noxi-s16"
+    d = store.run_path(rid)
+    args = _ppo_args(enc, SCHED.format(5), d / "ckpts")[1:] + [
+        "--pm_run_dir", str(d), "--stop_at_env_steps", "80"]
+    store.plan_run(rid, store.parse_run_id(rid).kind,
+                   {"config": asdict(tn.build_run(args)[0])})
+    run = _run(["hopfield_nav.train_navigate", *args], env)
+    assert "TRAINING_DONE reason=env_step_budget" in run.stdout
+    m = store.read_manifest(rid)
+    assert m["status"] == "complete"
+    ckpts = d / "ckpts"
+    written = sorted(p.name for p in ckpts.glob("navigate_s*.pt")) + ["navigate_final.pt"]
+    assert "navigate_s80.pt" in written
+    assert sorted(m["checkpoints"]) == sorted(written)
+    for name, e in m["checkpoints"].items():
+        assert e["path"] == os.path.realpath(ckpts / name)
+        assert e["sha256"] == contract.file_sha256(ckpts / name)
+    assert m["env_steps"] == _ck(ckpts / "navigate_s80.pt")["cum_env_steps"]
+    assert store.validate(rid).valid
