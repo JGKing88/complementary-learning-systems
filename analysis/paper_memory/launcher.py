@@ -362,7 +362,7 @@ class RunSpec:
     n_arenas: int | None = None
     episodes: int | str | None = None
     driver_args: tuple[str, ...] = ()
-    parent_run: str | None = None    # the training whose checkpoint it reads
+    pretraining: str | None = None   # "<training id>@<label>", the checkpoint it reads
 
     @property
     def smoke(self) -> bool:
@@ -380,7 +380,7 @@ class RunSpec:
         """The driver's command line (B6's interface), without ``--log``,
         which the worker adds."""
         return ["--run-id", self.run_id, "--checkpoint", str(self.checkpoint),
-                "--parent-run", str(self.parent_run),
+                "--pretraining", str(self.pretraining),
                 "--stream", str(self.stream), "--protocol-seed", str(self.protocol_seed),
                 "--n-arenas", str(self.n_arenas), "--episodes", str(self.episodes),
                 *self.driver_args]
@@ -500,8 +500,8 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
     if method is None:
         model_part = t.model
     else:
-        # B5 round 5: the id's model part is the family, the method, then the
-        # parent's name, so T2-iw-pre-noxi-s42 tested with ewc is
+        # B5 rounds 5 and 6: the id's model part is the family, the method, then
+        # the parent's name, so T2-iw-pre-noxi-s42 tested with ewc is
         # T2-iw-ewc-pre-noxi-s42@final, and tests of two parents never share an id.
         rest = t.model.split("-")[1:]
         if not re.fullmatch(r"[A-Za-z0-9]+", str(method)):
@@ -509,7 +509,7 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
         if not rest:
             raise LaunchError(f"{where}: pretraining {tid}'s model part {t.model!r} has no "
                               "name after the family, so no run id can say that a "
-                              f"{method} test reads it (B5 round 5)")
+                              f"{method} test reads it (B5 rounds 5 and 6)")
         model_part = "-".join([fam, str(method), *rest])
     driver = r.get("driver") or DEFAULT_DRIVER.get(store.model_family(model_part))
     if driver is None:
@@ -525,11 +525,15 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
                           f"{store.model_family(model_part)!r}")
     if r.get("checkpoint_path"):
         ckpt_path = str(r["checkpoint_path"])
+        if not os.path.isabs(ckpt_path):
+            raise LaunchError(f"{where}: checkpoint_path {ckpt_path!r} must be absolute "
+                              "(B5 round 6)")
     else:
-        fname = store.checkpoint_file(ckpt)
+        fname = store.checkpoint_file(ckpt, t.thread)
         if fname is None:
             raise LaunchError(f"{where}: @{ckpt} is neither final nor a step target as B13 "
-                              "labels it (16M, 500K); give checkpoint_path")
+                              "labels it (16M, 500K), nor u<N> in thread T1; give "
+                              "checkpoint_path")
         ckpt_path = str(_save_dir(tid) / fname)
     for key in ("schedules", "n_arenas", "protocol_seeds"):
         if key not in r:
@@ -565,7 +569,7 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
                         profile=str(profile), note=r.get("note"), method=method,
                         driver=driver, module=drv.module, checkpoint=ckpt_path,
                         stream=t.seed, protocol_seed=p, n_arenas=n, episodes=sch,
-                        driver_args=base_args + gargs, parent_run=tid))
+                        driver_args=base_args + gargs, pretraining=pre))
     return out
 
 
@@ -735,12 +739,12 @@ def protocol_fields(spec: RunSpec) -> dict:
     if fn is None:
         raise LaunchError(
             f"{spec.run_id}: the driver {spec.module} has no {PLAN_FUNCTION}(run_id, *, "
-            "checkpoint, parent_run, stream, protocol_seed, n_arenas, episodes, "
+            "checkpoint, pretraining, stream, protocol_seed, n_arenas, episodes, "
             "driver_args). The "
             "launcher plans a protocol run's manifest before a worker runs it (runbook "
             "§8.3), and the driver's plan_run accepts it only with the same config, so "
             "the driver must build that config without the scaffold or a GPU")
-    fields = dict(fn(spec.run_id, checkpoint=spec.checkpoint, parent_run=spec.parent_run,
+    fields = dict(fn(spec.run_id, checkpoint=spec.checkpoint, pretraining=spec.pretraining,
                      stream=spec.stream, protocol_seed=spec.protocol_seed,
                      n_arenas=spec.n_arenas, episodes=spec.episodes,
                      driver_args=list(spec.driver_args)))
