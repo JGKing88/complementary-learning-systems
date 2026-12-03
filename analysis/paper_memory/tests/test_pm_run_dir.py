@@ -10,6 +10,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -171,3 +172,35 @@ def test_a_run_whose_config_differs_from_the_plan_is_refused(env):
     m = store.read_manifest(rid)
     assert m["status"] == "failed" and "env.goal_radius" in m["reason"]
     assert not (d / "ckpts").exists()
+
+
+def test_a_real_link_return_leaves_the_run_running_and_the_next_link_ends_it(env):
+    """Item 10: the real wiring. A link whose Slurm job ends in a minute, with
+    a 5 minute margin, takes B13's link-return path after update 1: the run
+    stays running and writable and the heartbeat says link_done. The next
+    link, another job, continues from the resume point and completes it."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s10"
+    d = _plan(rid, env)
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+    proc = _train(near, d, d / "ckpts",
+                  "--exit_before_slurm_end_min", "5", "--resume_every", "1")
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (m["status"], m["ended"], m["slurm_jobs"]) == ("running", None, ["777"]), \
+        proc.stdout[-2000:]
+    assert (hb["state"], hb["update"], hb["job"]) == ("link_done", 1, "777")
+    assert not (d / "ckpts" / "navigate_final.pt").exists()
+    assert store.writable_paths(d) != [] and not (d / store.CLAIM).exists()
+    far = dict(env, SLURM_JOB_ID="778", SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    _run(["hopfield_nav.train_navigate", "--continue_from",
+          str(d / "ckpts" / "resume" / "latest.pt")], far)
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    assert m["slurm_jobs"] == ["777", "778"]
+    assert (hb["state"], hb["update"], hb["job"]) == ("complete", 3, "778")
+    assert m["env_steps"] == hb["env_steps"] > 0
+    assert store.writable_paths(d) == [] and not (d / store.CLAIM).exists()
+    assert store.validate(rid).valid

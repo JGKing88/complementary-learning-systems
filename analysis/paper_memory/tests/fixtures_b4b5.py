@@ -226,7 +226,31 @@ def parent_checkpoint(protocol_run: str, parent: str | None = None) -> str:
     cfg["seed"], cfg["arena_stream"] = t.seed, stream_file(t.seed)
     cfg["save_dir"] = str(paths.run_dir(tid) / "ckpts")
     store.plan_run(tid, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
-    return str(paths.run_dir(tid) / "ckpts" / store.checkpoint_file(rid.checkpoint))
+    return str(paths.run_dir(tid) / "ckpts" / store.checkpoint_file(rid.checkpoint,
+                                                                     rid.thread))
+
+
+def pretraining(protocol_run: str, parent: str | None = None) -> str:
+    """The config's ``pretraining`` for ``protocol_run``, as the tranche file
+    writes it: ``{training id}@{label}``."""
+    rid = store.parse_run_id(protocol_run)
+    return f"{parent or pretraining_id(protocol_run)}@{rid.checkpoint}"
+
+
+# The second pretraining's source (contract kind iw-transplant): seed 42's
+# Agent-HaSH checkpoint, which the contract pins by path and sha256.
+TRANSPLANT_SOURCE = ("/orcd/pool/003/jackking/cls_runs/agent_ckpts/"
+                     "navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt")
+
+
+def transplant_config(arm: str = "noxi") -> dict:
+    """The config of B12's transplant run: the in-weights agent started from
+    Agent-HaSH's controller (``warm_start_controller``) and ended before any
+    update (``warm_start_only``), with no step targets."""
+    cfg = iw_config(arm)
+    cfg.update(warm_start_controller=TRANSPLANT_SOURCE, warm_start_only=True,
+               ckpt_step_targets=[], stop_at_last_step_target=False)
+    return cfg
 
 
 def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str:
@@ -240,7 +264,7 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
            registered_testset(stream=rid.seed, kind="tune", seed=rid.protocol_seed, n=10))
     cfg = protocol_config("iw", iw_config(rid.arm), sha, n_arenas=rid.n_arenas,
                           schedule=rid.schedule, final=final, stream=rid.seed,
-                          parent_run=pretraining_id(run_id))
+                          pretraining=pretraining(run_id))
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
                                          "final": final, "method": "ewc",
                                          "contract_kind": "iw-protocol",

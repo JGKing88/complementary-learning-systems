@@ -1142,8 +1142,13 @@ def train_navigate(
     Exactly one of the two, or neither. See `training/resume.py` for why they
     are different operations rather than two spellings of one.
     """
-    validate_train_config(cfg)
+    # --pm_run_dir: claim the run before anything can fail, so a second job
+    # started while another trains the run stops with RunBusy (main leaves
+    # the manifest alone) instead of failing the live run.
     pm = _pm_run(cfg)
+    if pm is not None:
+        pm.claim()
+    validate_train_config(cfg)
     if pm is not None:
         pm.start(cfg)
     warn_if_offcell_stores(cfg.env, where="train_navigate")
