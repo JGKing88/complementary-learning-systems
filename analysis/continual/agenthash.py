@@ -83,6 +83,11 @@ def _load_scaffold_cache(vh: VectorHash, cache_dir: str, cfg, *,
           flush=True)
 
 
+# The public name for code outside this module (the paper_memory Agent-HaSH
+# adapter); the private name stays for existing callers.
+load_scaffold_cache = _load_scaffold_cache
+
+
 class _StoreTrainer:
     """Online BCE trainer for ``agent.store_head``, per-rollout batches.
 

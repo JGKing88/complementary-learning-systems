@@ -60,17 +60,17 @@ def scaffold_cache_dir(cfg, cache_root=None) -> Path:
     (lambdas, fwhm ratio, Npos, encoder path). The protocol never builds the
     scaffold: a missing cache is an error that names the command to build it.
     """
-    from analysis.continual.prep_scaffold import _cache_is_valid, _scaffold_hash
+    from analysis.continual.prep_scaffold import cache_is_valid, scaffold_hash
     from cls_paths import scaffold_cache_dir as _root
 
     lambdas = [int(x) for x in cfg.vectorhash.lambdas]
     npos = (cfg.vectorhash.Npos if cfg.vectorhash.Npos is not None
             else int(np.prod(lambdas)))
     root = Path(cache_root) if cache_root else _root()
-    d = root / _scaffold_hash(lambdas, float(cfg.fwhm_ratio), npos,
-                              cfg.encoder_checkpoint)
-    if not _cache_is_valid(str(d), lambdas, float(cfg.fwhm_ratio), npos,
-                           cfg.encoder_checkpoint):
+    d = root / scaffold_hash(lambdas, float(cfg.fwhm_ratio), npos,
+                             cfg.encoder_checkpoint)
+    if not cache_is_valid(str(d), lambdas, float(cfg.fwhm_ratio), npos,
+                          cfg.encoder_checkpoint):
         raise FileNotFoundError(
             f"no valid scaffold cache at {d}; build it in a GPU job with "
             "`python -m analysis.continual.prep_scaffold --ckpt <ckpt> "
@@ -81,11 +81,11 @@ def scaffold_cache_dir(cfg, cache_root=None) -> Path:
 def scaffold_cache_meta(cache_dir, cfg) -> dict:
     """The prep_scaffold cache's ``meta.json``, refused unless the cache is
     this config's scaffold: the lambdas, Npos, fwhm ratio and encoder path
-    that prep_scaffold's own cache check compares (``_cache_is_valid``). A
+    that prep_scaffold's own cache check compares (``cache_is_valid``). A
     cache given by hand (``--scaffold-cache``) is checked as the
     content-addressed one is, so a scaffold of another encoder is never read.
     """
-    from analysis.continual.prep_scaffold import _cache_is_valid
+    from analysis.continual.prep_scaffold import cache_is_valid
 
     lambdas = [int(x) for x in cfg.vectorhash.lambdas]
     npos = (cfg.vectorhash.Npos if cfg.vectorhash.Npos is not None
@@ -96,8 +96,8 @@ def scaffold_cache_meta(cache_dir, cfg) -> dict:
     except (OSError, ValueError) as exc:
         raise FileNotFoundError(f"scaffold cache {cache_dir}: cannot read {meta_path} "
                                 f"({exc})") from None
-    if not _cache_is_valid(str(cache_dir), lambdas, float(cfg.fwhm_ratio), npos,
-                           cfg.encoder_checkpoint):
+    if not cache_is_valid(str(cache_dir), lambdas, float(cfg.fwhm_ratio), npos,
+                          cfg.encoder_checkpoint):
         want = {"lambdas": lambdas, "Npos": int(npos), "fwhm_ratio": float(cfg.fwhm_ratio),
                 "encoder_path": str(cfg.encoder_checkpoint)}
         got = {k: meta.get(k) for k in want}
@@ -176,7 +176,7 @@ class AgentHashModel:
     def load(cls, checkpoint, device: str = "cuda", scaffold_cache=None) -> "AgentHashModel":
         """The checkpoint as ``analysis/continual/agenthash.py`` loads it, with
         the scaffold from the prep_scaffold cache, memory-mapped."""
-        from analysis.continual.agenthash import _load_scaffold_cache
+        from analysis.continual.agenthash import load_scaffold_cache
         from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint, load_agent
         from hopfield_nav.world.scaffold import VectorHash
 
@@ -187,7 +187,7 @@ class AgentHashModel:
         cache = Path(scaffold_cache) if scaffold_cache else scaffold_cache_dir(cfg)
         meta = scaffold_cache_meta(cache, cfg)
         vh = VectorHash(cfg.vectorhash)
-        _load_scaffold_cache(vh, str(cache), cfg, mmap=True)
+        load_scaffold_cache(vh, str(cache), cfg, mmap=True)
         embed_dim = int(vh.encoded_Phi.shape[2])
         if cfg.hopfield.beta is None:
             from hopfield_nav.encoder_io import load_encoder

@@ -1866,6 +1866,11 @@ class _GPU:
             return None
 
 
+# The public name of _GPU: the protocol driver (protocol.execute, B6) records
+# the GPU through it. B4/B5 round 9 and later keep this alias.
+GPU = _GPU
+
+
 def this_writer() -> dict:
     """This process as a run's writer: its Slurm job (None outside Slurm), how
     many times Slurm has requeued that job (SLURM_RESTART_COUNT, 0 if never;

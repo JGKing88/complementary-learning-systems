@@ -669,8 +669,6 @@ def test_execute_checks_arenas_and_batching_against_the_config(model, tmp_path):
     """Round 3: the arena count, order and goal radius, batched_eval, and the
     specs of the config's test set (or of the Fig 3 rule), before anything is
     planned."""
-    from types import SimpleNamespace
-
     from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
 
     contract.install()
@@ -695,20 +693,25 @@ def test_execute_checks_arenas_and_batching_against_the_config(model, tmp_path):
     other = P.build_arenas(fake_specs(10, seed=1), model.cfg.env, "continuous", 1.0)
     with pytest.raises(P.ProtocolError, match="arenas .* are not the specs of .*test_p0_n30"):
         P.check_arenas(other, c10)
-    P.check_arenas(P.build_arenas(specs, model.cfg.env, "continuous", 1.0), c10)
+    right = P.build_arenas(specs, model.cfg.env, "continuous", 1.0)
+    P.check_arenas(right, c10)
+    right[3].env = other[3].env                  # the right spec, another arena's env
+    with pytest.raises(P.ProtocolError, match=r"arenas \[3\]: the built walls, panorama "
+                       "or goal are not their spec's"):
+        P.check_arenas(right, c10)
     with pytest.raises(P.ProtocolError, match="is not .*test_p0_n30.json, the test set"):
         P.check_arenas(other, {**c10, "testset_file": str(tmp_path / "x.json")})
     assert not (paths.run_dir(rid) / store.MANIFEST).exists()
     # The Fig 3 rule, rebuilt from train_config.
     fig = {"n_arenas": 5, "goal_radius": 0.5, "regression": "fig3", "protocol_seed": 3,
            "train_config": agenthash_config()}
-    want = P.fig3_arena_specs(cfg_from_checkpoint(agenthash_config()), 3, 5)
-    ns = [SimpleNamespace(index=i, goal_radius=0.5, spec=s) for i, s in enumerate(want)]
-    P.check_arenas(ns, fig)
-    ns[1].spec, ns[2].spec = want[2], want[1]
-    with pytest.raises(P.ProtocolError, match=r"arenas \[1, 2\] are not the specs of the "
-                       "Fig 3 rule"):
-        P.check_arenas(ns, fig)
+    fc = cfg_from_checkpoint(agenthash_config())
+    build = lambda seed: P.build_arenas(  # noqa: E731
+        P.fig3_arena_specs(fc, seed, 5), fc.env, fc.agent.movement_mode, 0.5)
+    P.check_arenas(build(3), fig)
+    with pytest.raises(P.ProtocolError, match=r"arenas \[0, 1, 2, 3, 4\] are not the "
+                       "specs of the Fig 3 rule"):
+        P.check_arenas(build(4), fig)
 
 
 def test_a_scaffold_cache_given_by_hand_must_be_the_configs(tmp_path):
