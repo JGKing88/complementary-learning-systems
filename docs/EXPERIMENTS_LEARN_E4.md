@@ -9,7 +9,7 @@ whether a network trained with the project's contrastive loss learns a code equi
 
 ## 0. Status
 
-Where things stand on 2026-12-02 (evening). Runs still going are named in each section.
+Finished 2026-12-03. Every stage of the plan ran; nothing is still running.
 
 - The claim loss learns E4's near curve and not its far field. At radius 4.5, att0.5's recipe
   with E4's output form gives half-width 7.48 (E4 7.19) and similarity within 0.04 of E4's out to
@@ -26,11 +26,16 @@ Where things stand on 2026-12-02 (evening). Runs still going are named in each s
 - With that network and coverage, no pair loss reaches E4: not the claim, not binary pairs with
   cross-environment negatives, not E4's own kernel on every pair (revivals 0.56-0.96, 5.4). The
   alias displacements are about 1% of pairs, too few for a pair loss to remove them.
-- Answer so far: E4 is learnable by a network, but not with the contrastive loss. The contrastive
-  loss gives E4's near field and probe-level direction; the far field needs a target on the
-  units (or pairs aimed at the one-module shifts).
-- Still running: agent runs (att0.5, the radius-4.5 claim encoder, the distilled E4) in the
-  paper run's configuration (section 4.3).
+- In the agent (paper run's configuration, seeds 42 and 43, held-out protocol; section 5.5):
+  the distilled E4 scores ACC 0.992 and 0.992 against E4's 0.974 and 0.999. The claim encoder
+  scores 0.974 and 0.949, with more partly solved arenas and slightly longer paths. att0.5, the
+  existing trained encoder, scores 0.973 and 0.993 with shorter paths than E4 (1.34-1.42 against
+  1.46-1.58).
+- Answer: E4 can be learned by a network, but not with the contrastive loss. The contrastive loss
+  gives E4's near curve, E4-level probe direction and near-E4 navigation, and not E4's far field.
+  A multiplicative network trained on E4's units from 40-47% of the scaffold gives E4 itself,
+  far field, probe and agent included. For navigation in this configuration, E4's far field
+  is not what the agent needs most: att0.5, wide and aliased, does as well.
 
 ## 1. What counts
 
@@ -490,3 +495,53 @@ distillation recovers E4; sm50x470 is 40% in 50-cell patches.
   or the production constraint. A pair loss that reached E4 would need pairs aimed at the alias
   family (the one-module shifts), which uses knowledge of the modules that E4 builds in and the
   pair losses here do not have.
+
+### 5.5 Stage 4: the agent
+
+Agent-HaSH trained from scratch in the paper run's configuration (section 4.3) on each encoder,
+seeds 42 and 43, then scored with the held-out protocol (EMBED_WIDTH section 1.4: 8 evaluation
+seeds, 5 fresh arenas each, goal radius 0.5). `python -m analysis.learn_e4.agent_summary`; ACC is
+mean +- sem over the 8 evaluation seeds. In-training columns are the last four evaluations with
+no distractors.
+
+| Encoder | Seed | ACC | P | Path ratio | In-training steps | First success 1.0 | Evaluation seeds with an arena below 0.9 |
+|---|---|---|---|---|---|---|---|
+| E4 (paper run) | 42 | 0.974 +- 0.025 | 0.975 | 1.58 | 15.1 | u275 | 1 (seed 8, one arena never found) |
+| E4 (paper run) | 43 | 0.999 +- 0.001 | 0.997 | 1.46 | 16.7 | u150 | 0 |
+| att0.5 | 42 | 0.973 +- 0.018 | 0.997 | 1.42 | 11.1 | u150 | 2 |
+| att0.5 | 43 | 0.993 +- 0.007 | 0.998 | 1.34 | 11.9 | u150 | 1 |
+| Claim, radius 4.5 | 42 | 0.974 +- 0.013 | 0.989 | 1.62 | 14.6 | u175 | 2 |
+| Claim, radius 4.5 | 43 | 0.949 +- 0.029 | 0.962 | 1.65 | 20.0 | u175 | 4 (seed 8, one arena never found) |
+| Distilled E4 (products, 47%, bump 0.10) | 42 | 0.992 +- 0.005 | 0.979 | 1.54 | 17.3 | u225 | 1 (seed 8, the same arena, 0.78) |
+| Distilled E4 (products, 47%, bump 0.10) | 43 | 0.992 +- 0.005 | 0.992 | 1.61 | 19.0 | u125 | 1 (seed 8, the same arena, 0.82) |
+
+- att0.5 already does as well as E4 here. Its ACC is within E4's two seeds (0.973 and 0.993
+  against 0.974 and 0.999), P is higher, and its paths are shorter (path ratio 1.34-1.42 against
+  1.46-1.58, 11-12 steps against 15-17). In this configuration E4 is not a better embedding
+  for the agent than att0.5's; it is a different one, narrow and alias-free.
+- The claim encoder learns to navigate as fast as E4 (success 1.0 by update 175) and seed 42
+  matches E4's seed 42 exactly in ACC. Seed 43 is lower (0.949) and the claim runs have more
+  partly solved arenas (six seeds with an arena below 0.9 across both runs, against one for E4),
+  with paths slightly longer than E4's. That matches the probe: direction like E4's, a few more
+  dead goals. By section 1's level 3 it is close to E4 and not within E4's spread on seed 43.
+- Evaluation seed 8 has an arena that E4 seed 42 and claim seed 43 never solve and att0.5
+  solves. It is one arena, so it says little about any encoder.
+- The distilled E4 drops into the agent. ACC 0.992 on both seeds, inside E4's two seeds, and its
+  only weak arena is the evaluation-seed-8 one. Its paths are a little longer than E4's
+  (1.54-1.61 against 1.46-1.58, 17-19 steps against 15-17); it reads bump 0.10 instead of
+  0.25, which also changes the scaffold the memory stores. A learned network can stand in for
+  the hand-built E4 in Agent-HaSH.
+
+## 6. Open items
+
+- Pairs aimed at the alias family. Section 5.4 explains the pair losses' failure by dilution:
+  revival displacements are about 1% of pairs. Sampling extra negative pairs at the one-module
+  shifts (multiples of 132, 143 and 156 cells per axis) would test that directly. It needs
+  cross-environment pairs and knowledge of the module periods, so it is outside the claim.
+- The distillation coverage threshold lies between 20% and 40% of the scaffold. Where exactly,
+  and whether it moves with the number of units, is not measured.
+- The claim encoder ran on one encoder seed (43) in the agent. Seed 44 gave the same screen and
+  probe numbers, so a second agent pair on it would mostly measure agent-seed spread.
+- att0.5 matches E4 in the agent with shorter paths (section 5.5). Whether a narrow, alias-free
+  code helps anywhere the agent is tested (more stored goals, larger arenas) is the question
+  that would make learning E4's far field worth more effort.
