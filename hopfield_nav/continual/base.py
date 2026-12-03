@@ -56,6 +56,12 @@ class ContinualMethod:
     #: upper bound rather than a peer.
     needs_task_id: bool = False
 
+    #: Whether `extra_batches` hands the update stored data from earlier
+    #: updates. A task-conditioned policy (multi-head, XdG) runs one update
+    #: under one task's parameters, so it cannot take replayed data from other
+    #: tasks; `check_compatible` refuses the pair.
+    replays_data: bool = False
+
     # -- hooks ------------------------------------------------------------
 
     def on_block_start(self, block: int, agent, envs) -> None:
@@ -151,6 +157,26 @@ def _registry() -> dict[str, type[ContinualMethod]]:
 
 CONTINUAL_METHODS: tuple[str, ...] = (
     "none", "er", "clear", "derpp", "online_ewc", "si", "lwf", "hnet")
+
+
+def check_compatible(method: ContinualMethod, agent) -> None:
+    """Refuse a method and a policy that cannot be combined.
+
+    A task-conditioned policy (one with `set_task`: the multi-head and XdG
+    agents) runs a cloning update under one task's parameters. Replayed
+    episodes come from other tasks, so folding them into that update would
+    train one task's head or units on another task's labels, which destroys
+    the isolation the policy exists for while still giving a plausible curve.
+    The old driver refused the pair at the first replayed update; this
+    refuses it before the run starts.
+    """
+    if getattr(agent, "set_task", None) is not None and method.replays_data:
+        raise ValueError(
+            f"method {method.name!r} replays stored episodes, and "
+            f"{type(agent).__name__} is task-conditioned: one update runs "
+            "under one task's parameters, so replayed episodes from other "
+            "tasks would train through this task's head. Use a replay method "
+            "with the plain agent, or a non-replay method with this one.")
 
 
 def build_method(name: str, seed: int | None = None, **kwargs) -> ContinualMethod:
@@ -253,5 +279,5 @@ def coerce_to(value: Any, default: Any) -> Any:
 
 __all__ = [
     "CONTINUAL_METHODS", "ContinualMethod", "NoMethod",
-    "build_method", "parse_method_args", "coerce_to",
+    "build_method", "check_compatible", "parse_method_args", "coerce_to",
 ]

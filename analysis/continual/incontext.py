@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 import torch
@@ -32,12 +33,13 @@ from hopfield_nav.config import (
     EnvConfig, RNNAgentConfig, RNNBCConfig, RNNTrainConfig)
 from hopfield_nav.evaluation.incontext import evaluate_in_context
 from hopfield_nav.policy.agent_rnn import RNNAgent, compute_rnn_input_dim
-from hopfield_nav.training.rnn_setup import restore_arch_from_ckpt, rnn_world
+from hopfield_nav.training.rnn_setup import (
+    restore_arch_from_ckpt, rnn_world, typed_dests)
 
 
-def _load(path: str, cfg: RNNTrainConfig, device) -> RNNAgent:
+def _load(path: str, cfg: RNNTrainConfig, device, explicit=()) -> RNNAgent:
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    restore_arch_from_ckpt(cfg, ckpt)
+    restore_arch_from_ckpt(cfg, ckpt, explicit=explicit)
     agent = RNNAgent(
         cfg.agent,
         compute_rnn_input_dim(cfg.agent, cfg.env.observation_size),
@@ -115,7 +117,7 @@ def main() -> None:
 
     results: dict[str, dict] = {}
     for arm, path in arms.items():
-        agent = _load(path, cfg, device)
+        agent = _load(path, cfg, device, explicit=typed_dests(p, sys.argv[1:]))
         per_env = []
         for i, env in enumerate(envs):
             r = evaluate_in_context(
