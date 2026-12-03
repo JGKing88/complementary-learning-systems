@@ -393,6 +393,12 @@ class Adapter:
         """Settings the run's config records (name, version, store rules)."""
         return {"name": self.name}
 
+    def run_record(self) -> dict:
+        """What the run directory's ``adapter.json`` keeps beside the config:
+        what this process loaded that the config cannot name in advance
+        (Agent-HaSH: the scaffold cache and its meta). JSON-serialisable."""
+        return {}
+
     def begin_block(self, k: int, arena: Arena) -> None:
         """Block k, which brings in ``arena``, is about to start."""
 
@@ -679,7 +685,10 @@ def resolve_parent(run_id: str, *, pretraining: str | None = None,
     """The checkpoint ``run_id`` reads, from its parent training's record.
 
     The parent is the training ``pretraining`` names (``{training id}@{label}``,
-    the label being the run id's), or else the run id's own training. It must
+    the label being the run id's), or else the run id's own training. A named
+    parent is the run id's own training whenever the store has that one, and
+    otherwise has the id's thread, model, arm and seed (the store adds its
+    naming rule for paper runs, ``store._lineage_problems``). It must
     be in the store (``PM_ROOT``), not failed or killed, and complete if the
     label is ``final``. The file is the one it recorded for the label
     (``store.recorded_checkpoint``: a registered training's checkpoint_sha256,
@@ -708,6 +717,19 @@ def resolve_parent(run_id: str, *, pretraining: str | None = None,
     if t.shape != "training":
         raise ProtocolError(f"{run_id}: the parent {training} is a {t.shape} id, not a "
                             "training's")
+    if training != rid.training_id:
+        own = (paths.run_dir(rid.training_id) / store.MANIFEST).exists()
+        differ = [f"{what} {a!r}" for what, a, b in (
+            ("thread", t.thread, rid.thread),
+            ("model", store.model_family(t.model), store.model_family(rid.model)),
+            ("arm", t.arm, rid.arm), ("seed", t.seed, rid.seed)) if a != b]
+        if own or differ:
+            raise ProtocolError(
+                f"{run_id}: pretraining {pretraining} is not the run id's training "
+                + (f"{rid.training_id}, which the store has and which is the parent"
+                   if own else f"lineage ({', '.join(differ)}, where the id says "
+                   f"{rid.thread}, {store.model_family(rid.model)}, {rid.arm}, "
+                   f"s{rid.seed})"))
     name = store.checkpoint_file(label, t.thread)
     if name is None:
         raise ProtocolError(f"{run_id}: @{label} names no checkpoint file (final, a step "
@@ -951,6 +973,56 @@ def _on_sigterm(signum, frame):
     raise _Killed(f"signal {signum} (Slurm time limit or scancel)")
 
 
+def check_arenas(arenas: list[Arena], config: dict) -> None:
+    """The arenas are the ones the config names, before anything runs: its
+    arena count, in arrival order, at its goal radius, and the specs of its
+    test set (``testset_file``, which must be the registered path of the
+    stream's set and hash to ``testset_hash``) or of the Fig 3 rule
+    (``regression``, rebuilt from ``train_config``). A config with neither
+    (a smoke run on arenas a test builds) is checked for count, order and
+    radius only; every paper run has a test set (the contract)."""
+    n = config["n_arenas"]
+    if len(arenas) != n:
+        raise ProtocolError(f"{len(arenas)} arenas, but the config says n_arenas {n}")
+    order = [a.index for a in arenas]
+    if order != list(range(n)):
+        raise ProtocolError(f"arena indices {order}, not 0 .. {n - 1} in arrival order")
+    radii = sorted({a.goal_radius for a in arenas})
+    if radii != [float(config["goal_radius"])]:
+        raise ProtocolError(f"arena goal radii {radii}, but the config says "
+                            f"{config['goal_radius']}")
+    if config.get("testset_file"):
+        stream, pseed = int(config["stream"]), int(config["protocol_seed"])
+        kind = testsets.kind_of(pseed)
+        path = testsets.testset_path(stream, pseed, kind)
+        if os.path.realpath(config["testset_file"]) != os.path.realpath(path):
+            raise ProtocolError(f"testset_file {config['testset_file']} is not {path}, the "
+                                f"{kind} set of stream {stream}, protocol seed {pseed}")
+        sha = config.get("testset_hash")
+        if sha is not None and store.file_sha256(path) != sha:
+            raise ProtocolError(f"{path} does not hash to the config's testset_hash {sha}")
+        want, source = testsets.load(stream, pseed, kind, n), str(path)
+    elif config.get("regression") == "fig3":
+        from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+        cfg = cfg_from_checkpoint(copy.deepcopy(dict(config["train_config"])))
+        want = fig3_arena_specs(cfg, int(config["protocol_seed"]), n)
+        source = f"the Fig 3 rule (env seed {config['protocol_seed']})"
+    elif config.get("regression") is not None:
+        raise ProtocolError(f"unknown regression {config['regression']!r}")
+    else:
+        return
+    bad = [i for i, (a, s) in enumerate(zip(arenas, want)) if a.spec != s]
+    if bad:
+        raise ProtocolError(f"arenas {bad} are not the specs of {source}")
+
+
+def _stop(d, status: str, reason: str, env_steps: int) -> None:
+    """Mark a run that has not finished failed or killed (a planned or running
+    one; anything else was decided already)."""
+    if store.read_manifest(d)["status"] in ("planned", "running"):
+        store.set_status(d, status, reason=reason[:2000], env_steps=env_steps)
+
+
 def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
             contract_kind: str | None, model: str, method: str | None = None,
             note: str | None = None, parent_checkpoint: str | None = None,
@@ -958,13 +1030,20 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
             action_log: ActionLog | None = None) -> dict:
     """Run one protocol run into the store and return its manifest.
 
-    Checks the contract (for a contract kind, with the run id's model), plans
-    the run under the run id's kind (a no-op if a launcher planned it with
-    the same config; a run planned with no code gets this process's code,
-    ``store.record_code``), moves it to running, writes heartbeats, ``arenas.json``
-    and both records, and marks it complete. Any error marks it failed, and
-    SIGTERM marks it killed, with the reason. The config must record this
-    process's numerics (``protocol_config`` writes them; ``set_numerics``).
+    Before the store hears of it: the config records this process's numerics
+    (``protocol_config`` writes them; ``set_numerics``), ``batched`` is its
+    ``batched_eval``, the arenas are the ones it names (``check_arenas``),
+    the contract holds (for a contract kind, with the run id's model), and a
+    paper protocol run's code is a clean commit (a snapshot). A run that
+    failed or was killed is never planned again here: whoever decides to rerun
+    it does so with ``pm plan --rerun`` (runbook §9: a code failure is
+    reported, not resubmitted). Then it plans the run under the run id's kind
+    (a no-op if a launcher planned it with the same config; a run planned
+    with no code gets this process's code, ``store.record_code``), moves it
+    to running, writes heartbeats, ``arenas.json``, ``adapter.json``
+    (``Adapter.run_record``) and both records, and marks it complete. An
+    error marks it failed, and SIGTERM or SIGINT marks it killed, with the
+    reason.
     """
     numerics = set_numerics()
     wrong = {k: (config.get(k, "missing"), v) for k, v in numerics.items()
@@ -975,30 +1054,48 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     rid = store.parse_run_id(run_id)
     if rid.shape != "protocol":
         raise ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
+    if config.get("batched_eval", "missing") != bool(batched):
+        raise ProtocolError(f"batched={batched}, but the config's batched_eval is "
+                            f"{config.get('batched_eval', 'missing')!r}")
+    check_arenas(arenas, config)
     if contract_kind is not None:
         contract.check(contract_kind, rid.arm, config, run_model=store.model_family(rid.model))
+    code = _git_code()
+    if rid.kind == "protocol" and not (code.get("sha") and code.get("dirty") is False):
+        raise ProtocolError(f"{run_id}: a paper protocol run runs from a clean commit "
+                            f"(scripts/snapshot_code.sh), not code {code}")
+    d = paths.run_dir(run_id)
+    if (d / store.MANIFEST).exists():
+        old = store.read_manifest(d)
+        if old["status"] in store.STOPPED:
+            why = (str(old.get("reason") or "").splitlines() or ["no reason"])[0][:300]
+            raise ProtocolError(
+                f"{run_id} is {old['status']} ({why}); the driver "
+                "does not run it again. A code failure is reported, not resubmitted "
+                f"(runbook §9); to rerun it, `pm plan --rerun {run_id} --reason TEXT`")
     fields = protocol_fields(config, contract_kind=contract_kind, model=model, method=method,
                              note=note, parent_checkpoint=parent_checkpoint)
-    fields["code"] = _git_code()
+    fields["code"] = code
     m = store.plan_run(run_id, rid.kind, fields)
-    if fields["code"].get("sha") and not (m.get("code") or {}).get("sha"):
+    if code.get("sha") and not (m.get("code") or {}).get("sha"):
         # Planned before this code's snapshot existed and not recorded since
         # (the launcher records it when it submits): the code that runs it.
-        store.record_code(run_id, fields["code"])
-    d = paths.run_dir(run_id)
+        store.record_code(run_id, code)
     if log:
         store.link_log(d, log)
     hb = store.Heartbeat(d)
     from .store import _GPU
-    store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
-                     host=socket.gethostname(), gpu=_GPU().name())
-    old = signal.signal(signal.SIGTERM, _on_sigterm)
+    old_handler = signal.signal(signal.SIGTERM, _on_sigterm)
     t0 = time.time()
     state = {"env_steps": 0}
     try:
+        store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
+                         host=socket.gethostname(), gpu=_GPU().name())
         hb.beat(update=0, env_steps=0, force=True, phase="start")
         store.atomic_write_json(d / "arenas.json", {
             "run_id": run_id, "arenas": [a.record() for a in arenas]})
+        store.atomic_write_json(d / "adapter.json", {
+            "run_id": run_id, "adapter": adapter.describe(), "record": adapter.run_record()})
 
         def on_update(info):
             state["env_steps"] = info["env_steps"]
@@ -1019,15 +1116,17 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
                 elapsed_s=round(time.time() - t0, 1))
         return store.set_status(d, "complete", env_steps=rec["env_steps"])
     except _Killed as exc:
-        store.set_status(d, "killed", reason=str(exc), env_steps=state["env_steps"])
+        _stop(d, "killed", str(exc), state["env_steps"])
         raise SystemExit(143)
+    except KeyboardInterrupt:
+        _stop(d, "killed", "SIGINT (KeyboardInterrupt)", state["env_steps"])
+        raise
     except BaseException as exc:
         reason = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc()[-1500:]
-        if store.read_manifest(d)["status"] in ("planned", "running"):
-            store.set_status(d, "failed", reason=reason[:2000], env_steps=state["env_steps"])
+        _stop(d, "failed", reason, state["env_steps"])
         raise
     finally:
-        signal.signal(signal.SIGTERM, old)
+        signal.signal(signal.SIGTERM, old_handler)
 
 
 # ---------------------------------------------------------------------------
