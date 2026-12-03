@@ -1734,22 +1734,25 @@ def classify_run_end(rc: int, status: str | None, *, stopping: bool,
     running: the driver died without a record; by a signal it is marked
     killed and goes back to todo (a crash counts unless the worker was
     stopping, and after MAX_CRASHES it stays in done), otherwise it is marked
-    failed. Planned or no manifest: the driver refused before starting; done,
-    outcome refused.
+    failed. Planned or no manifest: the driver ended before it started the
+    run; by a signal it goes back to todo the same way (nothing to mark),
+    otherwise it refused: done, outcome refused.
     """
+    by_signal = rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM)
     if status == "complete":
         return "done", "complete", None
     if status == "failed":
         return "done", "failed", None
     if status == "killed":
         return "todo", "killed", None
+    mark = "killed" if status == "running" else None
+    if by_signal:
+        if stopping:
+            return "todo", "killed", mark
+        if crashes + 1 <= MAX_CRASHES:
+            return "todo", "crashed", mark
+        return "done", "crashed", mark
     if status == "running":
-        if rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM):
-            if stopping:
-                return "todo", "killed", "killed"
-            if crashes + 1 <= MAX_CRASHES:
-                return "todo", "crashed", "killed"
-            return "done", "crashed", "killed"
         return "done", "failed", "failed"
     return "done", "refused", None
 
