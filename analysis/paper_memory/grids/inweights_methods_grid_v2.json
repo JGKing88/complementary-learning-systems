@@ -4,13 +4,23 @@
  "version": 2,
  "build": "B10",
  "registered": "2026-12-02",
+ "registration": {
+  "date": "2026-12-02",
+  "runbook": "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 0.4, row 12-02 (Jack to confirm before T2 tuning)",
+  "runbook_commit": "6547383",
+  "evidence_jobs": [
+   "31425609",
+   "31426109",
+   "31427209"
+  ]
+ },
  "derived_from": {
   "file": "analysis/paper_memory/grids/inweights_methods_grid_v1.json",
   "sha256": "1a6f9b11f6d7044bcadfd92b47f84e9d05f4f3d46408d5116b387b8c8b4fbce9",
   "lr_scale": 0.125,
   "changed": "lr of every configuration, and knob_map --lr"
  },
- "note": "Registered before any tuning result exists (runbook 7.4). This is the grid tuning runs use; v1 stays committed as the record of the old suite's grid. v2 is v1 (derived_from) with one change: every configuration's lr is v1's times 128/1024 = 0.125, so 3e-4, 1e-3 and 3e-3 become 3.75e-5, 1.25e-4 and 3.75e-4. Every other value is v1's. The ids and old_args keep the old suite's text, so a configuration's lr field differs from the --lr in its old_args and from the lr in its id. The rule: one Adam update changes the spectral norm of the recurrent weights W_hh by the same amount per step as the old suite's update did at width 128. Adam's first step is lr times the sign of the gradient, and its spectral norm grows with the width. B10's probe measured 0.72 to 0.79 x lr x width for one step at width 1024 (job 31425609: 0.79 without xi, 0.72 with xi), against about 1.0 x lr x width at width 128 (the old suite's trunk; B10 did not measure it), so the equal step at 1024 is the old lr times 128/1024. At v1's lrs the trunk's hidden state diverged within 12 updates in one configuration of each method (11 configurations, B9's native checkpoint, 2 arenas): at 3e-3 all 11 on both arms, at 1e-3 all but XdG and XdG + SI without xi, and SI and LwF with xi (jobs 31426109, 31427209). Pre-registered edge rule: if the naive method's selected lr is the lowest or highest of its three values, every method's configurations are rerun at that lr before the panel B set. The run count is v1's: 54 distinct ported configurations x 8 = 432.",
+ "note": "Registered 2026-12-02, before any tuning result exists (runbook 7.4), as v2's own registration; v1 and its note are unchanged and v1 stays committed as the record of the old suite's grid. The decision is runbook 0.4's row of 12-02 (commit 6547383 on worktree-pm-wave1), marked there for Jack to confirm before T2 tuning (runbook 4.2 step 2). This is the grid tuning runs use. v2 is v1 (derived_from) with one change: every configuration's lr is v1's times 128/1024 = 0.125, so 3e-4, 1e-3 and 3e-3 become 3.75e-5, 1.25e-4 and 3.75e-4. Every other value is v1's. The ids and old_args keep the old suite's text, so a configuration's lr field differs from the --lr in its old_args and from the lr in its id. The rule: one Adam update changes the spectral norm of the recurrent weights W_hh by the same amount per step as the old suite's update did at width 128. Adam's first step is lr times the sign of the gradient, and its spectral norm grows with the width. B10's probe measured 0.72 to 0.79 x lr x width for one step at width 1024 (job 31425609: 0.79 without xi, 0.72 with xi), against about 1.0 x lr x width at width 128 (the old suite's trunk; B10 did not measure it), so the equal step at 1024 is the old lr times 128/1024. At v1's lrs the trunk's hidden state diverged within 12 updates in one configuration of each method (11 configurations, B9's native checkpoint, 2 arenas): at 3e-3 all 11 on both arms, at 1e-3 all but XdG and XdG + SI without xi, and SI and LwF with xi (jobs 31426109, 31427209). Pre-registered edge rule: if the naive method's selected lr is the lowest or highest of its three values, every method's configurations are rerun at that lr before the panel B set. The run count is v1's: 54 distinct ported configurations x 8 = 432.",
  "edge_rule": "if the naive method's selected lr is the lowest or highest of its three values, every method's configurations are rerun at that lr before the panel B set",
  "source": {
   "file": "analysis/continual/run_wave_prev.sh",
