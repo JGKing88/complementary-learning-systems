@@ -11,6 +11,17 @@ store needs neither.
   `XdGRNNAgent`        one shared everything, with a fixed random subset of
                        hidden units active per task (Masse et al., PNAS 2018).
 
+The same two policies for paper memory's in-weights agent (B10), a `NavAgent`
+with `--memory_backend none` and the polar movement head:
+
+  `MultiHeadNavAgent`  one movement head (heading Linear and polar head) per
+                       arena; trunk, value head and store head shared.
+  `XdGNavAgent`        the same masks as `XdGRNNAgent` on the 1024 hidden
+                       units, applied as masked rows of the RNN's weights.
+
+`isolate_nav` builds either around a loaded agent. Both take one task id or
+one per row, since the protocol evaluates every seen arena in one batch.
+
 Neither is expected to win outright, and that is why they are worth running.
 Multi-head bounds the family from one direction: its heads cannot interfere at
 all, so whatever it fails to retain is forgetting in the shared trunk, and no
@@ -21,12 +32,19 @@ parameters, which is the question the plan asks of the whole family.
 """
 from __future__ import annotations
 
+import copy
+import warnings
+
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.distributions import Categorical, Normal
+from torch.distributions import Bernoulli, Categorical, Normal
+from torch.func import functional_call
 
 from ..config import RNNAgentConfig
+from .agent import NavAgent
 from .agent_rnn import RNNAgent, act_from_forward
+from .polar_head import PolarMove
 from .recurrent import build_recurrent_core
 
 
@@ -292,4 +310,327 @@ def warm_start(agent, state_dict: dict) -> None:
         "RNNAgent; a checkpoint cannot be loaded into it.")
 
 
-__all__ = ["MultiHeadRNNAgent", "XdGRNNAgent", "warm_start"]
+# ---------------------------------------------------------------------------
+# Paper memory B10: the same two policies on the in-weights NavAgent
+# ---------------------------------------------------------------------------
+#
+# The in-weights agent (runbook 4.2) is `NavAgent` with memory off: one ReLU
+# RNN layer of 1024 units, the polar movement head (`movement_mean` gives the
+# heading, `polar_head` its concentration and the speed's Beta), a value head
+# and an unused store head. The wrappers below take a loaded agent (a B9
+# checkpoint), copy it, and rebuild its forward with the task's parameters.
+# They keep `NavAgent`'s interface -- `forward(x, h, return_features)` returning
+# `(move_dist, store_dist, values, h_next)`, `get_action_and_value`, `.rnn`,
+# `.cfg` -- so the rollout collector and the cloning update need no branch.
+#
+# Each takes its task id as an int (training, and evaluating one arena) or as
+# one id per row (the protocol driver evaluates every seen arena in one
+# batched forward pass, runbook 3.3).
+
+ISOLATION_ARCHS: tuple[str, ...] = ("rnn", "multihead", "xdg")
+
+
+def _check_inweights_agent(agent) -> None:
+    """Refuse an agent whose forward the wrappers would not reproduce."""
+    if not isinstance(agent, NavAgent):
+        raise TypeError(f"expected a NavAgent, got {type(agent).__name__}")
+    if agent.cfg.movement_mode != "continuous" or agent.polar_head is None:
+        raise ValueError("the isolation wrappers need the polar movement head "
+                         "(--action_polar), as every paper memory model has")
+    if agent.polar_head.speed_const is not None:
+        raise ValueError("the isolation wrappers do not support a frozen speed")
+    if agent.head_mlp is not None:
+        raise ValueError("the isolation wrappers do not support head_mlp_layers")
+    if getattr(agent, "has_trainable_memory", False):
+        raise ValueError("the isolation wrappers are for agents without memory")
+
+
+def _scale_inputs(agent: NavAgent, x: torch.Tensor) -> torch.Tensor:
+    """`NavAgent.forward`'s first step: xi at unit variance (B13), when on.
+
+    Restated here because the wrappers run the trunk themselves. The tests
+    pin each wrapper, at its starting point, to the wrapped agent's outputs
+    bit for bit with and without xi, which is what would catch a drift."""
+    sl = getattr(agent, "_xi_slice", None)
+    if sl is None:
+        return x
+    a, b = sl
+    return torch.cat([x[..., :a], x[..., a:b] * agent.encoded_state_scale,
+                      x[..., b:]], dim=-1)
+
+
+def _nav_heads(base: NavAgent, features: torch.Tensor):
+    """The store distribution and the value, as `NavAgent.forward` makes them."""
+    store = Bernoulli(logits=base.store_head(features).squeeze(-1))
+    values = base.value_head(features).squeeze(-1)
+    return store, values
+
+
+class _NavTaskConditioned(nn.Module):
+    """Task bookkeeping for the NavAgent wrappers: one id, or one per row.
+
+    As `_TaskConditioned` above, there is no default task: acting before
+    `set_task` raises, because evaluating every arena under one task's
+    parameters looks exactly like forgetting.
+    """
+
+    def __init__(self, n_tasks: int) -> None:
+        super().__init__()
+        if n_tasks < 1:
+            raise ValueError(f"n_tasks must be >= 1, got {n_tasks}")
+        self.n_tasks = int(n_tasks)
+        self._task: int | torch.Tensor | None = None
+
+    def set_task(self, task) -> None:
+        """An int for every row, or a sequence or tensor of one id per row."""
+        if isinstance(task, bool):
+            raise TypeError("a task id is an int, not a bool")
+        if isinstance(task, (int, np.integer)):
+            if not 0 <= int(task) < self.n_tasks:
+                raise IndexError(
+                    f"task {task} out of range for {self.n_tasks} tasks")
+            self._task = int(task)
+            return
+        rows = torch.as_tensor(task, dtype=torch.long).flatten()
+        if rows.numel() == 0:
+            raise ValueError("an empty list of row tasks")
+        if int(rows.min()) < 0 or int(rows.max()) >= self.n_tasks:
+            raise IndexError(
+                f"row tasks {rows.tolist()} out of range for {self.n_tasks} tasks")
+        self._task = rows
+
+    @property
+    def task(self):
+        if self._task is None:
+            raise RuntimeError(
+                f"{type(self).__name__} has no active task: call set_task "
+                "before acting. Defaulting to 0 would evaluate every arena "
+                "under one task's parameters, which is indistinguishable from "
+                "forgetting.")
+        return self._task
+
+    def _row_tasks(self, batch: int, device) -> torch.Tensor:
+        rows = self.task.to(device)
+        if rows.numel() != batch:
+            raise ValueError(f"{rows.numel()} row tasks for a batch of {batch}")
+        return rows
+
+    @property
+    def rnn(self):
+        """The trunk, for readers of `agent.rnn.input_size` (the collector)."""
+        return self.base.rnn
+
+    def get_action_and_value(self, *args, **kwargs) -> dict:
+        """`NavAgent.get_action_and_value`, through this forward."""
+        return NavAgent.get_action_and_value(self, *args, **kwargs)
+
+
+class _PolarMovementHead(nn.Module):
+    """One task's movement head: `NavAgent`'s `movement_mean` (the heading)
+    and `polar_head` (concentration and speed), under the same names."""
+
+    def __init__(self, movement_mean: nn.Module, polar_head: nn.Module) -> None:
+        super().__init__()
+        self.movement_mean = movement_mean
+        self.polar_head = polar_head
+
+    def forward(self, features: torch.Tensor) -> PolarMove:
+        return self.polar_head(features, self.movement_mean(features))
+
+
+class MultiHeadNavAgent(_NavTaskConditioned):
+    """The in-weights agent with one movement head per task (arena).
+
+    The trunk (the 1024-unit ReLU RNN), the value head and the store head are
+    shared. The movement head is copied once per task from the loaded agent,
+    so every task starts from the pretrained policy, as the old suite's
+    multi-head arm did. In the B9 checkpoint that head is the heading's
+    Linear (2 outputs) and the polar head's three state-dependent Linears
+    (kappa, speed mu, speed nu), 5 x 1025 parameters. The wrapped agent's own
+    movement head is removed, so no parameter sits unused.
+    """
+
+    head_prefixes = ("heads.",)
+
+    def __init__(self, agent: NavAgent, n_tasks: int) -> None:
+        _check_inweights_agent(agent)
+        super().__init__(n_tasks)
+        base = copy.deepcopy(agent)
+        self.heads = nn.ModuleList([
+            _PolarMovementHead(copy.deepcopy(base.movement_mean),
+                               copy.deepcopy(base.polar_head))
+            for _ in range(n_tasks)])
+        base.movement_mean = None
+        base.polar_head = None
+        self.base = base
+        self.cfg = base.cfg
+        self.action_bounds = base.action_bounds
+        self._lo, self._hi = self.heads[0].polar_head.lo, self.heads[0].polar_head.hi
+
+    def _move(self, features: torch.Tensor) -> PolarMove:
+        task = self.task
+        if isinstance(task, int):
+            return self.heads[task](features)
+        rows = self._row_tasks(features.shape[0], features.device)
+        shape = features.shape[:-1]
+        parts = {k: features.new_empty(shape)
+                 for k in ("theta", "kappa", "speed_mu", "speed_nu", "dir_norm")}
+        for t in torch.unique(rows).tolist():
+            sel = rows == t
+            pm = self.heads[t](features[sel])
+            for k in parts:
+                parts[k][sel] = getattr(pm, k)
+        return PolarMove(parts["theta"], parts["kappa"], parts["speed_mu"],
+                         parts["speed_nu"], lo=self._lo, hi=self._hi,
+                         dir_norm=parts["dir_norm"])
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor | None = None,
+                return_features: bool = False) -> tuple:
+        features, h_next = self.base.rnn(_scale_inputs(self.base, x), h)
+        move = self._move(features)
+        store, values = _nav_heads(self.base, features)
+        if return_features:
+            return move, store, values, h_next, features
+        return move, store, values, h_next
+
+    def describe(self) -> dict:
+        return {
+            "arch": "multihead",
+            "n_tasks": self.n_tasks,
+            "trunk_params": sum(p.numel() for p in self.base.rnn.parameters()),
+            "head_params_each": sum(p.numel() for p in self.heads[0].parameters()),
+            "trainable_params": sum(p.numel() for p in self.parameters()
+                                    if p.requires_grad),
+        }
+
+
+class XdGNavAgent(_NavTaskConditioned):
+    """Context-dependent gating (Masse et al. 2018) on the in-weights agent.
+
+    As `XdGRNNAgent`: each task draws one fixed random subset of the hidden
+    units, `1 - gating` of them active, from a generator seeded by `seed`
+    alone; the mask multiplies the recurrent state at every step, so a task's
+    units are the only ones that carry its state and the only ones the heads
+    read.
+
+    On a one-layer `nn.RNN` (ReLU or tanh, as the in-weights agent is) masking
+    the state after each step is the same as running the cuDNN RNN with the
+    masked units' rows of `weight_ih`, `weight_hh` and both biases set to
+    zero: those units' pre-activations are then zero, and relu(0) = tanh(0)
+    = 0, while the other units read only unmasked states. So a single task
+    runs the whole sequence in one cuDNN call with masked weights
+    (`torch.func.functional_call`), and its gradient reaches only the active
+    units' rows, as in the step loop. Per-row tasks, and any other core, run
+    the old step loop. A test pins the two paths to each other and to the
+    step-by-step definition.
+
+    The old caveat stands: the pretrained agent used every unit, so gating
+    away most of them hands this arm a damaged policy at step 0.
+    """
+
+    def __init__(self, agent: NavAgent, n_tasks: int, *, gating: float = 0.8,
+                 seed: int = 0) -> None:
+        _check_inweights_agent(agent)
+        super().__init__(n_tasks)
+        if not 0.0 <= gating < 1.0:
+            raise ValueError(
+                f"gating is the fraction of units held OFF and must be in "
+                f"[0, 1), got {gating}")
+        self.gating = float(gating)
+        self.base = copy.deepcopy(agent)
+        self.cfg = self.base.cfg
+        self.action_bounds = self.base.action_bounds
+        # The masks exactly as XdGRNNAgent draws them, so a seed means the
+        # same subsets in both.
+        g = torch.Generator().manual_seed(int(seed))
+        hidden = int(self.cfg.hidden_size)
+        n_active = max(1, int(round((1.0 - self.gating) * hidden)))
+        masks = torch.zeros(n_tasks, hidden)
+        for t in range(n_tasks):
+            idx = torch.randperm(hidden, generator=g)[:n_active]
+            masks[t, idx] = 1.0
+        self.register_buffer("masks", masks.to(next(self.base.parameters()).device))
+        self.n_active = n_active
+        rnn = self.base.rnn
+        self.fused = (type(rnn) is nn.RNN and rnn.num_layers == 1
+                      and rnn.nonlinearity in ("relu", "tanh"))
+
+    head_prefixes = ("base.movement_mean.", "base.polar_head.")
+
+    def _trunk(self, x: torch.Tensor, h: torch.Tensor | None):
+        rnn = self.base.rnn
+        B, T, _ = x.shape
+        task = self.task
+        if isinstance(task, int):
+            m = self.masks[task]                            # (H,)
+            mh = m.view(1, 1, -1)
+        else:
+            m = self.masks[self._row_tasks(B, x.device)]    # (B, H)
+            mh = m.unsqueeze(0)
+        if h is None:
+            h = x.new_zeros(rnn.num_layers, B, rnn.hidden_size)
+        h = h * mh
+        if isinstance(task, int) and self.fused:
+            masked = {name: (p * m[:, None] if p.dim() == 2 else p * m)
+                      for name, p in rnn.named_parameters()}
+            with warnings.catch_warnings():
+                # cuDNN copies weights that are not one flat buffer, and says
+                # so on every call; the copy is the point here.
+                warnings.filterwarnings(
+                    "ignore", message=".*not part of single contiguous chunk.*")
+                return functional_call(rnn, masked, (x, h))
+        feats = []
+        for t in range(T):
+            _, h = rnn(x[:, t:t + 1], h)
+            h = h * mh
+            feats.append(h[-1])
+        return torch.stack(feats, dim=1), h
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor | None = None,
+                return_features: bool = False) -> tuple:
+        if x.dim() != 3:
+            raise ValueError(
+                f"XdGNavAgent expects (B, T, input_dim), got {tuple(x.shape)}")
+        features, h_next = self._trunk(_scale_inputs(self.base, x), h)
+        base = self.base
+        move = base.polar_head(features, base.movement_mean(features))
+        store, values = _nav_heads(base, features)
+        if return_features:
+            return move, store, values, h_next, features
+        return move, store, values, h_next
+
+    def describe(self) -> dict:
+        overlap = float((self.masks @ self.masks.t()).fill_diagonal_(0).sum()
+                        / max(1, self.n_tasks * (self.n_tasks - 1))
+                        ) if self.n_tasks > 1 else 0.0
+        return {
+            "arch": "xdg",
+            "n_tasks": self.n_tasks,
+            "gating": self.gating,
+            "units_active_per_task": self.n_active,
+            "hidden_size": int(self.cfg.hidden_size),
+            "mean_pairwise_overlap_units": overlap,
+            "fused_trunk": self.fused,
+            "trainable_params": sum(p.numel() for p in self.parameters()
+                                    if p.requires_grad),
+        }
+
+
+def isolate_nav(agent: NavAgent, arch: str, n_tasks: int, *,
+                gating: float = 0.8, seed: int = 0):
+    """The in-weights policy `arch` asks for, built around a loaded agent.
+
+    'rnn' returns the agent itself. 'multihead' and 'xdg' need the number of
+    tasks (arenas in the protocol run) and are told the task at every update
+    and evaluation (`set_task`)."""
+    if arch == "rnn":
+        return agent
+    if arch == "multihead":
+        return MultiHeadNavAgent(agent, n_tasks)
+    if arch == "xdg":
+        return XdGNavAgent(agent, n_tasks, gating=gating, seed=seed)
+    raise ValueError(f"unknown arch {arch!r}; known: {list(ISOLATION_ARCHS)}")
+
+
+__all__ = ["ISOLATION_ARCHS", "MultiHeadNavAgent", "MultiHeadRNNAgent",
+           "XdGNavAgent", "XdGRNNAgent", "isolate_nav", "warm_start"]

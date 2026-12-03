@@ -24,26 +24,28 @@ training is dominated by recent envs -- which is the same recency bias the
 method exists to fix. Balanced sampling costs nothing here and is uniformly
 better; `sampling="reservoir"` keeps the textbook version available as an
 ablation rather than as the default.
+
+**Paper memory's in-weights agent (B10).** A buffer item there is one
+store-allowed episode, kept as a `policy_io.CloneBatch` on the CPU: its
+inputs, the teacher's labels, the mask of labelled alive steps (trimmed at the
+last alive step), and the state it started from (zero). That is everything the
+cloning loss reads, so a replayed episode is trained exactly as it would have
+been when it was collected. The old suite's `RNNRolloutBatch`es are kept as
+they always were. Sampling, eviction and the balanced draw are unchanged.
 """
 from __future__ import annotations
 
 import math
 
 import numpy as np
-import torch
 
 from .base import ContinualMethod
+from .policy_io import batch_bytes, restored, stored_copy
 
 
 def _batch_bytes(rollout) -> int:
     """Bytes a stored rollout actually occupies."""
-    total = 0
-    for name in ("obs", "teacher_move_action", "move_label_mask",
-                 "rewards", "goal_reached", "student_move_action"):
-        t = getattr(rollout, name, None)
-        if torch.is_tensor(t):
-            total += t.numel() * t.element_size()
-    return total
+    return batch_bytes(rollout)
 
 
 class ExperienceReplay(ContinualMethod):
@@ -58,6 +60,7 @@ class ExperienceReplay(ContinualMethod):
     name = "er"
     needs_task_boundaries = False
     needs_task_id = False
+    replays_data = True
 
     def __init__(
         self,
@@ -90,10 +93,10 @@ class ExperienceReplay(ContinualMethod):
         if not self._buf or self.replay_batches == 0:
             return []
         idx = self._sample(self.replay_batches)
-        return [self._buf[i] for i in idx]
+        return [restored(self._buf[i], rollout) for i in idx]
 
     def after_update(self, rollout, block: int, agent) -> None:
-        self._insert(rollout, block)
+        self._insert(stored_copy(rollout), block)
 
     # -- buffer -----------------------------------------------------------
 
@@ -118,17 +121,21 @@ class ExperienceReplay(ContinualMethod):
             out.append(pool[self.rng.randint(len(pool))])
         return out
 
-    def _insert(self, rollout, block: int) -> None:
+    def _insert(self, rollout, block: int) -> int | None:
+        """Store `rollout`; return the slot it went into, or None if the
+        reservoir turned it away (DER++ keeps its targets in step by slot)."""
         self._seen += 1
         if math.isinf(self.buffer_size) or len(self._buf) < self.buffer_size:
             self._buf.append(rollout)
             self._block_of.append(block)
-            return
+            return len(self._buf) - 1
         # Reservoir eviction: keep a uniform sample of everything ever offered.
         j = self.rng.randint(self._seen)
         if j < len(self._buf):
             self._buf[j] = rollout
             self._block_of[j] = block
+            return int(j)
+        return None
 
     # -- reporting --------------------------------------------------------
 

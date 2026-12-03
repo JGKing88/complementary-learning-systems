@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import sys
 
 import numpy as np
 import torch
@@ -29,7 +30,7 @@ from hopfield_nav.policy.recurrent import add_recurrent_args
 from hopfield_nav.config import EnvConfig, RNNAgentConfig, RNNBCConfig, RNNTrainConfig, VectorHashConfig
 from hopfield_nav.world.env import GridEnv
 from hopfield_nav.training.rnn_setup import (
-    build_envs_from_config, restore_arch_from_ckpt, rnn_world,
+    build_envs_from_config, restore_arch_from_ckpt, rnn_world, typed_dests,
     write_rnn_world_spec)
 from hopfield_nav.training.rnn_sequential import UpdateResult, run_sequential_blocks
 from hopfield_nav.utils import smooth_gbook
@@ -466,7 +467,7 @@ def main() -> None:
     if args.load_checkpoint:
         print(f"[baseline] loading {args.load_checkpoint}  (fresh Adam moments)")
         ckpt = torch.load(args.load_checkpoint, map_location=device, weights_only=False)
-        restore_arch_from_ckpt(cfg, ckpt)
+        restore_arch_from_ckpt(cfg, ckpt, explicit=typed_dests(p, sys.argv[1:]))
 
     method_kwargs = parse_method_args(args.method_args)
     last_method_desc: dict = {}

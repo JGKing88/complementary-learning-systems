@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from dataclasses import asdict, replace
 
 import numpy as np
@@ -32,7 +33,7 @@ from .evaluation.rnn import evaluate_nav_all
 from .rollout.rnn import collect_rollout_rnn
 from .training.rnn_sequential import UpdateResult, run_sequential_blocks
 from .training.rnn_setup import (
-    build_envs_from_config, restore_arch_from_ckpt, rnn_world,
+    build_envs_from_config, restore_arch_from_ckpt, rnn_world, typed_dests,
     write_rnn_world_spec)
 from .utils import smooth_gbook
 from .world.vec_env import ContinuousVecEnv, VecEnv, make_vec
@@ -272,7 +273,9 @@ def train_mixed(
     return history
 
 
-def train(cfg: RNNTrainConfig) -> None:
+def train(cfg: RNNTrainConfig, explicit=()) -> None:
+    """`explicit`: the flags typed on the command line, which a loaded
+    checkpoint must match (`restore_arch_from_ckpt`)."""
     warn_if_offcell_stores(cfg.env, where="train_rnn")
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     torch.manual_seed(cfg.seed)
@@ -290,7 +293,7 @@ def train(cfg: RNNTrainConfig) -> None:
     if cfg.load_checkpoint:
         print(f"Loading checkpoint from {cfg.load_checkpoint}")
         ckpt = torch.load(cfg.load_checkpoint, map_location=device, weights_only=False)
-        restore_arch_from_ckpt(cfg, ckpt)
+        restore_arch_from_ckpt(cfg, ckpt, explicit=explicit)
 
     envs, env_offsets, world_split, vh, world_kind = rnn_world(cfg, rng)
     print(f"Built {len(envs)} envs (size={cfg.env.size}, "
@@ -606,7 +609,7 @@ def main() -> None:
         fwhm_ratio=args.fwhm_ratio,
         lambdas=list(args.lambdas),
     )
-    train(cfg)
+    train(cfg, explicit=typed_dests(p, sys.argv[1:]))
 
 
 if __name__ == "__main__":
