@@ -571,6 +571,32 @@ but a capacity curve to about 100 needs its own arenas: a lattice packing of
 the held-out half at 80 cells, built for this test, or the closer-spacing
 crowding curve. The builder of B19 decides which and reports it.
 
+**Done 2026-12-02** (B19 at 1706654, job 31416482 on an A100, 35 minutes for
+all three streams, 0.6 GPU-hours). For each of streams 42, 43 and 44 the run
+minted the lattice (119 arenas) and crowd sets, passed the parity check
+(HebbianKV with ξ keys equals Agent-HaSH's `Hopfield` exactly in W, both
+states, both q and the read norm; the hetero path within 6e-8; the grid key
+equals the encoder's code exactly), then wrote every curve to
+`capacity/s<stream>/`. Each row has 64 lifetimes and an SE under 0.02. The
+three streams agree within a few hundredths. Fraction of reads with q after
+one step within 45 degrees of the goal, on the test sets, for streams 42, 43
+and 44:
+
+| key | N = 1 | N = 10 | N = 30 | N = 100 (lattice) |
+|---|---|---|---|---|
+| ξ | 0.94, 0.94, 0.94 | 0.89, 0.88, 0.91 | 0.85, 0.85, 0.87 | 0.80, 0.79, 0.82 |
+| view | 0.59, 0.59, 0.57 | 0.64, 0.63, 0.64 | 0.59, 0.58, 0.58 | 0.50, 0.48, 0.50 |
+| view_mask | 0.61, 0.62, 0.60 | 0.60, 0.58, 0.59 | 0.50, 0.49, 0.49 | 0.39, 0.37, 0.38 |
+| grid | 0.93, 0.95, 0.94 | 0.49, 0.47, 0.46 | 0.39, 0.37, 0.36 | 0.31, 0.29, 0.30 |
+
+View keys score low at N = 1 because a third of reads (0.33 to 0.38) see no
+stored key in their view cone; reads that do score 0.90 to 0.96. Crowding at
+N = 30 with ξ keys falls from 0.85 to 0.87 at the 80-cell spacing to 0.65 to
+0.68 at spacing 0; view keys change by under 0.015, and view_mask and grid
+keys fall by 0.03 to 0.05. The
+log is `cls_runs/logs/pm_build_31416482.out`; `python -m
+analysis.paper_memory.capacity table --stream 42` prints every row.
+
 ---
 
 ## 5. Progress checks and gates
