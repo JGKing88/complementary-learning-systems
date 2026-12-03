@@ -33,6 +33,21 @@ referee to ask about.
 `gamma` is the running-estimate decay. `gamma=1.0` accumulates Fishers without
 decay against a single latest anchor -- the no-decay online variant, which is
 *not* the same as per-task-anchor vanilla EWC, and is not claimed to be.
+
+**On the in-weights agent (paper memory B10).** The per-step log-likelihood is
+the polar head's heading term plus `speed_weight` times its speed term
+(`policy_io.step_logp`), the cloning loss's own weighting (0.2), where the old
+suite summed a Gaussian's two axes; a PPO learner passes `speed_weight=1`,
+since PPO's surrogate uses the joint log-probability. The mask is the
+labelled alive steps, or the alive steps of a rollout without labels (PPO).
+The true Fisher's actions are drawn under a forked torch generator seeded from
+the method's own generator, so they are a function of the method's seed and
+leave the run's global random stream untouched.
+
+SI needs no change of form: its importance is the path integral of the
+gradient the update actually took, so it is on the cloning loss's scale by
+construction. It now refuses to run before `on_block_start`, where it used to
+skip every parameter silently and act as no method at all.
 """
 from __future__ import annotations
 
@@ -43,6 +58,14 @@ from .cost import COUNTER
 import torch.nn as nn
 
 from .base import ContinualMethod
+from .policy_io import SPEED_WEIGHT, batch_dist, masked_mean, step_logp, stored_copy
+
+
+def _forked_devices(device: torch.device) -> list[int]:
+    """CUDA devices whose generator state `fork_rng` must save and restore."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        return list(range(torch.cuda.device_count()))
+    return []
 
 
 class OnlineEWC(ContinualMethod):
@@ -63,6 +86,7 @@ class OnlineEWC(ContinualMethod):
         fisher_trajectories: int = 32,
         normalize_fisher: bool = False,
         seed: int = 0,
+        speed_weight: float = SPEED_WEIGHT,
     ) -> None:
         if fisher not in ("true", "empirical"):
             raise ValueError(
@@ -72,6 +96,10 @@ class OnlineEWC(ContinualMethod):
         self.fisher = fisher
         self.fisher_trajectories = int(fisher_trajectories)
         self.normalize_fisher = bool(normalize_fisher)
+        #: The polar head's speed weight in the log-likelihood: the cloning
+        #: loss's 0.2, or 1 under PPO (module docstring). Unused by the old
+        #: suite's Gaussian and categorical heads.
+        self.speed_weight = float(speed_weight)
         # Its own generator. The first version reached for the `random` module,
         # whose global state neither `torch.manual_seed` nor `np.random.seed`
         # touches -- so EWC runs were not reproducible, silently, while every
@@ -110,14 +138,18 @@ class OnlineEWC(ContinualMethod):
         last 32 rollouts, precisely the thing the comment said it avoided.
         Drawing against `_block_seen` makes the acceptance decay as `k/n`,
         which is what makes the sample uniform over the block.
+
+        A NavAgent rollout is kept as a `policy_io.CloneBatch` on the CPU
+        (inputs, labels, mask, start state); the old suite's rollouts as they
+        were.
         """
         self._block_seen += 1
         if len(self._block_rollouts) < self.fisher_trajectories:
-            self._block_rollouts.append(rollout)
+            self._block_rollouts.append(stored_copy(rollout))
             return
         j = self.rng.randint(self._block_seen)
         if j < self.fisher_trajectories:
-            self._block_rollouts[j] = rollout
+            self._block_rollouts[j] = stored_copy(rollout)
 
     def penalty(self, agent) -> torch.Tensor | None:
         if not self._fisher:
@@ -167,48 +199,67 @@ class OnlineEWC(ContinualMethod):
 
         params = {n: p for n, p in agent.named_parameters() if p.requires_grad}
         acc = {n: torch.zeros_like(p) for n, p in params.items()}
-        movement_mode = agent.cfg.movement_mode
+        device = next(iter(params.values())).device
         n_traj = 0
+
+        # The true Fisher's actions come from a generator of their own: a
+        # forked torch state, seeded from this method's generator, so the
+        # samples depend on the method's seed alone and the run's global
+        # stream (the collector's sampling, the update's permutations) is the
+        # same with EWC as without it.
+        sample_seed = (int(self.rng.randint(2 ** 31 - 1))
+                       if self.fisher == "true" else None)
 
         was_training = agent.training
         agent.eval()
         try:
-            for rollout in self._block_rollouts:
-                obs = rollout.obs                       # (B, T, D)
-                mask = rollout.move_label_mask          # (B, T)
-                for b in range(obs.shape[0]):
-                    ob = obs[b:b + 1]
-                    mk = mask[b:b + 1]
-                    if float(mk.sum()) == 0:
-                        continue                        # nothing supervised here
+            with torch.random.fork_rng(devices=_forked_devices(device)):
+                if sample_seed is not None:
+                    torch.manual_seed(sample_seed)
+                for stored in self._block_rollouts:
+                    rollout = (stored.to(device) if hasattr(stored, "to")
+                               else stored)
+                    obs = rollout.obs                       # (B, T, D)
+                    mask = rollout.move_label_mask          # (B, T)
+                    h0 = getattr(rollout, "initial_h", None)
+                    for b in range(obs.shape[0]):
+                        ob = obs[b:b + 1]
+                        mk = mask[b:b + 1]
+                        if float(mk.sum()) == 0:
+                            continue                        # nothing supervised here
 
-                    # One sequence, forward and backward, per stored
-                    # trajectory. This is the whole of EWC's cost and none of
-                    # it happens during an update -- it lands at the block
-                    # boundary, which is why the running total steps rather
-                    # than sloping there.
-                    COUNTER.add(ob, backward=True)
-                    dist, _ = agent(ob)
-                    if self.fisher == "true":
-                        # Actions from the MODEL -- this is what makes it the
-                        # Fisher rather than the empirical Fisher.
-                        action = dist.sample().detach()
-                    else:
-                        action = rollout.teacher_move_action[b:b + 1]
+                        # One sequence, forward and backward, per stored
+                        # trajectory. This is the whole of EWC's cost and none
+                        # of it happens during an update -- it lands at the
+                        # block boundary, which is why the running total steps
+                        # rather than sloping there.
+                        COUNTER.add(ob, backward=True)
+                        hb = None if h0 is None else h0[:, b:b + 1]
+                        dist = agent(ob, hb)[0]
+                        if self.fisher == "true":
+                            # Actions from the MODEL -- this is what makes it
+                            # the Fisher rather than the empirical Fisher.
+                            action = dist.sample().detach()
+                        else:
+                            if rollout.teacher_move_action is None:
+                                raise ValueError(
+                                    "fisher='empirical' needs teacher labels; "
+                                    "this rollout has none")
+                            action = rollout.teacher_move_action[b:b + 1]
 
-                    logp = dist.log_prob(action)
-                    if movement_mode == "continuous":
-                        logp = logp.sum(-1)
-                    # Masked mean, matching how bc_rnn_update weights timesteps,
-                    # so importance is on the same scale as the loss it guards.
-                    ll = (logp * mk).sum() / mk.sum().clamp_min(1.0)
+                        # Masked mean, matching how the cloning update weights
+                        # timesteps, so importance is on the same scale as the
+                        # loss it guards. `step_logp` sums a Gaussian's axes
+                        # and weights a polar head's speed by `speed_weight`.
+                        ll = masked_mean(
+                            step_logp(dist, action, self.speed_weight), mk)
 
-                    agent.zero_grad(set_to_none=True)
-                    ll.backward()
-                    for n, p in params.items():
-                        if p.grad is not None:
-                            acc[n] += p.grad.detach().pow(2)
-                    n_traj += 1
+                        agent.zero_grad(set_to_none=True)
+                        ll.backward()
+                        for n, p in params.items():
+                            if p.grad is not None:
+                                acc[n] += p.grad.detach().pow(2)
+                        n_traj += 1
         finally:
             agent.zero_grad(set_to_none=True)
             if was_training:
@@ -245,6 +296,7 @@ class OnlineEWC(ContinualMethod):
             "fisher": self.fisher,
             "fisher_trajectories": self.fisher_trajectories,
             "normalize_fisher": self.normalize_fisher,
+            "speed_weight": self.speed_weight,
             "blocks_consolidated": self._blocks_consolidated,
         })
         return d
@@ -307,7 +359,16 @@ class SynapticIntelligence(ContinualMethod):
         """The path integral. `p.grad` still holds this step's gradient here --
         `bc_rnn_update` zeroes it at the *start* of the next iteration, not the
         end of this one -- and `p` already holds the post-step value, so the
-        delta is against the copy kept from last time."""
+        delta is against the copy kept from last time.
+
+        Before `on_block_start` there is no copy to take a delta against, and
+        this used to skip every parameter, so a driver that forgot the hook
+        ran plain SGD labelled as SI. It refuses instead."""
+        if not self._prev:
+            raise RuntimeError(
+                "SynapticIntelligence.after_step before on_block_start: call "
+                "on_block_start(0, agent, envs) before the first update, or "
+                "the path integral never starts")
         for n, p in agent.named_parameters():
             if not p.requires_grad or n not in self._prev:
                 continue
