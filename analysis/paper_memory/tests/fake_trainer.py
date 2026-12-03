@@ -4,8 +4,8 @@ It has train_navigate's parts the launcher relies on: ``build_run(argv)``
 returns the config as a dataclass; ``--continue_from`` takes the config from
 the resume file and lets only the link flags change; ``--pm_run_dir`` drives
 ``store.TrainingHook`` (start, beat, link_done, finish, fail); a link that
-ends early writes ``<save_dir>/resume/latest.pt``, prints LINK_DONE and exits
-0; the run's last update prints TRAINING_DONE after ``finish``. The resume
+ends early writes ``<save_dir>/resume/latest.pt``, marks the hook's link exit,
+prints LINK_DONE and exits 0; the run's last update prints TRAINING_DONE after ``finish``. The resume
 file is JSON, not a torch checkpoint. ``--link_after N`` ends each link after
 N updates; ``--fail_at U`` raises at update U.
 """
@@ -89,6 +89,7 @@ def main(argv=None) -> int:
                 os.makedirs(rdir, exist_ok=True)
                 with open(os.path.join(rdir, "latest.pt"), "w") as f:
                     f.write(json.dumps({"config": dataclasses.asdict(cfg), "update": u}))
+                hook.mark_link_exit()
                 hook.link_done()
                 print(f"LINK_DONE u={u}", flush=True)
                 return 0
