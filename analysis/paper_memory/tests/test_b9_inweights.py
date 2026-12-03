@@ -390,6 +390,71 @@ def test_check_warm_start(tmp_path):
     assert inherited.warm_start_controller is None
 
 
+def test_check_stores_the_controllers_absolute_path(tmp_path, monkeypatch):
+    """A relative --warm_start_controller becomes absolute in the config, so
+    the config and controller_transplant.json (whose source is this path)
+    never depend on the reader's cwd."""
+    (tmp_path / "ctrl.pt").write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+    cfg = _b9_cfg()
+    cfg.warm_start_controller = "ctrl.pt"
+    _check(cfg, GOOD)
+    assert cfg.warm_start_controller == str(tmp_path / "ctrl.pt")
+    assert os.path.isabs(cfg.warm_start_controller)
+
+
+@pytest.mark.parametrize("field,value", [("ckpt_step_targets", [40, 80]),
+                                         ("stop_at_last_step_target", True)])
+def test_check_refuses_step_targets_on_a_warm_start_only_run(tmp_path, field, value):
+    """--warm_start_only ends before the first update, so step targets never
+    act; the transplant's contract kind requires none."""
+    ctrl = tmp_path / "ctrl.pt"
+    ctrl.write_bytes(b"")
+    cfg = _b9_cfg()
+    cfg.warm_start_controller, cfg.warm_start_only = str(ctrl), True
+    _check(copy.deepcopy(cfg), GOOD)
+    setattr(cfg, field, value)
+    with pytest.raises(_Fail, match="would never act"):
+        _check(copy.deepcopy(cfg), GOOD)
+    # A warm start that trains (no --warm_start_only) keeps its targets.
+    trains = copy.deepcopy(cfg)
+    trains.warm_start_only = False
+    _check(trains, GOOD)
+    # So does a fork of the transplant's checkpoint, which trains.
+    fork = copy.deepcopy(cfg)
+    _check(fork, GOOD, load_checkpoint="final.pt", typed={field})
+    assert fork.warm_start_only is False
+
+
+def test_sup_defaults_are_trainconfigs():
+    d = TrainConfig()
+    assert inweights.SUP_DEFAULTS == {"teacher_mode": d.teacher_mode,
+                                      "label_speed_frac": d.label_speed_frac,
+                                      "sup_value_targets": d.sup_value_targets}
+
+
+def test_the_zero_update_checkpoint_has_no_step_target(tmp_path, capsys):
+    """navigate_final.pt of a --warm_start_only run: update 0, 0 env steps
+    and episodes, the report inside, and no step_target key (0 is outside
+    step_targets' domain: parse_target refuses it)."""
+    from hopfield_nav.training import step_targets
+    with pytest.raises(ValueError):
+        step_targets.parse_target("0")
+    cfg = _in_weights(_hash_cfg(), False)
+    cfg.save_dir = str(tmp_path / "run")
+    agent = _build(cfg)
+    rep = {"source": "/x/navigate_final.pt", "source_sha256": "ab"}
+    path = inweights.finish_warm_start_only(cfg, agent, {"w": 1}, None, rep)
+    assert path == str(tmp_path / "run" / "navigate_final.pt")
+    ck = _ck(path)
+    assert "step_target" not in ck and "arena_stream" not in ck
+    assert (ck["update"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0)
+    assert ck["controller_transplant"] == rep and ck["world_spec"] == {"w": 1}
+    for k, v in agent.state_dict().items():
+        assert torch.equal(ck["agent_state_dict"][k], v), k
+    assert "TRAINING_DONE reason=warm_start_only u=0 cum_env_steps=0" in capsys.readouterr().out
+
+
 def test_check_warm_start_only(tmp_path):
     ctrl = tmp_path / "ctrl.pt"
     ctrl.write_bytes(b"")
@@ -750,7 +815,7 @@ def _run(args, env, timeout=900):
     return proc
 
 
-def _b9_args(enc, save, *, xi=False, n=5):
+def _b9_args(enc, save, *, xi=False, n=5, targets=True):
     from hopfield_nav.tests.golden_task_run import TASK_ARGS
     args = list(TASK_ARGS)
     i = args.index("--input_hopfield_multistep")
@@ -768,7 +833,7 @@ def _b9_args(enc, save, *, xi=False, n=5):
            "--teacher_mode", "goal", "--label_speed_frac", "0.9",
            "--sup_value_targets", "ppo",
            "--ckpt_every", "0", "--resume_every", "2",
-           "--ckpt_step_targets", "40", "80", "120",
+           *(["--ckpt_step_targets", "40", "80", "120"] if targets else []),
            # xi's unit-variance scale needs a rect training region (B13).
            "--place_region", "rect:0,0,20,40",
            "--print_every", "1", "--save_dir", str(save)]
@@ -815,7 +880,8 @@ def b9_runs(tmp_path_factory):
     out["hash"] = _run(hash_args, env)
     out["b12"], out["b12_fork"] = {}, {}
     for xi in (False, True):
-        a = _b9_args(enc, root / f"b12_{int(xi)}", xi=xi, n=2)
+        # The transplant's run: no step targets (they would never act).
+        a = _b9_args(enc, root / f"b12_{int(xi)}", xi=xi, n=2, targets=False)
         a += ["--warm_start_controller", str(root / "hash" / "navigate_final.pt"),
               "--warm_start_only"]
         out["b12"][xi] = _run(a, env)
@@ -916,11 +982,14 @@ def test_e2e_b12_warm_start_only_writes_the_zero_update_checkpoint(b9_runs, xi):
     assert sorted(p.name for p in d.glob("*.pt")) == ["navigate_final.pt"]
     assert (d / inweights.REPORT_NAME).is_file()
     ck = _ck(d / "navigate_final.pt")
-    assert (ck["update"], ck["step_target"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0, 0)
+    assert (ck["update"], ck["cum_env_steps"], ck["cum_episodes"]) == (0, 0, 0)
+    assert "step_target" not in ck
     assert {"agent_state_dict", "config", "world_spec"} <= set(ck)
     assert ck["controller_transplant"] == json.loads((d / inweights.REPORT_NAME).read_text())
     c = ck["config"]
     assert c["warm_start_only"] is True and c["label_speed_frac"] == 0.9
+    assert c["ckpt_step_targets"] == [] and c["stop_at_last_step_target"] is False
+    assert os.path.isabs(c["warm_start_controller"])
     assert c["agent"]["encoded_state_last"] is xi
     assert ("encoded_state_scale" in ck["agent_state_dict"]) is xi
     man = run_manifest.read(d)
