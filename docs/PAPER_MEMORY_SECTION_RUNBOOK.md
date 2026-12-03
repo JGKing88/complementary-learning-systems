@@ -692,7 +692,11 @@ out twice under different names.
 - Trainings: `{thread}-{model}-{arm}-s{seed}`, for example
   `T4-ictx-gru2048-xi-s42`.
 - Protocol runs: `{training id}@{checkpoint}--{n}x{episodes}--p{protocol
-  seed}`, for example `T2-iw-ewc-noxi-s42@final--10x200--p3`.
+  seed}`, for example `T2-iw-ewc-pre-noxi-s42@final--10x200--p3`. When the
+  model part names a test-time method, it ends in the parent training's name
+  (`pre` for native pretraining, `ahc` for the transplant from Agent-HaSH's
+  controller), so tests of two pretrainings never share an id; the config's
+  `pretraining:` field names the parent (B5 round 6).
 
 The launcher refuses an id that already exists as complete, and refuses an
 existing id whose config hash differs. A rerun after an infrastructure failure
