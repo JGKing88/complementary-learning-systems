@@ -80,6 +80,12 @@ def _cache_is_valid(cache_dir: str, lambdas, fwhm_ratio, Npos,
     )
 
 
+# Public names for code outside this module (the paper_memory Agent-HaSH
+# adapter); the private names stay for existing callers.
+scaffold_hash = _scaffold_hash
+cache_is_valid = _cache_is_valid
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ckpt", required=True,

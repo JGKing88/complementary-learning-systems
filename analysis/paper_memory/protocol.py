@@ -975,12 +975,14 @@ def _on_sigterm(signum, frame):
 
 def check_arenas(arenas: list[Arena], config: dict) -> None:
     """The arenas are the ones the config names, before anything runs: its
-    arena count, in arrival order, at its goal radius, and the specs of its
+    arena count, in arrival order, at its goal radius, each env built from
+    its own spec (walls and panorama by content digest,
+    ``arena_stream.spec_content_digest``, and the goal), and the specs of its
     test set (``testset_file``, which must be the registered path of the
     stream's set and hash to ``testset_hash``) or of the Fig 3 rule
     (``regression``, rebuilt from ``train_config``). A config with neither
-    (a smoke run on arenas a test builds) is checked for count, order and
-    radius only; every paper run has a test set (the contract)."""
+    (a smoke run on arenas a test builds) is checked for everything but the
+    source of the specs; every paper run has a test set (the contract)."""
     n = config["n_arenas"]
     if len(arenas) != n:
         raise ProtocolError(f"{len(arenas)} arenas, but the config says n_arenas {n}")
@@ -991,6 +993,13 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
     if radii != [float(config["goal_radius"])]:
         raise ProtocolError(f"arena goal radii {radii}, but the config says "
                             f"{config['goal_radius']}")
+    from hopfield_nav.world.arena_stream import spec_content_digest
+    built = [i for i, a in enumerate(arenas)
+             if a.record()["content_digest"] != spec_content_digest([a.spec])
+             or a.goal != (int(a.spec.goal[0]), int(a.spec.goal[1]))]
+    if built:
+        raise ProtocolError(f"arenas {built}: the built walls, panorama or goal are not "
+                            "their spec's")
     if config.get("testset_file"):
         stream, pseed = int(config["stream"]), int(config["protocol_seed"])
         kind = testsets.kind_of(pseed)
@@ -1084,13 +1093,12 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     if log:
         store.link_log(d, log)
     hb = store.Heartbeat(d)
-    from .store import _GPU
     old_handler = signal.signal(signal.SIGTERM, _on_sigterm)
     t0 = time.time()
     state = {"env_steps": 0}
     try:
         store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
-                         host=socket.gethostname(), gpu=_GPU().name())
+                         host=socket.gethostname(), gpu=store.GPU().name())
         hb.beat(update=0, env_steps=0, force=True, phase="start")
         store.atomic_write_json(d / "arenas.json", {
             "run_id": run_id, "arenas": [a.record() for a in arenas]})
