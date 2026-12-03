@@ -1,0 +1,202 @@
+"""Paper memory B16: what the in-context agent's lifetime PPO arm records.
+
+The PPO arm (runbook 4.4, the PPO bullet and runs step 4) is the lifetime
+stage of ``train_navigate`` without ``sup=1``: the same stream-order
+lifetimes, curriculum gate, 200-step trials and carried state as the DAgger
+main arm, trained by Agent-HaSH's PPO update (``updates/ppo.py``) on each
+row's lifetime packed into one trajectory (``rollout/lifetime.py``), so the
+returns run across trials and stop at the lifetime's end. Nothing in the
+update is new; this module adds what the arm records every update.
+
+Runbook 7.4 asks every PPO run to record KL, clip fraction, entropy, value
+loss, success and the fraction of steps spent pinned against a wall (D7).
+``record`` gathers them into one flat dict per update, ``format_line`` prints
+it on one line, and ``append`` adds it to ``<save_dir>/lifetime_ppo.jsonl``,
+so the record of a chained run lives in one file across its Slurm links.
+A continuation from an earlier resume point (after a crash) writes the
+replayed updates again; ``read`` keeps the last record of each update.
+
+The wall measure is the collector's own (``rollout/diagnostics.py``):
+``pin_step_frac``, the share of live steps clipped by a wall to under half a
+cell, over every trial of the update, and split into the steps before the
+row had found the arena's goal (search) and after (known). ``pin_frac`` is
+the older per-row signature of EXPERIMENTS_NAV_P2 section 18.7, kept beside
+it.
+
+``replay_check`` re-forwards the packed lifetimes from a zero state, before
+the update takes any step, and compares the log-probabilities and values
+with the ones the collector recorded step by step. The two agree exactly in
+exact arithmetic, because packing keeps each row's real steps in order and
+the collector carries the state across trials; any gap is floating-point
+drift between one long sequence and many one-step calls, and it sets the
+ratio PPO starts from.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+
+import torch
+
+from ..rollout import diagnostics as rollout_diag
+
+RECORD_NAME = "lifetime_ppo.jsonl"
+
+# PPO's own statistics (updates/ppo.py ``stats``) the record keeps.
+_PPO_KEYS = ("approx_kl", "kl_final", "clip_frac", "move_entropy", "value_loss",
+             "move_loss", "epochs_run", "grad_steps", "nonfinite_steps", "kappa",
+             "lr")
+# The wall statistics, from the collector's per-trial summaries.
+_WALL_KEYS = ("pin_step_frac", "pin_frac", "edge_frac", "clip_frac",
+              "realized_mag")
+
+
+@torch.no_grad()
+def replay_check(agent, batches, chunk_rows: int = 8) -> dict[str, float]:
+    """Re-forward the packed lifetimes PPO is about to train on.
+
+    ``batches`` are ``lifetime.pad_common``'s output. Each row is run from a
+    zero state, as ``ppo_update`` runs it, in chunks of ``chunk_rows`` rows.
+    Returns, over the steps PPO's surrogate scores (alive and chosen by the
+    policy): ``replay_kl``, the mean k3 estimate of KL(old || new) that
+    ``ppo_update`` computes as ``approx_kl``, here before any step;
+    ``replay_dlogp_max``, the largest |new - old| movement log-probability;
+    ``replay_dvalue_max``, the largest |new - old| value over alive steps;
+    and ``replay_seconds``.
+
+    The agent runs in eval mode for the check, so a recurrent dropout
+    (``AgentConfig.dropout``; 0 for the contract's networks) draws no random
+    numbers and the training run's RNG stream is the same with or without
+    the check.
+    """
+    t0 = time.time()
+    was_training = agent.training
+    agent.eval()
+    try:
+        out = _replay(agent, batches, chunk_rows)
+    finally:
+        agent.train(was_training)
+    out["replay_seconds"] = time.time() - t0
+    return out
+
+
+def _replay(agent, batches, chunk_rows: int) -> dict[str, float]:
+    kl_sum, n_pol = 0.0, 0.0
+    dlp_max = dv_max = 0.0
+    for b in batches:
+        N = b.obs.shape[0]
+        for s in range(0, N, max(int(chunk_rows), 1)):
+            sl = slice(s, s + chunk_rows)
+            move_dist, _, values, _ = agent(b.obs[sl])
+            new_lp = move_dist.log_prob(b.move_actions[sl])
+            if new_lp.dim() > b.move_log_probs.dim():
+                new_lp = new_lp.sum(-1)
+            alive = b.alive_mask[sl] > 0
+            pol = alive & (b.policy_action_mask[sl] > 0)
+            lr = (new_lp - b.move_log_probs[sl]).clamp(-20.0, 20.0)
+            if pol.any():
+                k3 = (torch.exp(lr) - 1.0) - lr
+                kl_sum += float(k3[pol].sum())
+                n_pol += float(pol.sum())
+                dlp_max = max(dlp_max, float(lr[pol].abs().max()))
+            if alive.any():
+                dv_max = max(dv_max, float((values - b.values[sl]).abs()[alive].max()))
+    return {"replay_kl": kl_sum / max(n_pol, 1.0), "replay_dlogp_max": dlp_max,
+            "replay_dvalue_max": dv_max}
+
+
+def wall_stats(rollouts) -> dict[str, float]:
+    """The update's wall statistics over every trial's live steps, and
+    ``pin_step_frac`` split by phase.
+
+    In a lifetime (task mode) the collector's ``diag`` covers the steps
+    before the row had found the arena's goal and ``diag_post`` the steps
+    after, with the found flag carried across trials of one arena.
+    """
+    search = [r.diag for r in rollouts if r.diag is not None]
+    known = [r.diag_post for r in rollouts if r.diag_post is not None]
+    both = rollout_diag.merge(search + known)
+    out = {k: float(both.get(k, float("nan"))) for k in _WALL_KEYS}
+    out["wall_steps"] = float(both.get("steps", 0.0))
+    for name, ds in (("search", search), ("known", known)):
+        m = rollout_diag.merge(ds)
+        out[f"pin_step_frac_{name}"] = float(m.get("pin_step_frac", float("nan")))
+        out[f"wall_steps_{name}"] = float(m.get("steps", 0.0))
+    return out
+
+
+def record(*, update: int, cum_env_steps: int, env_steps: int, arenas: int,
+           losses: dict, lifetime_summary: dict, walls: dict,
+           replay: dict | None, gate=None) -> dict:
+    """One flat dict per update: the counters, PPO's statistics, success
+    (``lifetime.summarise``, plus the gate's pooled rates when it runs),
+    the wall statistics (wall_ prefix where a name would clash with PPO's
+    clip_frac) and the replay check."""
+    rec = {"update": int(update), "cum_env_steps": int(cum_env_steps),
+           "env_steps": int(env_steps), "arenas": int(arenas)}
+    for k in _PPO_KEYS:
+        if k in losses:
+            rec[k] = float(losses[k])
+    for k, v in lifetime_summary.items():
+        rec[f"success_{k}"] = float(v)
+    if gate is not None:
+        rec["gate_n_next"] = int(gate.n)
+        rec["gate_known_reached"] = float(gate.rate())
+        rec["gate_known_reached_follow_up"] = float(gate.rate_follow())
+        rec["gate_known_reached_return"] = float(gate.rate_return())
+    for k, v in walls.items():
+        rec[("wall_" + k) if k in ("clip_frac", "realized_mag") else k] = float(v)
+    for k, v in (replay or {}).items():
+        rec[k] = float(v)
+    return rec
+
+
+def _f(x) -> str:
+    return "nan" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:.3f}"
+
+
+def format_line(rec: dict) -> str:
+    """The record on one line, printed every update."""
+    g = rec.get
+    return (f"  u{rec['update']} lifetime ppo: arenas={rec['arenas']} "
+            f"kl={g('approx_kl', 0.0):.4f} kl_final={g('kl_final', 0.0):.4f} "
+            f"clip={_f(g('clip_frac'))} ent={_f(g('move_entropy'))} "
+            f"vloss={_f(g('value_loss'))} epochs={_f(g('epochs_run'))} "
+            f"| success first={_f(g('success_first_found'))} "
+            f"known={_f(g('success_known_reached'))} "
+            f"unknown={_f(g('success_unknown_found'))} "
+            f"| walls pin_steps={_f(g('pin_step_frac'))} "
+            f"(search {_f(g('pin_step_frac_search'))}, known {_f(g('pin_step_frac_known'))}) "
+            f"pin_rows={_f(g('pin_frac'))} edge={_f(g('edge_frac'))} "
+            f"wall_clip={_f(g('wall_clip_frac'))} "
+            f"| replay kl={g('replay_kl', float('nan')):.2e} "
+            f"dlogp_max={g('replay_dlogp_max', float('nan')):.2e} "
+            f"dvalue_max={g('replay_dvalue_max', float('nan')):.2e}")
+
+
+def append(save_dir: str, rec: dict) -> str:
+    """Append ``rec`` as one JSON line to ``<save_dir>/lifetime_ppo.jsonl``."""
+    os.makedirs(save_dir, exist_ok=True)
+    path = os.path.join(save_dir, RECORD_NAME)
+    with open(path, "a") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+        f.flush()
+    return path
+
+
+def read(path: str) -> list[dict]:
+    """The records in update order, the last one written for each update."""
+    by_update: dict[int, dict] = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rec = json.loads(line)
+                by_update[int(rec["update"])] = rec
+    return [by_update[u] for u in sorted(by_update)]
+
+
+__all__ = ["RECORD_NAME", "append", "format_line", "read", "record",
+           "replay_check", "wall_stats"]

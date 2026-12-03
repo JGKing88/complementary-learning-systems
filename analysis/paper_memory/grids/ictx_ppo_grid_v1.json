@@ -1,0 +1,501 @@
+{
+ "schema": 1,
+ "name": "ictx_ppo_grid_v1",
+ "version": 1,
+ "build": "B16",
+ "registered": "2026-12-03",
+ "registration": {
+  "runbook": "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 4.4 (runs, step 4) and 7.4",
+  "base_commit": "1771f63",
+  "before_results": "committed before any PPO run of the in-context agent, tuning or final, exists"
+ },
+ "note": "The pre-registered tuning grid of the in-context agent's PPO arm (runbook 4.4 runs step 4: 'after a short PPO tuning run on the tuning sets (7.4), the chosen size, without and with xi, seeds 42 and 43, to the cap'). Runbook 7.4 lists the knobs a PPO arm may tune; this grid varies five of them one at a time around Agent-HaSH's own values (the center, c00), three levels each with the center in the middle, so a selected configuration other than the center always sits at an edge of its axis and the edge rule below applies to it. The other tunable knobs are held at Agent-HaSH's values, each with its reason under 'held'. Everything the comparison depends on (reward and shaping, discount and GAE lambda, inputs, the network, the lifetimes, the gate, trial caps, the budget's step targets) is in base_args and is the final runs' own setting; the contract kind ictx-ppo-train checks it. analysis/paper_memory/ppo_grid.py expands the grid into train_navigate argument lists and checks that 'configs' is exactly the one-at-a-time expansion of 'axes'.",
+ "model": "ictx",
+ "contract_kind": "ictx-ppo-train",
+ "learner": "ppo: train_navigate's lifetime stage without sup=1 (updates/ppo.py on each row's lifetime packed into one trajectory by rollout/lifetime.py, returns across trials)",
+ "hidden_size": "the pilot's choice at review R2 (runbook 4.4 run 1), 512 or 2048; the grid is the same at either and is run once, at the chosen size",
+ "arms": [
+  "xi"
+ ],
+ "arms_reason": "Tuned on the xi arm, and the selected configuration is used for both arms, the rule the DAgger pilot uses for the size (runbook 4.4 run 1: chosen with xi, used without and with). Tuning each arm separately doubles the trainings.",
+ "training_seeds": [
+  42
+ ],
+ "tuning_sets": {
+  "stream": 42,
+  "kind": "tune",
+  "protocol_seeds": [
+   9001,
+   9002
+  ],
+  "n_arenas": 10,
+  "schedules": [
+   100,
+   200
+  ]
+ },
+ "seeds_reason": "Runbook 7.4's two tuning seeds per configuration are the two tuning protocol seeds, as in the in-weights grid; each configuration trains once, with seed 42 on stream 42, and is scored on stream 42's tuning sets (protocol seeds 9001 and 9002, held-out half, runbook D9). The selected configuration's final seed-42 run repeats its tuning run's first 16M steps.",
+ "budget": {
+  "env_steps": "16M",
+  "flag": [
+   "--stop_at_env_steps",
+   "16M"
+  ],
+  "checkpoint": "navigate_s16M.pt",
+  "reason": "Agent-HaSH's whole training (1,000 updates, about 16M environment steps) and a tenth of the 160M cap; 16M is one of the nine step targets, so the tuning point is a checkpoint every final run also saves. --stop_at_env_steps ends the run there while the config keeps the final runs' step targets and stop_at_last_step_target, which the contract checks."
+ },
+ "selection": {
+  "primary": "ACC at 10 arenas (success on every arena at the end of the protocol, plan 2.7), averaged over schedules 100 and 200 and tuning protocol seeds 9001 and 9002: four protocol runs of navigate_s16M.pt per configuration, with the contract's evaluation settings (sampled actions).",
+  "ties": "Configurations within 0.02 of the best primary score (the plan's flatness margin) are tied. Among them the highest P (success on each arena at the end of its own block, plan 2.7), averaged the same way; if still within 0.02, the lowest mean pin_step_frac in lifetime_ppo.jsonl over the last 10 percent of the run's updates (runbook D7); then the center c00 if it is among them; then the lowest configuration id.",
+  "reporting": "Every configuration's scores are reported; none is dropped or rerun except after an infrastructure failure, with the same config and seed."
+ },
+ "edge_rule": "Runbook 7.4: if the selected configuration is not the center, its value is the lowest or highest level of its axis; that axis gets one more configuration, at the axis's 'extend' value on that side with every other knob at the center, trained and scored the same way, once. Selection is then redone over all configurations by the same rule. An edge whose 'extend' is null cannot extend (its 'extend_note' says why) and is recorded as selected at the edge.",
+ "encoder": "/orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt",
+ "stream_file": "streams/stream_{seed}.jsonl.gz",
+ "base_args": [
+  "--encoder_checkpoint",
+  "{encoder}",
+  "--device",
+  "cuda",
+  "--encoder_gain",
+  "100",
+  "--fwhm_ratio",
+  "0.25",
+  "--lambdas",
+  "11",
+  "12",
+  "13",
+  "--Np",
+  "400",
+  "--static-vectorhash",
+  "--size",
+  "20",
+  "--observation_size",
+  "60",
+  "--distal_amp",
+  "1.0",
+  "--wall_resolution",
+  "4",
+  "--movement_mode",
+  "continuous",
+  "--hopfield_mode",
+  "continuous",
+  "--goal_reward",
+  "2.0",
+  "--goal_radius",
+  "1.0",
+  "--time_penalty",
+  "0.05",
+  "--no-continuous_normalize",
+  "--max_action_norm",
+  "1.0",
+  "--min_action_norm",
+  "0.5",
+  "--no-reset_state_on_teleport",
+  "--init_log_std",
+  "-1.8",
+  "--no-freeze_log_std",
+  "--no-action_squash",
+  "--state_dependent_std",
+  "--action_polar",
+  "--log_kappa_max",
+  "2.5",
+  "--init_speed_mu",
+  "0.5",
+  "--init_speed_nu",
+  "3.0",
+  "--novelty_reward",
+  "0.3",
+  "--no-novelty_anneal",
+  "--novelty_scale_remaining",
+  "--novelty_scale_cap",
+  "10",
+  "--revisit_penalty",
+  "0",
+  "--wall_penalty",
+  "0.1",
+  "--persistence_bonus",
+  "0.20",
+  "--no-persistence_realized",
+  "--env_generator",
+  "--place_region",
+  "rect:0,0,858,1716",
+  "--wall_seeds",
+  "0,10000000",
+  "--place_margin",
+  "80",
+  "--goal_val_frac",
+  "0.2",
+  "--refresh_place",
+  "1",
+  "--refresh_wall",
+  "1",
+  "--refresh_goal",
+  "1",
+  "--arena_stream",
+  "{stream}",
+  "--memory_backend",
+  "none",
+  "--no-input_hopfield_signal",
+  "--no-input_goal_in_memory",
+  "--input_sensory",
+  "--input_prev_reward",
+  "--input_prev_action",
+  "--input_prev_displacement",
+  "--hidden_size",
+  "{hidden}",
+  "--num_rnn_layers",
+  "3",
+  "--rnn_cell",
+  "gru",
+  "--batch_envs",
+  "8",
+  "--steps_per_rollout",
+  "200",
+  "--num_worlds",
+  "1",
+  "--envs_per_world",
+  "20",
+  "--env_repeats",
+  "1",
+  "--schedule",
+  "lifetime:20000,envs=10,k=10",
+  "--lifetime_order",
+  "stream",
+  "--lifetime_gate",
+  "0.9",
+  "--lifetime_gate_window",
+  "200",
+  "--lifetime_gate_start",
+  "2",
+  "--ckpt_step_targets",
+  "1M",
+  "2M",
+  "4M",
+  "8M",
+  "16M",
+  "32M",
+  "64M",
+  "128M",
+  "160M",
+  "--stop_at_last_step_target",
+  "--ckpt_every",
+  "0",
+  "--resume_every",
+  "2",
+  "--exit_before_slurm_end_min",
+  "15",
+  "--gamma",
+  "0.99",
+  "--gae_lambda",
+  "0.95",
+  "--target_kl",
+  "0.1",
+  "--ppo_epochs",
+  "10",
+  "--ppo_clip_coef",
+  "0.15",
+  "--vf_coef",
+  "0.5",
+  "--epsilon_anneal_updates",
+  "50",
+  "--eval_every",
+  "25",
+  "--eval_scope",
+  "navexpl",
+  "--eval_max_steps",
+  "200",
+  "--num_val_envs",
+  "6",
+  "--n_val_trials",
+  "16",
+  "--val_distractors",
+  "0",
+  "--no-eval_deterministic",
+  "--seed",
+  "{seed}",
+  "--print_every",
+  "1",
+  "--save_dir",
+  "{save_dir}"
+ ],
+ "arm_args": {
+  "noxi": [
+   "--no-input_encoded_state"
+  ],
+  "xi": [
+   "--input_encoded_state",
+   "--encoded_state_unit_var"
+  ]
+ },
+ "placeholders": {
+  "{encoder}": "the 'encoder' field (E4, the contract's xi encoder)",
+  "{stream}": "the store's stream file for the seed, paths.root() / stream_file",
+  "{hidden}": "hidden_size",
+  "{seed}": "the training seed",
+  "{save_dir}": "the run's checkpoint directory"
+ },
+ "center": {
+  "lr": 0.0001,
+  "ent_coef": 0.005,
+  "n_minibatches": 8,
+  "epsilon": 0.1,
+  "init_log_kappa": 1.85
+ },
+ "axes": [
+  {
+   "knob": "lr",
+   "flag": "--lr",
+   "levels": [
+    3e-05,
+    0.0001,
+    0.0003
+   ],
+   "center": 0.0001,
+   "extend": {
+    "low": 1e-05,
+    "high": 0.001
+   },
+   "reason": "Adam's step size, the knob most likely to decide whether PPO learns at all. 1e-4 is Agent-HaSH's (run.json ppo.lr; run_nav_p2.sh). In earlier PPO work one Adam step at 3e-4 already spanned the clip region (runbook 7.4), so the grid goes a factor of 3 either side: 3e-4 is plan lesson 7's rate for recurrent memories trained by gradient; 3e-5 allows for a wider trunk (one step moves wider recurrent weights further, as B10 measured for the in-weights controller) and for the center's up to 80 gradient steps per update."
+  },
+  {
+   "knob": "ent_coef",
+   "flag": "--move_ent_coef",
+   "levels": [
+    0.00125,
+    0.005,
+    0.02
+   ],
+   "center": 0.005,
+   "extend": {
+    "low": 0.0003125,
+    "high": 0.08
+   },
+   "reason": "The movement entropy bonus. 0.005 is Agent-HaSH's (run.json ppo.ent_coef). It is the one loss term that holds the heading and speed spreads open from a random start, since the polar head's spread is a learned head of the state; in earlier PPO runs the heading concentration ran to its cap (why log_kappa_max is 2.5), so a larger bonus may keep the search alive, and a smaller one lets the policy sharpen sooner once a goal is held. A factor of 4 either side."
+  },
+  {
+   "knob": "n_minibatches",
+   "flag": "--n_minibatches",
+   "levels": [
+    4,
+    8,
+    16
+   ],
+   "center": 8,
+   "extend": {
+    "low": 2,
+    "high": null
+   },
+   "extend_note": "16 minibatches is one lifetime row per gradient step, the smallest minibatch there is, so the high side cannot extend.",
+   "reason": "Minibatches per epoch over the update's 16 rows (2 lifetimes x 8 rows), so 4, 8 and 16 give 4, 2 and 1 rows per gradient step. 8 is Agent-HaSH's (run.json ppo.n_minibatches). A row here is a whole lifetime of up to 145 trials of up to 200 steps, so this count sets how many lifetimes each step averages over and how many steps the update can take (epochs x minibatches). The KL stop at 0.1 cuts the number of steps but not the rows per step, which is why minibatches is an axis and epochs is held. Each step costs about one sequential pass over the longest row whatever its row count, so fewer minibatches also cost less time."
+  },
+  {
+   "knob": "epsilon",
+   "flag": "--epsilon_explore",
+   "levels": [
+    0.0,
+    0.1,
+    0.3
+   ],
+   "center": 0.1,
+   "extend": {
+    "low": null,
+    "high": 0.5
+   },
+   "extend_note": "0 turns epsilon off, so the low side cannot extend.",
+   "reason": "Epsilon-greedy search noise, annealed to 0 over --epsilon_anneal_updates 50 (held, see held.epsilon_anneal_updates). Agent-HaSH ran 0.1 on its explore rollouts (run.json epsilon_explore). Here it acts only while a row searches an arena whose goal it has not yet found (collector task mode) and those steps are masked out of the PPO surrogate. 0 asks whether the noise only adds unscored steps; 0.3 whether a policy that starts at random needs more of it."
+  },
+  {
+   "knob": "init_log_kappa",
+   "flag": "--init_log_kappa",
+   "levels": [
+    1.25,
+    1.85,
+    2.45
+   ],
+   "center": 1.85,
+   "extend": {
+    "low": 0.65,
+    "high": null
+   },
+   "extend_note": "2.45 is the last start a full step above 1.85 that stays below the cap log kappa 2.5 (contract policy_head); a start at or above the cap leaves the head at its clamp, where its gradient is zero, so the high side cannot extend.",
+   "reason": "The polar head's initial heading concentration, the part of the head the contract leaves tunable for PPO arms only (runbook 0.4, policy_init). 1.85 is Agent-HaSH's (run.json init_log_kappa). Kappa 3.5, 6.4 and 11.6 give circular standard deviations of about 34, 24 and 17 degrees (the low extension 0.65, about 50 degrees). A broader start searches more from a random policy; a narrower one wastes fewer steps once the direction is right."
+  }
+ ],
+ "held": {
+  "ppo_epochs": {
+   "flag": "--ppo_epochs",
+   "value": 10,
+   "reason": "Agent-HaSH's. With the KL stop at 0.1 fixed, epochs only cap the passes the KL stop allows, and one step at these rates already moves the policy far; lifetime_ppo.jsonl logs epochs_run every update."
+  },
+  "clip_coef": {
+   "flag": "--ppo_clip_coef",
+   "value": 0.15,
+   "reason": "Agent-HaSH's. The learning rate and the KL stop set how far an update moves; the clip only decides which samples still carry gradient. Held to keep the grid at 11 configurations."
+  },
+  "vf_coef": {
+   "flag": "--vf_coef",
+   "value": 0.5,
+   "reason": "Agent-HaSH's. Held to keep the grid at 11 configurations."
+  },
+  "max_grad_norm": {
+   "flag": null,
+   "value": 1.0,
+   "reason": "Agent-HaSH's (PPOConfig default; train_navigate has no flag). Adam rescales each parameter's step by its own gradient history, so a global norm clip changes little once the moments have warmed up."
+  },
+  "epsilon_anneal_updates": {
+   "flag": "--epsilon_anneal_updates",
+   "value": 50,
+   "reason": "Agent-HaSH annealed epsilon over 200 updates of about 16k environment steps, 3.2M steps. An update here at 2 arenas has at most 16 rows x 21 trials x 200 steps, about 67k, so 50 updates is about the same 3.2M steps."
+  },
+  "target_kl": {
+   "flag": "--target_kl",
+   "value": 0.1,
+   "reason": "Agent-HaSH's; not among runbook 7.4's tunable knobs."
+  },
+  "gamma": {
+   "flag": "--gamma",
+   "value": 0.99,
+   "reason": "frozen by the contract (ppo_returns)"
+  },
+  "gae_lambda": {
+   "flag": "--gae_lambda",
+   "value": 0.95,
+   "reason": "frozen by the contract (ppo_returns)"
+  }
+ },
+ "not_knobs": {
+  "freeze_log_std": "Runbook 7.4 lists 'the initial log standard deviation and whether it learns'. Under the contract's head (action_polar with state_dependent_std) the spreads are heads of the state, and policy/polar_head.py's _spread_param ignores freeze_log_std for a state-dependent spread, so 'whether it learns' cannot be set without changing the frozen head. base_args passes --no-freeze_log_std, Agent-HaSH's.",
+  "init_log_std": "The polar head does not read it: its spreads start at init_log_kappa (the heading, an axis here) and init_speed_nu (the speed, frozen by the contract). base_args passes Agent-HaSH's -1.8."
+ },
+ "configs": [
+  {
+   "id": "c00",
+   "axis": null,
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c01",
+   "axis": "lr",
+   "values": {
+    "lr": 3e-05,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c02",
+   "axis": "lr",
+   "values": {
+    "lr": 0.0003,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c03",
+   "axis": "ent_coef",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.00125,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c04",
+   "axis": "ent_coef",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.02,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c05",
+   "axis": "n_minibatches",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 4,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c06",
+   "axis": "n_minibatches",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 16,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c07",
+   "axis": "epsilon",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.0,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c08",
+   "axis": "epsilon",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.3,
+    "init_log_kappa": 1.85
+   }
+  },
+  {
+   "id": "c09",
+   "axis": "init_log_kappa",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 1.25
+   }
+  },
+  {
+   "id": "c10",
+   "axis": "init_log_kappa",
+   "values": {
+    "lr": 0.0001,
+    "ent_coef": 0.005,
+    "n_minibatches": 8,
+    "epsilon": 0.1,
+    "init_log_kappa": 2.45
+   }
+  }
+ ],
+ "counts": {
+  "axes": 5,
+  "configs": 11,
+  "trainings": 11,
+  "protocol_runs": 44,
+  "extensions_at_most": 1
+ }
+}
