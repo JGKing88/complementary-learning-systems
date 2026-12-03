@@ -795,6 +795,34 @@ class TrainConfig:
     # B12: end a warm-started run before any update, its navigate_final.pt
     # the transplanted controller as a zero-update checkpoint.
     warm_start_only: bool = False
+    # --- B15 (paper memory wave 1): decode pretraining for the aided arm ----
+    # Above 0, the run is the in-context agent's decode pretraining
+    # (training/decode_pretrain.py, plan section 2.5, runbook D6): this many
+    # Adam steps on synthetic single-arena sequences (GRID_MLP_NAV_PLAN 7.6,
+    # stage 1) that train the trunk and the displacement head to output the
+    # vector to the goal from xi or the grid code. The agent is the one the
+    # run's other flags build, so the lifetimes stage forks it with
+    # --load_checkpoint. The run ends with a zero-update navigate_final.pt
+    # and runs no update of its schedule. A fork resets these to the
+    # defaults. batch x seq steps per Adam step, a new visit every visit
+    # steps, eval and resume cadences in Adam steps.
+    decode_pretrain_steps: int = 0
+    decode_pretrain_batch: int = 256
+    decode_pretrain_seq: int = 400
+    decode_pretrain_visit: int = 200
+    decode_pretrain_lr: float = 1e-3
+    decode_pretrain_eval_every: int = 500
+    decode_pretrain_resume_every: int = 1000
+    # Stream files whose validation arenas and validation goal cells the
+    # synthetic arenas also keep clear of, besides this run's own split: one
+    # pretraining shared by the lifetimes of several seeds names the other
+    # seeds' streams.
+    decode_pretrain_exclude_streams: list[str] = field(default_factory=list)
+    # Set on a fork whose parent checkpoint is a decode pretraining run's: the
+    # parent's absolute path and the file's sha256, so the aided arm's config
+    # names the pretraining it started from. Not a flag.
+    decode_pretrain_parent: str | None = None
+    decode_pretrain_parent_sha256: str | None = None
 
 
 @dataclass

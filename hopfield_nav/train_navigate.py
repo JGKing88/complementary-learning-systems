@@ -62,6 +62,7 @@ from .training.refresh import Cadence, Refresher
 from .training.refresh import ARENA_HASHES_NAME, StreamRefresher, stream_from_config
 from .training import resume as resume_io
 from .training import inweights  # B9 and B12, paper memory wave 1
+from .training import decode_pretrain  # B15, paper memory wave 1
 from .training import step_targets as step_targets_io
 from .training import link
 from .training.lifetime_gate import LifetimeGate
@@ -1378,6 +1379,17 @@ def train_navigate(
             wandb.finish()
         return
 
+    # B15: --decode_pretrain_steps trains the decode on synthetic sequences and
+    # ends with a zero-update navigate_final.pt; no update of the schedule runs.
+    if decode_pretrain.active(cfg):
+        decode_pretrain.run(cfg, agent, field, rw.split, device,
+                            record_world=record_world, refresher=refresher,
+                            resume_ck=resume_ck)
+        if cfg.use_wandb:
+            import wandb
+            wandb.finish()
+        return
+
     outcome = run_navigate(
         cfg, stages, worlds, agent, embed_dim, device,
         cfg.use_wandb, eval_world, cfg.eval_every,
@@ -2353,6 +2365,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Value-loss weight (PPOConfig default 0.5).")
     _add_b13_args(p)
     inweights.add_args(p)                      # B9 and B12
+    decode_pretrain.add_args(p)                # B15
     return p
 
 
@@ -2372,6 +2385,7 @@ CFG_FIELDS.update({
     "stop_at_gate_n": ("stop_at_gate_n",),
 })
 CFG_FIELDS.update(inweights.CFG_FIELDS)        # B9 and B12
+CFG_FIELDS.update(decode_pretrain.CFG_FIELDS)  # B15
 
 
 def _add_b13_args(p: argparse.ArgumentParser) -> None:
@@ -2495,6 +2509,8 @@ def build_run(argv: list[str] | None = None):
         # it would have this run overwrite its own parent.
         cfg.save_dir = args.save_dir
         cfg.pm_run_dir = args.pm_run_dir  # likewise the parent's store record
+        # B15: a fork of a decode pretraining names it in its config.
+        decode_pretrain.note_parent(cfg, ck, args.load_checkpoint)
     else:
         cfg = TrainConfig()
         apply_args(cfg, args, set(CFG_FIELDS))
@@ -2524,18 +2540,28 @@ def build_run(argv: list[str] | None = None):
     if cfg.agent.input_grid_code:
         cfg.agent.grid_code_dim = memory_backend.grid_code_dim(cfg)
         cfg.agent.grid_lambdas = [int(l) for l in cfg.vectorhash.lambdas]
-    if (cfg.agent.aux_goal_weight > 0 or cfg.agent.aux_disp_weight > 0) and not (
+    # B15: a displacement head trained only by sup=1 stages or decode
+    # pretraining reads the vector to the goal, not the grid code, so the
+    # aided arm may use it with xi alone.
+    aux_reads_grid = cfg.agent.aux_goal_weight > 0 or (
+        cfg.agent.aux_disp_weight > 0
+        and not decode_pretrain.disp_target_is_goal_vector(cfg, stages))
+    if aux_reads_grid and not (
             cfg.agent.input_grid_code and memory_backend.is_none(cfg)):
         # The target is read off the grid_code channel, which is the last
         # input column only under 'none' (sensory_kv appends memory_conf).
         p.error("--aux_goal_weight / --aux_disp_weight need --input_grid_code "
-                "and --memory_backend none")
+                "and --memory_backend none (a displacement head trained only "
+                "by sup=1 stages needs neither)")
     kinds = {st.kind for st in stages}
     if cfg.synth_rehearsal_steps > 0 and not (
             memory_backend.is_none(cfg) and cfg.agent.input_grid_code
             and cfg.agent.aux_disp_weight > 0):
         p.error("--synth_rehearsal_steps needs --memory_backend none, "
                 "--input_grid_code and --aux_disp_weight > 0")
+    if cfg.synth_rehearsal_steps > 0 and cfg.agent.input_encoded_state:
+        p.error("--synth_rehearsal_steps builds its sequences without xi's "
+                "table, so it cannot run with --input_encoded_state")
     if any(st.sup for st in stages):
         # The teacher's labels need idea 3's carried state (GRID_MLP_NAV_PLAN
         # §7.6). Supervised task stages also need the displacement head; B13
@@ -2550,6 +2576,8 @@ def build_run(argv: list[str] | None = None):
     _check_b13(cfg, stages, p.error)
     inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
                     typed=explicit, continuing=args.continue_from is not None)
+    decode_pretrain.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
+                          typed=explicit, continuing=args.continue_from is not None)
     trainable4 = bool(getattr(cfg.agent, "trainable_memory", False))
     if trainable4 and getattr(cfg.agent, "recurrent_memory_checkpoint", ""):
         p.error("--trainable_memory and --recurrent_memory_checkpoint are two arms; "
@@ -2634,9 +2662,11 @@ _CONTINUE_RECIPE = frozenset({"synth_rehearsal_iters", "synth_rehearsal_tbptt",
                               "synth_rehearsal_balance", "synth_rehearsal_cap",
                               "synth_rehearsal_prefind",
                               "synth_rehearsal_pursue_known"})
-# B13: how a Slurm link writes its resume point and when it ends. Neither
-# touches training, so the next link may change them.
-_CONTINUE_LINK = frozenset({"resume_every", "exit_before_slurm_end_min"})
+# B13: how a Slurm link writes its resume point and when it ends (B15: and
+# how often decode pretraining writes it). None touches training, so the next
+# link may change them.
+_CONTINUE_LINK = frozenset({"resume_every", "exit_before_slurm_end_min",
+                            "decode_pretrain_resume_every"})
 _CONTINUE_ALLOWED = (frozenset({"continue_from", "device", "schedule"})
                      | _CONTINUE_RECIPE | _CONTINUE_LINK)
 
