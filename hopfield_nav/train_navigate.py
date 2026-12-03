@@ -1290,17 +1290,15 @@ def train_navigate(
     record_world = rw.record
     ckpt_world = record_world()
 
-    # B12: the transplanted controller as a zero-update checkpoint in the
-    # step-target format; --warm_start_only ends the run there.
-    if transplant_report is not None:
-        inweights.save_zero_update(cfg, agent, ckpt_world, refresher,
-                                   transplant_report)
-        if cfg.warm_start_only:
-            inweights.finish_warm_start_only(cfg, agent, ckpt_world)
-            if cfg.use_wandb:
-                import wandb
-                wandb.finish()
-            return
+    # B12: --warm_start_only writes the transplanted controller as the run's
+    # navigate_final.pt, a zero-update checkpoint, and ends before any update.
+    if transplant_report is not None and cfg.warm_start_only:
+        inweights.finish_warm_start_only(cfg, agent, ckpt_world, refresher,
+                                         transplant_report)
+        if cfg.use_wandb:
+            import wandb
+            wandb.finish()
+        return
 
     outcome = run_navigate(
         cfg, stages, worlds, agent, embed_dim, device,

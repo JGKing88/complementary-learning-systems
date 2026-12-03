@@ -58,9 +58,9 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `--label_speed_frac` (the cloning and DAgger label speed as a fraction of the step range; the contract checks this name at 0.9) | B9 |
 | `--teacher_mode goal` (labels point straight at the goal from the first step; the default `search_then_goal` searches until the goal is found) | B9 |
 | `--sup_value_targets ppo` (the value head fits GAE returns at `--gae_lambda`, PPO's own targets; the default `mc` fits discounted returns) | B9 |
-| `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged) | B9 |
-| `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `navigate_s0.pt`, a zero-update checkpoint in the step-target format, and `controller_transplant.json`) | B12 |
-| `--warm_start_only` (with `--warm_start_controller`: writes `navigate_s0.pt` and `navigate_final.pt` and ends before the first update) | B12 |
+| `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged; refused with `--input_grid_code` and an auxiliary goal or displacement loss, which read the grid code as the last columns) | B9 |
+| `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `controller_transplant.json`, with the source's path and sha256) | B12 |
+| `--warm_start_only` (with `--warm_start_controller`: the run's `navigate_final.pt` is the transplant as a zero-update checkpoint, the step-target payload at update 0 and 0 env steps; the run ends before its first update. Run ids T2-iw-ahc-<arm>-s42) | B12 |
 
 ## Where code runs
 
