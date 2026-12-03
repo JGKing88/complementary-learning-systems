@@ -788,7 +788,8 @@ def test_a_code_error_stops_the_chain(tmp_path, slurm, monkeypatch):
     assert store.read_manifest(RID)["status"] == "failed"
     rc, lines = _launch(tp)
     assert len(slurm.sbatches()) == 1
-    assert any("never resubmitted after a code error" in ln for ln in lines)
+    assert any("never continues a failed or killed training by itself" in ln
+               and f"pm resume {RID}" in ln for ln in lines)
 
 
 def test_a_second_link_job_for_a_live_run_does_not_start(tmp_path, slurm, monkeypatch):
@@ -808,7 +809,7 @@ def test_a_link_refuses_a_run_that_ran_other_code(tmp_path, slurm, monkeypatch):
     """Item 4: a link runs only the code its run ran."""
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
-    launcher.record_code(RID, {"sha": "f" * 40, "snapshot": "/elsewhere"})
+    store.record_code(RID, {"sha": "f" * 40, "snapshot": "/elsewhere"})
     rc, lines = _launch(tp)
     assert slurm.sbatches() == [] and any("it ran code" in ln for ln in lines)
     assert _link(slurm, monkeypatch, _only_batch()) == 5        # a hand submission
@@ -873,6 +874,93 @@ def test_a_torn_chain_line_is_skipped_and_reported(tmp_path, slurm, capsys):
     ev = launcher.chain_events(RID)
     assert [e["event"] for e in ev] == ["rerun", "submitted"]
     assert "skipping torn line 2" in capsys.readouterr().err
+
+
+def test_a_failed_training_continues_only_after_pm_resume(tmp_path, slurm, monkeypatch):
+    """Round 8: the launcher never continues a failed training by itself;
+    after `pm resume` (store.mark_resume) pm launch submits its next link,
+    which continues from the resume file and consumes the mark."""
+    tp = _tranche(tmp_path, [_training(extra=["--transient_fail_at", "3"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    assert _link(slurm, monkeypatch, batch) != 0             # u3 fails
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed" and launcher.resume_path(RID).exists()
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n and any(f"pm resume {RID}" in ln for ln in lines)
+    assert _link(slurm, monkeypatch, batch) == 3             # a stray link: refused
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == "refused" and "pm resume" in end["note"]
+    assert store.read_manifest(RID)["status"] == "failed"
+    store.mark_resume(RID, "the failure was transient (test)")
+    assert launcher.resume_mark(RID)["reason"] == "the failure was transient (test)"
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n + 1, lines
+    sub = [e for e in launcher.chain_events(RID) if e["event"] == "submitted"][-1]
+    assert sub["reason"].startswith("pm resume after failed") and "transient" in sub["reason"]
+    assert _link(slurm, monkeypatch, batch) == 0             # continues: u3, u4
+    ev = launcher.chain_events(RID)
+    start = [e for e in ev if e["event"] == "trainer_start"][-1]
+    assert start["mode"] == "continue" and start["resume_mark"]["reason"] == \
+        "the failure was transient (test)"
+    assert ev[-1]["outcome"] == "training_done"
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete"
+    assert [h["resume"]["reason"] for h in m["history"] if h.get("resume")] == [
+        "the failure was transient (test)"]
+    assert launcher.resume_mark(RID) is None
+
+
+def test_a_mark_for_an_earlier_failure_answers_nothing(tmp_path, slurm, monkeypatch):
+    tp = _tranche(tmp_path, [_training(extra=["--fail_at", "1"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    assert _link(slurm, monkeypatch, _only_batch()) != 0
+    store.mark_resume(RID, "test")
+    m = store.read_manifest(RID)
+    assert launcher.resume_mark(RID, m) is not None
+    m["history"].append({"status": "failed", "time": store.now_iso(), "reason": "later"})
+    assert launcher.resume_mark(RID, m) is None
+
+
+def test_a_requeued_link_job_continues_from_the_resume_file(tmp_path, slurm, monkeypatch):
+    """Round 8: a fresh start of a run that already ran and has a resume
+    point is ResumeRequired. A requeued link job runs the same batch script,
+    and run_link decides at each start, from the files, to continue."""
+    tp = _tranche(tmp_path, [_training(extra=["--die_at", "2"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    (job,) = list(slurm.jobs)
+    assert launcher.link_script(launcher.read_batch(batch), RID) in slurm.sbatches()[0][1]
+    slurm.jobs[job] = (f"pm-{RID}", "RUNNING")
+    monkeypatch.setenv("SLURM_JOB_ID", job)
+    store.TrainingHook._by_dir.clear()
+    assert launcher.run_link(RID, batch, out=_quiet) == -9   # the node died at u2
+    assert store.read_manifest(RID)["status"] == "running"
+    assert _heartbeat_state() == "running" and launcher.resume_path(RID).exists()
+    # Slurm requeues the job: the same id and script, restart count 1.
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    # What run_link avoids: the trainer refuses a fresh start of this run
+    # (ResumeRequired) and leaves the manifest as it is.
+    spec = launcher.spec_from_record(launcher.read_training_spec(RID))
+    argv = launcher.fresh_argv(spec, launcher.PROFILES["smoke-train"], 2)
+    before = store.manifest_path(RID).read_bytes()
+    r = subprocess.run([sys.executable, "-m", FAKE_TRAINER, *argv], cwd=launcher.REPO_ROOT,
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0 and "ResumeRequired" in r.stderr, r.stderr[-2000:]
+    assert store.manifest_path(RID).read_bytes() == before
+    store.TrainingHook._by_dir.clear()
+    assert launcher.run_link(RID, batch, out=_quiet) == 0
+    starts = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"]
+    assert [(e["job"], e["mode"]) for e in starts] == [(job, "fresh"), (job, "continue")]
+    assert "--continue_from" in starts[1]["argv"]
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete" and m["slurm_jobs"] == [job]
+    assert "navigate_final.pt" in m["checkpoints"]
 
 
 def test_a_fresh_start_into_checkpoints_is_refused(tmp_path, slurm, monkeypatch):
@@ -997,7 +1085,7 @@ def test_a_run_of_old_code_gets_a_worker_from_its_batch(tmp_path, ckpt, slurm, m
     old_batch = "B7-old-20261202-100000"
     assert len(slurm.sbatches()) == 2
     # One of them ran ids[0] and died; the run went back to todo.
-    launcher.record_code(ids[0], {"sha": old, "snapshot": str(old_snap)})
+    store.record_code(ids[0], {"sha": old, "snapshot": str(old_snap)})
     slurm.jobs.clear()
     at({"sha": SHA, "branch": "test", "snapshot": str(launcher.REPO_ROOT), "dirty": False}, 11)
     rc, lines = _launch(tp, k=1)
@@ -1217,12 +1305,12 @@ def test_a_driver_that_cannot_start_leaves_the_code_unrecorded(tmp_path, ckpt, s
 
 def test_a_worker_leaves_runs_of_other_code(tmp_path, ckpt, slurm):
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-code")
-    launcher.record_code(ids[0], {"sha": "f" * 40, "snapshot": "/elsewhere"})
+    store.record_code(ids[0], {"sha": "f" * 40, "snapshot": "/elsewhere"})
     w = _worker("B7-code", code={"sha": SHA, "snapshot": "/here"})
     assert w.run() == 0 and w.records == []
     assert (launcher.todo_dir() / f"{ids[0]}.json").exists()
-    with pytest.raises(launcher.LaunchError, match="reuses its code"):
-        launcher.record_code(ids[0], {"sha": SHA})
+    with pytest.raises(store.StoreError, match="reuses its code"):
+        store.record_code(ids[0], {"sha": SHA})
 
 
 @pytest.mark.parametrize("rc, status, stop, crashes, want", [
@@ -1256,9 +1344,12 @@ def test_rerun_after_an_infrastructure_failure(tmp_path, ckpt, slurm):
     assert store.read_manifest(ids[0])["status"] == "failed"
     with pytest.raises(launcher.LaunchError, match="reason"):
         launcher.rerun(ids[0], "")
+    reason = store.read_manifest(ids[0])["reason"]
     launcher.rerun(ids[0], "node3807 lost its GPU (test)", out=_quiet)
     m = store.read_manifest(ids[0])
     assert m["status"] == "planned" and m["history"][-1]["status"] == "planned"
+    assert m["history"][-1]["reason"] == (f"planned again after failed ({reason}): "
+                                          "node3807 lost its GPU (test)")
     rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
     assert rec["history"][-1]["reason"] == "node3807 lost its GPU (test)"
 
