@@ -20,9 +20,12 @@ Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
 ``grid-aided`` (the in-context agent's aided arm and its labelled fallback);
 Agent-HaSH has ``noxi`` only.
 
-Trainer kinds (``iw-pretrain``, ``meta-train``, ``ictx-train``,
-``ictx-ppo-train``) take a TrainConfig, as the dataclass or as the mapping
-``asdict`` makes. Every one is checked against the environment, reward-input,
+Trainer kinds (``iw-pretrain``, ``iw-transplant``, ``meta-train``,
+``ictx-train``, ``ictx-ppo-train``) take a TrainConfig, as the dataclass or
+as the mapping ``asdict`` makes. ``iw-transplant`` (Agent-HaSH's controller in
+the in-weights layout, no training) has no learner, and is read below with
+the differences its entry's ``about`` lists: its source checkpoint by path
+and sha256 in place of the arena source and the budget. Every one is checked against the environment, reward-input,
 input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
 network groups, the kind's own entries (``lifetime_order`` for the in-context
 kinds), the arena source (``arena_stream``, ``place_region`` and the other
@@ -92,7 +95,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "d21bb18bbd586fec3b66a1ba692dab831924ed22c2a3e079d8cf828d10b3f351"
+CONTRACT_V1_SHA256 = "0cb4ab4e4141b199eb164ab6bb79f1c8bedeadd3dab5b348638f61f40deda96a"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -613,13 +616,45 @@ def _check_labels(labels: Mapping, cfg: Mapping) -> list[Mismatch]:
     return _check_fields("labels", {key: labels["speed_frac"]}, cfg)
 
 
+def _learner_groups(c: Mapping, learner: str | None, cfg: Mapping) -> list[Mismatch]:
+    """The head's initial spread and the label speed, frozen for a learner
+    that is not ppo (cloning, DAgger). None (a transplant, which learns
+    nothing) checks neither."""
+    if learner in (None, "ppo"):
+        return []
+    return (_check_fields("policy_init", c["policy_init"]["config"], cfg)
+            + _check_labels(c["labels"], cfg))
+
+
+def _check_source(src: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
+    """A transplant's source checkpoint: the pinned file, by resolved path and
+    by the file's sha256."""
+    group = f"source checkpoint ({kind})"
+    key, want = src["config_key"], src["path"]
+    hits = _lookup(cfg, key)
+    out = [] if hits else [Mismatch(group, key, want, _MISSING)]
+    for path, got in hits:
+        if not (isinstance(got, (str, Path)) and str(got).strip()
+                and Path(got).resolve() == Path(want).resolve()):
+            out.append(Mismatch(group, path, want, got))
+            continue
+        sha = _cached_sha256(str(got))
+        if sha != src["sha256"]:
+            out.append(Mismatch(group, path, src["sha256"], sha, note=(
+                f"{path} = {got!r} is not a readable file" if sha is None else
+                f"{path} = {got!r} has sha256 {sha}, the pinned source's is "
+                f"{src['sha256']}")))
+    return out
+
+
 def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
-                  returns: bool, learner: str) -> list[Mismatch]:
+                  returns: bool, learner: str | None) -> list[Mismatch]:
     """The groups every config of ``model`` meets, read from a TrainConfig.
 
-    ``learner`` is how the model was trained (cloning, dagger or ppo): the
-    head's initial spread and the label speed are frozen only where it is not
-    ppo. ``returns`` adds the PPO-return group.
+    ``learner`` is how the model was trained (cloning, dagger or ppo; None for
+    a transplant): the head's initial spread and the label speed are frozen
+    only where it is cloning or dagger (``_learner_groups``). ``returns`` adds
+    the PPO-return group.
     """
     cfg = _with_defaults(cfg)
     inp, spec = c["inputs"], c["arms"][arm]
@@ -643,9 +678,7 @@ def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
         out += _check_encoder(c["xi_encoder"], cfg, f"{arm} arm")
     elif mem == "agenthash":
         out += _check_encoder(c["xi_encoder"], cfg, "Agent-HaSH's memory")
-    if learner != "ppo":
-        out += _check_fields("policy_init", c["policy_init"]["config"], cfg)
-        out += _check_labels(c["labels"], cfg)
+    out += _learner_groups(c, learner, cfg)
     if returns:
         out += _check_fields("ppo_returns", c["ppo_returns"]["config"], cfg)
     return out
@@ -657,6 +690,10 @@ def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[
                         learner=spec["learner"])
     full = _with_defaults(cfg)
     out += _check_fields(f"kind ({kind})", spec.get("config", {}), full)
+    if "source" in spec:
+        # A transplant trains nothing: its source, not an arena source or a
+        # budget; the kind's own entries hold its empty step targets.
+        return out + _check_source(spec["source"], full, kind)
     out += _check_arenas(c["environment"]["arenas"], full)
     out += _check_budget(c["budget"], full)
     return out
@@ -758,10 +795,27 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
                              learner=c["models"][model]["trained_by"])
     elif tk in train_kinds:
         out += _training_mismatches(c, tk, arm, tc)
-        if learner == "ppo" and not c["kinds"][tk]["returns"]:
+        tspec = c["kinds"][tk]
+        if learner == "ppo" and not tspec["returns"]:
             out += _check_fields("ppo_returns", c["ppo_returns"]["config"],
                                  _with_defaults(tc))
+        if tspec["learner"] is None:
+            # A transplant learned nothing, so the test-time learner's own
+            # groups are read here.
+            out += _learner_groups(c, learner, _with_defaults(tc))
     return out
+
+
+def model_mismatches(model: str, arm: str, config: Any) -> list[Mismatch]:
+    """Every way a training config of ``model`` breaks the groups its model
+    meets whatever its kind, as a protocol run of a kind with no train_kinds
+    (Agent-HaSH's) checks its train_config: the learner is the model's
+    ``trained_by``, and no PPO-return group."""
+    c = load()
+    if arm not in c["models"][model]["arms"]:
+        return [Mismatch("arms", "arm", c["models"][model]["arms"], arm)]
+    return _model_groups(c, model, arm, _as_mapping(config), returns=False,
+                         learner=c["models"][model].get("trained_by"))
 
 
 def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:

@@ -3,6 +3,7 @@ and the index (runbook §6 and §9).
 
     scripts/pm validate <run_id> | --all
     scripts/pm index [--nonpaper]           # rebuild index/runs.csv from the manifests
+    scripts/pm register-finished <dir> ...  # Agent-HaSH's finished trainings, as T1 trainings
 
 One directory per run, ``runs/<run_id>/``, holding ``manifest.json`` and, by
 kind, ``heartbeat.json``, ``ckpts/``, ``blockend.npz``, ``per_update.npz``,
@@ -20,8 +21,11 @@ Run ids are deterministic, so the same run cannot go out twice under two names:
 A protocol run's training part names the training it reads, or, when the
 store has no training under it, ends in that training's name: the iw test
 ``T2-iw-ewc-pre-noxi-s42`` (method ewc) reads the native pretraining
-``T2-iw-pre-noxi-s42``, named again in the config's ``parent_run``
-(``_parent_problems``).
+``T2-iw-pre-noxi-s42``, ``T2-iw-ewc-ahc-noxi-s42`` the controller
+transplanted from Agent-HaSH's, ``T2-iw-ahc-noxi-s42``. The config names the
+parent in ``pretraining`` as the tranche file does (``T2-iw-pre-noxi-s42@final``;
+``_parent_problems``). ``register_finished_training`` registers Agent-HaSH's
+trainings, which ran before the store, as complete store trainings.
 
 The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``) but no token of
 an arm name; the arm is ``noxi``, ``xi``, ``xi-aided`` or ``grid-aided``; the
@@ -413,15 +417,27 @@ def _same_path(a: Any, b: Any) -> bool:
             and Path(a).resolve() == Path(b).resolve())
 
 
-def checkpoint_file(label: str | None) -> str | None:
+# Threads whose trainings also keep checkpoints by update, navigate_u<N>.pt:
+# Agent-HaSH's (T1), whose curve runbook §4.1 scores from u50 to u1000.
+UPDATE_LABEL_THREADS = frozenset({"T1"})
+_UPDATE_LABEL = re.compile(r"u([1-9][0-9]*)")
+
+
+def checkpoint_file(label: str | None, thread: str | None = None) -> str | None:
     """The file a training writes for a run id's checkpoint label:
-    ``navigate_final.pt`` for ``@final``, B13's ``navigate_s<label>.pt`` for
-    a step target written as B13 labels it (``@16M``); None for any other."""
+    ``navigate_final.pt`` for ``@final``; B13's ``navigate_s<label>.pt`` for
+    a step target written as B13 labels it (``@16M``); for a T1 training
+    (UPDATE_LABEL_THREADS) also ``navigate_u<N>.pt`` for ``@u<N>``. None for
+    any other label."""
     if label == "final":
         return "navigate_final.pt"
+    if thread in UPDATE_LABEL_THREADS and isinstance(label, str):
+        m = _UPDATE_LABEL.fullmatch(label)
+        if m:
+            return f"navigate_u{m.group(1)}.pt"
     try:
         n = step_targets.parse_target(label)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return step_targets.filename(n) if step_targets.label(n) == label else None
 
@@ -460,22 +476,21 @@ def _same_lineage(rid: RunId, t: RunId) -> bool:
             and t.arm == rid.arm and t.seed == rid.seed)
 
 
+PRETRAINING_KEY = "pretraining"
+
+
 def _named_parent_problems(rid: RunId, named: Any) -> list[str]:
-    """What the parent training a protocol run names in ``parent_run`` must be
-    (``_parent_problems``)."""
-    if not (isinstance(named, str) and named.strip()):
-        return [f"the store has no training {rid.training_id}, so the config names "
-                f"the training the run reads in parent_run, not {named!r}; the store "
-                "does not guess it"]
+    """What the training a protocol run names in its config's ``pretraining``
+    must be (``_parent_problems``); ``named`` is its training id."""
     try:
         par = parse_run_id(named)
     except StoreError as exc:
-        return [f"parent_run: {exc}"]
+        return [f"{PRETRAINING_KEY}: {exc}"]
     if par.kind != "training":
-        return [f"parent_run {named} is a {par.kind} id, not a paper training's"]
+        return [f"{PRETRAINING_KEY} {named} is a {par.kind} id, not a paper training's"]
     if not (paths.run_dir(named) / MANIFEST).exists():
-        return [f"parent_run {named} is not in the store"]
-    out = [f"parent_run {named} has {what} {a!r}, but the run id says {b!r}"
+        return [f"{PRETRAINING_KEY} {named} is not in the store"]
+    out = [f"{PRETRAINING_KEY} {named} has {what} {a!r}, but the run id says {b!r}"
            for what, a, b in (("thread", par.thread, rid.thread),
                               ("model", model_family(par.model), model_family(rid.model)),
                               ("arm", par.arm, rid.arm), ("seed", par.seed, rid.seed))
@@ -485,13 +500,13 @@ def _named_parent_problems(rid: RunId, named: Any) -> list[str]:
     name = _name_after_family(par.model)
     fam = model_family(rid.model)
     if not name:
-        return [f"parent_run {named}'s model part {par.model!r} has no name after "
-                f"{fam!r}, so no run id can say that it reads this training"]
+        return [f"{PRETRAINING_KEY} {named}'s model part {par.model!r} has no name "
+                f"after {fam!r}, so no run id can say that it reads this training"]
     if not _ends_in(rid, name):
         return [f"the run id's model part {rid.model!r} must end in "
-                f"-{'-'.join(name)}, the name of parent_run {named}, after the method "
-                f"(for example {fam}-ewc-{'-'.join(name)}), so tests from two "
-                "trainings never share an id"]
+                f"-{'-'.join(name)}, the name of {named}, after the method (for "
+                f"example {fam}-ewc-{'-'.join(name)}), so tests from two trainings "
+                "never share an id"]
     also = []
     for d in all_runs():
         try:
@@ -510,43 +525,65 @@ def _named_parent_problems(rid: RunId, named: Any) -> list[str]:
 
 def _parent_problems(rid: RunId, cfg: Mapping, ckpt: Any) -> list[str]:
     """A paper protocol run reads one checkpoint of one store training, its
-    parent.
+    parent. The config names it in ``pretraining``, as the tranche file does
+    (runbook §11): ``{training id}@{label}``, the label being the run id's.
 
-    When the store has a training under the id's training part, that training
-    is the parent, and a ``parent_run`` in the config must name it. Otherwise
-    the config must name the parent's run id in ``parent_run``: an iw test
-    reads the native pretraining or the one transplanted from Agent-HaSH's
-    controller, and the store does not guess which, even when only one
-    exists. A named parent is a paper training in the store with the id's
-    thread, model, arm and seed, and the id's model part ends, after its
+    When the store has a training under the id's training part, that
+    training is the parent, and ``pretraining`` may be left out. Otherwise
+    ``pretraining`` is required: an iw test reads the native pretraining
+    (``T2-iw-pre-noxi-s42``) or the controller transplanted from Agent-HaSH's
+    (``T2-iw-ahc-noxi-s42``), and the store does not guess which, even when
+    only one exists. A named parent is a paper training in the store with the
+    id's thread, model, arm and seed, and the id's model part ends, after its
     method, in the parent's name (the parent's model part after the family):
-    ``T2-iw-ewc-pre-noxi-s42@final`` reads ``T2-iw-pre-noxi-s42``, and a test
-    of the transplant reads under the transplant's name. No other store
-    training of that thread, model, arm and seed may fit the same ending, so
-    tests from two parents never share an id.
+    ``T2-iw-ewc-pre-noxi-s42@final`` reads ``T2-iw-pre-noxi-s42@final``, and
+    ``T2-iw-ewc-ahc-noxi-s42@final`` reads ``T2-iw-ahc-noxi-s42@final``. No
+    other store training of that thread, model, arm and seed may fit the same
+    ending, so tests from two parents never share an id.
 
-    The parent checkpoint is the file of the id's label (``checkpoint_file``)
-    directly in the parent's run directory or save_dir (``_training_dirs``).
+    ``parent_checkpoint`` is an absolute path to the file of the id's label
+    (``checkpoint_file``), directly in the parent's run directory or save_dir
+    (``_training_dirs``).
     """
     out = []
-    want = checkpoint_file(rid.checkpoint)
+    want = checkpoint_file(rid.checkpoint, rid.thread)
     if want is None:
         out.append(f"checkpoint label @{rid.checkpoint} is neither final nor a step "
-                   "target as B13 labels it (16M, 500K)")
-    named = cfg.get("parent_run")
-    if (paths.run_dir(rid.training_id) / MANIFEST).exists():
+                   "target as B13 labels it (16M, 500K)"
+                   + (", nor u<N>" if rid.thread in UPDATE_LABEL_THREADS else ""))
+    named = cfg.get(PRETRAINING_KEY)
+    own = (paths.run_dir(rid.training_id) / MANIFEST).exists()
+    parent = None
+    if named is None and own:
         parent = rid.training_id
-        if named is not None and named != parent:
-            out.append(f"config parent_run {named!r}, but the store has the run id's "
-                       f"own training {parent}, which is the parent")
+    elif not (isinstance(named, str) and named.count("@") == 1):
+        if named is None:
+            why = (f"the store has no training {rid.training_id}, so the config names "
+                   "the training the run reads, as {training id}@{label}; the store "
+                   "does not guess it")
+        else:
+            why = "it is {training id}@{label}"
+        out.append(f"config {PRETRAINING_KEY} {named!r}: {why}")
     else:
-        problems = _named_parent_problems(rid, named)
-        out += problems
-        parent = None if problems else named
+        tid, label = named.split("@")
+        if label != rid.checkpoint:
+            out.append(f"config {PRETRAINING_KEY} {named} reads @{label}, but the run "
+                       f"id reads @{rid.checkpoint}")
+        if own and tid != rid.training_id:
+            out.append(f"config {PRETRAINING_KEY} {named}, but the store has the run "
+                       f"id's own training {rid.training_id}, which is the parent")
+        elif own:
+            parent = tid
+        else:
+            problems = _named_parent_problems(rid, tid)
+            out += problems
+            parent = None if problems else tid
     if not (isinstance(ckpt, (str, os.PathLike)) and str(ckpt).strip()):
         return out + [f"parent_checkpoint {ckpt!r}: a paper protocol run names the "
                       "checkpoint it reads"]
     p = Path(ckpt)
+    if not p.is_absolute():
+        return out + [f"parent_checkpoint {p} is not an absolute path"]
     if want is not None and p.name != want:
         out.append(f"parent_checkpoint {p} is not {want}, the file of the run id's "
                    f"@{rid.checkpoint}")
@@ -593,9 +630,10 @@ def _save_dir_problems(rid: RunId, config: Any) -> list[str]:
     if rid.kind in NONPAPER_KINDS and "save_dir" not in config:
         return []
     sd = config.get("save_dir")
-    if isinstance(sd, str) and sd.strip():
+    if isinstance(sd, str) and sd.strip() and os.path.isabs(sd):
         return []
-    return [f"{rid.run_id}: a store training's config names its save_dir, not {sd!r}"]
+    return [f"{rid.run_id}: a store training's config names its save_dir as an "
+            f"absolute path, not {sd!r}"]
 
 
 def _id_problems(rid: RunId, m: Mapping) -> list[str]:
@@ -613,7 +651,7 @@ def _id_problems(rid: RunId, m: Mapping) -> list[str]:
     the config's final and "the set is a test set" agree; an id with a grid
     point (--g) reads a tuning set with final False; and it reads the file of
     its id's checkpoint label in its parent training, which its id or its
-    config's ``parent_run`` names (``_parent_problems``). Smoke, regression
+    config's ``pretraining`` names (``_parent_problems``). Smoke, regression
     and probe runs are not checked.
     """
     if rid.kind in NONPAPER_KINDS or rid.shape == "probe":
@@ -789,6 +827,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping) -> dict:
                      "job": None, "env_steps": None}],
         "validation": None,
         "derived": None,
+        "registered": None,
     }
     d.mkdir(parents=True, exist_ok=True)
     atomic_write_json(d / MANIFEST, m)
@@ -834,6 +873,127 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     atomic_write_json(d / MANIFEST, m)
     if status == "complete":
         make_readonly(d)
+    return m
+
+
+# ---------------------------------------------------------------------------
+# Trainings that finished before the store: Agent-HaSH's
+# ---------------------------------------------------------------------------
+
+RUN_JSON = "run.json"
+REGISTERED_THREAD, REGISTERED_MODEL, REGISTERED_ARM = "T1", "agenthash", "noxi"
+
+
+def _registered_steps(src: Path, run_json: Mapping) -> tuple[int, str]:
+    """The environment steps of a finished run: ``cum_env_steps`` in the
+    checkpoint of its last update that run.json lists."""
+    import torch
+
+    cks = [c for c in run_json.get("checkpoints") or []
+           if isinstance(c, Mapping) and isinstance(c.get("update"), int)]
+    if not cks:
+        raise StoreError(f"{src / RUN_JSON} lists no checkpoint with an update, so the "
+                         "run's environment steps are unknown")
+    last = max(cks, key=lambda c: c["update"])
+    ck = torch.load(src / last["file"], map_location="cpu", weights_only=False)
+    steps = ck.get("cum_env_steps")
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps <= 0:
+        raise StoreError(f"{src / last['file']} has cum_env_steps {steps!r}")
+    return steps, last["file"]
+
+
+def register_finished_training(source_dir: str | os.PathLike) -> dict:
+    """Register Agent-HaSH's training in ``source_dir``, which finished before
+    the store existed, as the complete store training
+    ``T1-agenthash-noxi-s<seed>``; return its manifest.
+
+    Reads ``source_dir/run.json`` and writes nothing inside ``source_dir``.
+    The manifest's config is run.json's config, its save_dir is
+    ``source_dir`` (the config's save_dir must be that directory), its code
+    sha is run.json's git sha (a dirty tree is refused), its started, ended,
+    host and Slurm job come from run.json, and its environment steps from the
+    checkpoint of the last update run.json lists. ``registered`` says it was
+    registered after the fact: the source, run.json's sha256, the final
+    checkpoint's sha256, the file the steps came from, and the time. The
+    history goes planned, then complete with that reason; nothing ran under
+    the store. The config passes the contract's Agent-HaSH groups.
+
+    Refuses a relative path, a run.json whose status is not done or that has
+    no finished time, a missing navigate_final.pt or git sha, and a config
+    the store or the contract refuses. Registering the same source again is a
+    no-op; any other run under the id is refused.
+    """
+    src = Path(source_dir)
+    if not src.is_absolute():
+        raise StoreError(f"register: {src} is not an absolute path")
+    rj_path = src / RUN_JSON
+    if not rj_path.is_file():
+        raise StoreError(f"register: {rj_path} does not exist")
+    rj = json.loads(rj_path.read_text())
+    rj_sha = file_sha256(rj_path)
+    problems = []
+    if rj.get("status") != "done" or not rj.get("finished"):
+        problems.append(f"run.json has status {rj.get('status')!r} and finished "
+                        f"{rj.get('finished')!r}; only a finished run (done) is registered")
+    final = src / "navigate_final.pt"
+    if not final.is_file():
+        problems.append(f"{final} does not exist")
+    vcs = rj.get("git") or {}
+    sha = vcs.get("sha")
+    if not (isinstance(sha, str) and sha.strip()):
+        problems.append(f"run.json has no git sha ({vcs!r})")
+    if vcs.get("dirty") is not False:
+        problems.append(f"run.json's git dirty is {vcs.get('dirty')!r}, so the sha "
+                        "does not say which code ran")
+    cfg = rj.get("config")
+    if not isinstance(cfg, Mapping):
+        raise StoreError(f"register {src}: " + "; ".join(problems + ["run.json has no config"]))
+    if not _same_path(cfg.get("save_dir"), src):
+        problems.append(f"the config's save_dir {cfg.get('save_dir')!r} is not {src}")
+    seed = cfg.get("seed")
+    if not (isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0):
+        problems.append(f"the config's seed {seed!r} is not a seed")
+    if problems:
+        raise StoreError(f"register {src}: " + "; ".join(problems))
+    run_id = training_id(REGISTERED_THREAD, REGISTERED_MODEL, REGISTERED_ARM, seed)
+    d = paths.run_dir(run_id)
+    if (d / MANIFEST).exists():
+        old = read_manifest(run_id)
+        reg = old.get("registered") or {}
+        if (old["status"] == "complete" and _same_path(reg.get("source"), src)
+                and reg.get("run_json_sha256") == rj_sha):
+            return old
+        raise StoreError(f"register {src}: the store already has {run_id} "
+                         f"({old['status']}), not registered from this run.json")
+    mm = contract.model_mismatches(REGISTERED_MODEL, REGISTERED_ARM, cfg)
+    if mm:
+        raise StoreError(f"register {src}: the config is not the contract's "
+                         f"Agent-HaSH: " + "; ".join(str(x) for x in mm))
+    # Everything that reads a file comes before the plan, so a refusal leaves
+    # no planned manifest behind.
+    steps, steps_from = _registered_steps(src, rj)
+    final_sha = file_sha256(final)
+    plan_run(run_id, "training", {
+        "config": dict(cfg),
+        "code": {"sha": sha, "snapshot": None, "branch": vcs.get("branch"),
+                 "dirty": False},
+        "note": f"registered after the fact from {rj_path}"})
+    m = read_manifest(run_id)
+    t = now_iso()
+    reason = f"registered after the fact from {rj_path}; it finished before the store"
+    job = rj.get("slurm_job_id")
+    m.update(
+        status="complete", reason=reason, started=rj.get("created"),
+        ended=rj["finished"], host=rj.get("host"), env_steps=steps,
+        slurm_jobs=[str(job)] if job else [],
+        registered={"after_the_fact": True, "source": str(src),
+                    "run_json": str(rj_path), "run_json_sha256": rj_sha,
+                    "final_checkpoint_sha256": final_sha,
+                    "env_steps_from": steps_from, "time": t})
+    m["history"].append({"status": "complete", "time": t, "reason": reason,
+                         "job": str(job) if job else None, "env_steps": steps})
+    atomic_write_json(d / MANIFEST, m)
+    make_readonly(d)
     return m
 
 
@@ -894,6 +1054,13 @@ class _GPU:
             return None
 
 
+def this_writer() -> dict:
+    """This process as a run's writer: its Slurm job (None outside Slurm),
+    host and pid."""
+    return {"job": os.environ.get("SLURM_JOB_ID") or None,
+            "host": socket.gethostname(), "pid": os.getpid()}
+
+
 class Heartbeat:
     """Writes ``heartbeat.json`` in a run directory, at most every ``every_s``.
 
@@ -915,10 +1082,14 @@ class Heartbeat:
     """
 
     def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S,
-                 clock=time.time):
+                 clock=time.time, writer: Mapping | None = None):
         self.path = Path(run_dir) / HEARTBEAT
         self.every_s = float(every_s)
         self._clock = clock
+        # Who writes: the Slurm job, host and pid, fixed when the heartbeat is
+        # made. ``on_write`` is called after every write that landed.
+        self.writer = dict(writer) if writer is not None else this_writer()
+        self.on_write = None
         self._last_t: float | None = None
         # (time, env steps) the next rate is measured from: the last write
         # that had a step count, or the first beat that did.
@@ -948,9 +1119,8 @@ class Heartbeat:
                 sps = round((steps - self._ref[1]) / (t - self._ref[0]), 3)
             rec = {"time": datetime.fromtimestamp(t, timezone.utc).isoformat(
                        timespec="seconds"),
-                   "unix": t, "every_s": self.every_s, "host": socket.gethostname(),
-                   "pid": os.getpid(),
-                   "job": os.environ.get("SLURM_JOB_ID"), "state": None,
+                   "unix": t, "every_s": self.every_s, "host": self.writer["host"],
+                   "pid": self.writer["pid"], "job": self.writer["job"], "state": None,
                    "update": None, "episode": None, "env_steps": None,
                    **self.latest, "steps_per_s": sps, **self._gpu.stats()}
             self._last_t = t
@@ -962,6 +1132,8 @@ class Heartbeat:
                 return False
             if steps is not None:
                 self._ref = (t, steps)
+            if self.on_write is not None:
+                self.on_write(rec)
             return True
 
     def _due_in(self) -> float:
@@ -999,11 +1171,13 @@ class Heartbeat:
 # later link's value must be the planned one or the recorded one.
 SEGMENT_FIELDS = frozenset({"device", "resume_every", "exit_before_slurm_end_min"})
 DERIVED_FIELDS = ("encoder_gain", "hopfield.beta", "agent.encoded_state_dim", "save_dir")
-# A heartbeat this recent, in state running and from another Slurm job, means
-# another process may still be training the run (TrainingHook.start).
-LIVE_HEARTBEAT_S = 20 * 60
-# When squeue cannot answer, a running heartbeat older than this many of its
-# own intervals (its writer's every_s) is taken as a dead job's.
+# Who may still be writing to a run (TrainingHook): the writer of a heartbeat
+# in state running, or of a start claim. Slurm decides whenever squeue
+# answers. Only when it cannot (no job id, or squeue failed twice) does the
+# record's age decide: a writer is taken as gone once its record is older than
+# STALE_HEARTBEATS of its own interval (its every_s). A hung job that squeue
+# still lists is the watchdog's to kill (runbook §9), not the store's to hand
+# over.
 STALE_HEARTBEATS = 3
 # The squeue states (%T) in which a job's process may still exist and so may
 # still write to the run. Every other state Slurm lists is an ended job's:
@@ -1013,6 +1187,9 @@ SLURM_LIVE_STATES = frozenset({
     "PENDING", "RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED",
     "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD", "RESIZING", "SIGNALING", "STOPPED"})
 SQUEUE_RETRY_S = 5.0
+# The start claim: created with O_EXCL when a job checks that nobody else is
+# training the run, and removed once its first running heartbeat is written.
+CLAIM = "start.claim"
 
 
 def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
@@ -1052,16 +1229,23 @@ def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) ->
 
 
 def _squeue_states(job: str) -> list[str] | None:
-    """The states squeue lists for ``job`` ([] once Slurm has forgotten it),
-    or None if squeue failed or timed out."""
+    """The states squeue lists for ``job`` itself ([] once Slurm has
+    forgotten it), or None if squeue failed or timed out. ``squeue -j`` with
+    an array's base id lists every task of the array, so only the line whose
+    own job id (%A) is ``job`` counts."""
     try:
-        r = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%T"],
+        r = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%A %T"],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
         return [] if "Invalid job id" in r.stderr else None
-    return r.stdout.split()
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(job):
+            out.append(parts[1])
+    return out
 
 
 def _slurm_job_alive(job: str | None) -> bool | None:
@@ -1079,36 +1263,89 @@ def _slurm_job_alive(job: str | None) -> bool | None:
     return None
 
 
+def _same_writer(rec: Mapping, me: Mapping) -> bool:
+    """Whether a heartbeat's or claim's writer is ``me``: the same Slurm job
+    when both have one, the same host and pid when neither has."""
+    job = rec.get("job")
+    if job or me.get("job"):
+        return bool(job) and bool(me.get("job")) and str(job) == str(me["job"])
+    return rec.get("host") == me.get("host") and rec.get("pid") == me.get("pid")
+
+
+def _record_key(rec: Mapping) -> tuple:
+    """What tells one heartbeat or claim from another: its writer and time."""
+    return (rec.get("job"), rec.get("host"), rec.get("pid"), rec.get("unix"))
+
+
+def _describe(rec: Mapping) -> str:
+    return (f"Slurm job {rec.get('job')}" if rec.get("job") else
+            f"a process outside Slurm (host {rec.get('host')}, pid {rec.get('pid')})")
+
+
+def writer_may_be_live(rec: Mapping, now: float | None = None) -> tuple[bool, str]:
+    """(whether the writer of ``rec`` may still be running, why). ``rec`` is a
+    heartbeat or a claim: job, host, pid, unix and every_s. Slurm decides when
+    squeue answers; otherwise the record's age against STALE_HEARTBEATS of its
+    own interval. Raises on a malformed record; callers count that as live."""
+    now = time.time() if now is None else now
+    job = rec.get("job")
+    if job:
+        alive = _slurm_job_alive(str(job))
+        if alive is True:
+            return True, f"squeue lists Slurm job {job} in a live state"
+        if alive is False:
+            return False, f"Slurm job {job} has ended"
+        unknown = f"squeue could not say whether Slurm job {job} is alive (asked twice)"
+    else:
+        unknown = f"{_describe(rec)} cannot be asked about"
+    every = float(rec.get("every_s") or HEARTBEAT_EVERY_S)
+    age = now - float(rec["unix"])
+    if not (math.isfinite(every) and every > 0 and math.isfinite(age)):
+        raise ValueError(f"every_s {rec.get('every_s')!r} or unix {rec.get('unix')!r} "
+                         "is not a usable time")
+    if age > STALE_HEARTBEATS * every:
+        return False, (f"{unknown}, and its record is {age / 60:.1f} min old, over "
+                       f"{STALE_HEARTBEATS} of its {every:g} s intervals")
+    return True, (f"{unknown}, and its record is {age / 60:.1f} min old, under "
+                  f"{STALE_HEARTBEATS} of its {every:g} s intervals")
+
+
 class TrainingHook:
     """What ``train_navigate --pm_run_dir DIR`` does with the store (B5).
 
-    ``start`` first raises RunBusy while another Slurm job may still be
-    training the run: a heartbeat in state running, under LIVE_HEARTBEAT_S
-    old, from another job that squeue lists in a live state, or that squeue
-    could not answer for while the heartbeat is under STALE_HEARTBEATS of its
-    intervals old. Nothing in the run changes then. Next it checks the
-    contract when the manifest names a contract kind (and that the kind's
-    model is the run id's), checks the config against the run id
-    (``_id_problems``), refuses a config that differs from the planned one
-    (``config_changes``: a resumed link must be the same run), moves the run
-    to running and starts the heartbeat thread.
-    ``record_derived`` records the startup fills at the first link and
-    compares later links with them. ``beat`` is called every update; the
-    thread writes a heartbeat at least every two minutes whatever the update
-    length.
+    Only one process trains a run at a time. ``claim`` creates the run's
+    start claim (CLAIM, with O_EXCL) and checks the heartbeat; it raises
+    RunBusy, and changes nothing, while another process may still be training
+    the run: the writer of another claim or of a heartbeat in state running
+    may be live (``writer_may_be_live``: squeue decides whenever it answers),
+    or the check itself failed. A claim whose writer has ended is taken over.
+    train_navigate claims before anything else can fail (its config check
+    included). ``start`` claims if that was not done, checks the contract
+    when the manifest names a contract kind (and that the kind's model is the
+    run id's), checks the config against the run id (``_id_problems``),
+    refuses a config that differs from the planned one (``config_changes``: a
+    resumed link must be the same run), checks the heartbeat again, moves the
+    run to running and starts the heartbeat thread. The claim goes once the
+    first running heartbeat is written. ``record_derived`` records the
+    startup fills at the first link and compares later links with them.
+    ``beat`` is called every update; the thread writes a heartbeat at least
+    every two minutes whatever the update length.
 
     A run ends one of three ways. ``finish`` (the trainer's TRAINING_DONE
     path) marks it complete, which makes it read-only. ``fail`` marks it
-    failed or killed with a reason. ``link_done`` (a chained link that ended
-    before its Slurm time limit, B13's LINK_DONE) leaves the status running
-    and the directory writable, and writes a heartbeat whose state is
-    ``link_done``, so the next link's ``start`` picks the run up. The trainer
-    calls ``mark_link_exit`` on B13's link-return path first, and only then
-    does a return or a SystemExit(0) end a link (train_navigate's main). The
-    heartbeat's ``state`` is running, link_done, complete, failed or killed.
+    failed or killed with a reason; a hook that never started leaves the
+    manifest alone while another process may be live. ``link_done`` (a
+    chained link that ended before its Slurm time limit, B13's LINK_DONE)
+    leaves the status running and the directory writable, and writes a
+    heartbeat whose state is ``link_done``, so the next link's ``start``
+    picks the run up. The trainer calls ``mark_link_exit`` on B13's
+    link-return path first, and only then does a return or a SystemExit(0)
+    end a link (train_navigate's main). The heartbeat's ``state`` is running,
+    link_done, complete, failed or killed.
 
     One hook per run directory per process, so the update loop and the start
-    and end of a run share the latest numbers.
+    and end of a run share the latest numbers. The hook's writer (Slurm job,
+    host, pid) is fixed when it is made.
     """
 
     _by_dir: dict[str, "TrainingHook"] = {}
@@ -1122,75 +1359,205 @@ class TrainingHook:
 
     def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S):
         self.run_dir = Path(run_dir)
-        self.heartbeat = Heartbeat(self.run_dir, every_s)
+        self.me = this_writer()
+        self.heartbeat = Heartbeat(self.run_dir, every_s, writer=self.me)
+        self.heartbeat.on_write = self._after_write
         self.update: int | None = None
         self.env_steps: int | None = None
         self.started = False
         self.ended = False
         self.link_exit = False
+        self._claim: str | None = None          # the token of the claim this hook holds
+        # The running heartbeat this hook judged to be an ended writer's, so
+        # that ``fail`` before the start does not count it as live.
+        self._ended_writer: tuple | None = None
 
     @property
     def open(self) -> bool:
         """Started in this process and not yet finished, failed or link_done."""
         return self.started and not self.ended
 
+    @property
+    def claim_path(self) -> Path:
+        return self.run_dir / CLAIM
+
+    # -- who else may be training the run ---------------------------------
+
+    def _busy(self) -> str | None:
+        """Why another process may still be training the run, from its
+        heartbeat, or None. Any error in the check counts as busy."""
+        p = self.heartbeat.path
+        try:
+            if not p.exists():
+                return None
+            hb = json.loads(p.read_text())
+            # The heartbeat this hook already judged an ended writer's is not
+            # asked about again: an ended job never comes back, and a stale
+            # record only gets older.
+            if (hb.get("state") != "running" or _same_writer(hb, self.me)
+                    or _record_key(hb) == self._ended_writer):
+                return None
+            live, why = writer_may_be_live(hb)
+        except Exception as exc:                         # noqa: BLE001 (any error is busy)
+            return (f"could not tell from heartbeat {p} whether another process is "
+                    f"still training the run ({exc!r})")
+        if not live:
+            print(f"pm: heartbeat {p} says running, but {why}; taking the run over",
+                  file=sys.stderr, flush=True)
+            self._ended_writer = _record_key(hb)
+            return None
+        return (f"heartbeat {p} says running, written by {_describe(hb)}, and {why}; "
+                "another process may still be training this run. Start it again "
+                "once that writer has ended")
+
+    def _read_claim(self, path: Path) -> dict:
+        """A claim's record; an unreadable one (a writer that died between the
+        create and the write) is a writer outside Slurm, dated by the file."""
+        try:
+            rec = json.loads(path.read_text())
+            if isinstance(rec, dict) and "unix" in rec:
+                return rec
+        except ValueError:
+            pass
+        return {"job": None, "host": None, "pid": None, "token": None,
+                "unix": path.stat().st_mtime, "every_s": HEARTBEAT_EVERY_S}
+
+    def _write_claim(self) -> bool:
+        """Create the claim with O_EXCL; False if one exists."""
+        token = f"{socket.gethostname()}-{os.getpid()}-{time.time_ns()}"
+        try:
+            fd = os.open(self.claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        self._claim = token
+        with os.fdopen(fd, "w") as f:
+            json.dump({**self.me, "unix": time.time(), "every_s": HEARTBEAT_EVERY_S,
+                       "token": token}, f)
+        return True
+
+    def _take_over(self, seen: Mapping) -> None:
+        """Remove a claim whose writer has ended. It is renamed aside first;
+        if the renamed file is not the one judged (another process replaced
+        it meanwhile), it goes back and the start is refused."""
+        aside = self.claim_path.with_name(f"{CLAIM}.ended.{time.time_ns()}")
+        try:
+            os.rename(self.claim_path, aside)
+        except FileNotFoundError:
+            return
+        got = self._read_claim(aside)
+        if (got.get("token"), got.get("unix")) != (seen.get("token"), seen.get("unix")):
+            with contextlib.suppress(FileExistsError):
+                os.link(aside, self.claim_path)
+            os.unlink(aside)
+            raise RunBusy(f"{self.run_dir.name}: another process took the start claim "
+                          f"{self.claim_path} while this one was taking an ended one over")
+        os.unlink(aside)
+
+    def claim(self) -> None:
+        """Take the run's start claim and check its heartbeat; RunBusy, with
+        nothing changed, if another process may still be training the run.
+        StoreError for a run that is not planned or is complete."""
+        if self._claim is not None:
+            return
+        name = self.run_dir.name
+        if read_manifest(self.run_dir)["status"] == "complete":
+            raise StoreError(f"{name} is complete; a complete run never changes")
+        for _ in range(3):
+            try:
+                if self._write_claim():
+                    break
+                rec = self._read_claim(self.claim_path)
+                live, why = ((False, "it is this process's own")
+                             if _same_writer(rec, self.me) else writer_may_be_live(rec))
+            except FileNotFoundError:
+                continue                                 # the holder just let go
+            except RunBusy:
+                raise
+            except Exception as exc:                     # noqa: BLE001 (any error is busy)
+                raise RunBusy(f"{name}: could not tell whether the start claim "
+                              f"{self.claim_path} is held ({exc!r})") from exc
+            if live:
+                raise RunBusy(f"{name}: {_describe(rec)} holds the start claim "
+                              f"{self.claim_path}, and {why}")
+            print(f"pm: start claim {self.claim_path}: {why}; taking it over",
+                  file=sys.stderr, flush=True)
+            self._take_over(rec)
+        else:
+            raise RunBusy(f"{name}: could not take the start claim {self.claim_path}")
+        try:
+            busy = self._busy()
+        except BaseException:
+            self._release_claim()
+            raise
+        if busy:
+            self._release_claim()
+            raise RunBusy(f"{name}: {busy}")
+
+    def _release_claim(self) -> None:
+        if self._claim is None:
+            return
+        token, self._claim = self._claim, None
+        try:
+            if json.loads(self.claim_path.read_text()).get("token") == token:
+                self.claim_path.unlink()
+        except (OSError, ValueError):
+            pass
+
+    def _after_write(self, rec: Mapping) -> None:
+        if self._claim is not None and self.started and rec.get("state") == "running":
+            self._release_claim()
+
+    def _other_may_be_live(self) -> str | None:
+        """For ``fail`` on a hook that never started: why another process may
+        be live, without asking Slurm (an interrupt may be why we are here)."""
+        try:
+            if self.claim_path.exists():
+                rec = self._read_claim(self.claim_path)
+                if rec.get("token") != self._claim:
+                    return f"{_describe(rec)} holds the start claim {self.claim_path}"
+            p = self.heartbeat.path
+            if p.exists():
+                hb = json.loads(p.read_text())
+                if (hb.get("state") == "running" and not _same_writer(hb, self.me)
+                        and _record_key(hb) != self._ended_writer):
+                    return f"heartbeat {p} says running, written by {_describe(hb)}"
+        except Exception as exc:                         # noqa: BLE001 (any error is live)
+            return f"the run's claim or heartbeat could not be read ({exc!r})"
+        return None
+
+    # -- the run's life ---------------------------------------------------
+
     def start(self, config: Any) -> None:
         m = read_manifest(self.run_dir)
-        other = self._live_elsewhere()
-        if other:
-            raise RunBusy(f"{m['run_id']}: {other}")
-        rid = parse_run_id(m["run_id"])
-        ckind = (m.get("contract") or {}).get("kind")
-        if ckind is not None:
-            contract.check(ckind, m["arm"], config, run_model=model_family(rid.model))
-        problems = _id_problems(rid, {**m, "config": config})
-        if problems:
-            raise StoreError(f"{m['run_id']}: " + "; ".join(problems))
-        if config_hash(config) != m["config_hash"]:
-            changed = config_changes(m["config"], config, m.get("derived"))
-            if changed:
-                raise StoreError(
-                    f"{m['run_id']}: the run's config differs from the planned one "
-                    f"(config hash {m['config_hash'][:12]}) in {changed}; a "
-                    "resumed link must be the same run, and a different config "
-                    "needs a different id")
-        set_status(self.run_dir, "running", job=os.environ.get("SLURM_JOB_ID"),
-                   host=socket.gethostname(), gpu=self.heartbeat._gpu.name())
+        self.claim()
+        try:
+            rid = parse_run_id(m["run_id"])
+            ckind = (m.get("contract") or {}).get("kind")
+            if ckind is not None:
+                contract.check(ckind, m["arm"], config, run_model=model_family(rid.model))
+            problems = _id_problems(rid, {**m, "config": config})
+            if problems:
+                raise StoreError(f"{m['run_id']}: " + "; ".join(problems))
+            if config_hash(config) != m["config_hash"]:
+                changed = config_changes(m["config"], config, m.get("derived"))
+                if changed:
+                    raise StoreError(
+                        f"{m['run_id']}: the run's config differs from the planned one "
+                        f"(config hash {m['config_hash'][:12]}) in {changed}; a "
+                        "resumed link must be the same run, and a different config "
+                        "needs a different id")
+            gpu = self.heartbeat._gpu.name()
+            busy = self._busy()
+            if busy:
+                raise RunBusy(f"{m['run_id']}: {busy}")
+            set_status(self.run_dir, "running", job=self.me["job"],
+                       host=self.me["host"], gpu=gpu)
+        except BaseException:
+            self._release_claim()
+            raise
         self.started, self.ended, self.link_exit = True, False, False
         self.heartbeat.beat(force=True, state="running")
         self.heartbeat.start_thread()
-
-    def _live_elsewhere(self) -> str | None:
-        """Why another Slurm job may still be training the run, or None."""
-        p = self.heartbeat.path
-        if not p.exists():
-            return None
-        hb = json.loads(p.read_text())
-        age = time.time() - float(hb.get("unix") or 0.0)
-        job, me = hb.get("job"), os.environ.get("SLURM_JOB_ID")
-        if hb.get("state") != "running" or age >= LIVE_HEARTBEAT_S or job == me:
-            return None
-        alive = _slurm_job_alive(job)
-        if alive is False:
-            return None
-        if alive is None:
-            every = float(hb.get("every_s") or HEARTBEAT_EVERY_S)
-            unknown = ("the heartbeat names no Slurm job" if not job else
-                       "squeue could not say whether that job is alive (asked twice)")
-            if age > STALE_HEARTBEATS * every:
-                print(f"pm: {unknown}, and heartbeat {p} is {age / 60:.1f} min old, "
-                      f"over {STALE_HEARTBEATS} of its {every:g} s intervals, so its "
-                      "writer is taken as gone", file=sys.stderr, flush=True)
-                return None
-            why = (f"{unknown}, and the heartbeat is under {STALE_HEARTBEATS} of its "
-                   f"{every:g} s intervals old")
-        else:
-            why = "squeue lists that job in a live state"
-        return (f"heartbeat {p} says running {age / 60:.1f} min ago from Slurm job "
-                f"{job} (host {hb.get('host')}, pid {hb.get('pid')}), not this job "
-                f"({me}), and {why}; another process may still be training this "
-                f"run. Wait until the heartbeat is over {LIVE_HEARTBEAT_S // 60} min "
-                "old, or until Slurm reports that job ended")
 
     def mark_link_exit(self) -> None:
         """The trainer is on B13's link-return path: the link ends early and the
@@ -1222,6 +1589,7 @@ class TrainingHook:
         self.ended = True
         self.heartbeat.stop_thread()
         self.heartbeat.beat(force=True, state=state)
+        self._release_claim()
 
     def finish(self) -> None:
         self._end("complete")
@@ -1232,17 +1600,29 @@ class TrainingHook:
         self._end("link_done")
 
     def fail(self, reason: str, status: str = "failed") -> None:
-        """Record a failure, unless there is no manifest to record it in or the
-        run already ended (the caller re-raises the original error either way)."""
+        """Record a failure, unless there is no manifest to record it in, the
+        run already ended, or this hook never started the run and another
+        process may be live (its claim or its running heartbeat): then the
+        run is that process's. The caller re-raises the original error."""
         self.heartbeat.stop_thread()
-        if not manifest_path(self.run_dir).exists():
-            return
-        if read_manifest(self.run_dir)["status"] not in ("planned", "running"):
-            return
-        if self.started and not self.ended:
-            self._end(status)
-        self.ended = True
-        set_status(self.run_dir, status, reason=reason[:2000], env_steps=self.env_steps)
+        try:
+            if not manifest_path(self.run_dir).exists():
+                return
+            if read_manifest(self.run_dir)["status"] not in ("planned", "running"):
+                return
+            if not self.started:
+                other = self._other_may_be_live()
+                if other:
+                    print(f"pm: not marking the run {status}, since {other}: {reason}",
+                          file=sys.stderr, flush=True)
+                    return
+            if self.started and not self.ended:
+                self._end(status)
+            self.ended = True
+            set_status(self.run_dir, status, reason=reason[:2000],
+                       env_steps=self.env_steps)
+        finally:
+            self._release_claim()
 
 
 # ---------------------------------------------------------------------------
@@ -1651,6 +2031,13 @@ def _cmd_validate(args) -> int:
     return 1 if bad else 0
 
 
+def _cmd_register_finished(args) -> int:
+    for src in args.source_dir:
+        m = register_finished_training(src)
+        print(f"{m['run_id']}: complete, registered from {m['registered']['source']}")
+    return 0
+
+
 def _cmd_index(args) -> int:
     df = build_index(nonpaper=args.nonpaper)
     path = write_index(df=df)
@@ -1674,3 +2061,9 @@ def register(subparsers) -> None:
     i.add_argument("--nonpaper", action="store_true",
                    help="also index smoke and regression runs (left out by default)")
     i.set_defaults(func=_cmd_index)
+    r = subparsers.add_parser(
+        "register-finished", help="register Agent-HaSH's finished trainings "
+        "(agent_ckpts run directories) as complete store trainings T1-agenthash-noxi-s<seed>")
+    r.add_argument("source_dir", nargs="+", help="absolute path of a run directory "
+                   "holding run.json and navigate_final.pt")
+    r.set_defaults(func=_cmd_register_finished)

@@ -201,6 +201,123 @@ def test_a_second_job_is_refused_and_the_first_job_finishes(monkeypatch, tmp_pat
     assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
 
 
+def _live_first_job(monkeypatch, tmp_path):
+    """Job 111 trains the run (started, running heartbeat, squeue RUNNING);
+    the environment is then job 222's, in a new process. Returns (argv,
+    run dir, 111's hook, the manifest as 111 left it)."""
+    contract.install()
+    d = store.run_path(RID)
+    argv = _argv(d, tmp_path)
+    cfg = tn.build_run(argv)[0]
+    store.plan_run(RID, "smoke", {"config": asdict(cfg)})
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(3, 300)
+    monkeypatch.setenv("SLURM_JOB_ID", "222")
+    monkeypatch.setattr(store, "_squeue_states",
+                        lambda job: ["RUNNING"] if job == "111" else [])
+    _new_process()
+    return argv, d, first, store.read_manifest(RID)
+
+
+def _never_validated(cfg):
+    raise AssertionError("train_navigate got past its claim")
+
+
+def _first_job_untouched(d, first, before):
+    try:
+        assert store.read_manifest(RID) == before
+        hb = json.loads((d / store.HEARTBEAT).read_text())
+        assert (hb["state"], hb["job"]) == ("running", "111")
+        assert not (d / store.CLAIM).exists()
+        first.finish()
+    finally:
+        first.heartbeat.stop_thread()
+    m = store.read_manifest(RID)
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
+
+
+def test_a_second_job_whose_config_fails_validation_leaves_the_live_run(
+        monkeypatch, tmp_path):
+    """Item 1 (c): train_navigate claims the run before validate_train_config,
+    so job 222's bad config stops at RunBusy and job 111's run is untouched.
+    With nobody else training the run, the same error fails it."""
+    argv, d, first, before = _live_first_job(monkeypatch, tmp_path)
+
+    def bad_config(cfg):
+        raise ValueError("ERROR [config]: bad")
+
+    monkeypatch.setattr(tn, "validate_train_config", bad_config)
+    with pytest.raises(store.RunBusy, match="Slurm job 111"):
+        tn.main(argv)
+    _first_job_untouched(d, first, before)
+    rid = "smoke--T0-toy-noxi-s8"
+    d2 = store.run_path(rid)
+    argv2 = _argv(d2, tmp_path)
+    store.plan_run(rid, "smoke", {"config": asdict(tn.build_run(argv2)[0])})
+    _new_process()
+    with pytest.raises(ValueError, match="bad"):
+        tn.main(argv2)
+    m = store.read_manifest(rid)
+    assert (m["status"], m["reason"]) == ("failed", "ValueError: ERROR [config]: bad")
+    assert not (d2 / store.CLAIM).exists()
+
+
+def test_a_second_job_that_cannot_read_the_heartbeat_leaves_the_live_run(
+        monkeypatch, tmp_path):
+    """Item 1 (a): heartbeat.json raises ESTALE for job 222."""
+    import errno
+    import pathlib
+    argv, d, first, before = _live_first_job(monkeypatch, tmp_path)
+    monkeypatch.setattr(tn, "validate_train_config", _never_validated)
+    real = pathlib.Path.read_text
+
+    def stale(self, *a, **k):
+        if self.name == store.HEARTBEAT:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", stale)
+    with pytest.raises(store.RunBusy, match="Stale file handle"):
+        tn.main(argv)
+    monkeypatch.setattr(pathlib.Path, "read_text", real)
+    _first_job_untouched(d, first, before)
+
+
+def test_a_second_job_with_squeue_down_and_a_bad_interval_leaves_the_live_run(
+        monkeypatch, tmp_path):
+    """Item 1 (b): squeue fails and the heartbeat's every_s is not a number,
+    so float() raises ValueError inside the liveness check."""
+    argv, d, first, before = _live_first_job(monkeypatch, tmp_path)
+    first.heartbeat.stop_thread()
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    store.atomic_write_json(d / store.HEARTBEAT, dict(hb, every_s="two minutes"))
+    monkeypatch.setattr(store, "_squeue_states", lambda job: None)
+    monkeypatch.setattr(store, "SQUEUE_RETRY_S", 0.0)
+    monkeypatch.setattr(tn, "validate_train_config", _never_validated)
+    with pytest.raises(store.RunBusy, match="could not tell"):
+        tn.main(argv)
+    store.atomic_write_json(d / store.HEARTBEAT, hb)
+    _first_job_untouched(d, first, before)
+
+
+def test_an_interrupt_during_the_squeue_wait_leaves_the_live_run(monkeypatch, tmp_path):
+    """Item 1: KeyboardInterrupt while job 222 waits on squeue. main's fail
+    (killed) comes from a hook that never started, while 111's heartbeat says
+    running, so the manifest is left alone and no claim stays behind."""
+    argv, d, first, before = _live_first_job(monkeypatch, tmp_path)
+
+    def interrupted(job):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(store, "_squeue_states", interrupted)
+    monkeypatch.setattr(tn, "validate_train_config", _never_validated)
+    with pytest.raises(KeyboardInterrupt):
+        tn.main(argv)
+    _first_job_untouched(d, first, before)
+
+
 def test_without_the_flag_main_never_touches_the_store(monkeypatch, tmp_path):
     called = []
     monkeypatch.setattr(tn, "train_navigate", lambda *a, **k: called.append(a[0]))
