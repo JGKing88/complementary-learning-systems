@@ -48,11 +48,15 @@ TRANSPLANT_FIELDS = frozenset({
 })
 
 # Environment settings that decide what the inputs mean (the view, the reward
-# inputs) or the action bounds the polar head's speed lives in.
+# inputs, the moves behind prev_action and prev_displacement), the action
+# bounds the polar head's speed lives in, or what the carried state holds at
+# a teleport. The reward inputs read goal_reward inside goal_radius of an
+# active goal and -time_penalty elsewhere.
 ENV_FIELDS = ("size", "observation_size", "wall_resolution", "distal_amp",
               "egocentric_heading", "movement_mode", "continuous_normalize",
               "continuous_scale", "min_action_norm", "max_action_norm",
-              "goal_reward", "time_penalty")
+              "speed", "goal_reward", "time_penalty", "goal_radius",
+              "goals_active", "reset_state_on_teleport")
 
 # The one tensor whose columns follow the input layout. `head_mlp` would be a
 # second; a controller with one is refused through `head_mlp_layers`.
