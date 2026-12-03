@@ -2,7 +2,7 @@
 (B7; runbook §8.2, §8.3 and §9).
 
     scripts/pm plan <tranche.yaml>                      # planned manifests, queue entries
-    scripts/pm plan <tranche.yaml> --rerun RUN_ID --reason TEXT
+    scripts/pm plan --rerun RUN_ID [--fresh] --reason TEXT
     scripts/pm launch <tranche> [--smoke] [--dry-run]   # submit trainings and workers
     scripts/pm worker --tranche T --profile P --batch B # inside a worker job
     scripts/pm worker --link RUN_ID --batch B           # inside a training link's job
@@ -60,7 +60,11 @@ TRAINING_DONE or a code error; anything else is left to the watchdog or an
 operator. A failed or killed training is continued (from its resume file)
 only after someone decided so with ``pm resume RUN --reason TEXT``
 (``store.mark_resume``); ``pm launch`` then submits its next link. A run that
-a dead link left running is resumed by ``pm launch --resume RUN``.
+a dead link left running is resumed by ``pm launch --resume RUN``. ``pm plan
+--rerun RUN --fresh --reason TEXT`` (``store.plan_run(..., fresh=True)``)
+plans a training again to start over from update 0: the store sets its
+resume point aside, and the next link starts fresh into the ``ckpts/`` that
+holds the old checkpoints, which the store retires when the trainer starts.
 
 Workers. A worker claims a run of its tranche and profile by renaming its
 queue file into ``queue/claimed/<job>/``; a rename succeeds for exactly one
@@ -71,7 +75,11 @@ start it returns the claims of jobs Slurm no longer runs (preempted,
 requeued, ended) and its own earlier claims (a requeued job keeps its id).
 A run that ran code before runs only under that code, so ``pm launch``
 submits one group of workers per code, each from the batch that recorded it,
-after that code's driver has planned the group's runs again.
+after that code's driver has planned the group's runs again. A driver never
+plans a killed run again (B6), so the worker that claims one plans it again
+with its reason before starting the driver (an infrastructure stop, runbook
+§9); the store refuses a third resubmission, and the run then goes to
+``done/`` as refused, for the watchdog or an operator.
 
 Maintenance. ``fit_window`` shortens or holds any job whose limit would cross
 2026-12-15 00:00 to 21:00 (runbook §8.2); a held job carries ``--begin`` at
@@ -101,7 +109,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import cls_paths
 
-from . import paths, store
+from . import contract, paths, store
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -866,11 +874,66 @@ class _Prepared:
     existing_record: Path | None
 
 
+def decode_parent(spec: RunSpec) -> tuple[str, Path, str, Mapping] | None:
+    """For a paper training whose contract kind forks a decode pretraining
+    (a ``pretraining`` entry: the aided lifetimes, ``ictx-aided-train``), the
+    pretraining's run id (``store.decode_parent_id``), the real path and
+    sha256 of the file it recorded, and the entry; None for any other spec.
+
+    Refuses until that training is complete with the file recorded: B15's
+    fork writes the file's path and sha256 into the lifetimes' config when
+    build_run loads it, so they are planned only after the pretraining
+    completes (in a later tranche). Smoke runs are not held to it, as the
+    store does not check them."""
+    if spec.shape != "training" or not spec.contract_kind or \
+            spec.kind in store.NONPAPER_KINDS:
+        return None
+    kspec = contract.load()["kinds"].get(spec.contract_kind) or {}
+    pre = kspec.get("pretraining")
+    if not pre:
+        return None
+    parent = store.decode_parent_id(store.parse_run_id(spec.run_id), kspec)
+    try:
+        pm = store.read_manifest(parent)
+    except (store.StoreError, OSError, ValueError):
+        pm = None
+    if pm is None or pm.get("status") != "complete":
+        raise LaunchError(
+            f"{spec.run_id}: a {spec.contract_kind} training forks the decode pretraining "
+            f"{parent}, which is {pm['status'] if pm else 'not in the store'}; its config "
+            f"carries the sha256 of the {pre['file']} that {parent} records, so plan it in "
+            f"a later tranche, once {parent} is complete")
+    rec = store.recorded_checkpoint(pm, pre["file"])
+    if rec is None:
+        raise LaunchError(f"{spec.run_id}: the decode pretraining {parent} is complete but "
+                          f"recorded no {pre['file']}")
+    return parent, Path(os.path.realpath(rec[0])), rec[1], pre
+
+
+def _decode_parent_config_problem(spec: RunSpec, cfg: Mapping, dp) -> str | None:
+    """Whether the built config forks the file ``decode_parent`` found, by
+    real path and sha256, as the store will require at plan_run (checked
+    here so pm plan writes nothing when it would refuse)."""
+    if dp is None:
+        return None
+    parent, path, sha, pre = dp
+    got, got_sha = cfg.get(pre["config_key"]), cfg.get(pre["sha256_key"])
+    if isinstance(got, str) and Path(os.path.realpath(got)) == path and got_sha == sha:
+        return None
+    return (f"{spec.run_id}: its config names {pre['config_key']} {got!r} with "
+            f"{pre['sha256_key']} {got_sha!r}, not {path} with {sha}, the {pre['file']} "
+            f"that {parent} recorded (fork it with --load_checkpoint {path})")
+
+
 def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
     prof = check_profile(spec)
     m = store.read_manifest(spec.run_id) if store.manifest_path(spec.run_id).exists() else None
     if spec.shape == "training":
+        dp = decode_parent(spec) if m is None else None
         cfg = build_training_config(spec.entry, fresh_argv(spec, prof), code_dir)
+        bad = _decode_parent_config_problem(spec, cfg, dp)
+        if bad:
+            raise LaunchError(bad)
         fields = {"config": cfg, "contract_kind": spec.contract_kind,
                   "method": spec.method, "note": spec.note}
         rec = spec.training_record()
@@ -986,32 +1049,57 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
     return 0
 
 
-def rerun(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> dict:
+def replan_fields(m: Mapping) -> dict:
+    """``store.plan_run``'s fields for planning a stopped run again from its
+    manifest. No code: plan_run keeps the code the manifest recorded and
+    would only compare a code given here with it, and a code recorded before
+    B4/B5 round 9 has no ``dirty``, which plan_run refuses for a paper run."""
+    fields = {k: m.get(k) for k in ("method", "parent_checkpoint", "testset_hash",
+                                    "final", "note") if m.get(k) is not None}
+    fields.update(config=m["config"], contract_kind=(m.get("contract") or {}).get("kind"),
+                  stream=m["stream"])
+    return fields
+
+
+def rerun(run_id: str, reason: str, *, fresh: bool = False,
+          out: Callable[[str], None] = print) -> dict:
     """Plan a failed or killed run again, after an infrastructure failure,
     with its own config and code (``store.plan_run`` logs "planned again
-    after <status> (<old reason>): <reason>" in its history). A protocol
+    after <status> (<old reason>): <reason>" in its history; it refuses a
+    run resubmitted RESUBMIT_LIMIT times already, runbook §9). A protocol
     run's queue file goes back to ``todo/``. A training planned again
     continues from its resume file when it has one (``run_link``); `pm
-    resume` is the other way to continue a failed or killed training."""
+    resume` is the other way to continue a failed or killed training.
+
+    ``fresh`` (`pm plan --rerun RUN --fresh`), for a training only: it starts
+    over from update 0. ``store.plan_run(..., fresh=True)`` sets each
+    save_dir's resume/ aside (renamed, never deleted) and logs why; a
+    training already planned again is accepted too. Its next link starts
+    fresh although ``ckpts/`` holds checkpoints (``fresh_rerun``)."""
     if not reason or not reason.strip():
         raise LaunchError("a rerun needs a reason (runbook §7.3: reruns are logged)")
     m = store.read_manifest(run_id)
-    if m["status"] not in ("failed", "killed"):
-        raise LaunchError(f"{run_id} is {m['status']}; only a failed or killed run is "
-                          "planned again")
-    fields = {k: m.get(k) for k in ("method", "parent_checkpoint", "testset_hash",
-                                    "final", "note", "code") if m.get(k) is not None}
-    fields.update(config=m["config"], contract_kind=(m.get("contract") or {}).get("kind"),
-                  stream=m["stream"])
     training = store.shape_of(m) == "training"
+    if fresh and not training:
+        raise LaunchError(f"{run_id} is a protocol run; --fresh starts a training over from "
+                          "update 0, and a protocol run is planned again without it")
+    allowed = ("failed", "killed", "planned") if fresh else ("failed", "killed")
+    if m["status"] not in allowed:
+        raise LaunchError(f"{run_id} is {m['status']}; only a failed or killed run is "
+                          "planned again" + (", or a planned training started over"
+                                             if fresh else ""))
     q = None if training else find_queue_file(run_id)
     if not training and q is None:
         raise LaunchError(f"{run_id} has no queue file to return; nothing changed (pm plan "
                           "its tranche to queue it)")
-    store.plan_run(run_id, m["kind"], fields, reason=reason)
+    after = store.plan_run(run_id, m["kind"], replan_fields(m), reason=reason, fresh=fresh)
     if training:
+        extra = {}
+        if fresh:
+            extra = {"fresh": True,
+                     "set_aside": after["history"][-1].get("set_aside") or []}
         chain_event(run_id, "rerun", reason=reason, was=m["status"],
-                    was_reason=m.get("reason"))
+                    was_reason=m.get("reason"), **extra)
     else:
         if q.parent == done_dir():
             rec = _read_json(q)
@@ -1019,8 +1107,35 @@ def rerun(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> di
             rec["history"].append({"event": "rerun", "time": store.now_iso(), "reason": reason})
             _write_json(q, rec)
             os.replace(q, todo_dir() / q.name)
-    out(f"rerun      {run_id}: planned again ({reason})")
+    if fresh:
+        moved = after["history"][-1].get("set_aside") or []
+        out(f"rerun      {run_id}: planned to start over from update 0 ({reason}); "
+            + ("set aside " + ", ".join(f"{x['from']} -> {x['to']}" for x in moved)
+               if moved else "no resume point to set aside"))
+    else:
+        out(f"rerun      {run_id}: planned again ({reason})")
     return store.read_manifest(run_id)
+
+
+def fresh_rerun(m: Mapping) -> dict | None:
+    """The history entry of a fresh rerun (``store.plan_run(..., fresh=True)``,
+    which sets the resume point aside) made since the training last moved to
+    running, or None. Only then does a link start fresh into a ``ckpts/``
+    that holds checkpoints: someone decided, with a reason, that the run
+    starts over, and the store retires the old checkpoints at that start."""
+    if m.get("status") != "planned" or store.shape_of(m) != "training":
+        return None
+    for e in reversed(m.get("history") or []):
+        if e.get("status") == "running":
+            return None
+        if "set_aside" in e:
+            return e
+    return None
+
+
+def _fresh_route(run_id: str) -> str:
+    return (f"`pm plan --rerun {run_id} --fresh --reason TEXT` starts it over from update "
+            "0 (the store sets the resume point aside and retires the old checkpoints)")
 
 
 # ---------------------------------------------------------------------------
@@ -1339,20 +1454,21 @@ def batch_profile(batch: Mapping, name: str) -> Profile:
     return Profile(**d)
 
 
+CODE_KEYS = ("sha", "snapshot", "branch", "dirty")   # what store.record_code writes
+
+
 def unrecord_code(run_id: str, code: Mapping, previous: Mapping | None) -> None:
     """Undo ``store.record_code`` when the driver it was recorded for never
     started (its Popen failed), so the run is not pinned to code it never
-    ran: the manifest's code goes back to ``previous`` (plan_run's {"sha":
-    None, ...}). The store has no call for this (B4/B5 round 8), so the
-    launcher writes the field with the store's atomic writer. Only a run
-    still planned, failed or killed, with that sha, is changed."""
+    ran: the manifest's code goes back to ``previous`` (plan_run's empty
+    code), written with the four keys record_code writes (CODE_KEYS). The
+    store has no call for this (B4/B5 rounds 8 and 9), so the launcher writes
+    the field with the store's atomic writer. Only a run still planned,
+    failed or killed, with that sha, is changed."""
     m = store.read_manifest(run_id)
     if (m.get("code") or {}).get("sha") == code.get("sha") and \
             m["status"] in ("planned", "failed", "killed"):
-        if previous is None:
-            m.pop("code", None)
-        else:
-            m["code"] = dict(previous)
+        m["code"] = {k: (previous or {}).get(k) for k in CODE_KEYS}
         _write_json(store.manifest_path(run_id), m)
 
 
@@ -1564,7 +1680,7 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         mark = resume_mark(run_id, m)
         why = (_not_resumed(run_id, m) if mark is None else None if resume_path(run_id).exists()
                else f"the run is {m['status']} and has a resume mark, but no resume file "
-                    f"{resume_path(run_id)}; pm plan --rerun plans it again")
+                    f"{resume_path(run_id)}; {_fresh_route(run_id)}")
         if why:
             chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=3,
                         note=why)
@@ -1595,21 +1711,25 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
     d = paths.run_dir(run_id)
     with contextlib.suppress(OSError):
         store.link_log(d, slurm_log(job))
+    extra = {} if mark is None else {"resume_mark": {k: mark.get(k) for k in
+                                                     ("by", "time", "reason")}}
     if resume_path(run_id).exists():
         argv, mode = continue_argv(run_id, prof, link), "continue"
     else:
         ck = checkpoint_files(run_id)
-        if ck:
+        fr = fresh_rerun(m) if ck else None
+        if ck and fr is None:
             chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=4,
                         note=f"fresh start refused: ckpts has {len(ck)} checkpoints and "
-                             "no resume file")
+                             f"no resume file; {_fresh_route(run_id)}")
             out(f"{run_id}: refusing a fresh start into {d / 'ckpts'}, which holds "
-                f"{[str(p.relative_to(d)) for p in ck[:5]]} but no resume file")
+                f"{[str(p.relative_to(d)) for p in ck[:5]]} but no resume file; "
+                f"{_fresh_route(run_id)}")
             return 4
+        if fr is not None:
+            extra["fresh_rerun"] = {"time": fr.get("time"), "reason": fr.get("reason")}
         argv, mode = fresh_argv(spec_from_record(spec), prof, link), "fresh"
     cmd = [sys.executable, "-m", spec["entry"], *argv]
-    extra = {} if mark is None else {"resume_mark": {k: mark.get(k) for k in
-                                                     ("by", "time", "reason")}}
     chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:],
                 **extra)
     out(f"pm link {link} of {run_id} ({mode}): {' '.join(shlex.quote(c) for c in cmd[2:])}")
@@ -1731,7 +1851,7 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     if mark is not None:
         if not has_resume:
             raise LaunchError(f"{m['status']} with a resume mark but no resume file "
-                              f"{resume_path(rid)}; pm plan --rerun plans it again")
+                              f"{resume_path(rid)}; {_fresh_route(rid)}")
         reason = (f"pm resume after {m['status']}, by {mark.get('by')} at "
                   f"{mark.get('time')}: {mark.get('reason')}")
     elif m["status"] == "running":
@@ -1744,11 +1864,13 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
                               f"--resume {rid}")
         reason = "chain resumed" if hb == "link_done" else "operator resume (--resume)"
     else:
-        if not has_resume and checkpoint_files(rid):
+        fr = fresh_rerun(m) if not has_resume and checkpoint_files(rid) else None
+        if not has_resume and checkpoint_files(rid) and fr is None:
             raise LaunchError(f"planned, but {paths.run_dir(rid) / 'ckpts'} already holds "
                               "checkpoints and no resume file; a fresh start would "
-                              "overwrite them")
-        reason = "fresh start" if not has_resume else "rerun from the resume file"
+                              f"overwrite them: {_fresh_route(rid)}")
+        reason = ("rerun from the resume file" if has_resume else
+                  f"fresh rerun ({fr.get('reason')})" if fr is not None else "fresh start")
         prof = batch_profile(batch, s.profile)
         if not has_resume:
             code_dir = REPO_ROOT if dry_run else Path(code["snapshot"])
@@ -2226,6 +2348,10 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     worker reruns it) until MAX_CRASHES, then done. A manifest still running
     is marked killed after a signal and failed after any other exit. Planned
     or no manifest and no signal: the driver refused before starting; done.
+    Killed with no signal and no stop: the driver refused a killed run (B6's
+    driver never plans one again; the worker plans it again before starting
+    the driver, so only a race gets here). It goes to done as refused, so it
+    never cycles between todo and a driver that refuses it.
     """
     by_signal = rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM)
     if status == "complete":
@@ -2238,6 +2364,8 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
             return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "timed_out", mark
         if stop:
             return "todo", "killed", mark
+        if status == "killed" and not by_signal:
+            return "done", "refused", None
         if status == "killed":
             return "todo", "killed", None
         return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "crashed", mark
@@ -2369,6 +2497,37 @@ class Worker:
             self.skip.add(rid)
             self._to(mine, rec, "todo")
             return False
+        return self._plan_again(rid, mine, rec)
+
+    def _plan_again(self, rid: str, mine: Path, rec: dict) -> bool:
+        """Plan a killed run again before its driver starts: B6's driver never
+        plans a stopped run again, and the store wants the reason. A killed
+        run is an infrastructure stop (preemption, a time limit, a dead node
+        or worker), which a worker reruns (runbook §8.3, §9); a failed one
+        never reaches here. The store refuses a third resubmission (B4/B5
+        round 9, every cause counts): the run then goes to done as refused."""
+        try:
+            m = store.read_manifest(rid)
+        except (store.StoreError, ValueError):
+            return True
+        if m["status"] != "killed":
+            return True
+        reason = (f"pm worker {self.job} reruns it: it was killed "
+                  f"({str(m.get('reason'))[:200]}), an infrastructure stop that a worker "
+                  "reruns (runbook §8.3, §9)")
+        try:
+            store.plan_run(rid, m["kind"], replan_fields(m), reason=reason)
+        except (store.StoreError, ValueError) as exc:
+            rec["outcome"] = "refused"
+            rec.setdefault("history", []).append(
+                {"event": "refused", "time": store.now_iso(), "job": self.job,
+                 "why": str(exc)})
+            self.out(f"refused    {rid}: {exc}")
+            self._to(mine, rec, "done")
+            return False
+        rec.setdefault("history", []).append(
+            {"event": "planned_again", "time": store.now_iso(), "job": self.job,
+             "reason": reason})
         return True
 
     # -- children ---------------------------------------------------------
@@ -2576,10 +2735,14 @@ def _gpu_stats() -> dict:
 
 def _cmd_plan(args) -> int:
     try:
+        if args.fresh and not args.rerun:
+            raise LaunchError("--fresh goes with --rerun RUN_ID")
         if args.rerun:
             for rid in args.rerun:
-                rerun(rid, args.reason or "")
+                rerun(rid, args.reason or "", fresh=args.fresh)
             return 0
+        if not args.tranche:
+            raise LaunchError("pm plan needs a tranche's YAML file, or --rerun RUN_ID")
         return plan(args.tranche)
     except (LaunchError, store.StoreError) as exc:
         print(f"pm plan: {exc}", file=sys.stderr)
@@ -2632,6 +2795,10 @@ def register(subparsers) -> None:
                    help="plan a failed or killed run again after an infrastructure "
                         "failure (needs --reason)")
     p.add_argument("--reason", help="why the run is rerun; logged in its manifest")
+    p.add_argument("--fresh", action="store_true",
+                   help="with --rerun, for a training: start it over from update 0; the "
+                        "store sets each save_dir's resume/ aside (renamed, never "
+                        "deleted) and logs why, and retires its checkpoints at the start")
     p.set_defaults(func=_cmd_plan)
     l = subparsers.add_parser("launch", help="submit a tranche's trainings and workers")
     l.add_argument("tranche", help="the tranche's YAML file or its planned name")
