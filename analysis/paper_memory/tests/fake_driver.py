@@ -128,6 +128,14 @@ def main(argv=None) -> int:
                          protocol_seed=a.protocol_seed, n_arenas=a.n_arenas,
                          episodes=a.episodes, driver_args=extra)
     rid = store.parse_run_id(a.run_id)
+    if store.manifest_path(a.run_id).exists():
+        old = store.read_manifest(a.run_id)
+        if old["status"] in store.STOPPED:
+            # B6 (round 3): a failed or killed run is never planned again by
+            # the driver; whoever reruns it plans it again with a reason.
+            print(f"fake driver: {a.run_id} is {old['status']}; not planned again here",
+                  file=sys.stderr)
+            return 2
     store.plan_run(a.run_id, rid.kind, fields)
     if a.fake_mode == "refuse":
         print("fake driver: refusing before start", file=sys.stderr)
