@@ -672,14 +672,43 @@ def _resubmissions(m: Mapping) -> list[Mapping]:
 
 
 def _resubmit_problem(m: Mapping) -> str | None:
-    """Why the stopped run ``m`` may not be resubmitted again, or None."""
+    """Why the stopped run ``m`` may not be resubmitted again without a
+    human's override (``beyond_limit``), or None."""
     done = _resubmissions(m)
     if len(done) < RESUBMIT_LIMIT:
         return None
     seen = "; ".join(f"{e.get('time')}: {str(e.get('reason'))[:200]}" for e in done)
-    return (f"{m['run_id']} was resubmitted {len(done)} times after it stopped ({seen}); "
+    rid = m["run_id"]
+    return (f"{rid} was resubmitted {len(done)} times after it stopped ({seen}); "
             f"runbook §9 allows at most {RESUBMIT_LIMIT}, so this {m.get('status')} is "
-            "reported, not resubmitted")
+            "reported, not resubmitted. A person who has read the report may go beyond "
+            f"the limit, logged: `pm plan --rerun {rid} --reason TEXT --beyond-limit` "
+            f"(store.plan_run(..., beyond_limit=True)) or `pm resume {rid} --reason TEXT "
+            "--beyond-limit` (store.mark_resume(..., beyond_limit=True)); the watchdog "
+            "never does")
+
+
+def _override(m: Mapping, beyond_limit: bool) -> dict | None:
+    """Check a resubmission of stopped run ``m`` against RESUBMIT_LIMIT.
+    Returns the override record to log when a person goes beyond it, None
+    when the limit is not reached; StoreError when it is reached without
+    ``beyond_limit``, or ``beyond_limit`` is given below it."""
+    busy = _resubmit_problem(m)
+    if busy and not beyond_limit:
+        raise StoreError(busy)
+    if beyond_limit and not busy:
+        raise StoreError(f"{m['run_id']} was resubmitted {len(_resubmissions(m))} times "
+                         f"after it stopped, under the limit of {RESUBMIT_LIMIT}; "
+                         "--beyond-limit is only for a run at the limit")
+    if not busy:
+        return None
+    return {"by": _who(), "job": os.environ.get("SLURM_JOB_ID") or None,
+            "resubmission": len(_resubmissions(m)) + 1, "limit": RESUBMIT_LIMIT}
+
+
+def _who() -> str:
+    import getpass
+    return f"{getpass.getuser()}@{socket.gethostname()}"
 
 
 def _dirty_problem(rid: RunId, code: Mapping | None) -> str | None:
@@ -782,6 +811,12 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     if planning:
         if rid.checkpoint == "final" and status != "complete":
             out.append(f"@final reads a complete training, and {parent} is {status}")
+        elif status == "planned":
+            # Its next start, from update 0 or from a resume point before the
+            # file, may write the file again: plan once it runs again.
+            out.append(f"the parent training {parent} is planned; a protocol run plans on "
+                       "a checkpoint of a running or complete training, since a planned "
+                       "one's next start may write the file again")
         if not p.is_file():
             return out + [f"parent_checkpoint {p} does not exist"]
     got = contract._cached_sha256(str(real))
@@ -789,9 +824,10 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     # registered training's, at registration).
     rec = recorded_checkpoint(pm, real.name)
     if rec is None:
-        out.append(f"the parent training {parent} recorded no sha256 for {real.name}; a "
-                   "checkpoint is read once its training recorded it "
-                   "(TrainingHook.record_checkpoint, or registration)")
+        out.append(f"the parent training {parent} recorded no sha256 for {real.name}"
+                   f"{_retired_note(pm, real.name)}; a checkpoint is read once its "
+                   "training recorded it (TrainingHook.record_checkpoint, or "
+                   "registration)")
     else:
         if not _same_path(rec[0], real):
             out.append(f"parent_checkpoint {p} is not the file {parent} recorded, {rec[0]}")
@@ -1037,7 +1073,7 @@ def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
 
 
 def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
-             fresh: bool = False) -> dict:
+             fresh: bool = False, beyond_limit: bool = False) -> dict:
     """Write the planned manifest of ``run_id`` and return it.
 
     ``fields`` holds the manifest's identity (see PLAN_FIELDS); ``config`` is
@@ -1061,7 +1097,11 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     run again (a rerun after an infrastructure failure, ``pm plan --rerun RUN
     --reason TEXT``) needs the caller's ``reason``, sets it back to planned and
     logs that in its history; a run already resubmitted RESUBMIT_LIMIT times
-    after it stopped is refused (runbook §9), and so is a running run. A paper
+    after it stopped is refused (runbook §9) unless a person passes
+    ``beyond_limit`` (`--beyond-limit`, logged with who and when), and so is a
+    running run. Planned again, a training with no resume point retires its
+    recorded checkpoints, and a protocol run whose parent no longer records
+    the sha256 it started on forgets it (``set_status``). A paper
     run's ``code`` must be a clean tree (``dirty`` False). The code of a run
     planned before its snapshot existed goes in later through
     ``record_code``.
@@ -1140,6 +1180,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
             raise StoreError(f"{run_id} ran code {old_sha}; a rerun reuses its code, "
                              f"not {new_sha}")
         if old["status"] == "planned":
+            if beyond_limit:
+                raise StoreError(f"{run_id} is planned; --beyond-limit resubmits a "
+                                 "failed or killed run")
             return set_aside_resume(run_id, reason) if fresh else old
         if old["status"] == "running":
             raise StoreError(f"{run_id} is running; mark it failed or killed first")
@@ -1153,14 +1196,14 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                 "TEXT` (store.plan_run(..., reason=...)). Runbook §9: a code error is "
                 "reported, not resubmitted; an infrastructure failure is resubmitted at "
                 f"most {RESUBMIT_LIMIT} times")
-        busy = _resubmit_problem(old)
-        if busy:
-            raise StoreError(busy)
+        _override(old, beyond_limit)
         why = f"planned again after {old['status']} ({old.get('reason')})"
-        if fresh and (d / CLAIM).exists():
-            raise RunBusy(f"{run_id}: a start claim {d / CLAIM} exists; a fresh rerun "
-                          "waits until no link is starting")
-        m = set_status(run_id, "planned", reason=f"{why}: {reason.strip()}")
+        busy = _live_claim(d) if fresh else None
+        if busy:
+            raise RunBusy(f"{run_id}: {busy}; a fresh rerun waits until no link is "
+                          "starting")
+        m = set_status(run_id, "planned", reason=f"{why}: {reason.strip()}",
+                       beyond_limit=beyond_limit)
         return set_aside_resume(run_id, reason) if fresh else m
 
     m = {
@@ -1224,25 +1267,74 @@ def _ran(m: Mapping) -> bool:
     return any(h.get("status") == "running" for h in m.get("history") or [])
 
 
-def _retire_checkpoints(m: dict, t: str) -> list[str]:
-    """Move a training's recorded checkpoints to ``retired_checkpoints`` (a
-    fresh start will write those files again from update 0, so no protocol
-    run may plan on them); return their names."""
+def _retire_checkpoints(m: dict, t: str, why: str) -> list[str]:
+    """Move a training's recorded checkpoints to ``retired_checkpoints``,
+    each with its ``name``, the time ``retired`` and ``why`` (its next start
+    trains from update 0 and writes those files again, so no protocol run may
+    plan on them); return their names."""
     cks = dict(m.get("checkpoints") or {})
     if not cks:
         return []
     m["retired_checkpoints"] = [*(m.get("retired_checkpoints") or []),
-                                *({"name": k, "retired": t, **v}
+                                *({"name": k, "retired": t, "why": why, **v}
                                   for k, v in sorted(cks.items()))]
     m["checkpoints"] = {}
     return sorted(cks)
 
 
+def _retired_note(pm: Mapping, name: str) -> str:
+    """When training ``pm`` retired its checkpoint ``name``, or ""."""
+    hits = [e for e in pm.get("retired_checkpoints") or [] if e.get("name") == name]
+    if not hits:
+        return ""
+    e = hits[-1]
+    return (f"; it retired its {name} (sha256 {e.get('sha256')}) at {e.get('retired')} "
+            f"({e.get('why')})")
+
+
+def _read_claim_file(path: Path) -> dict:
+    """A claim's record; an unreadable one (a writer that died between the
+    create and the write) has no writer and is dated by the file.
+    FileNotFoundError if there is none."""
+    try:
+        rec = json.loads(path.read_text())
+        if isinstance(rec, dict) and "unix" in rec:
+            return rec
+    except ValueError:
+        pass
+    return {"job": None, "restart": None, "host": None, "pid": None, "token": None,
+            "unix": path.stat().st_mtime, "every_s": HEARTBEAT_EVERY_S}
+
+
+def _live_claim(d: Path) -> str | None:
+    """Why the start claim of run directory ``d`` may belong to a live writer
+    (``writer_may_be_live``; any error counts as live), or None: no claim, or
+    its writer has ended."""
+    path = Path(d) / CLAIM
+    try:
+        rec = _read_claim_file(path)
+        live, why = writer_may_be_live(rec)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:                             # noqa: BLE001 (any error is busy)
+        return f"could not tell whether the start claim {path} is held ({exc!r})"
+    return f"{_describe(rec)} holds the start claim {path}, and {why}" if live else None
+
+
 def set_aside_resume(run_id: str, reason: str) -> dict:
-    """Rename each save_dir's resume/ of planned training ``run_id`` to
-    resume.set_aside.<UTC time> (never deleted), record the renames and
-    ``reason`` in a history entry, and return the manifest. Its next start
-    trains from update 0 (``plan_run(..., fresh=True)``)."""
+    """Set planned training ``run_id`` up to start over from update 0
+    (``plan_run(..., fresh=True)``) and return the manifest.
+
+    One history entry, written before anything moves, records ``reason`` and
+    retires the recorded checkpoints (``retired_checkpoints``), so no
+    protocol run plans on a file the fresh start writes again while it waits
+    in the queue. Then each save_dir's resume/ is renamed to
+    resume.set_aside.<UTC time> (never deleted), and the entry's
+    ``set_aside`` gains each rename as it is made, so a failure part way
+    leaves every rename made logged. Refused while a live writer holds the
+    start claim (``_live_claim``); a dead writer's claim is left for the
+    next start to take over.
+    """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError(f"{run_id}: setting the resume point aside needs a reason")
     d = paths.run_dir(run_id)
@@ -1250,27 +1342,30 @@ def set_aside_resume(run_id: str, reason: str) -> dict:
     if m["status"] != "planned" or shape_of(m) != "training":
         raise StoreError(f"{run_id} is a {m['status']} {shape_of(m)} run; only a "
                          "planned training's resume point is set aside")
-    if (d / CLAIM).exists():
-        raise RunBusy(f"{run_id}: a start claim {d / CLAIM} exists; the resume point "
-                      "is set aside only while no link is starting")
+    busy = _live_claim(d)
+    if busy:
+        raise RunBusy(f"{run_id}: {busy}; the resume point is set aside only while no "
+                      "link is starting")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    moved = []
-    for sd in _save_dirs(m):
-        src = sd / RESUME_POINT[0]
-        if not src.exists():
-            continue
-        dst, n = sd / f"{RESUME_POINT[0]}.set_aside.{stamp}", 1
-        while dst.exists():
-            dst, n = sd / f"{RESUME_POINT[0]}.set_aside.{stamp}.{n}", n + 1
-        os.rename(src, dst)
-        moved.append({"from": str(src), "to": str(dst)})
-    note = ("set aside for a fresh start: " + ", ".join(
-        f"{x['from']} -> {x['to']}" for x in moved) if moved else
-        "a fresh start: no resume point to set aside")
-    m["history"].append({"status": m["status"], "time": now_iso(),
-                         "reason": f"{note}: {reason.strip()}", "job": None,
-                         "env_steps": None, "set_aside": moved})
+    todo = [sd / RESUME_POINT[0] for sd in _save_dirs(m) if (sd / RESUME_POINT[0]).exists()]
+    t = now_iso()
+    retired = _retire_checkpoints(m, t, f"set aside for a fresh start: {reason.strip()}")
+    note = ("set aside for a fresh start" if todo else
+            "a fresh start: no resume point to set aside")
+    if retired:
+        note += f"; its recorded checkpoints {retired} are retired"
+    entry = {"status": m["status"], "time": t, "reason": f"{note}: {reason.strip()}",
+             "job": None, "env_steps": None, "set_aside": [],
+             "retired_checkpoints": retired}
+    m["history"].append(entry)
     atomic_write_json(d / MANIFEST, m)
+    for src in todo:
+        dst, n = src.parent / f"{RESUME_POINT[0]}.set_aside.{stamp}", 1
+        while dst.exists():
+            dst, n = src.parent / f"{RESUME_POINT[0]}.set_aside.{stamp}.{n}", n + 1
+        os.rename(src, dst)
+        entry["set_aside"].append({"from": str(src), "to": str(dst)})
+        atomic_write_json(d / MANIFEST, m)
     return m
 
 
@@ -1278,7 +1373,7 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                env_steps: int | None = None, job: str | None = None,
                host: str | None = None, gpu: str | None = None,
                resume_from: str | os.PathLike | None = None,
-               resume_update: int | None = None) -> dict:
+               resume_update: int | None = None, beyond_limit: bool = False) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
@@ -1291,7 +1386,12 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     entry's ``resumed_from``. A training that ran before and moves to running
     without one starts from update 0: the reason says so, and its recorded
     checkpoints move to ``retired_checkpoints``, so no protocol run plans on
-    a file the new attempt will write again. Running records the
+    a file the new attempt will write again. failed or killed -> planned needs
+    a reason and stays within RESUBMIT_LIMIT unless ``beyond_limit``; a
+    training planned again with no resume point retires its checkpoints
+    then, not at its later start, and a protocol run whose parent no longer
+    records the sha256 it first started on (retired or written again) has
+    its ``parent_checkpoint_sha256`` cleared, with a note. Running records the
     Slurm job (one per segment), host and GPU and the first start, and for a
     protocol run that reads a checkpoint, the sha256 of the real file
     (``parent_checkpoint_sha256``); a later move to running refuses a file
@@ -1313,9 +1413,10 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         if not (isinstance(reason, str) and reason.strip()):
             raise StoreError(f"{m['run_id']}: {old} -> planned needs the reason it runs "
                              f"again (`pm plan --rerun {m['run_id']} --reason TEXT`)")
-        busy = _resubmit_problem(m)
-        if busy:
-            raise StoreError(busy)
+    override = _override(m, beyond_limit) if status == "planned" and old in STOPPED else None
+    if beyond_limit and override is None and not (status == "planned" and old in STOPPED):
+        raise StoreError(f"{m['run_id']}: beyond_limit applies to failed or killed -> "
+                         "planned")
     mark = None
     t = now_iso()
     where = None if resume_from is None else os.path.abspath(resume_from)
@@ -1325,13 +1426,32 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         mark = _resume_mark_for(d, m, resume_from)
         why = (f"resumed from {where}{at} after it was {old} "
                f"({str(m.get('reason'))[:300]}); pm resume by {mark['by']} at "
-               f"{mark['time']}: {mark['reason']}")
+               f"{mark['time']}: {mark['reason']}"
+               + (f"; beyond the runbook §9 limit of {RESUBMIT_LIMIT} resubmissions"
+                  if mark.get("beyond_limit") else ""))
     elif status == "running" and where is not None:
         why = f"resumed from {where}{at}"
     elif status == "running" and _ran(m) and shape_of(m) == "training":
-        retired = _retire_checkpoints(m, t)
+        retired = _retire_checkpoints(m, t, "started again from update 0 without a "
+                                      "resume point")
         why = ("started again from update 0 without a resume point"
                + (f"; its recorded checkpoints {retired} are retired" if retired else ""))
+    cleared = None
+    if status == "planned" and old in STOPPED:
+        notes = []
+        if override is not None:
+            notes.append(f"beyond the runbook §9 limit of {RESUBMIT_LIMIT} resubmissions "
+                         f"(this is number {override['resubmission']}), by {override['by']}")
+        if shape_of(m) == "training" and not _resume_points(m):
+            retired = _retire_checkpoints(m, t, "planned again with no resume point, so "
+                                          "it starts from update 0")
+            if retired:
+                notes.append(f"it has no resume point, so it starts from update 0 and its "
+                             f"recorded checkpoints {retired} are retired")
+        cleared = _stale_parent_sha(m)
+        if cleared is not None:
+            notes.append(cleared[1])
+        why = "; ".join(notes) or None
     if why is not None:
         reason = f"{reason}; {why}" if reason else why
     if status == "running":
@@ -1353,10 +1473,16 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if status == "running" and where is not None:
         entry["resumed_from"] = {"path": where, "update": (
             None if resume_update is None else int(resume_update))}
+    if override is not None:
+        entry["beyond_limit"] = override
+    if cleared is not None:
+        entry["parent_checkpoint_sha256_cleared"] = cleared[0]
     if mark is not None:
         entry["resume"] = {"from": where, "by": mark["by"],
                            "job": mark.get("job"), "time": mark["time"],
                            "reason": mark["reason"]}
+        if mark.get("beyond_limit"):
+            entry["resume"]["beyond_limit"] = mark["beyond_limit"]
     m["history"].append(entry)
     atomic_write_json(d / MANIFEST, m)
     if mark is not None:
@@ -1381,7 +1507,7 @@ def _failure_of(m: Mapping) -> dict:
             "reason": last.get("reason")}
 
 
-def mark_resume(run: str | os.PathLike, reason: str) -> dict:
+def mark_resume(run: str | os.PathLike, reason: str, beyond_limit: bool = False) -> dict:
     """Decide that a failed or killed training may run again from its resume
     point (`pm resume RUN --reason TEXT`); return the mark.
 
@@ -1394,7 +1520,10 @@ def mark_resume(run: str | os.PathLike, reason: str) -> dict:
     run left running by a dead link needs no mark. Refuses a run that is not
     failed or killed, a protocol run (planned again instead, `pm plan
     --rerun`), an empty reason, a second mark for the same failure, and a run
-    already resubmitted RESUBMIT_LIMIT times after it stopped (runbook §9).
+    already resubmitted RESUBMIT_LIMIT times after it stopped (runbook §9)
+    unless a person passes ``beyond_limit`` (`--beyond-limit`): the mark then
+    records who went beyond the limit, and so does the continuation's
+    history entry. The watchdog never passes it.
     """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError("pm resume needs a reason (runbook §7.3: reruns are logged)")
@@ -1406,20 +1535,17 @@ def mark_resume(run: str | os.PathLike, reason: str) -> dict:
     if m["status"] not in STOPPED:
         raise StoreError(f"{m['run_id']} is {m['status']}; pm resume answers a failed "
                          "or killed run (a run a dead link left running needs none)")
-    busy = _resubmit_problem(m)
-    if busy:
-        raise StoreError(busy)
+    override = _override(m, beyond_limit)
     failure = _failure_of(m)
     old = _read_mark(d)
     if old is not None and old.get("answers") == failure:
         raise StoreError(f"{m['run_id']} already has a resume mark for this failure, by "
                          f"{old.get('by')} at {old.get('time')}: {old.get('reason')}")
-    import getpass
-
-    mark = {"run_id": m["run_id"], "reason": reason.strip(),
-            "by": f"{getpass.getuser()}@{socket.gethostname()}",
+    mark = {"run_id": m["run_id"], "reason": reason.strip(), "by": _who(),
             "job": os.environ.get("SLURM_JOB_ID") or None, "time": now_iso(),
             "answers": failure}
+    if override is not None:
+        mark["beyond_limit"] = override
     atomic_write_json(d / RESUME_MARK, mark)
     return mark
 
@@ -1457,6 +1583,32 @@ def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
     return mark
 
 
+def _stale_parent_sha(m: dict) -> tuple[str, str] | None:
+    """A protocol run planned again whose parent training no longer records
+    the sha256 it first started on (the parent retired the file, or wrote it
+    again): clear ``parent_checkpoint_sha256``, so its next start records the
+    file the parent records now, and return (the old sha256, a note)."""
+    sha = m.get("parent_checkpoint_sha256")
+    ckpt = m.get("parent_checkpoint")
+    parent = m.get("parent")
+    if (shape_of(m) != "protocol" or sha is None or not isinstance(parent, str)
+            or not isinstance(ckpt, (str, os.PathLike))):
+        return None
+    name = Path(os.path.realpath(ckpt)).name
+    try:
+        pm = read_manifest(parent)
+    except (StoreError, OSError, ValueError):
+        return None
+    rec = recorded_checkpoint(pm, name)
+    if rec is not None and rec[1] == sha:
+        return None
+    now = ("records no sha256 for it" + _retired_note(pm, name) if rec is None else
+           f"records sha256 {rec[1]} for it now (written again)")
+    m["parent_checkpoint_sha256"] = None
+    return sha, (f"parent_checkpoint_sha256 {sha} cleared: the parent training {parent} "
+                 f"{now}, so the next start records the file it records then")
+
+
 def _record_parent_sha(m: dict) -> None:
     """At a protocol run's move to running: record the sha256 of its
     checkpoint (the real file, symlinks resolved), or check it against the
@@ -1476,12 +1628,14 @@ def _record_parent_sha(m: dict) -> None:
         raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, not "
                          f"{old}, which it had when the run first started")
     if m.get("kind") == "protocol" and isinstance(m.get("parent"), str):
-        rec = recorded_checkpoint(read_manifest(m["parent"]), Path(real).name)
+        pm = read_manifest(m["parent"])
+        rec = recorded_checkpoint(pm, Path(real).name)
         if rec is None or rec[1] != sha:
             raise StoreError(
                 f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, but its "
                 f"training {m['parent']} recorded "
-                + ("no sha256 for it" if rec is None else f"{rec[1]}"))
+                + ("no sha256 for it" + _retired_note(pm, Path(real).name)
+                   if rec is None else f"{rec[1]}"))
     m["parent_checkpoint_sha256"] = sha
 
 
@@ -1990,7 +2144,8 @@ class Heartbeat:
 # a checkpoint holding the filled ones. ``TrainingHook.record_derived`` writes
 # the filled values into the manifest (``derived``) at the first link, and a
 # later link's value must be the planned one or the recorded one.
-SEGMENT_FIELDS = frozenset({"device", "resume_every", "exit_before_slurm_end_min"})
+SEGMENT_FIELDS = frozenset({"device", "resume_every", "exit_before_slurm_end_min",
+                            "decode_pretrain_resume_every"})
 DERIVED_FIELDS = ("encoder_gain", "hopfield.beta", "agent.encoded_state_dim", "save_dir")
 # Who may still be writing to a run (TrainingHook): the writer of a heartbeat
 # in state running, or of a start claim (``writer_may_be_live``). For a writer
@@ -2369,16 +2524,8 @@ class TrainingHook:
                 "once that writer has ended")
 
     def _read_claim(self, path: Path) -> dict:
-        """A claim's record; an unreadable one (a writer that died between the
-        create and the write) has no writer and is dated by the file."""
-        try:
-            rec = json.loads(path.read_text())
-            if isinstance(rec, dict) and "unix" in rec:
-                return rec
-        except ValueError:
-            pass
-        return {"job": None, "restart": None, "host": None, "pid": None, "token": None,
-                "unix": path.stat().st_mtime, "every_s": HEARTBEAT_EVERY_S}
+        """A claim's record (``_read_claim_file``)."""
+        return _read_claim_file(path)
 
     def _write_claim(self) -> bool:
         """Create the claim with O_EXCL; False if one exists. A claim whose
@@ -2994,9 +3141,9 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     problems += _nonpaper_testset_problems(rid, c.get("kind"), m)
     problems += _registered_problems(m)
     problems += _checkpoint_problems(m)
-    if (m.get("code") or {}).get("dirty") is True and rid.kind not in NONPAPER_KINDS:
-        problems.append(f"its recorded code {m['code'].get('sha')} is a dirty tree, so the "
-                        "sha does not say which code ran")
+    dirty = _dirty_problem(rid, m.get("code"))
+    if dirty:
+        problems.append(dirty)
     return problems
 
 
@@ -3198,7 +3345,7 @@ def _cmd_register_finished(args) -> int:
 
 
 def _cmd_resume(args) -> int:
-    mark = mark_resume(args.run_id, args.reason)
+    mark = mark_resume(args.run_id, args.reason, beyond_limit=args.beyond_limit)
     print(f"{args.run_id}: resume mark by {mark['by']} at {mark['time']} for its "
           f"{mark['answers']['status']} ({mark['answers']['reason']}); the next "
           "continuation from its resume point consumes it")
@@ -3239,4 +3386,8 @@ def register(subparsers) -> None:
         "resume point; the next continuation consumes the mark and logs it")
     m.add_argument("run_id")
     m.add_argument("--reason", required=True, help="why it may run again; logged")
+    m.add_argument("--beyond-limit", action="store_true",
+                   help="resubmit a run already resubmitted the runbook §9 limit of "
+                   f"{RESUBMIT_LIMIT} times after it stopped; a person's decision, "
+                   "logged with who and when (the watchdog never passes it)")
     m.set_defaults(func=_cmd_resume)

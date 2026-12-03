@@ -185,8 +185,9 @@ block in `config.py` with a comment naming the build, and keep edits to
   sha is a no-op, another sha is refused. A paper run's code must say
   `dirty` False, at record_code and in plan_run's `code` (a dirty or unknown
   tree's sha does not say which code ran); smoke and regression runs may
-  record a dirty tree, which the validator warns about. The validator fails
-  a paper manifest whose recorded code is dirty.
+  record a dirty tree, which the validator warns about. The validator
+  applies the same rule, so it fails a paper manifest whose recorded code is
+  dirty or does not say.
 - Planning a failed or killed run again needs the caller's reason,
   `plan_run(..., reason=TEXT)` (`pm plan --rerun RUN --reason TEXT`), for
   trainings and protocol runs alike; without one plan_run refuses and the
@@ -201,6 +202,15 @@ block in `config.py` with a comment naming the build, and keep edits to
   free text. A dead link's takeover (SIGKILL, node failure, preemption, a
   link's timeout) continues a running run and is not counted here; the
   watchdog's own count covers it.
+- The limit binds automated resubmissions. Past it the run is reported, and
+  a person who read the report may go on with an explicit override:
+  `pm resume RUN --reason TEXT --beyond-limit`
+  (`mark_resume(..., beyond_limit=True)`) or `pm plan --rerun RUN --reason
+  TEXT --beyond-limit` (`plan_run(..., beyond_limit=True)`; B7 wires the
+  flag). The history entry records `beyond_limit: {by, job, resubmission,
+  limit}` (for pm resume, under `resume`), and its reason says so. The
+  override is refused below the limit, and every later resubmission needs it
+  again. The watchdog and the launcher's automatic paths never pass it.
 - `train_navigate --pm_run_dir` claims the run (`start.claim`, created with
   O_EXCL) before it checks its config. While another writer may be live it
   stops with `RunBusy` and changes nothing. A writer is its Slurm job,
@@ -226,22 +236,41 @@ block in `config.py` with a comment naming the build, and keep edits to
   continues from the resume point, or starts over through the store's
   fresh route, `pm plan --rerun RUN --fresh --reason TEXT`
   (`store.plan_run(..., reason=..., fresh=True)`, B7 wires the flag). It
-  plans the run again and renames each save_dir's `resume/` to
-  `resume.set_aside.<UTC time>`, never deleting it; a history entry records
-  each rename (`set_aside: [{from, to}]`) and the reason. It refuses a
-  protocol run, a run never planned, a running run, an empty reason, and a
-  run with a start claim. Nobody moves resume points by hand.
-  `ResumeRequired` names this route when the run is planned.
+  plans the run again, writes one history entry with the reason, retires the
+  recorded checkpoints in that same write, then renames each save_dir's
+  `resume/` to `resume.set_aside.<UTC time>`, never deleting it, adding each
+  rename to the entry's `set_aside: [{from, to}]` as it is made. It refuses
+  a protocol run, a run never planned, a running run, an empty reason, and a
+  run whose start claim may belong to a live writer (`writer_may_be_live`);
+  a dead writer's claim is left for the next start to take over. Nobody
+  moves resume points by hand. `ResumeRequired` names this route when the
+  run is planned.
 - Every move to running with a resume point records
   `resumed from <path> at u<N>` in the history entry's reason and
   `resumed_from: {path, update}` in the entry (`set_status(...,
   resume_from, resume_update)`; the hook passes the update train_navigate
-  read from the checkpoint). A training that ran before and moves to running
-  without one says `started again from update 0 without a resume point`,
-  and its recorded `checkpoints` move to `retired_checkpoints` (each entry
-  with its `name` and the time `retired`). A protocol run then cannot plan
-  on a file the new attempt will write again; the new attempt records it
-  again when it writes it.
+  read from the checkpoint). A training whose next start trains from update
+  0 moves its recorded `checkpoints` to `retired_checkpoints` (each entry
+  with its `name`, the time `retired` and `why`) as soon as that is known:
+  at a fresh rerun's set-aside, at a re-plan with no resume point, and at a
+  move to running without one (a first link that died before its first
+  resume point). A protocol run then cannot plan on a file the new attempt
+  will write again, and the new attempt records the file again when it
+  writes it. Every "recorded no sha256" refusal names when the parent
+  retired the file.
+- A protocol run plans only on a checkpoint of a running or complete
+  training (`@final` needs complete). A planned parent is refused: its next
+  start, from update 0 or from a resume point before the file, may write the
+  file again. Plan once it runs again.
+- A protocol run planned again whose parent no longer records the sha256 it
+  first started on (the file was retired, or written again) has
+  `parent_checkpoint_sha256` cleared; the history entry says why and keeps
+  the old value under `parent_checkpoint_sha256_cleared`. Its next start
+  records the file the parent records then. plan_run still needs the parent
+  to record the file, so such a rerun waits until the parent runs again and
+  writes it.
+- `decode_pretrain_resume_every` is a segment field: a decode continuation
+  may change it (B15's `_CONTINUE_LINK`).
 - `record_checkpoint` builds the training's directories from the run
   directory it was given and the manifest it read, so a PM_ROOT that
   differs from the run's store does not stop the training at its first step
