@@ -66,13 +66,13 @@ def _train(env, run_dir: Path | None, save_dir: Path, *extra, check=True):
                 env, check=check)
 
 
-def _plan(rid: str, env, save: str = "ckpts", **fields) -> Path:
+def _plan(rid: str, env, save: str | None = "ckpts", *extra, **fields) -> Path:
     """Plan a smoke run with the config its command line builds, as a
     launcher does; the hook refuses a run whose config differs from it."""
     import hopfield_nav.train_navigate as tn
 
     d = store.run_path(rid)
-    cfg = asdict(tn.build_run(_argv(env, d, d / save))[0])
+    cfg = asdict(tn.build_run(_argv(env, d, d / (save or "ckpts"), *extra))[0])
     store.plan_run(rid, store.parse_run_id(rid).kind, {"config": cfg, **fields})
     return d
 
@@ -204,3 +204,127 @@ def test_a_real_link_return_leaves_the_run_running_and_the_next_link_ends_it(env
     assert m["env_steps"] == hb["env_steps"] > 0
     assert store.writable_paths(d) == [] and not (d / store.CLAIM).exists()
     assert store.validate(rid).valid
+
+
+# ---------------------------------------------------------------------------
+# Round 7 item 7: a link that dies without LINK_DONE
+# ---------------------------------------------------------------------------
+
+LONG = ("--schedule", "task:12,visits=2", "--resume_every", "1")
+
+
+def _fake_squeue(tmp_path, env):
+    """squeue as Slurm answers for a job it has forgotten, first on PATH, so
+    the test never asks the real scheduler about job 777."""
+    b = tmp_path / "bin"
+    b.mkdir(exist_ok=True)
+    f = b / "squeue"
+    f.write_text("#!/bin/sh\necho 'slurm_load_jobs error: Invalid job id specified' >&2\n"
+                 "exit 1\n")
+    f.chmod(0o755)
+    return dict(env, PATH=f"{b}{os.pathsep}{env['PATH']}")
+
+
+def _signalled_link(env, d, sig) -> subprocess.CompletedProcess:
+    """Run the first link of a 12-update run and send it ``sig`` once its
+    first resume point is written."""
+    latest = d / "ckpts" / "resume" / "latest.pt"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "hopfield_nav.train_navigate",
+         *_argv(env, d, d / "ckpts", *LONG)], cwd=REPO_ROOT,
+        env={k: v for k, v in env.items() if not k.startswith("_")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 300
+    while not latest.exists() and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.05)
+    assert proc.poll() is None, "the link ended before its first resume point"
+    assert latest.exists()
+    proc.send_signal(sig)
+    out, err = proc.communicate(timeout=120)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _continue(env, d, **over):
+    return _run(["hopfield_nav.train_navigate", "--continue_from",
+                 str(d / "ckpts" / "resume" / "latest.pt")], dict(env, **over))
+
+
+def _ends_complete(rid, d, statuses, jobs):
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert [h["status"] for h in m["history"]] == statuses
+    assert m["slurm_jobs"] == jobs
+    assert (hb["state"], hb["update"]) == ("complete", 12)
+    assert m["env_steps"] == hb["env_steps"] > 0
+    assert store.writable_paths(d) == [] and not (d / store.CLAIM).exists()
+    assert store.validate(rid).valid
+    return m
+
+
+def test_a_link_killed_by_sigterm_is_requeued_under_its_job_id(env, tmp_path):
+    """Preemption with --requeue: SIGTERM, which train_navigate does not
+    catch, ends the link without LINK_DONE. The run stays running with a
+    running heartbeat. Slurm requeues the job under the same id; the next
+    link continues from resume/latest.pt, records the interruption, and ends
+    the run complete."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s11"
+    env = _fake_squeue(tmp_path, env)
+    d = _plan(rid, env, None, *LONG)
+    proc = _signalled_link(env, d, signal.SIGTERM)
+    assert proc.returncode == -signal.SIGTERM, proc.stderr[-2000:]
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (m["status"], m["ended"]) == ("running", None)
+    assert (hb["state"], hb["job"], hb["restart"]) == ("running", "777", 0)
+    _continue(env, d, SLURM_RESTART_COUNT="1")
+    m = _ends_complete(rid, d, ["planned", "running", "running", "complete"], ["777"])
+    why = m["history"][2]["reason"]
+    assert "Slurm job 777" in why and "stopped without LINK_DONE" in why
+    assert "Slurm requeued job 777 since it wrote (restart 0 -> 1)" in why
+    assert why.endswith(f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'}")
+
+
+def test_a_link_killed_hard_is_resumed_by_another_job(env, tmp_path):
+    """SIGKILL (the OOM killer, a node failure): nothing runs after it. The
+    operator's pm launch --resume submits another job, which takes the run
+    over once squeue no longer knows job 777, continues from the resume
+    point and ends it complete."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s12"
+    env = _fake_squeue(tmp_path, env)
+    d = _plan(rid, env, None, *LONG)
+    proc = _signalled_link(env, d, signal.SIGKILL)
+    assert proc.returncode == -signal.SIGKILL
+    assert store.read_manifest(rid)["status"] == "running"
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "running"
+    _continue(env, d, SLURM_JOB_ID="778")
+    m = _ends_complete(rid, d, ["planned", "running", "running", "complete"], ["777", "778"])
+    why = m["history"][2]["reason"]
+    assert "Slurm job 777" in why and "stopped without LINK_DONE" in why
+    assert "Slurm job 777 has ended" in why
+
+
+def test_an_interrupted_link_is_killed_and_continues_from_its_resume_point(env, tmp_path):
+    """SIGINT raises KeyboardInterrupt, and the run is marked killed. A
+    continuation from its resume point may run it again (killed -> running,
+    with the reason); a fresh start may not."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s13"
+    d = _plan(rid, env, None, *LONG)
+    proc = _signalled_link(env, d, signal.SIGINT)
+    assert proc.returncode != 0
+    m = store.read_manifest(rid)
+    assert m["status"] == "killed" and m["reason"].startswith("KeyboardInterrupt")
+    fresh = _train(dict(env, SLURM_JOB_ID="779"), d, d / "ckpts", *LONG, check=False)
+    assert fresh.returncode != 0 and "plan it again first" in fresh.stderr
+    assert store.read_manifest(rid)["status"] == "killed"
+    _continue(env, d, SLURM_JOB_ID="779")
+    m = _ends_complete(rid, d, ["planned", "running", "killed", "running", "complete"],
+                       ["777", "779"])
+    assert m["history"][3]["reason"].startswith(
+        f"resumed from {d / 'ckpts' / 'resume' / 'latest.pt'} after it was killed: "
+        "KeyboardInterrupt")

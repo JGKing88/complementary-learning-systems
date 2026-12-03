@@ -1161,7 +1161,7 @@ def train_navigate(
         pm.claim()
     validate_train_config(cfg)
     if pm is not None:
-        pm.start(cfg)
+        pm.start(cfg, resume_from=(resume_ck or {}).get("_path"))
     warn_if_offcell_stores(cfg.env, where="train_navigate")
     # Before the encoder loads and the 12 GB scaffold builds: a refresh cadence
     # without --env_generator has nowhere to draw from, and finding that out
@@ -1347,6 +1347,10 @@ def train_navigate(
     if transplant_report is not None and cfg.warm_start_only:
         inweights.finish_warm_start_only(cfg, agent, ckpt_world, refresher,
                                          transplant_report)
+        if pm is not None:
+            # --pm_run_dir: the run is complete, at 0 environment steps (the
+            # contract's iw-transplant trains nothing).
+            pm.finish(env_steps=0)
         if cfg.use_wandb:
             import wandb
             wandb.finish()

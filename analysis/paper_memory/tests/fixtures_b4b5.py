@@ -215,19 +215,54 @@ def pretraining_id(protocol_run: str) -> str:
     return store.training_id(rid.thread, f"iw-{name}", rid.arm, rid.seed)
 
 
-def parent_checkpoint(protocol_run: str, parent: str | None = None) -> str:
-    """Plan ``parent`` (by default the protocol run's ``pretraining_id``) as
-    an iw training (contract kind iw-pretrain, its save_dir the run's
-    ckpts/) and return the checkpoint the protocol run's label names there."""
+def make_parent(tid: str, label: str = "final", status: str = "complete",
+                kind: str = "iw-pretrain", cfg: dict | None = None,
+                body: bytes | None = None) -> str:
+    """Plan the training ``tid`` under contract kind ``kind`` (its save_dir
+    the run's ckpts/), write the checkpoint file of ``label`` there, move it
+    to ``status`` and return the file's path. Already planned: only the
+    file is written (if missing) and the path returned."""
+    t = store.parse_run_id(tid)
+    ckpts = paths.run_dir(tid) / "ckpts"
+    f = ckpts / store.checkpoint_file(label, t.thread)
+    if not (paths.run_dir(tid) / store.MANIFEST).exists():
+        if cfg is None:
+            cfg = transplant_config(t.arm) if kind == "iw-transplant" else iw_config(t.arm)
+        cfg["seed"], cfg["arena_stream"] = t.seed, stream_file(t.seed)
+        cfg["save_dir"] = str(ckpts)
+        store.plan_run(tid, "training", {"config": cfg, **(
+            {"contract_kind": kind} if kind else {})})
+    if not f.exists() and store.read_manifest(tid)["status"] != "complete":
+        ckpts.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(body if body is not None else f"checkpoint {tid} {label}".encode())
+    m = store.read_manifest(tid)
+    if status != m["status"]:
+        if status in ("running", "complete", "failed", "killed") and m["status"] == "planned":
+            store.set_status(tid, "running", job="100")
+        if status == "complete":
+            store.set_status(tid, "complete",
+                             env_steps=0 if kind == "iw-transplant" else 1_000_000)
+        elif status in ("failed", "killed"):
+            store.set_status(tid, status, reason="test: an infrastructure failure")
+    return str(f)
+
+
+def parent_checkpoint(protocol_run: str, parent: str | None = None,
+                      status: str = "complete") -> str:
+    """Make ``parent`` (by default the protocol run's ``pretraining_id``) an
+    iw training (``make_parent``: iw-pretrain, or iw-transplant for an ahc
+    parent) holding the checkpoint the protocol run's label names, and
+    return that file's path."""
     rid = store.parse_run_id(protocol_run)
     tid = parent or pretraining_id(protocol_run)
-    t = store.parse_run_id(tid)
-    cfg = iw_config(t.arm)
-    cfg["seed"], cfg["arena_stream"] = t.seed, stream_file(t.seed)
-    cfg["save_dir"] = str(paths.run_dir(tid) / "ckpts")
-    store.plan_run(tid, "training", {"config": cfg, "contract_kind": "iw-pretrain"})
-    return str(paths.run_dir(tid) / "ckpts" / store.checkpoint_file(rid.checkpoint,
-                                                                     rid.thread))
+    kind = "iw-transplant" if store.parse_run_id(tid).model.endswith("-ahc") else "iw-pretrain"
+    return make_parent(tid, rid.checkpoint, status=status, kind=kind)
+
+
+def parent_config(protocol_run: str, parent: str | None = None) -> dict:
+    """The config the parent training's manifest holds: a protocol run's
+    train_config."""
+    return store.read_manifest(parent or pretraining_id(protocol_run))["config"]
 
 
 def pretraining(protocol_run: str, parent: str | None = None) -> str:
@@ -262,13 +297,14 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
     final = rid.protocol_seed < 9001
     sha = (registered_testset(stream=rid.seed, seed=rid.protocol_seed) if final else
            registered_testset(stream=rid.seed, kind="tune", seed=rid.protocol_seed, n=10))
-    cfg = protocol_config("iw", iw_config(rid.arm), sha, n_arenas=rid.n_arenas,
+    ckpt = parent_checkpoint(run_id)
+    cfg = protocol_config("iw", parent_config(run_id), sha, n_arenas=rid.n_arenas,
                           schedule=rid.schedule, final=final, stream=rid.seed,
                           pretraining=pretraining(run_id))
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
                                          "final": final, "method": "ewc",
                                          "contract_kind": "iw-protocol",
-                                         "parent_checkpoint": parent_checkpoint(run_id)})
+                                         "parent_checkpoint": ckpt})
     if complete:
         store.write_record(run_id, store.BLOCKEND, patterned_blockend(rid.n_arenas, 20))
         store.write_record(run_id, store.PER_UPDATE,
