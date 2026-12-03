@@ -881,7 +881,7 @@ def test_a_run_reads_only_a_checkpoint_its_parent_recorded(tmp_path):
     and refuses, with the reason, a parent the store does not have, a file it
     never recorded, a --checkpoint that is not the recorded file, a file
     changed since it was recorded, @final of an unfinished training and the
-    checkpoints of a failed one."""
+    checkpoints of a failed one or of one planned again."""
     contract.install()
     with pytest.raises(P.ProtocolError, match=f"has no training {S42}.*register-finished"):
         P.resolve_parent(PAPER)
@@ -920,6 +920,17 @@ def test_a_run_reads_only_a_checkpoint_its_parent_recorded(tmp_path):
                             pretraining=f"{run}@16M").label == "16M"
     store.set_status(run, "failed", reason="NaN loss at update 900")
     with pytest.raises(P.ProtocolError, match=f"{run} is failed .NaN loss"):
+        P.resolve_parent(smoke.replace("@final", "@16M"), pretraining=f"{run}@16M")
+    # Planned again after it stopped, the training still lists its 16M
+    # checkpoint, but only a running or complete parent is read (as B4/B5
+    # round 10's plan_run will require).
+    m = store.read_manifest(run)
+    store.plan_run(run, "training", {"config": m["config"], "contract_kind": "iw-pretrain"},
+                   reason="test: rerun after a node failure")
+    assert store.read_manifest(run)["status"] == "planned"
+    assert store.recorded_checkpoint(store.read_manifest(run), "navigate_s16M.pt")
+    with pytest.raises(P.ProtocolError, match=f"{run} is planned; a protocol run reads a "
+                       "running or complete training"):
         P.resolve_parent(smoke.replace("@final", "@16M"), pretraining=f"{run}@16M")
     # Round 3: a named parent is the id's own training when the store has it,
     # and otherwise of the id's lineage (thread, model, arm, seed).
