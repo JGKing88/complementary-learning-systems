@@ -374,6 +374,19 @@ passed at start: its `run.json` differs from seed 42's only in seed, save
 directory, times, host and job ids. Nobody edits that worktree; it is removed
 after the run.
 
+Done 2026-12-02: job 31369081 COMPLETED in 4 h 24 min on an A100 (node3807).
+In-training success at u950 and u975 was 1.0 at goal distances 0 and 10 for
+all three seeds; at u1000 seed 44 had 95/96 at distance 0 and 96/96 at 10,
+mean steps 14.4 and 14.8 (seed 42: 14.9, 16.3; seed 43: 15.3, 18.2), so the
+gate holds (logs `nav_p2_31281722`, `nav_p2_31281725`, `nav_p2_31369081`).
+The store was filled the same evening (job 31414646, code cc62945): streams
+42, 43 and 44 exported, each passing the final world check (line 1000 equals
+the run's last training arenas) and byte-identical to B2's reviewed scratch
+exports; sha256 `fb020030…` (42), `e910870d…` (43), `89e778d4…` (44). Test sets
+p0 to p7 (n = 30) and tuning sets p9001 and p9002 (n = 10) minted for all three
+streams; `pm testset verify` passed all 189 checks. The detached worktree is
+kept until Jack confirms its removal.
+
 **Protocol runs.** The final checkpoint of each seed; the oracle store at the
 first arrival, locked after (`--oracle_store_at_goal
 --lock_store_after_goal`); sampled actions. Per training seed: 30 arenas at
