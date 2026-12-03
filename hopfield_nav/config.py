@@ -788,6 +788,14 @@ class TrainConfig:
     # B12: end a warm-started run before any update, its navigate_final.pt
     # the transplanted controller as a zero-update checkpoint.
     warm_start_only: bool = False
+    # --- B16 (paper memory wave 1): the in-context agent's PPO arm --------
+    # A tuning run's budget: end training at the first update whose
+    # cum_env_steps reaches this many environment steps, which must be one
+    # of ckpt_step_targets, so the step-target checkpoint at the budget is
+    # the run's last. None = no budget, every run so far. The contract does
+    # not read it, so a tuning run keeps the final runs' step targets and
+    # stop_at_last_step_target and still passes ictx-ppo-train's check.
+    stop_at_env_steps: int | None = None
 
 
 @dataclass
