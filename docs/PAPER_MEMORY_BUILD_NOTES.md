@@ -181,9 +181,26 @@ block in `config.py` with a comment naming the build, and keep edits to
   u<N>), which the validator checks again. Registering the same directory
   again changes nothing.
 - `store.record_code(run_id, code)` writes the launch's code (sha,
-  snapshot, branch) into a planned, failed or killed run: the same sha is a
-  no-op, another sha is refused. `plan_run(..., reason=...)` logs why a
-  failed or killed run is planned again (`pm plan --rerun`).
+  snapshot, branch, dirty) into a planned, failed or killed run: the same
+  sha is a no-op, another sha is refused. A paper run's code must say
+  `dirty` False, at record_code and in plan_run's `code` (a dirty or unknown
+  tree's sha does not say which code ran); smoke and regression runs may
+  record a dirty tree, which the validator warns about. The validator fails
+  a paper manifest whose recorded code is dirty.
+- Planning a failed or killed run again needs the caller's reason,
+  `plan_run(..., reason=TEXT)` (`pm plan --rerun RUN --reason TEXT`), for
+  trainings and protocol runs alike; without one plan_run refuses and the
+  run stays as it is. set_status refuses failed or killed -> planned without
+  a reason too. Runbook §9: a code error is reported, not resubmitted (the
+  caller decides that from the cause), and a run is resubmitted at most
+  twice (`RESUBMIT_LIMIT`). The store counts every move from failed or
+  killed back to planned (planned again) or to running (after `pm resume`),
+  whatever the cause, and plan_run, set_status and mark_resume refuse a
+  third. It cannot tell an infrastructure failure from a code error in a
+  failed status: both are an exception in the trainer, and the reason is
+  free text. A dead link's takeover (SIGKILL, node failure, preemption, a
+  link's timeout) continues a running run and is not counted here; the
+  watchdog's own count covers it.
 - `train_navigate --pm_run_dir` claims the run (`start.claim`, created with
   O_EXCL) before it checks its config. While another writer may be live it
   stops with `RunBusy` and changes nothing. A writer is its Slurm job,
