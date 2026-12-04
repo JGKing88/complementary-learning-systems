@@ -4662,6 +4662,25 @@ def all_runs() -> list[Path]:
 # pm contract reinstall (round 13 item 15)
 # ---------------------------------------------------------------------------
 
+def config_check_of(m: Mapping) -> str | None:
+    """What a re-stamp checks run ``m``'s config against: "kind" under its
+    contract kind; "model" for a paper Agent-HaSH training with no kind
+    (registered or not), the contract's groups for its model
+    (``contract.model_mismatches``, as ``register_finished_training``
+    checks a T1 training); None for any other run with no kind (a smoke or
+    regression run, a probe), whose config the contract pins nothing of."""
+    if (m.get("contract") or {}).get("kind") is not None:
+        return "kind"
+    try:
+        rid = parse_run_id(m["run_id"])
+    except StoreError:
+        return None
+    if (rid.kind not in NONPAPER_KINDS and rid.shape == "training"
+            and model_family(rid.model) == REGISTERED_MODEL):
+        return "model"
+    return None
+
+
 def contract_recheck(m: Mapping, d: str | os.PathLike | None = None) -> list[str]:
     """Every way run ``m`` (its directory ``d``, by default the store's for
     its id) breaks the tree's contract, [] if none: the validator's checks
@@ -4670,10 +4689,10 @@ def contract_recheck(m: Mapping, d: str | os.PathLike | None = None) -> list[str
     what the validator will check after it, a check added there later
     included. Besides the config under the run's kind, that covers the
     values a config does not hold (a decode pretraining's record), a fork's
-    pretraining and a complete run's records. For a registered training
-    (no kind), the contract's groups for its model too
-    (``contract.model_mismatches``, as ``register_finished_training``
-    checks it)."""
+    pretraining and a complete run's records. For a paper Agent-HaSH
+    training with no kind (``config_check_of`` "model"), the contract's
+    groups for its model too. Another run with no kind has no config check
+    (``config_check_of`` None), only the validator's other checks."""
     d = paths.run_dir(m["run_id"]) if d is None else Path(d)
     try:
         rid = validate_run_id(m["run_id"], m["kind"])
@@ -4683,7 +4702,7 @@ def contract_recheck(m: Mapping, d: str | os.PathLike | None = None) -> list[str
     copy["contract"] = {**(m.get("contract") or {}), "sha256": contract.sha256()}
     try:
         out = _contract_problems(d, copy, rid)
-        if copy["contract"].get("kind") is None and m.get("registered"):
+        if config_check_of(m) == "model":
             out += [str(x) for x in contract.model_mismatches(
                 model_family(rid.model), m["arm"], m["config"])]
     except contract.ContractError as exc:
@@ -4756,13 +4775,25 @@ def _restamp(d: Path, row: Mapping, before: Mapping, entry: Mapping,
     new = entry["new"]
     now["contract"] = dict(now["contract"], sha256=new)
     stamp = {"from": row["from"], "to": new, "reason": entry["reason"], "by": entry["by"],
-             "time": entry["time"], "retired_to": entry["retired_to"]}
+             "time": entry["time"], "retired_to": entry["retired_to"],
+             "config_check": row["check"]}
     if hook is not None and hook._claim_why:
         stamp["start_claim_taken_over"] = hook._claim_why
+    if row["check"] == "kind":
+        what = (f"it passes the validator's checks of contract {new}, its config under "
+                f"its kind {row['kind']} among them")
+    elif row["check"] == "model":
+        what = (f"it passes the validator's checks of contract {new} and, with no "
+                "contract kind, its config passes the contract's groups for its model "
+                f"{now.get('model')}")
+    else:
+        what = ("unchecked: it names no contract kind, so the contract pins none of its "
+                f"config's values and its config was not compared with contract {new}; "
+                "only the validator's other checks of that contract ran, and they pass")
     now["history"].append({
         "status": now["status"], "time": entry["time"], "job": None, "env_steps": None,
-        "reason": (f"contract reinstalled: it passes the validator's checks of contract "
-                   f"{new}, so it is re-stamped from {row['from']}: {entry['reason']}"),
+        "reason": (f"contract reinstalled: {what}; re-stamped from {row['from']}: "
+                   f"{entry['reason']}"),
         "contract_restamped": stamp})
     write_into_run(d, MANIFEST, lambda p: atomic_write_json(p, now))
     return None
@@ -4784,7 +4815,12 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
        manifest carrying the tree's sha256 (``contract_recheck``): its
        config under its recorded kind, and what the config does not hold
        (a decode pretraining's record, a fork's pretraining, a complete
-       run's records). One that passes is re-stamped:
+       run's records). A paper Agent-HaSH training with no kind,
+       registered or not, is checked against its model's groups
+       (``config_check_of`` "model"); any other run with no kind has no
+       config check, and one that passes the rest is re-stamped all the
+       same but reported apart (``unchecked``), its history entry saying
+       its config was not compared. One that passes is re-stamped:
        ``manifest.contract.sha256`` becomes the new
        sha256, and a history entry at its current status names the old and
        new sha256, the reason, who and when (``contract_restamped``). A
@@ -4842,8 +4878,9 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         moves = [(str(f), str(retired_dir / f.name)) for f in (inst, hfile) if f.exists()]
     report = {"apply": bool(apply), "reason": reason, "installed_sha256": old,
               "new_sha256": new, "moves": moves, "install": old != new,
-              "restamped": [], "reruns": [], "running": [], "skipped": [],
-              "unreadable": [], "current": 0, "validated": [], "index": None}
+              "restamped": [], "unchecked": [], "reruns": [], "running": [],
+              "skipped": [], "unreadable": [], "current": 0, "validated": [],
+              "index": None}
     checked = {}
     stale_verdicts = []
     for d in all_runs():
@@ -4861,7 +4898,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
                 stale_verdicts.append(m["run_id"])
             continue
         row = {"run_id": m["run_id"], "status": m["status"], "from": was,
-               "kind": (m.get("contract") or {}).get("kind")}
+               "kind": (m.get("contract") or {}).get("kind"), "check": config_check_of(m)}
         if m["status"] == "running":
             report["running"].append(row)
             continue
@@ -4869,7 +4906,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         if problems:
             report["reruns"].append({**row, "problems": problems})
         else:
-            report["restamped"].append(row)
+            report["restamped" if row["check"] else "unchecked"].append(row)
             checked[m["run_id"]] = m
     report["queue_claimed"] = _queue_claims()
     if not apply:
@@ -4891,8 +4928,8 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
     contract.install()                  # writes only what is missing or not the tree's
     entry = {"time": now_iso(), "by": _who(), "new": new, "reason": reason,
              "retired_to": None if retired_dir is None else str(retired_dir)}
-    done = []
-    for row in report["restamped"]:
+    done: dict[str, list] = {"restamped": [], "unchecked": []}
+    for row in [*report["restamped"], *report["unchecked"]]:
         d = paths.run_dir(row["run_id"])
         before = checked[row["run_id"]]
         try:
@@ -4911,12 +4948,13 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         except StoreError as exc:
             why = f"its start claim could not be taken, so it is left as it is ({exc})"
         if why is None:
-            done.append(row)
+            done["restamped" if row["check"] else "unchecked"].append(row)
         else:
             report["skipped"].append({**row, "why": why})
-    report["restamped"] = done
+    report.update(done)
     report["validated"] = _revalidate(
-        [r["run_id"] for r in [*done, *report["reruns"]]] + stale_verdicts)
+        [r["run_id"] for r in [*done["restamped"], *done["unchecked"], *report["reruns"]]]
+        + stale_verdicts)
     nonpaper = False
     if index_path().exists():
         import csv

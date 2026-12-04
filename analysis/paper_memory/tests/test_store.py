@@ -5088,8 +5088,9 @@ def test_a_contract_reinstall_re_stamps_the_runs_it_still_covers(tmp_path, monke
     out = capsys.readouterr().out
     assert "dry run, nothing written" in out
     assert f"move     {inst} -> {retired}/{old}_" in out
-    assert f"re-stamp {t1} (complete, kind None): {old} -> {new}" in out
-    assert f"re-stamp {smoke} (complete, kind None)" in out
+    assert (f"re-stamp {t1} (complete, kind None, its config against its model's "
+            f"groups): {old} -> {new}") in out
+    assert f"unchecked {smoke} (complete, kind None): re-stamped {old} -> {new}" in out
     assert (f"rerun    {prot} (complete, kind agenthash-protocol, under {old}): "
             "evaluation: eval_cap = 100, contract says 101") in out
     assert f"running  {toy}: left alone" in out
@@ -5152,6 +5153,7 @@ def test_a_contract_reinstall_re_stamps_the_runs_it_still_covers(tmp_path, monke
     t1_history = store.read_manifest(t1)["history"]
     again = store.reinstall_contract("once more", apply=True)
     assert again["moves"] == [] and again["restamped"] == [] and not again["install"]
+    assert again["unchecked"] == []
     assert [r["run_id"] for r in again["reruns"]] == [prot]
     assert again["current"] == len(rows) - 1
     assert store.read_manifest(t1)["history"] == t1_history
@@ -5253,7 +5255,7 @@ def test_a_re_stamp_holds_the_start_claim_of_a_run_that_may_start(monkeypatch, c
     monkeypatch.setattr(store, "write_into_run", a_link_starts_meanwhile)
     rep = store.reinstall_contract("k10 11", apply=True)
     assert seen["claim"]["role"] == "restamp"
-    assert [r["run_id"] for r in rep["restamped"]] == [rid] and not (d / store.CLAIM).exists()
+    assert [r["run_id"] for r in rep["unchecked"]] == [rid] and not (d / store.CLAIM).exists()
     m = store.read_manifest(rid)
     assert (m["status"], m["contract"]["sha256"]) == ("planned", new)
     [skip] = rep["skipped"]
@@ -5261,6 +5263,46 @@ def test_a_re_stamp_holds_the_start_claim_of_a_run_that_may_start(monkeypatch, c
     assert skip["why"].startswith("a start holds its start claim, so it is left as it is")
     assert "Slurm job 111" in skip["why"]
     assert store.read_manifest(busy)["contract"]["sha256"] == old
+
+
+def test_a_run_with_no_kind_is_checked_against_its_model_or_reported_unchecked(
+        monkeypatch, tmp_path):
+    """Round 14 item 4: an Agent-HaSH training the store planned (not
+    registered, no kind) is checked against its model's groups as a
+    registered T1 training is: one with an oracle on is listed for a rerun,
+    the other re-stamped, its entry saying how. A smoke training has no
+    kind and nothing the contract pins: it is re-stamped but reported as
+    unchecked, and its history entry says its config was not compared."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    good, bad, toy = "T1-agenthash-noxi-s43", "T1-agenthash-noxi-s44", "smoke--T0-toy-noxi-s7"
+    for rid, seed, oracle in ((good, 43, False), (bad, 44, True)):
+        cfg = agenthash_config()
+        cfg.update(seed=seed, hopfield_oracle=oracle, save_dir=str(tmp_path / rid))
+        store.plan_run(rid, "training", {"config": cfg})
+    store.plan_run(toy, "smoke", {"config": {"anything": 1}})
+    new = _changed_contract(monkeypatch, lambda c: c["evaluation"]["k10pass"]
+                            .__setitem__("trials_per_new_arena", 11))
+    rep = store.reinstall_contract("k10 11")
+    assert [(r["run_id"], r["check"]) for r in rep["restamped"]] == [(good, "model")]
+    assert [(r["run_id"], r["check"]) for r in rep["unchecked"]] == [(toy, None)]
+    assert [(r["run_id"], r["problems"]) for r in rep["reruns"]] == [
+        (bad, ["oracles: hopfield_oracle = True, contract says False"])]
+    rep = store.reinstall_contract("k10 11", apply=True)
+    assert [r["run_id"] for r in rep["restamped"]] == [good]
+    assert [r["run_id"] for r in rep["unchecked"]] == [toy]
+    e = store.read_manifest(good)["history"][-1]
+    assert e["contract_restamped"]["config_check"] == "model"
+    assert e["reason"].startswith(
+        f"contract reinstalled: it passes the validator's checks of contract {new} and, "
+        "with no contract kind, its config passes the contract's groups for its model "
+        f"agenthash; re-stamped from {old}: k10 11")
+    e = store.read_manifest(toy)["history"][-1]
+    assert e["contract_restamped"]["config_check"] is None
+    assert e["reason"].startswith(
+        "contract reinstalled: unchecked: it names no contract kind, so the contract pins "
+        f"none of its config's values and its config was not compared with contract {new}")
+    assert store.read_manifest(bad)["contract"]["sha256"] == old
 
 
 def test_a_contract_reinstall_needs_a_reason():
