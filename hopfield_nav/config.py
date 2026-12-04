@@ -820,7 +820,9 @@ class TrainConfig:
     decode_pretrain_exclude_streams: list[str] = field(default_factory=list)
     # Set on a fork whose parent checkpoint is a decode pretraining run's: the
     # file the parent path resolves to (symlinks followed) and its sha256, so
-    # the aided arm's config names the pretraining it started from. Not a flag.
+    # the aided arm's config names the pretraining it started from. A fork of
+    # any other checkpoint clears them: they name what this run loaded, never
+    # what its parent's config inherited. Not a flag.
     decode_pretrain_parent: str | None = None
     decode_pretrain_parent_sha256: str | None = None
 

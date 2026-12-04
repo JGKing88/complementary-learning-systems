@@ -443,6 +443,31 @@ def test_note_parent_names_the_file_a_symlink_resolves_to(tmp_path):
     assert other.decode_pretrain_parent is None
 
 
+def test_a_fork_of_a_checkpoint_that_is_no_pretraining_clears_the_inherited_parent(
+        pm_root, repo_contract):
+    """The reviewer's case: the s43 aided run launched with --load_checkpoint
+    at the s42 aided run's navigate_final.pt. That parent's config names the
+    real pretraining with a matching sha256; the fork loaded trained aided
+    weights, so it names no pretraining, and the contract refuses it as an
+    aided training."""
+    from dataclasses import asdict
+    from analysis.paper_memory import contract
+    from analysis.paper_memory.tests.fixtures_b4b5 import train_config
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+    aided_s42 = train_config("ictx", "xi-aided")
+    keys = {m.key for m in contract.mismatches("ictx-aided-train", "xi-aided", aided_s42)}
+    assert "decode_pretrain_parent" not in keys
+    assert "decode_pretrain_parent_sha256" not in keys
+    cfg = cfg_from_checkpoint(copy.deepcopy(aided_s42))
+    assert cfg.decode_pretrain_parent == aided_s42["decode_pretrain_parent"]
+    parent = {"config": aided_s42, "agent_state_dict": {}}       # no decode record
+    path = "/store/T4-ictx-gru512-xi-aided-s42/ckpts/navigate_final.pt"
+    assert dp.note_parent(cfg, parent, path) is False
+    assert (cfg.decode_pretrain_parent, cfg.decode_pretrain_parent_sha256) == (None, None)
+    keys = {m.key for m in contract.mismatches("ictx-aided-train", "xi-aided", asdict(cfg))}
+    assert "decode_pretrain_parent" in keys
+
+
 def _store_parent(tmp_path, status="complete", record=True, sha=None):
     """A decode pretraining's file and a hand-written store manifest for it."""
     from analysis.paper_memory import store
@@ -791,6 +816,25 @@ def test_e2e_the_lifetimes_stage_loads_the_pretraining_without_reinitialising(b1
     out = r["aided0"].stdout
     assert f"Loaded agent state from {parent}" in out
     assert "return to their defaults" in out and "forking the decode pretraining" in out
+
+
+@pytest.mark.slow
+def test_e2e_a_fork_of_the_aided_run_names_no_pretraining(b15_runs, capsys):
+    """A fork of the aided run's trained weights (not of the pretraining)
+    clears the decode_pretrain_parent its parent's config holds."""
+    import hopfield_nav.train_navigate as tn
+    r = b15_runs
+    root = r["root"]
+    aided = root / "aided" / "navigate_final.pt"
+    pre = os.path.realpath(root / "pre" / "navigate_final.pt")
+    assert _ck(aided)["config"]["decode_pretrain_parent"] == pre
+    capsys.readouterr()
+    cfg = tn.build_run(r["args"](root / "refork")[1:]
+                       + ["--arena_stream", r["stream"], "--aux_disp_weight", "2",
+                          "--load_checkpoint", str(aided)])[0]
+    assert (cfg.decode_pretrain_parent, cfg.decode_pretrain_parent_sha256) == (None, None)
+    assert f"decode_pretrain_parent is cleared (the parent's config named {pre})" \
+        in capsys.readouterr().out
 
 
 @pytest.mark.slow
