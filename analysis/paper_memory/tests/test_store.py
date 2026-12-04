@@ -4953,7 +4953,8 @@ def test_every_end_records_a_cause_from_a_fixed_set():
     Any other move clears it, a cause with another status is refused, and a
     manifest written before round 13 reads as None."""
     assert store.END_CAUSES == ("signal", "raised", "refused", "parent_retired",
-                                "parent_changed", "retired_rename", "lost")
+                                "parent_changed", "retired_rename", "lost",
+                                "stopped")                        # round 15 item 1
     rid = "smoke--T2-iw-pre-noxi-s42"
     m = store.plan_run(rid, "smoke", {"config": {}})
     assert m["end_cause"] is None and store.end_cause(m) is None
@@ -5056,7 +5057,7 @@ def test_parent_changed_re_plans_count_toward_no_cap():
                                                 beyond_limit=True)):
             with pytest.raises(store.StoreError, match=re.escape(
                     f"{rid} ended with cause parent_changed (its parent file was written "
-                    "again); planning it again counts toward no cap, so --beyond-limit "
+                    "again); running it again counts toward no cap, so --beyond-limit "
                     "does not apply")):
                 beyond()
         m = (store.plan_run(rid, "protocol", fields, reason=f"re-plan {n}") if n % 2 else
@@ -5082,6 +5083,66 @@ def test_parent_changed_re_plans_count_toward_no_cap():
     ends("parent_changed", "31")
     m = store.set_status(rid, "planned", reason="parent file rewritten")
     assert m["history"][-1]["parent_changed"] and "beyond_limit" not in m["history"][-1]
+
+
+def test_a_persons_stop_and_its_resume_count_toward_no_cap(monkeypatch, tmp_path):
+    """Round 15 item 1: a person's pm stop ends a run killed with cause
+    stopped (END_CAUSES). Resuming the training (mark_resume, then a start
+    from its resume point) or planning it again counts toward neither cap,
+    however often, with a note entry in between; each such entry is marked
+    ``stopped``, and --beyond-limit is refused for it. A killed protocol run
+    stopped by a person is planned again past KILL_LIMIT. An end with another
+    cause counts as before."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save)
+    refusal = re.escape(f"{rid} ended with cause stopped (a person stopped it with pm "
+                        "stop); running it again counts toward no cap, so --beyond-limit "
+                        "does not apply")
+    for n in range(store.RESUBMIT_LIMIT + 2):                   # 4 restarts, over the cap
+        store.set_status(rid, "killed", reason=f"pm stop by a person: test {n}",
+                         cause="stopped")                       # as the launcher records it
+        hook.fail("SIGTERM after the stop", status="killed")    # the run already ended
+        assert store.end_cause(rid) == "stopped"
+        if n == 1:
+            _restamp_note(rid)                                  # a note between
+        with pytest.raises(store.StoreError, match=refusal):
+            store.mark_resume(rid, "past the cap", beyond_limit=True)
+        with pytest.raises(store.StoreError, match=refusal):
+            store.plan_run(rid, "smoke", {"config": cfg}, reason="x", beyond_limit=True)
+        if n % 2 == 0:
+            mark = store.mark_resume(rid, f"pm launch --resume {n}")
+            assert "beyond_limit" not in mark
+        else:
+            store.plan_run(rid, "smoke", {"config": cfg}, reason=f"rerun after stop {n}")
+        hook = store.TrainingHook(d)
+        hook.start(cfg, resume_from=resume, update=3)
+        m = store.read_manifest(rid)
+        moved = [e for e in m["history"] if e["status"] in ("planned", "running")][-2:]
+        marked = moved[-1] if n % 2 == 0 else moved[0]
+        assert marked["stopped"]["reason"] == f"pm stop by a person: test {n}"
+        assert "not a resubmission (round 15 item 1)" in marked["reason"]
+        assert "beyond_limit" not in marked
+        assert ("resume" in marked) == (n % 2 == 0)             # the resume's own entry
+        assert store._resubmissions(m) == []
+    # Another cause counts as before: a code error, resumed once.
+    hook.fail("RuntimeError: CUDA error")
+    store.mark_resume(rid, "transient")
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=3)
+    m = store.read_manifest(rid)
+    assert [e["status"] for e in store._resubmissions(m)] == ["running"]
+    assert "stopped" not in m["history"][-1]
+    # A protocol run stopped by a person: planned again past KILL_LIMIT.
+    prot = "smoke--T0-toy-noxi-s7@final--2x2--p0"
+    store.plan_run(prot, "smoke", {"config": {"a": 1}})
+    for i in range(store.KILL_LIMIT + 1):
+        store.set_status(prot, "running", job=str(300 + i))
+        store.set_status(prot, "killed", reason=f"pm stop {i}", cause="stopped")
+        m = store.plan_run(prot, "smoke", {"config": {"a": 1}}, reason=f"lifted {i}")
+        assert m["history"][-1]["stopped"]["reason"] == f"pm stop {i}"
+    assert store._resubmissions(m, ("killed",)) == []
 
 
 def test_the_hook_records_the_cause_of_the_error_in_hand():
