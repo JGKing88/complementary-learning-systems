@@ -87,10 +87,14 @@ lists the ``pm-`` names it left alone, and why.
      the launcher ended ``unclear`` with ``wait_for: person`` (a scancel
      without pm stop) unless the watchdog sent that scancel, and a chain
      whose last link never started (its ``submitted`` is the last event).
-   - A run a person stopped (``pm stop``: a record in queue/stops/, or an
-     end with outcome ``stopped``) is a person's decision: it is logged and
-     never resubmitted, rerun, widened or given a worker, whatever its end
-     cause (``stopped``).
+   - A run a person stopped (``pm stop``: a record in queue/stops/, an end
+     with outcome ``stopped``, or a killed run whose cause is ``stopped``,
+     ``stop_end``) is a person's decision: it is logged and never
+     resubmitted, rerun, widened or given a worker, whatever its end cause.
+     A stop lifted as moot (the run completed anyway, B7 round 17) is no
+     stop, and neither is a person's finish (``finish_requested``, then a
+     link that ends ``training_done`` with the finish): a finished run is
+     complete and needs nothing.
    - ``parent_retired`` and ``parent_changed`` are the launcher's to plan
      again once the parent records the file, and ``signal`` and ``lost`` on
      a protocol run the worker's, within KILL_LIMIT: left alone.
@@ -736,12 +740,12 @@ class Decision:
 # ``classify``: an infrastructure fault is resumed or rerun, a code error
 # reported; ``person``: reported, nothing done; ``launcher``: the launcher
 # plans it again once the parent records the file. A test checks that every
-# cause is here. A killed training, whatever its cause, is resumed only after
-# the watchdog's own stall cancel or a node failure (NODE_STATES), and
-# reported otherwise. A person's stop record (``stopped``) wins over every
-# cause: until B4/B5 adds ``stopped`` to store.END_CAUSES a stopped run ends
-# with cause signal (``launcher.stop_cause``). ``stopped`` is mapped already,
-# so the cause reads as a person's case once the store has it.
+# cause is here. A killed training is resumed only after the watchdog's own
+# stall cancel or a node failure (NODE_STATES), and reported otherwise. A
+# person's stop wins over every cause: its record in queue/stops/, a link or
+# queue outcome ``stopped``, or a killed run whose cause is ``stopped``
+# (pm stop's end, or a signal end the launcher relabelled with
+# store.relabel_stopped, B7 round 17), which is left alone, not reported.
 CAUSE_ACTIONS = {
     "signal": ("classify", "person"),
     "raised": ("classify", "classify"),
@@ -785,6 +789,24 @@ def stopped_list() -> list[dict]:
             out.append({k: rec.get(k) for k in ("run_id", "shape", "by", "time", "reason",
                                                  "status_at_stop")})
     return out
+
+
+def stop_end(m: Mapping, events: Sequence[Mapping], job: str) -> bool:
+    """Whether killed training ``m`` ended on a person's stop and job ``job``
+    is a link of the run from before that stop. The cause ``stopped`` is pm
+    stop's end, or a signal end the launcher relabelled as the stop's
+    (store.relabel_stopped, B7 round 17); the stop record may have been
+    lifted since. pm stop writes a ``stopped`` chain event with its record,
+    so a link whose ``submitted`` comes after the last one (a person's
+    --resume, which leaves the run killed until its trainer starts) is judged
+    as any other. The chain's order decides, not the clocks: a stop and a
+    submit can fall in the same second."""
+    if m.get("status") != "killed" or store.end_cause(m) != launcher.STOPPED:
+        return False
+    stops = [i for i, e in enumerate(events) if e.get("event") == launcher.STOPPED]
+    subs = [i for i, e in enumerate(events)
+            if e.get("event") == "submitted" and str(e.get("job")) == job]
+    return not (stops and subs and subs[-1] > stops[-1])
 
 
 def never_started(events: Sequence[Mapping], job: str) -> bool:
@@ -832,14 +854,17 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
     if outcome == launcher.STOPPED:
         return Decision("stopped", "the link ended stopped (a person's pm stop, lifted "
                                    f"since): {str(end.get('note'))[:300]}")
+    if stop_end(m, events, job):
+        return Decision("stopped", "the run ended killed with cause stopped (a person's pm "
+                                   f"stop, lifted since): {str(m.get('reason'))[:300]}")
     if live_link:
         return Decision("none", "another link of the run is live")
     if cancelled is None and never_started(events, job):
         return Decision("person", f"the chain's last link (job {job}) never started and no "
                                   f"link of the run is live (Slurm: {state}); a person "
-                                  f"cancelled it or it died before its start. `pm launch "
-                                  f"--resume {rid}` continues it, `pm stop {rid} --reason "
-                                  "TEXT` records a stop")
+                                  f"cancelled it or it died before its start. "
+                                  f"{launcher.resume_cmd(rid)} continues it, `pm stop {rid} "
+                                  "--reason TEXT` records a stop")
     if outcome in ("link_done", "time_limit"):
         if after:
             return Decision("none", f"the link ended {outcome} and chained itself (job "
@@ -865,7 +890,7 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
         # unless it sent the scancel itself (a stall cancel, below).
         return Decision("person", "the link got SIGTERM before its time limit with no pm stop "
                                   f"recorded (a scancel without pm stop; Slurm: {state}). "
-                                  f"`pm launch --resume {rid}` continues it, `pm stop {rid} "
+                                  f"{launcher.resume_cmd(rid)} continues it, `pm stop {rid} "
                                   "--reason TEXT` records the stop")
     cause = store.end_cause(m)
     if status == "failed":
@@ -1948,17 +1973,21 @@ class Watchdog:
         kw = {"run_id": rid, "tranche": rec.get("tranche")}
         if outcome == "complete":
             return
-        stop = stopped(rid)
-        if stop or outcome == launcher.STOPPED:
-            self.event("info", reason=f"queue outcome {outcome}; a person stopped the run"
-                       + (f": {stop}" if stop else " (pm stop, lifted since)"),
-                       action="left alone: a person's decision", **kw)
-            return
         try:
             m = store.read_manifest(rid)
         except (store.StoreError, OSError, ValueError):
             m = None
         cause = store.end_cause(m) if m else None
+        stop = stopped(rid)
+        # A stop lifted since leaves the queue's outcome stopped, or the run
+        # killed with cause stopped (pm stop's end, or the driver's signal end
+        # relabelled with store.relabel_stopped, B7 round 17).
+        killed_stopped = m is not None and m["status"] == "killed" and cause == launcher.STOPPED
+        if stop or outcome == launcher.STOPPED or killed_stopped:
+            self.event("info", reason=f"queue outcome {outcome}; a person stopped the run"
+                       + (f": {stop}" if stop else " (pm stop, lifted since)"),
+                       action="left alone: a person's decision", **kw)
+            return
         why = str((m or {}).get("reason") or "")[:300]
         if outcome == launcher.END_NOT_RECORDED:
             # Since B7 round 15 the first refusal goes back to todo/ with the
@@ -2265,20 +2294,43 @@ def _pid_alive(pid: Any) -> bool:
     return True
 
 
+def proc_start(pid: Any) -> str | None:
+    """Which process ``pid`` is on this host: the boot's id and the
+    process's start time in clock ticks since boot (field 22 of
+    /proc/PID/stat), or None when /proc cannot say. A pid the kernel hands
+    to a new process after the old one exited reads a different start."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            stat = f.read()
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+        # The command name (field 2) may hold spaces and parentheses; the
+        # fields after its last ")" start at field 3.
+        return f"{boot}:{stat[stat.rindex(')') + 2:].split()[19]}"
+    except (OSError, ValueError, IndexError, TypeError, OverflowError):
+        return None
+
+
 def lock_stale(held: Mapping, host: str, now: float | None = None) -> bool:
     """Whether the lock ``held`` is stale. Its job's liveness is trusted
     only when the lock names the watchdog's own job (SLURM_JOB_NAME
     WATCHDOG_NAME): a --once or --loop run by hand inside an interactive
     job records that job, which lives on after the run is killed. Otherwise
-    a holder on this host is judged by its pid, and one on another host by
-    the newest write of the lock or status.json (LOCK_STALE_S)."""
+    a holder on this host is judged by its pid: stale when no process has
+    it, or when the process that has it started at another time than the
+    lock records (``proc_start``: the pid went to a new process). One on
+    another host is judged by the newest write of the lock or status.json
+    (LOCK_STALE_S)."""
     job = str(held.get("job") or "")
     if launcher.is_job_id(job) and held.get("job_name") == WATCHDOG_NAME:
         alive = launcher.job_states([job]).get(job)
         return alive is None or (alive not in store.SLURM_LIVE_STATES
                                  and alive != launcher.UNKNOWN_STATE)
     if held.get("host") == host:
-        return not _pid_alive(held.get("pid"))
+        if not _pid_alive(held.get("pid")):
+            return True
+        was, now_start = held.get("pid_start"), proc_start(held.get("pid"))
+        return bool(was and now_start and was != now_start)
     now = time.time() if now is None else now
     newest = 0.0
     for name in (LOCK, STATUS_JSON):
@@ -2294,7 +2346,8 @@ def take_watchdog_lock() -> dict:
     p = status_path(LOCK)
     p.parent.mkdir(parents=True, exist_ok=True)
     me = {"job": os.environ.get("SLURM_JOB_ID"), "job_name": os.environ.get("SLURM_JOB_NAME"),
-          "host": socket.gethostname(), "pid": os.getpid(), "time": store.now_iso()}
+          "host": socket.gethostname(), "pid": os.getpid(), "pid_start": proc_start(os.getpid()),
+          "time": store.now_iso()}
     for _ in range(3):
         try:
             fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -2329,6 +2382,24 @@ def wait_for_watchdog_lock(out: Callable[[str], None] = print) -> dict:
                 raise
             out(f"pm watchdog: {exc}; trying again in {LOCK_RETRY_S:g} s")
             time.sleep(LOCK_RETRY_S)
+
+
+def status_gave_up(rec: Mapping) -> None:
+    """Put the report of a watchdog job that gave up waiting for the lock
+    into status/status.json too: as ``lock_gave_up``, and at the end of
+    ``needs_person`` and ``recent_person_reports``, which `pm status` prints.
+    The rest of the file stays as the lock's holder last wrote it, its time
+    included. A holder that is alive writes the file again at its next pass,
+    and events.log keeps the report."""
+    p = status_path(STATUS_JSON)
+    doc = _read_json(p, {})
+    doc = dict(doc) if isinstance(doc, dict) else {}
+    doc["lock_gave_up"] = dict(rec)
+    doc["needs_person"] = list(doc.get("needs_person") or []) + [dict(rec)]
+    doc["recent_person_reports"] = (list(doc.get("recent_person_reports") or [])
+                                    + [dict(rec)])[-PERSON_KEEP:]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    store.atomic_write_json(p, doc)
 
 
 def drop_watchdog_lock(me: Mapping) -> None:
@@ -2452,10 +2523,12 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     except launcher.LaunchError as exc:
         # This job ends with no pass and no successor: the chain stops here.
         with contextlib.suppress(Exception):
-            Watchdog(out=out).event("person", job=os.environ.get("SLURM_JOB_ID"), reason=(
+            w = Watchdog(out=out)
+            w.event("person", job=os.environ.get("SLURM_JOB_ID"), reason=(
                 f"the watchdog's job gave up waiting {LOCK_WAIT_S / 60:.0f} min for the lock: "
                 f"{exc}"), action="it exits with no successor; a person checks the lock's "
                 "holder and submits a watchdog (scripts/pm watchdog --submit)")
+            status_gave_up(w.events[-1])
         raise
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     end = launcher.job_end_time()
@@ -2531,6 +2604,10 @@ def _cmd_status(args) -> int:
     age = time.time() - float(d.get("unix") or 0)
     print(f"status of {d.get('updated')} ({age / 60:.0f} min ago), watchdog job "
           f"{(d.get('watchdog') or {}).get('job')}; squeue answered: {d.get('squeue_ok')}")
+    gave_up = d.get("lock_gave_up")
+    if isinstance(gave_up, dict):
+        print(f"WATCHDOG JOB {gave_up.get('job') or '-'} GAVE UP at {gave_up.get('time')}: "
+              f"{str(gave_up.get('reason'))[:300]}; {gave_up.get('action')}")
     print("jobs: " + (", ".join(f"{k} {v}" for k, v in (d.get("counts") or {}).items())
                       or "none"))
     for j in d.get("jobs") or []:

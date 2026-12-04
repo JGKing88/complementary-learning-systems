@@ -530,6 +530,7 @@ PARITY_ROLLOUTS = 3        # 8 envs x 100 steps (+1 bootstrap) x 3 = 2,424 per a
 
 
 @pytest.mark.slow
+@pytest.mark.reads_real_store("PM_XI_PARITY_ROOT")
 def test_parity_with_the_real_scaffold(monkeypatch):
     """The acceptance parity test (B18).
 
@@ -547,6 +548,12 @@ def test_parity_with_the_real_scaffold(monkeypatch):
     model the tables were built on (each table records it): the field's last
     float32 bit depends on the model, and on an H100 check 1 found 28 elements
     of A100-built tables off by at most 9.3e-10 (job 31391589).
+
+    It reads that store, and the scaffold's source run and encoder under the
+    real runs root, in place: conftest's ``reads_real_store`` opt-out allows
+    the reads and fails the test at any write there. A copy into tmp_path
+    would have to hold every minted set's tables, the scaffold's source run
+    and the encoder checkpoint its config names by a path outside the store.
     """
     import torch
     from hopfield_nav.world.generate import build_envs
