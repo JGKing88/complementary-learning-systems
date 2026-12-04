@@ -51,9 +51,8 @@ def _stub_field(xi=None, specs=None):
 
 
 def _load(checkpoint: str | None, arm: str, device):
-    """``(cfg, agent, embed_dim)``: a checkpoint's in-weights agent, or a
-    fresh one built from T2's pretraining config of ``arm`` when
-    ``checkpoint`` names a config-only file."""
+    """``(cfg, agent, embed_dim)``: a checkpoint's in-weights agent, after
+    checking that its xi input matches ``arm``."""
     from hopfield_nav.training.clone_methods import load_inweights_agent
     cfg, agent, _ = load_inweights_agent(checkpoint, device)
     embed = int(cfg.agent.encoded_state_dim or 0) if cfg.agent.input_encoded_state else 0
