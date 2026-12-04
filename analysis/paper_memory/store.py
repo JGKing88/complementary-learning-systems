@@ -1293,7 +1293,8 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     point (--g) reads a tuning set with final False; and it reads the file of
     its id's checkpoint label in its parent training, which its id or its
     config's ``pretraining`` names (``_parent_problems``; ``planning`` at
-    plan_run, which receives the parent in ``resolved``). A training that
+    plan_run, which receives the parent in ``resolved``); an in-weights id's
+    method and grid point are the run's (``_iw_method_problems``). A training that
     forks a pretraining meets ``_decode_parent_problems`` too, unless
     ``decode_parent`` is False (the validator runs it among the contract's
     checks, ``_contract_problems``). Smoke, regression and probe runs are
@@ -1336,6 +1337,7 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     if not (isinstance(final, bool) and final == bool(m.get("final"))):
         out.append(f"config final {final!r}, but the manifest's final is {m.get('final')!r}")
     out += _parent_problems(rid, cfg, m, planning=planning, resolved=resolved)
+    out += _iw_method_problems(rid, cfg, m)
     problems, entry = _testset_problems(m, cfg)
     out += problems
     if entry is None:
@@ -1353,6 +1355,62 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     if rid.grid is not None and (is_test or m.get("final") or final is not False):
         out.append(f"a tuning-grid id (--g{rid.grid}) reads a tuning set with final "
                    f"False, not {entry['file']} with final {m.get('final')!r}")
+    return out
+
+
+#: The model family whose protocol ids name a method (B11's in-weights
+#: adapter): ``iw-<method>-<parent name>``.
+METHOD_FAMILY = "iw"
+
+
+def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
+    """An in-weights protocol id names its method and, for a tuning id, its
+    grid point; the run must record the same ones (round 15 item 6c). The
+    method token is the id's model part between the family and the name of
+    the parent training (``T2-iw-ppo-ewc-pre-noxi-s42@final`` reading
+    ``T2-iw-pre-noxi-s42`` is ``ppo-ewc``). The manifest's ``method`` and
+    the config's ``method`` (the adapter's ``config_keys``) are that token,
+    and so is ``learner_config.method_token`` when the config holds one;
+    the config's ``learner`` is ``ppo`` exactly when the token starts with
+    ``ppo-``. A tuning id's ``--gNN`` is the config's ``grid_point`` (and
+    ``learner_config.grid_point``), the configuration's 0-based index in
+    its grid file. A final id names its configuration by ``--grid-config``,
+    so its grid point is not checked against the id. A parent the id does
+    not end in, or no named parent, is ``_parent_problems``' to report."""
+    if model_family(rid.model) != METHOD_FAMILY:
+        return []
+    named = m.get("parent") if isinstance(m.get("parent"), str) else cfg.get(PRETRAINING_KEY)
+    if not isinstance(named, str):
+        return []
+    try:
+        name = _name_after_family(parse_run_id(named.split("@", 1)[0]).model)
+    except StoreError:
+        return []
+    if not _ends_in(rid, name):
+        return []
+    token = "-".join(_name_after_family(rid.model)[:-len(name)])
+    out = []
+    lc = cfg.get("learner_config")
+    lc = lc if isinstance(lc, Mapping) else {}
+    for what, v in (("the manifest's method", m.get("method", "missing")),
+                    ("config method", cfg.get("method", "missing")),
+                    *((("config learner_config.method_token", lc["method_token"]),)
+                      if "method_token" in lc else ())):
+        if v != token:
+            out.append(f"{what} {v!r}, but the run id's method is {token!r}")
+    learner = cfg.get("learner", "missing")
+    if (learner == "ppo") != token.startswith("ppo-"):
+        out.append(f"config learner {learner!r}, but the run id's method {token!r} is "
+                   + ("a PPO learner's" if token.startswith("ppo-") else "a cloning method's"))
+    if rid.grid is not None:
+        # The adapter's grid points are two digits; any other token matches
+        # no index.
+        want = int(rid.grid) if rid.grid.isdigit() else None
+        for what, v in (("config grid_point", cfg.get("grid_point", "missing")),
+                        *((("config learner_config.grid_point", lc["grid_point"]),)
+                          if "grid_point" in lc else ())):
+            if want is None or not _int_is(v, want):
+                out.append(f"{what} {v!r}, but the run id's grid point is --g{rid.grid}")
     return out
 
 
@@ -1610,7 +1668,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                "final": bool(fields.get("final", False)),
                "testset_hash": fields.get("testset_hash"),
                "parent_checkpoint": fields.get("parent_checkpoint"),
-               "contract": {"kind": ckind}}
+               "method": fields.get("method"), "contract": {"kind": ckind}}
     # Planned again (a rerun): the parent its manifest recorded, not a fresh
     # resolution, so a training planned since cannot make it ambiguous.
     d = paths.run_dir(run_id)
@@ -2286,6 +2344,44 @@ def _clear_parent_sha(m: dict) -> tuple[str, str] | None:
     return sha, f"parent_checkpoint_sha256 {sha} cleared, so the next start records the file {now}"
 
 
+def _refresh_config_sha(m: dict) -> tuple[str, str, str] | None:
+    """A protocol run planned again is planned on the file its parent
+    records now (round 15 item 6d). Its drivers write the parent's recorded
+    sha256 into the config (``checkpoint_sha256``, B6's ``protocol_config``)
+    and plan the run again with the config they build, so a config that
+    still names the sha256 of an earlier attempt's file would be refused
+    as a different config, or end the run with cause ``parent_changed``
+    before it starts (``protocol.end_if_parent_changed_since_plan``), at
+    every start: the launcher's re-plan and `pm plan --rerun` pass the
+    manifest's own config. When the parent records another sha256 for the
+    run's file, the config takes it, and the config hash follows. Returns
+    (old sha256, new sha256, a note), or None: no change, a config without
+    the key, no parent (the manifest's, or for a smoke run, which records
+    none, the config's ``pretraining``) or no record of the file."""
+    cfg = m.get("config")
+    if shape_of(m) != "protocol" or not isinstance(cfg, dict):
+        return None
+    was = cfg.get("checkpoint_sha256")
+    ckpt, parent = m.get("parent_checkpoint"), m.get("parent")
+    named = cfg.get(PRETRAINING_KEY)
+    if not isinstance(parent, str) and isinstance(named, str):
+        parent = named.split("@", 1)[0]     # a smoke run records no parent
+    if not (isinstance(was, str) and isinstance(parent, str)
+            and isinstance(ckpt, (str, os.PathLike))):
+        return None
+    try:
+        rec = recorded_checkpoint(read_manifest(parent), Path(os.path.realpath(ckpt)).name)
+    except (StoreError, OSError, ValueError):
+        return None
+    if rec is None or not isinstance(rec[1], str) or rec[1] == was:
+        return None
+    cfg["checkpoint_sha256"] = rec[1]
+    m["config_hash"] = config_hash(cfg)
+    return was, rec[1], (f"config checkpoint_sha256 {was} -> {rec[1]}: its parent {parent} "
+                         "records the file with that sha256 now, so the run is planned on "
+                         "it")
+
+
 def _retired_note(pm: Mapping, name: str) -> str:
     """When training ``pm`` retired its checkpoint ``name``, or ""."""
     hits = [e for e in pm.get("retired_checkpoints") or [] if e.get("name") == name]
@@ -2637,7 +2733,7 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         note = (f"its finish request (by {stale_finish.get('who')} at "
                 f"{stale_finish.get('time')}) was about an earlier attempt and is removed")
         why = f"{why}; {note}" if why else note
-    cleared = aside = None
+    cleared = aside = refreshed = None
     if replan:
         notes = []
         if override is not None:
@@ -2663,6 +2759,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         cleared = _clear_parent_sha(m)
         if cleared is not None:
             notes.append(cleared[1])
+        refreshed = _refresh_config_sha(m)
+        if refreshed is not None:
+            notes.append(refreshed[2])
         why = "; ".join(notes) or None
     if why is not None:
         reason = f"{reason}; {why}" if reason else why
@@ -2727,6 +2826,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         entry["supersede_dependents"] = ack
     if cleared is not None:
         entry["parent_checkpoint_sha256_cleared"] = cleared[0]
+    if refreshed is not None:
+        entry["checkpoint_sha256_refreshed"] = {"from": refreshed[0], "to": refreshed[1]}
     if mark is not None:
         entry["resume"] = {"from": where, "by": mark["by"],
                            "job": mark.get("job"), "time": mark["time"],
@@ -5191,6 +5292,41 @@ def _queue_claims() -> list[str]:
     return sorted(p.relative_to(base).as_posix() for p in base.glob("*/*.json"))
 
 
+def _fresh_workers(now: float | None = None) -> list[dict]:
+    """The launcher's workers under the store whose heartbeat is fresh (B7's
+    layout: ``queue/workers/<job>/heartbeat.json``): younger than three of
+    its intervals (``every_s``, 60 s when missing, as the launcher reads
+    it) and not in state ``exited``, the last beat a worker writes as it
+    ends. A worker beats every interval while it runs, claims or no claims,
+    so a worker that has returned its claims but may claim again counts. An
+    unreadable heartbeat counts as fresh while the file is younger than
+    three of the store's default intervals (HEARTBEAT_EVERY_S). A path
+    check only: the store does not import the launcher."""
+    base = paths.queue_dir() / "workers"
+    if not base.is_dir():
+        return []
+    now = time.time() if now is None else float(now)
+    out = []
+    for hb in sorted(base.glob(f"*/{HEARTBEAT}")):
+        try:
+            rec = json.loads(hb.read_text())
+            every = float(rec.get("every_s") or 60.0)
+            age = now - float(rec.get("unix") or 0.0)
+            state = rec.get("state")
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            try:
+                age = now - hb.stat().st_mtime
+            except OSError:
+                continue
+            if age < 3 * HEARTBEAT_EVERY_S:
+                out.append({"job": hb.parent.name, "age_s": round(age), "state": None,
+                            "why": f"unreadable heartbeat ({exc!r})"})
+            continue
+        if state != "exited" and age < 3 * every:
+            out.append({"job": hb.parent.name, "age_s": round(age), "state": state})
+    return out
+
+
 def _retired_dir_of(sha: str | None) -> Path | None:
     """The newest ``contract/retired/<sha>_<UTC>/`` directory, or None."""
     base = paths.contract_dir() / "retired"
@@ -5325,9 +5461,12 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
     its manifest, and while the launcher's queue under the store holds a
     claimed run (``queue/claimed/<job>/<run_id>.json``, ``_queue_claims``;
     the report's ``queue_claimed``), since its worker may start it at any
-    moment. Both checks are snapshots; the start claim covers a training
-    link that starts after them, but not a protocol driver that a worker
-    starts, hence the first rule. Running it
+    moment, and while any worker's heartbeat is fresh
+    (``queue/workers/<job>/heartbeat.json``, ``_fresh_workers``; the
+    report's ``workers_fresh``), since a running worker with no claim may
+    claim one next. All three checks are snapshots; the start claim covers
+    a training link that starts after them, but not a protocol driver that
+    a worker starts, hence the rule to stop every worker first. Running it
     again after a part-way apply finishes the job: a contract already
     installed is not moved, runs already re-stamped are not touched (but
     validated if their verdict names the old contract), and each re-stamp's
@@ -5390,6 +5529,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
             report["restamped" if row["check"] else "unchecked"].append(row)
             checked[m["run_id"]] = m
     report["queue_claimed"] = _queue_claims()
+    report["workers_fresh"] = _fresh_workers()
     if not apply:
         return report
     if report["running"]:
@@ -5403,6 +5543,14 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
                          f"{paths.queue_dir() / 'claimed'}: a worker may start one at any "
                          "moment, so reinstall --apply waits until every worker has stopped "
                          "and returned its claims. Nothing was written")
+    if report["workers_fresh"]:
+        rows = [f"{w['job']} ({w['age_s']} s ago)" for w in report["workers_fresh"][:5]]
+        raise StoreError(f"{len(report['workers_fresh'])} of the launcher's workers beat "
+                         f"recently under {paths.queue_dir() / 'workers'} ({rows}): a "
+                         "running worker may claim a run and start its protocol driver, "
+                         "whose move to running takes no start claim, so reinstall --apply "
+                         "waits until every worker has stopped (its last beat is 'exited', "
+                         "or it is three intervals old). Nothing was written")
     for src, dst in moves:
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         os.rename(src, dst)

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 import numpy as np
@@ -281,7 +282,7 @@ def _protocol_fields(sha, final=True, **over):
     ckpt = parent_checkpoint(ID)
     over = {"pretraining": pretraining(ID), **over}
     cfg = protocol_config("iw", parent_config(ID), sha, final=final, **over)
-    return {"config": cfg, "testset_hash": sha, "final": final,
+    return {"config": cfg, "testset_hash": sha, "final": final, "method": "ewc",
             "contract_kind": "iw-protocol", "parent_checkpoint": ckpt}
 
 
@@ -341,8 +342,68 @@ def test_b1e_a_tuning_grid_id_reads_a_tuning_set():
     assert "tuning-grid id (--g07)" in _around_plan_run(ID, grid)
     tune = registered_testset(kind="tune", seed=9001, n=10)
     ok = ID.replace("--p0", "--p9001") + "--g07"
-    store.plan_run(ok, "protocol", _protocol_fields(tune, final=False))
+    store.plan_run(ok, "protocol", _protocol_fields(tune, final=False, grid_point=7))
     assert store.validate(ok, write=False).valid
+
+
+def test_an_iw_protocol_run_records_the_method_and_grid_point_its_id_names():
+    """Round 15 item 6c: ``T2-iw-ewc-pre-...`` reads ``T2-iw-pre-...``, so
+    its method is ``ewc``; the manifest's method, the config's method and
+    learner_config.method_token must say so, and only a ``ppo-`` method
+    runs the PPO learner. A tuning id's --g07 is the config's grid_point 7
+    (and learner_config's). Each is refused by plan_run and by the
+    validator."""
+    sha = registered_testset()
+    for over, fields, want in (
+            ({}, {"method": "si"}, "the manifest's method 'si', but the run id's method "
+                                   "is 'ewc'"),
+            ({}, {"method": None}, "the manifest's method None"),
+            ({"method": "si"}, {}, "config method 'si', but the run id's method is 'ewc'"),
+            ({"learner_config": {"method_token": "ppo-ewc"}}, {},
+             "config learner_config.method_token 'ppo-ewc'"),
+            ({"learner": "ppo"}, {}, "config learner 'ppo', but the run id's method 'ewc' "
+                                     "is a cloning method's")):
+        f = _protocol_fields(sha, **over)
+        f.update(fields)
+        with pytest.raises(store.StoreError, match=re.escape(want)):
+            store.plan_run(ID, "protocol", f)
+    store.plan_run(ID, "protocol", _protocol_fields(
+        sha, learner_config={"method_token": "ewc", "grid_point": 3}))
+    assert store.validate(ID, write=False).valid
+    base = store.read_manifest(ID)
+    assert "config method 'si'" in _around_plan_run(ID, ID, dict(base["config"], method="si"))
+    store.atomic_write_json(paths.run_dir(ID) / store.MANIFEST, base)
+    assert "the manifest's method 'lwf'" in _around_plan_run(ID, ID, method="lwf")
+    store.atomic_write_json(paths.run_dir(ID) / store.MANIFEST, base)
+
+    # A PPO token on the native pretraining's tests.
+    ppo = ID.replace("-iw-ewc-", "-iw-ppo-ewc-")
+    f = _fields(sha, rid=ppo)
+    assert f["method"] == "ppo-ewc"
+    with pytest.raises(store.StoreError, match=re.escape(
+            "config learner 'cloning', but the run id's method 'ppo-ewc' is a PPO learner's")):
+        store.plan_run(ppo, "protocol", f)
+    store.plan_run(ppo, "protocol", _fields(sha, rid=ppo, learner="ppo"))
+    assert store.validate(ppo, write=False).valid
+
+    tune = registered_testset(kind="tune", seed=9001, n=10)
+    g07 = ID.replace("--p0", "--p9001") + "--g07"
+    for over, want in (({}, "config grid_point 'missing', but the run id's grid point is "
+                            "--g07"),
+                       ({"grid_point": 6}, "config grid_point 6, but"),
+                       ({"grid_point": True}, "config grid_point True, but"),
+                       ({"grid_point": 7, "learner_config": {"grid_point": 6}},
+                        "config learner_config.grid_point 6, but the run id's grid point "
+                        "is --g07")):
+        with pytest.raises(store.StoreError, match=re.escape(want)):
+            store.plan_run(g07, "protocol", _protocol_fields(tune, final=False, **over))
+    store.plan_run(g07, "protocol", _protocol_fields(
+        tune, final=False, grid_point=7, learner_config={"method_token": "ewc",
+                                                          "grid_point": 7}))
+    assert store.validate(g07, write=False).valid
+    m = store.read_manifest(g07)
+    assert "config grid_point 8, but the run id's grid point is --g07" in _around_plan_run(
+        g07, g07, dict(m["config"], grid_point=8))
 
 
 def test_b1f_a_training_runs_its_ids_seed():
@@ -469,12 +530,28 @@ def _fields(sha, rid=ID, parent=NATIVE, ckpt=None, tc=None, **over):
         tc = pm["config"] if tc is None else tc
     except store.StoreError:
         tc = iw_config(r.arm) if tc is None else tc
+    method = _iw_method(rid, parent or pretraining_id(rid))
     cfg = protocol_config("iw", tc, sha, pretraining=named,
-                          **{"train_kind": kind, **over})
+                          **{"train_kind": kind, "method": method, **over})
     if parent is None:
         del cfg["pretraining"]
-    return {"config": cfg, "testset_hash": sha, "final": True,
+    return {"config": cfg, "testset_hash": sha, "final": True, "method": method,
             "contract_kind": "iw-protocol", "parent_checkpoint": ckpt}
+
+
+def _iw_method(rid, parent):
+    """The method token of iw protocol id ``rid`` read against training
+    ``parent``: the model part's tokens after ``iw`` and before the parent's
+    name (``T2-iw-ewc-x-pre-...`` against ``T2-iw-pre-...`` is ``ewc-x``);
+    ``ewc`` when the id does not end in that name."""
+    mine = store.parse_run_id(rid).model.split("-")[1:]
+    try:
+        name = store.parse_run_id(parent).model.split("-")[1:]
+    except store.StoreError:            # a test of a parent that is not an id
+        return "ewc"
+    if len(mine) > len(name) and mine[-len(name):] == name:
+        return "-".join(mine[:-len(name)])
+    return "ewc"
 
 
 def test_the_two_pretrainings_give_their_tests_different_ids():
@@ -888,13 +965,14 @@ def test_an_iw_protocol_run_of_the_transplant_plans_with_its_parent():
     sha = registered_testset()
     ckpt = make_parent(TRANSPLANT_RUN, kind="iw-transplant")
     tc = store.read_manifest(TRANSPLANT_RUN)["config"]
-    for seed, learner in enumerate(("cloning", "ppo")):
-        rid = FROM_TRANSPLANT.replace("--p0", f"--p{seed}")
+    for seed, (learner, method) in enumerate((("cloning", "ewc"), ("ppo", "ppo-ewc"))):
+        rid = (FROM_TRANSPLANT.replace("--p0", f"--p{seed}")
+               .replace("-iw-ewc-", f"-iw-{method}-"))
         s_ = sha if seed == 0 else registered_testset(seed=seed)
-        cfg = protocol_config("iw", tc, s_, train_kind="iw-transplant",
-                              learner=learner, pretraining=TRANSPLANT_RUN + "@final")
+        cfg = protocol_config("iw", tc, s_, train_kind="iw-transplant", learner=learner,
+                              method=method, pretraining=TRANSPLANT_RUN + "@final")
         store.plan_run(rid, "protocol", {"config": cfg, "testset_hash": s_, "final": True,
-                                         "method": "ewc", "contract_kind": "iw-protocol",
+                                         "method": method, "contract_kind": "iw-protocol",
                                          "parent_checkpoint": ckpt})
         assert store.validate(rid, write=False).valid, rid
     # A native pretraining's config is not the transplant's.
@@ -2283,7 +2361,7 @@ def test_validator_checks_contract_runs_against_the_contract():
     ckpt = parent_checkpoint(rid)
     cfg = protocol_config("iw", parent_config(rid), sha, pretraining=pretraining(rid))
     store.plan_run(rid, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
-                                     "contract_kind": "iw-protocol",
+                                     "method": "ewc", "contract_kind": "iw-protocol",
                                      "parent_checkpoint": ckpt})
     assert store.validate(rid, write=False).valid
     d = store.run_path(rid)
@@ -5828,6 +5906,54 @@ def test_a_re_stamp_holds_the_start_claim_of_a_run_that_may_start(monkeypatch, c
     assert skip["why"].startswith("a start holds its start claim, so it is left as it is")
     assert "Slurm job 111" in skip["why"]
     assert store.read_manifest(busy)["contract"]["sha256"] == old
+
+
+def test_a_reinstall_waits_for_every_worker_whose_heartbeat_is_fresh(monkeypatch, capsys):
+    """Round 15 item 6a: a protocol driver's move to running takes no start
+    claim, so a worker with no claim that may claim a run next must stop
+    before --apply too. A worker heartbeat (``queue/workers/<job>/``) that
+    is younger than three of its intervals and not ``exited`` refuses
+    --apply with nothing moved; an exited one, a stale one and an
+    unreadable old file do not."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    rid = "smoke--T0-toy-noxi-s3"
+    store.plan_run(rid, "smoke", {"config": {"anything": 3}})
+    new = _changed_contract(monkeypatch, lambda c: c["evaluation"]["k10pass"]
+                            .__setitem__("trials_per_new_arena", 11))
+    workers = paths.queue_dir() / "workers"
+    now = time.time()
+
+    def worker(job, age_s, state, every_s=60.0):
+        (workers / job).mkdir(parents=True, exist_ok=True)
+        (workers / job / store.HEARTBEAT).write_text(json.dumps(
+            {"unix": now - age_s, "every_s": every_s, "state": state, "job": job}))
+
+    worker("31000002", 30, "running")
+    worker("31000003", 30, "exited")                # ended on its own
+    worker("31000004", 200, "running")              # missed three beats
+    worker("31000005", 200, "running", every_s=120.0)
+    (workers / "31000006").mkdir()
+    (workers / "31000006" / store.HEARTBEAT).write_text("{not json")
+    os.utime(workers / "31000006" / store.HEARTBEAT, (now - 1000, now - 1000))
+    rep = store.reinstall_contract("k10 11")
+    assert rep["queue_claimed"] == []
+    assert [(w["job"], w["state"]) for w in rep["workers_fresh"]] == [
+        ("31000002", "running"), ("31000005", "running")]
+    assert cli.main(["contract", "reinstall", "--reason", "k10 11"]) == 0
+    assert ("worker   31000002: its heartbeat is 30 s old (state running); --apply "
+            "refuses until every worker has stopped") in capsys.readouterr().out
+    with pytest.raises(store.StoreError, match=re.escape(
+            "2 of the launcher's workers beat recently")):
+        store.reinstall_contract("k10 11", apply=True)
+    assert contract.file_sha256(contract.installed_path()) == old
+    assert store.read_manifest(rid)["contract"]["sha256"] == old
+
+    worker("31000002", 30, "exited")
+    worker("31000005", 400, "running", every_s=120.0)
+    rep = store.reinstall_contract("k10 11", apply=True)
+    assert rep["workers_fresh"] == [] and [r["run_id"] for r in rep["unchecked"]] == [rid]
+    assert store.read_manifest(rid)["contract"]["sha256"] == new
 
 
 def test_a_run_with_no_kind_is_checked_against_its_model_or_reported_unchecked(

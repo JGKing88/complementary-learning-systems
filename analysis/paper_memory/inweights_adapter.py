@@ -1895,23 +1895,15 @@ def _end_if_parent_changed_since_plan(run_id: str, m0: dict | None, cfg: dict,
                                       parent: P.Parent) -> None:
     """End a planned run failed with cause parent_changed when its parent
     recorded a different file since the plan (the planned config's
-    checkpoint_sha256 is not the parent's record now). ``P.execute`` would
-    plan the run again with the new sha256, the store would refuse the
-    different config hash before the run's try block, and the run would
-    stay planned, which the launcher reads as refused; a parent_changed end
-    the launcher plans again. Raises store.ParentChanged after the end."""
+    checkpoint_sha256 is not the parent's record now). Since round 15 item
+    6d ``P.execute`` runs the same check for every adapter
+    (``P.end_if_parent_changed_since_plan``); this driver runs it earlier,
+    before ``check_iw_model_is_planned`` compares the loaded model with the
+    planned config and would refuse it first. Raises store.ParentChanged
+    after the end."""
     if m0 is None or m0.get("status") != "planned":
         return
-    was = (m0.get("config") or {}).get("checkpoint_sha256")
-    if was is None or was == cfg["checkpoint_sha256"]:
-        return
-    reason = (f"{run_id}: planned on {parent.path} with sha256 {was}, but "
-              f"{parent.training} records sha256 {cfg['checkpoint_sha256']} for it now: "
-              "the file was written again after the plan, so the run ends failed "
-              "(cause parent_changed) before it starts, and the launcher plans it again")
-    store.set_status(paths.run_dir(run_id), "failed", reason=reason, env_steps=0,
-                     cause="parent_changed")
-    raise store.ParentChanged(reason)
+    P.end_if_parent_changed_since_plan(run_id, cfg, parent=parent.training)
 
 
 def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | None = None,

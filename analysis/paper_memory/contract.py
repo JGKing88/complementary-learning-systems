@@ -1075,6 +1075,9 @@ def _cmd_reinstall(args) -> int:
     for q in rep.get("queue_claimed", []):
         print(f"claimed  {q}: a worker's claim in the launcher's queue; --apply refuses "
               "until every worker has stopped")
+    for w in rep.get("workers_fresh", []):
+        print(f"worker   {w['job']}: its heartbeat is {w['age_s']} s old (state "
+              f"{w['state']}); --apply refuses until every worker has stopped")
     for r in rep["skipped"]:
         print(f"skipped  {r['run_id']}: {r['why']}")
     for r in rep["unreadable"]:

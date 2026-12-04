@@ -1105,6 +1105,40 @@ def _stop(d, status: str, reason: str, env_steps: int, cause: str,
               file=sys.stderr, flush=True)
 
 
+def end_if_parent_changed_since_plan(run_id: str, config: dict, *,
+                                     parent: str | None = None) -> None:
+    """End a planned run failed with cause ``parent_changed`` when its parent
+    recorded a different file since the plan: the planned config's
+    ``checkpoint_sha256`` is not ``config``'s, which the driver built from
+    the parent's record now. Without this, ``execute``'s plan_run would
+    refuse the changed config before the run's try block, and the run would
+    stay planned with nothing logged, a start every worker retries; a
+    ``parent_changed`` end is one the launcher plans again (round 15 item
+    6d, for every adapter: B11's driver had its own copy, B6's Agent-HaSH
+    path had none). ``parent`` names the training in the reason (default:
+    the manifest's recorded parent). A run that is not planned, or a config
+    either side of which holds no ``checkpoint_sha256``, is left to the
+    store's checks. Raises store.ParentChanged after the end."""
+    d = paths.run_dir(run_id)
+    if not (d / store.MANIFEST).exists():
+        return
+    m0 = store.read_manifest(d)
+    if m0.get("status") != "planned":
+        return
+    was = (m0.get("config") or {}).get("checkpoint_sha256")
+    now = config.get("checkpoint_sha256")
+    if was is None or now is None or was == now:
+        return
+    file = config.get("checkpoint") or m0.get("parent_checkpoint")
+    who = parent or m0.get("parent") or "its parent training"
+    reason = (f"{run_id}: planned on {file} with sha256 {was}, but {who} records sha256 "
+              f"{now} for it now: the file was written again after the plan, so the run "
+              "ends failed (cause parent_changed) before it starts, and the launcher plans "
+              "it again")
+    store.set_status(d, "failed", reason=reason, env_steps=0, cause="parent_changed")
+    raise store.ParentChanged(reason)
+
+
 def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
             contract_kind: str | None, model: str, method: str | None = None,
             note: str | None = None, parent_checkpoint: str | None = None,
@@ -1120,7 +1154,9 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     paper protocol run's code is a clean commit (a snapshot). A run that
     failed or was killed is never planned again here: whoever decides to rerun
     it does so with ``pm plan --rerun`` (runbook §9: a code failure is
-    reported, not resubmitted). Then it plans the run under the run id's kind
+    reported, not resubmitted). A planned run whose parent recorded another
+    file since the plan ends failed, cause ``parent_changed``
+    (``end_if_parent_changed_since_plan``). Then it plans the run under the run id's kind
     (a no-op if a launcher planned it with the same config; a run planned
     with no code gets this process's code, ``store.record_code``), moves it
     to running, writes heartbeats, ``arenas.json``, ``adapter.json``
@@ -1168,6 +1204,7 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
                 f"{run_id} is {old['status']} ({why}); the driver "
                 "does not run it again. A code failure is reported, not resubmitted "
                 f"(runbook §9); to rerun it, `pm plan --rerun {run_id} --reason TEXT`")
+        end_if_parent_changed_since_plan(run_id, config)
     fields = protocol_fields(config, contract_kind=contract_kind, model=model, method=method,
                              note=note, parent_checkpoint=parent_checkpoint)
     fields["code"] = code

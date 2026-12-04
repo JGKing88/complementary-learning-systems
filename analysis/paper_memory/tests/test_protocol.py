@@ -950,6 +950,50 @@ def test_a_parent_file_written_again_before_the_move_ends_the_run(tmp_path, mode
                           reason="the parent file changed")["status"] == "planned"
 
 
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_recorded_again_since_the_plan_ends_the_run_before_it_starts(
+        tmp_path, model, monkeypatch):
+    """Round 15 item 6d: the launcher planned PAPER on a file whose sha256
+    its parent no longer records (here the planned config holds another
+    sha256). execute's plan_run would refuse the changed config before the
+    run's try block and leave the run planned with nothing logged, a start
+    every worker retries. Now execute ends it failed with cause
+    parent_changed before it plans, for every adapter (B11's driver had its
+    own check; this is the Agent-HaSH path), and the launcher's rerun plan
+    counts toward no cap."""
+    args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
+    d = paths.run_dir(PAPER)
+    m = store.read_manifest(PAPER)
+    recorded = m["config"]["checkpoint_sha256"]
+    old = "0" * 64
+    m["config"] = dict(m["config"], checkpoint_sha256=old)
+    m["config_hash"] = store.config_hash(m["config"])
+    store.atomic_write_json(d / store.MANIFEST, m)
+    with pytest.raises(store.ParentChanged, match=re.escape(
+            f"{PAPER}: planned on {final} with sha256 {old}, but {S42} records sha256 "
+            f"{recorded} for it now: the file was written again after the plan")):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    m = store.read_manifest(PAPER)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+    assert m["env_steps"] == 0 and store.start_refusals(m) == 0
+    assert [e["status"] for e in m["history"]][-2:] == ["planned", "failed"]
+    assert not (d / store.BLOCKEND).exists() and not (d / "adapter.json").exists()
+    # The launcher plans it again from its manifest (launcher.replan_fields,
+    # the config that still names the old sha256): the store plans it on the
+    # file its parent records now, so the driver's config is the planned one
+    # and the run starts, instead of ending parent_changed at every start.
+    from analysis.paper_memory import launcher
+    again = store.plan_run(PAPER, "protocol", launcher.replan_fields(m),
+                           reason="its parent recorded another file")
+    assert again["status"] == "planned" and store._resubmissions(again) == []
+    assert again["config"]["checkpoint_sha256"] == recorded
+    assert again["config_hash"] == store.config_hash(P.plan_fields(PAPER, **args)["config"])
+    assert again["history"][-1]["checkpoint_sha256_refreshed"] == {"from": old,
+                                                                 "to": recorded}
+    assert f"config checkpoint_sha256 {old} -> {recorded}" in again["history"][-1]["reason"]
+    assert P.agenthash_run(PAPER, model=stand_in, **args)["status"] == "complete"
+
+
 def test_an_interrupted_or_busy_start_logs_no_refusal(tmp_path):
     """Round 13 item 8: only a check's refusal is counted. A start that a
     signal interrupted, a RunBusy, or another error leaves the run planned
