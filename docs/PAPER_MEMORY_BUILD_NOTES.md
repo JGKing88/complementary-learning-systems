@@ -266,6 +266,14 @@ block in `config.py` with a comment naming the build, and keep edits to
   lifetimes `T4-ictx-gru512r2-xi-aided-s43`, and their protocol runs take
   the new training ids. The refusal to plan the old id again names the new
   one. The old lineage stays in the store, superseded.
+- Which failure a resume mark answers (round 13 item 16):
+  `store.resume_mark_answers(m)`, the status, time and reason of the last
+  history entry that moved the run. A refused start's rename
+  (`retired_rename_refused`) and a contract re-stamp (`contract_restamped`)
+  add entries at the failed status without moving it (`store.NOTE_ENTRIES`),
+  so comparing a mark with `history[-1]` disagrees with the store after one
+  of them. set_status and the validator compare with this; B7's
+  `resume_mark` should too.
 - A changed contract goes into a store that holds another one with `pm
   contract reinstall --reason TEXT [--apply]` (round 13 item 15,
   `store.reinstall_contract`). It is a dry run unless `--apply`, and prints

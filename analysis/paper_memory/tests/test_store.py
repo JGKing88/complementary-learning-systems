@@ -5149,3 +5149,27 @@ def test_a_contract_reinstall_needs_a_reason():
     contract.install()
     with pytest.raises(store.StoreError, match="needs a reason"):
         store.reinstall_contract("  ")
+
+
+def test_resume_mark_answers_skips_the_entries_that_do_not_move_the_run(monkeypatch,
+                                                                       tmp_path):
+    """Round 13 item 16: store.resume_mark_answers(m) is the failure a resume
+    mark answers. A refused start's rename and a contract re-stamp add a
+    history entry at the failed status without moving the run; the mark
+    still answers the failure, though it no longer matches the last entry,
+    and the continuation starts with it."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    mark = store.mark_resume(rid, "an infrastructure failure")
+    m = store.read_manifest(rid)
+    assert store.resume_mark_answers(m) == mark["answers"]
+    for note in ({"retired_rename_refused": 1}, {"contract_restamped": {"from": "a"}}):
+        m["history"].append({"status": "failed", "time": store.now_iso(), "job": None,
+                             "env_steps": None, "reason": "a note", **note})
+    store.atomic_write_json(d / store.MANIFEST, m)
+    last = m["history"][-1]
+    assert mark["answers"] != {k: last.get(k) for k in ("status", "time", "reason")}
+    assert store.resume_mark_answers(store.read_manifest(rid)) == mark["answers"]
+    monkeypatch.setenv("SLURM_JOB_ID", "333")
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    m = store.read_manifest(rid)
+    assert m["status"] == "running" and m["history"][-1]["resume"]["by"] == mark["by"]
