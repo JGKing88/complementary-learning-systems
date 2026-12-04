@@ -119,12 +119,21 @@ def _pm_run(cfg: TrainConfig):
     return TrainingHook.for_dir(cfg.pm_run_dir)
 
 
-def _pm_beat(cfg: TrainConfig, update: int, env_steps: int) -> None:
+def _pm_beat(cfg: TrainConfig, update: int, env_steps: int, **extra) -> None:
     """Heartbeat from the update loop; the hook writes at most every 2 minutes
-    from here, and its own thread writes when an update outlasts that."""
+    from here, and its own thread writes when an update outlasts that.
+    ``extra`` goes into the heartbeat (a lifetime run's ``n_arenas``)."""
     pm = _pm_run(cfg)
     if pm is not None:
-        pm.beat(update, env_steps)
+        pm.beat(update, env_steps, **extra)
+
+
+def _pm_finish_requested(cfg: TrainConfig) -> dict | None:
+    """--pm_run_dir: a person's request to end the run early, complete
+    (`pm finish`, the store's request_finish), or None. One failed open per
+    call until a request exists. Without the flag, always None."""
+    pm = _pm_run(cfg)
+    return None if pm is None else pm.finish_requested()
 
 
 def _pm_record_checkpoint(cfg: TrainConfig, path: str, update: int | None,
@@ -686,6 +695,14 @@ def run_navigate(
         print(f"  already stopped: cum_env_steps={cum_env_steps} at u{start_update} "
               f"reached the env-step budget {step_targets_io.label(stop_env_steps)}; "
               f"no further update", flush=True)
+    elif start_update and _pm_finish_requested(cfg) is not None:
+        # Paper memory round 15: a person's finish, requested between links
+        # or before this continuation; the run ends at its resume point.
+        _fin = _pm_finish_requested(cfg)
+        done_reason, first_update = "finish_requested", n_updates_total + 1
+        print(f"  already stopped: a person asked to finish the run ({_fin['who']} at "
+              f"{_fin['time']}: {_fin['reason']}); no further update after "
+              f"u{start_update}", flush=True)
 
     for update in range(first_update, n_updates_total + 1):
         stage, local_update = stage_at(stages, update)
@@ -1173,7 +1190,10 @@ def run_navigate(
             log["phase_name"] = "navigate"
             wandb.log(log)
 
-        _pm_beat(cfg, update, cum_env_steps)
+        # A lifetime run's heartbeat carries the arenas per lifetime this
+        # update ran (the curriculum's count), for the watchdog (B8).
+        _pm_beat(cfg, update, cum_env_steps,
+                 **({"n_arenas": int(n_life)} if is_lifetime else {}))
         n_updates_timed += 1
         if update == 1 or update % max(int(getattr(cfg, "print_every", 10)), 1) == 0:
             # Under a state-dependent head there is no single sigma to print;
@@ -1242,7 +1262,12 @@ def run_navigate(
         # resume point reads the training state and changes none of it.
         stop_gate = (gate is not None and stop_gate_n is not None
                      and gate.held(stop_gate_n))
-        final_stop = stop_now or stop_gate or stop_budget
+        # Paper memory round 15: a person's finish (`pm finish`, read from the
+        # store run's directory; never set without --pm_run_dir) ends the run
+        # here as --stop_at_gate_n does.
+        stop_finish = (not (stop_now or stop_gate or stop_budget)
+                       and _pm_finish_requested(cfg) is not None)
+        final_stop = stop_now or stop_gate or stop_budget or stop_finish
         periodic = link.due(update, ckpt_every) or (final_stop and ckpt_every > 0)
         link_exit = (link_end is not None and not final_stop
                      and update < n_updates_total
@@ -1331,6 +1356,13 @@ def run_navigate(
                   f"reached the env-step budget "
                   f"{step_targets_io.label(stop_env_steps)}", flush=True)
             done_reason = "env_step_budget"
+            break
+        if stop_finish:
+            _fin = _pm_finish_requested(cfg)
+            print(f"  stopping at u{update}: a person asked to finish the run "
+                  f"({_fin['who']} at {_fin['time']}: {_fin['reason']}); "
+                  f"cum_env_steps={cum_env_steps}", flush=True)
+            done_reason = "finish_requested"
             break
         if link_exit:
             # The resume point above is on disk (written through a rename);
@@ -1585,11 +1617,13 @@ def train_navigate(
     # ends with a zero-update navigate_final.pt; no update of the schedule runs.
     if decode_pretrain.active(cfg):
         # --pm_run_dir: the store's heartbeat beats through the Adam steps at
-        # update 0 and 0 environment steps (the pretraining takes none).
+        # update 0 and 0 environment steps (the pretraining takes none), with
+        # the step as decode_step, the watchdog's progress count (B8).
         done = decode_pretrain.run(
             cfg, agent, field, rw.split, device, record_world=record_world,
             refresher=refresher, resume_ck=resume_ck,
-            beat=(None if pm is None else lambda _step: pm.beat(0, 0)),
+            beat=(None if pm is None
+                  else lambda _step: pm.beat(0, 0, decode_step=int(_step))),
             world_extra=rw.extra)
         if pm is not None:
             if done["status"] == "link":

@@ -196,9 +196,9 @@ def _runs_root(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _writable_tmp():
+def _writable_tmp(pm_root):
     yield
-    for dirpath, _dirs, _files in os.walk(paths.root()):
+    for dirpath, _dirs, _files in os.walk(pm_root):
         os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
 
 

@@ -1947,3 +1947,9 @@ def test_e2e_a_ppo_lifetime_run_records_its_checkpoints_in_the_store(tmp_path):
         assert e["sha256"] == contract.file_sha256(ckpts / name)
     assert m["env_steps"] == _ck(ckpts / "navigate_s80.pt")["cum_env_steps"]
     assert store.validate(rid).valid
+    # B4/B5 round 15 item 3: a lifetime run's heartbeat carries the arenas
+    # per lifetime of its last update, for the watchdog (B8).
+    import re
+    arenas = re.findall(r"lifetime gate: arenas=(\d+)", run.stdout)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert arenas and hb["n_arenas"] == int(arenas[-1])

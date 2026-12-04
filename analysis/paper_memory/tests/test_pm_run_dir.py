@@ -27,9 +27,9 @@ pytestmark = [pytest.mark.usefixtures("repo_contract"), pytest.mark.slow]
 
 
 @pytest.fixture(autouse=True)
-def _writable_tmp():
+def _writable_tmp(pm_root):
     yield
-    for dirpath, _dirs, _files in os.walk(paths.root()):
+    for dirpath, _dirs, _files in os.walk(pm_root):
         os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
 
 
@@ -526,3 +526,84 @@ def test_a_run_killed_right_after_a_step_target_resumes_there_and_retires_nothin
     assert contract.file_sha256(ckpts / "navigate_s1.pt") == target["sha256"]
     assert sorted(m["checkpoints"]) == ["navigate_final.pt", "navigate_s1.pt"]
     assert store.validate(rid).valid
+
+
+# ---------------------------------------------------------------------------
+# Round 15 item 2: a person's finish, on the trainer's side
+# ---------------------------------------------------------------------------
+
+def _finished_as_requested(rid, d, req, out):
+    """The run ended complete on ``req`` at the resume point's update, with
+    navigate_final.pt recorded, and is valid; returns (manifest, finish)."""
+    m = store.read_manifest(rid)
+    fin = m["finish"]
+    resume = torch.load(d / "ckpts" / "resume" / "latest.pt", map_location="cpu",
+                        weights_only=False)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert m["status"] == "complete", out[-3000:]
+    assert {k: fin[k] for k in ("who", "time", "reason")} == {
+        k: req[k] for k in ("who", "time", "reason")}
+    assert fin["update"] == resume["update"] == hb["update"]
+    assert fin["env_steps"] == m["env_steps"] == resume["cum_env_steps"] > 0
+    assert hb["state"] == "complete" and m["history"][-1]["finish"] == fin
+    assert f"TRAINING_DONE reason=finish_requested u={fin['update']} " in out
+    assert (d / "ckpts" / "navigate_final.pt").exists()
+    assert "navigate_final.pt" in m["checkpoints"]
+    assert store.writable_paths(d) == [] and not (d / store.CLAIM).exists()
+    assert store.validate(rid).valid
+    return m, fin
+
+
+def test_a_persons_finish_ends_the_run_at_the_next_update_boundary(env):
+    """A finish request written while a 12-update link runs ends the run at
+    the next update boundary, as --stop_at_gate_n ends it: the resume point
+    at that update, navigate_final.pt, TRAINING_DONE with reason
+    finish_requested, the run complete with the finish recorded."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s17"
+    d = _plan(rid, env, None, *LONG)
+    latest = d / "ckpts" / "resume" / "latest.pt"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "hopfield_nav.train_navigate",
+         *_argv(env, d, d / "ckpts", *LONG)], cwd=REPO_ROOT,
+        env={k: v for k, v in env.items() if not k.startswith("_")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 300
+    while not latest.exists() and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.05)
+    assert proc.poll() is None, "the link ended before its first resume point"
+    req = store.request_finish(rid, who="jack", reason="flat across three targets (test)")
+    out, err = proc.communicate(timeout=300)
+    assert proc.returncode == 0, err[-3000:]
+    m, fin = _finished_as_requested(rid, d, req, out)
+    assert 1 <= fin["update"] < 12
+    assert (f"stopping at u{fin['update']}: a person asked to finish the run (jack at "
+            f"{req['time']}: flat across three targets (test))") in out
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
+
+
+def test_a_finish_between_links_ends_the_next_link_without_an_update(env):
+    """A finish requested while the run waits between links (link_done):
+    the next link continues from the resume point and ends there at once,
+    complete, with no further update; the resume point is not written
+    again."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s18"
+    d = _plan(rid, env)
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+    _train(near, d, d / "ckpts", "--exit_before_slurm_end_min", "5", "--resume_every", "1")
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "link_done"
+    latest = d / "ckpts" / "resume" / "latest.pt"
+    before = latest.read_bytes()
+    req = store.request_finish(rid, who="jack", reason="the pilot's 48 h of training (test)")
+    assert req["status_at_request"] == "running"
+    far = dict(env, SLURM_JOB_ID="778", SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    proc = _run(["hopfield_nav.train_navigate", "--continue_from", str(latest)], far)
+    m, fin = _finished_as_requested(rid, d, req, proc.stdout)
+    assert fin["update"] == 1 and latest.read_bytes() == before
+    assert ("already stopped: a person asked to finish the run (jack at "
+            f"{req['time']}: the pilot's 48 h of training (test)); no further update "
+            "after u1") in proc.stdout
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    assert m["slurm_jobs"] == ["777", "778"]
