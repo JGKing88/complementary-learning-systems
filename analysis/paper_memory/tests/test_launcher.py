@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -59,7 +59,9 @@ class FakeSlurm:
     job (local times, as Slurm prints them). As in real Slurm, a scancel
     sets EndTime to the cancel time and leaves StartTime and TimeLimit
     (``scancel``); ``scontrol update TimeLimit`` changes the limit and the
-    EndTime with it (``update_limit``)."""
+    EndTime with it (``update_limit``). ``sacct_fail``: how ``sacct`` fails
+    (B7 round 18 N4): "error" (rc 1), "timeout" (the client times out) or
+    "silent" (rc 0 and no output, for any job)."""
 
     def __init__(self):
         self.calls: list[tuple[list[str], str | None]] = []
@@ -73,6 +75,7 @@ class FakeSlurm:
         self.limit = "1:00:00"
         self.end = "2026-12-02T23:00:00"
         self.sacct: dict[str, str] = {}
+        self.sacct_fail: str | None = None
 
     @staticmethod
     def _t(unix: float) -> str:
@@ -143,8 +146,12 @@ class FakeSlurm:
             # B7 round 17 item 11: ``sacct`` maps a job to its state as sacct
             # prints it ("CANCELLED by 123"); a job it does not know prints
             # nothing with rc 0, as real sacct does.
-            if self.fail_squeue:
+            if self.fail_squeue or self.sacct_fail == "error":
                 return subprocess.CompletedProcess(cmd, 1, "", "Socket timed out")
+            if self.sacct_fail == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if self.sacct_fail == "silent":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             jid = cmd[cmd.index("-j") + 1]
             state = self.sacct.get(jid)
             return subprocess.CompletedProcess(cmd, 0, f"{state}\n" if state else "", "")
@@ -3920,15 +3927,19 @@ def test_pm_stop_records_a_persons_stop_and_nothing_continues_the_training(tmp_p
     assert store.read_manifest(RID)["status"] == "complete"
 
 
-@pytest.mark.parametrize("catch", [False, True])
+@pytest.mark.parametrize("catch,skew", [(False, False), (True, False), (True, True)])
 def test_pm_stop_of_a_running_link_ends_it_stopped_and_nothing_chains(tmp_path, slurm,
-                                                                      monkeypatch, catch):
+                                                                      monkeypatch, catch,
+                                                                      skew):
     """Addition A: pm stop while a link runs. Its scancel leaves the job
     COMPLETING, so pm stop returns 1 at once (wait_s 0); Slurm's SIGTERM
     reaches the link, whose end is outcome stopped (not unclear), with the
     run killed and no next link. B7 round 17 item 10: a trainer that catches
     the SIGTERM and records killed, cause signal (``catch``), has that end
-    relabelled stopped by the link."""
+    relabelled stopped by the link. Round 18 N4 (the review's A11): so it
+    does when the stop's time is after the trainer's end (``skew``: pm stop
+    ran on a login node whose clock is an hour ahead of the GPU node's),
+    because the link knows it got the SIGTERM."""
     tp = _tranche(tmp_path, [_training(extra=["--updates", "30", "--link_after", "1000",
                                               "--update_s", "1"]
                                        + (["--catch_sigterm", "1"] if catch else []))])
@@ -3942,6 +3953,10 @@ def test_pm_stop_of_a_running_link_ends_it_stopped_and_nothing_chains(tmp_path, 
         if launcher.resume_identity(RID) is None:
             return False
         rcs.append(launcher.stop_run(RID, "the wrong config (test)", out=_quiet, wait_s=0))
+        if skew:
+            stop = launcher.person_stop(RID)
+            ahead = datetime.fromisoformat(stop["time"]) + timedelta(hours=1)
+            launcher._write_json(launcher.stop_path(RID), dict(stop, time=ahead.isoformat()))
         return True
 
     original = signal.signal(signal.SIGTERM, lambda s, f: None)   # never pytest's end
@@ -3961,6 +3976,9 @@ def test_pm_stop_of_a_running_link_ends_it_stopped_and_nothing_chains(tmp_path, 
     assert m["status"] == "killed" and m["reason"] == launcher.stop_reason(stop)
     assert store.end_cause(m) == "stopped"
     assert ("stop_relabeled" in m["history"][-1]) == catch
+    if skew:
+        killed = [h for h in m["history"] if h.get("cause") == "signal"][-1]
+        assert datetime.fromisoformat(killed["time"]) < datetime.fromisoformat(stop["time"])
     assert len(slurm.sbatches()) == 1                        # nothing chained
 
 
@@ -4320,10 +4338,27 @@ def test_a_training_that_completes_despite_a_stop_reads_complete(tmp_path, slurm
     assert ev[-2:] == ["stop_lifted", "link_end"]
     assert len(slurm.sbatches()) == 1                        # nothing chained
     shutil.rmtree(launcher.stops_dir() / "lifted")
-    _write_stop(RID, "after the end (test)", shape="training")
+    stop = _write_stop(RID, "after the end (test)", shape="training")
+    # Round 18 N4 (the review's A8): a dry run changes nothing, a moot stop
+    # included.
+    rc, lines = _launch(tp, dry_run=True)
+    assert any(ln == f"skip       {RID}: complete (TRAINING_DONE)" for ln in lines), lines
+    assert launcher.person_stop(RID) == stop
+    assert not (launcher.stops_dir() / "lifted").exists()
     rc, lines = _launch(tp)
     assert any(ln == f"skip       {RID}: complete (TRAINING_DONE)" for ln in lines), lines
     assert launcher.person_stop(RID) is None and _moot(RID)["lifted"]["moot"] is True
+    # Round 18 N4 (the review's A24): a link that starts on the complete run
+    # (one submitted by hand, say) lifts a stop recorded meanwhile as moot.
+    shutil.rmtree(launcher.stops_dir() / "lifted")
+    _write_stop(RID, "before a hand link (test)", shape="training")
+    assert _link(slurm, monkeypatch, batch) == 0
+    lifted = _moot(RID)
+    assert launcher.person_stop(RID) is None and lifted["lifted"]["moot"] is True
+    assert (f"it was complete when link 2 (job {slurm.last}) started"
+            in lifted["lifted"]["why"])
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == "training_done" and end["note"] == "already complete; nothing run"
 
 
 def test_a_worker_leaves_a_stopped_run_a_live_hand_job_holds(tmp_path, ckpt, slurm):
@@ -4634,6 +4669,10 @@ def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, mon
                           "never read a finish request")
     assert "Nothing recorded" in msg and "a plain scancel" in msg
     assert f"squeue -n {launcher.link_name(RID)}" in msg and "`pm stop` would mark it killed" in msg
+    # Round 18 N2: a cancel near the time limit chains on that code too.
+    assert (f"Then check `squeue -n {launcher.link_name(RID)}` once more: a link that gets the "
+            "SIGTERM within 30 s of its time limit, after its resume point advanced, reads it "
+            "as its time limit and submits the next link") in msg
     m = store.read_manifest(RID)
     m["code"] = dict(m["code"], sha=SHA)                     # a commit git does not know
     store.atomic_write_json(store.manifest_path(RID), m)
@@ -4818,3 +4857,271 @@ def test_resume_of_a_training_relabels_a_signal_end_its_stop_sent(tmp_path, slur
     assert store.end_cause(RID) == "signal" and launcher.resume_mark(RID) is None
     assert any(ln.startswith(f"lifted     {RID}") and "an end the stop did not cause" in ln
                for ln in lines), lines
+
+
+# ---------------------------------------------------------------------------
+# B7 round 18: the round 17 delta review (S1 to S3, N1 to N5)
+# ---------------------------------------------------------------------------
+
+def _new_code(monkeypatch) -> None:
+    """The fake trainer reads finish requests, and the run's code has them."""
+    monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
+    monkeypatch.setattr(launcher, "code_has", lambda sha, since, repo=None: (True, "new code"))
+
+
+def test_submit_link_passes_only_the_unstarted_link_its_caller_cancelled(tmp_path, slurm):
+    """S1: the watchdog cancels a link that hung before its link_start (a
+    stall), so sacct says CANCELLED and the chain has no link_start of it.
+    submit_link refuses without ``own_cancel`` and when it names another
+    job, and submits when it names that job; the new link's submitted event
+    records the cancel it passed over. Once the new link is the chain's
+    last, the old job's id passes nothing."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = launcher.read_batch(_only_batch())
+    (job1,) = [j for j, (n, _st) in slurm.jobs.items() if n == launcher.link_name(RID)]
+    del slurm.jobs[job1]                                     # the watchdog's scancel
+    slurm.sacct[job1] = "CANCELLED by 4242"
+    n = len(slurm.sbatches())
+    for own in (None, "4243"):
+        with pytest.raises(launcher.LaunchError,
+                           match=f"its last link, job {job1}, ended CANCELLED before it started"):
+            launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet,
+                                 own_cancel=own)
+    assert len(slurm.sbatches()) == n
+    job = launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet,
+                               own_cancel=job1)
+    assert job is not None and len(slurm.sbatches()) == n + 1
+    ev = launcher.chain_events(RID)[-1]
+    assert ev["event"] == "submitted" and str(ev["job"]) == job
+    assert ev["own_cancel"] == {"job": job1, "state": "CANCELLED"}
+    del slurm.jobs[job]
+    slurm.sacct[job] = "CANCELLED"
+    with pytest.raises(launcher.LaunchError, match=f"its last link, job {job}, ended CANCELLED"):
+        launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet,
+                             own_cancel=job1)
+    assert len(slurm.sbatches()) == n + 1
+
+
+def test_a_finish_after_the_submit_leaves_the_last_link_unstarted(tmp_path, slurm,
+                                                                  monkeypatch):
+    """S2: one rule for a chain's last link that never started
+    (``last_link_unstarted``): the last submitted job with no link_start or
+    link_end of it after its submit, whatever else comes after. pm finish
+    while link 2 is pending writes finish_requested after its submit, and a
+    person then cancels link 2. It is still the unstarted last link: pm
+    launch refuses without --resume, and with it the next link ends the run
+    complete with the finish."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "6"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    (job1,) = [j for j, (n, _st) in slurm.jobs.items() if n == launcher.link_name(RID)]
+    assert launcher.last_link_unstarted(RID) == job1         # pending
+    assert not [c for c, _ in slurm.calls if c[0] == "sacct"]   # no Slurm call
+    assert launcher.unstarted_link(RID) is None              # sacct does not know it
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    lines = []
+    assert launcher.finish_run(RID, "flat at 2 updates (test)", out=lines.append) == 0
+    assert lines[-1].startswith(f"finish     {RID}: link job {job2} has not started")
+    del slurm.jobs[job2]                                     # a person's scancel
+    slurm.sacct[job2] = "CANCELLED by 12345"
+    events = launcher.chain_events(RID)
+    assert [e["event"] for e in events[-2:]] == ["submitted", "finish_requested"]
+    assert launcher.last_link_unstarted(RID) == job2
+    assert launcher.unstarted_link(RID) == (job2, "CANCELLED")
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp)
+    (line,) = [ln for ln in lines if ln.startswith(f"refuse     {RID}")]
+    assert f"its last link, job {job2}, ended CANCELLED before it started" in line
+    assert len(slurm.sbatches()) == n
+    rc, lines = _launch(tp, resume=[RID])
+    assert len(slurm.sbatches()) == n + 1, lines
+    assert _link(slurm, monkeypatch, batch) == 0
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete" and m["finish"]["update"] == 2
+    assert launcher.last_link_unstarted(RID) is None
+
+
+def test_pm_finish_with_no_resume_point_waits_for_the_trainer_to_start(tmp_path, slurm,
+                                                                       monkeypatch):
+    """S3 (the review's probe): link 1 started and died before its first
+    resume point; link 2 is RUNNING in squeue, but its trainer has not
+    reached TrainingHook.start, whose start from update 0 removes a finish
+    request. pm finish refuses and records nothing; a contract re-stamp (a
+    note entry) is no start. Once link 2's trainer has started (the run's
+    last move to running names job 2), pm finish records the request, and
+    it stays."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")                # link 1, gone
+    assert not launcher.resume_path(RID).exists()
+    slurm.jobs["2"] = (launcher.link_name(RID), "RUNNING")   # link 2, before its trainer
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.finish_run(RID, "enough (test)", out=_quiet)
+    assert str(exc.value) == (
+        f"{RID} has no resume point ({launcher.resume_path(RID)}), and the trainer of its "
+        "running link job 2 has not started: the run's last move to running names job 1. "
+        "The trainer starts from update 0, and that start removes a finish request; nothing "
+        "recorded. Run pm finish again once the trainer has started (the run's last move to "
+        "running then names job 2)")
+    m = store.read_manifest(RID)
+    m["history"].append({"status": "running", "time": store.now_iso(), "job": "2",
+                         "reason": "a contract re-stamp (test)", "contract_restamped": {}})
+    store.atomic_write_json(store.manifest_path(RID), m)
+    with pytest.raises(launcher.LaunchError, match="names job 1"):
+        launcher.finish_run(RID, "enough (test)", out=_quiet)
+    assert store.finish_request(RID) is None
+    assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
+    store.set_status(RID, "running", job="2")                # link 2's TrainingHook.start
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[-1] == (f"finish     {RID}: link job 2 is running it: the trainer reads the "
+                         "request at its next update boundary and ends there, complete, with "
+                         "its resume point and navigate_final.pt")
+    assert store.finish_request(RID)["reason"] == "enough (test)"
+    m = store.read_manifest(RID)
+    assert launcher.trainer_job(m) == "2"
+    # A run that is not running has no trainer, whatever its last start named.
+    assert launcher.trainer_job(dict(m, status="failed")) is None
+
+
+def test_pm_finish_of_a_fresh_link_before_its_first_resume_point(tmp_path, slurm,
+                                                                 monkeypatch):
+    """S3: pm finish while link 1 runs from update 0, before its first resume
+    point, once its trainer has started: the request stays, and the trainer
+    ends the run complete at its next update boundary."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "30", "--link_after", "1000",
+                                              "--update_s", "3"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    errors, lines, resumed = [], [], []
+
+    def started():
+        job = getattr(slurm, "last", None)
+        return job is not None and launcher.trainer_job(store.read_manifest(RID)) == job
+
+    def finish_once_the_trainer_started():
+        if _wait_for(started, "the trainer's start", errors):
+            lines.append(launcher.finish_run(RID, "enough (test)", out=lines.append))
+            resumed.append(launcher.resume_path(RID).exists())
+
+    th = threading.Thread(target=finish_once_the_trainer_started, daemon=True)
+    th.start()
+    assert _link(slurm, monkeypatch, batch) == 0
+    th.join(10)
+    assert errors == [] and lines[-1] == 0 and resumed == [False], (lines, resumed)
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete" and m["finish"]["update"] == 1
+    assert not [h for h in m["history"] if "finish_request_cleared" in h]
+
+
+def test_a_lifted_stop_on_a_run_killed_before_it_replans_as_an_infrastructure_stop(
+        tmp_path, ckpt, slurm):
+    """N1 (the review's A10): a protocol run killed by a preemption (cause
+    signal) before a person stopped it. pm stop sends its queue file to
+    done/ and leaves its end alone; --resume requeues it. The worker that
+    claims it plans it again as the infrastructure stop it was and names the
+    lifted stop, never "killed by pm stop"; the re-plan counts toward
+    KILL_LIMIT."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-n1")
+    store.set_status(rid, "running", job="994")
+    store.set_status(rid, "killed", reason="signal 15 (Slurm time limit or scancel)",
+                     cause="signal")
+    assert launcher.stop_run(rid, "look at the grid first (test)", out=_quiet) == 0
+    assert store.end_cause(store.read_manifest(rid)) == "signal"   # not the stop's end
+    rc, lines = _launch(launcher.tranches_dir() / "B7-n1.yaml", resume=[rid])
+    assert any(ln.startswith(f"requeued   {rid}") for ln in lines), lines
+    w, got = _claimed("B7-n1", "995")
+    assert got is not None
+    planned = store.read_manifest(rid)["history"][-1]
+    assert planned["status"] == "planned" and not planned.get("stopped")
+    assert ("pm worker 995 reruns it: it was killed (signal 15 (Slurm time limit or scancel), "
+            "cause signal) before a person's stop, an infrastructure stop that a worker reruns "
+            "(runbook §8.3, §9); ") in planned["reason"]
+    assert "lifted the stop at" in planned["reason"]
+    assert "(pm launch --resume lifted its pm stop)" in planned["reason"]
+    assert "killed by pm stop" not in planned["reason"]
+    assert len(store._resubmissions(store.read_manifest(rid), ("killed",))) == 1
+
+
+def test_pm_finish_names_resume_when_the_last_link_never_started(tmp_path, slurm,
+                                                                 monkeypatch):
+    """N3: pm finish with no live link after a person cancelled the pending
+    link 2 (after link 1's LINK_DONE). The next link takes --resume (item
+    11), and pm finish says so; while sacct reports the link pending, the
+    line is the general one."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "6"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    del slurm.jobs[job2]
+    slurm.sacct[job2] = "CANCELLED by 12345"
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[-1] == (f"finish     {RID}: no link is live: its last link, job {job2}, ended "
+                         f"CANCELLED before it started, so `pm launch B7-test --resume {RID}` "
+                         "submits its next link, which ends it at once, complete, with no "
+                         "further update (its resume point and navigate_final.pt)")
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    slurm.sacct[job2] = "PENDING"
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[-1].startswith(f"finish     {RID}: no link is live: its next link ends it")
+    assert f"(with `--resume {RID}` if its last link did not end with LINK_DONE)" in lines[-1]
+
+
+@pytest.mark.parametrize("how", ["error", "timeout", "silent"])
+def test_a_sacct_that_cannot_answer_leaves_the_link_to_be_submitted(tmp_path, slurm, how):
+    """N4 (the review's A1): sacct that fails (rc 1), times out or prints
+    nothing never reads as an unstarted link's end: sacct_state gives None,
+    and submit_link submits as before. Only sacct's own CANCELLED,
+    NODE_FAIL or BOOT_FAIL refuses."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = launcher.read_batch(_only_batch())
+    (job1,) = [j for j, (n, _st) in slurm.jobs.items() if n == launcher.link_name(RID)]
+    del slurm.jobs[job1]
+    slurm.sacct[job1] = "CANCELLED"
+    assert launcher.unstarted_link(RID) == (job1, "CANCELLED")
+    slurm.sacct_fail = how
+    assert launcher.sacct_state(job1) is None
+    assert launcher.last_link_unstarted(RID) == job1
+    assert launcher.unstarted_link(RID) is None
+    n = len(slurm.sbatches())
+    assert launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet) is not None
+    assert len(slurm.sbatches()) == n + 1
+
+
+def test_a_second_reader_finds_a_moot_stop_already_lifted(tmp_path, slurm, monkeypatch,
+                                                         capsys):
+    """N5: two readers of a complete run (a worker and pm launch, say) both
+    read its stop record before either lifts it. The first moves it to
+    stops/lifted/; the second finds it gone, reads that as already lifted
+    and writes nothing: one lifted record, one stop_lifted chain event,
+    nothing on stderr."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    stop = _write_stop(RID, "too late (test)", shape="training")
+    real = launcher.person_stop
+    monkeypatch.setattr(launcher, "person_stop", lambda rid: stop)   # both read it first
+    capsys.readouterr()
+    first = launcher.moot_stop(RID, "a worker's claim (test)")
+    assert first is not None and first["lifted"]["moot"] is True
+    assert launcher.moot_stop(RID, "pm launch (test)") is None
+    assert "could not lift" not in capsys.readouterr().err
+    monkeypatch.setattr(launcher, "person_stop", real)
+    assert launcher.person_stop(RID) is None
+    assert _moot(RID)["lifted"]["why"] == ("the run completed anyway (a worker's claim (test)), "
+                                           "so the stop is moot")
+    assert [e["event"] for e in launcher.chain_events(RID)].count("stop_lifted") == 1
