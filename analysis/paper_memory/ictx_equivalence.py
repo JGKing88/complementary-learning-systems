@@ -429,6 +429,65 @@ def eval_copy_check(adapter, collector, agent, arena, env, offset, start_rng_env
 # A real checkpoint (GPU job)
 # ---------------------------------------------------------------------------
 
+class TableField:
+    """The scaffold field, with the collector's xi lookup
+    (``get_encoded_state``) answered from a set's xi tables; every other
+    attribute is the field's.
+
+    The xi tables are the field's lookup at every cell as B18 built them on
+    its GPU. A field computed on another GPU can differ from them by a float
+    ulp (job 31622740: up to 3.6e-12 on an RTX PRO 6000), and the collector
+    would then read other xi values than the adapter, which reads the tables.
+    Fed this, the collector reads the adapter's values, so the adapter's
+    bitwise verdict does not depend on the GPU (round 2, S10); the
+    field-vs-tables difference is reported on its own."""
+
+    def __init__(self, field, tables, specs):
+        self._field = field
+        self._tables = tables
+        self._arena_at = {(int(s.offset[0]), int(s.offset[1])): j
+                          for j, s in enumerate(specs)}
+        if len(self._arena_at) != len(specs):
+            raise ValueError("two arenas share an offset")
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name in ("_field", "_tables", "_arena_at"):
+            raise AttributeError(name)
+        return getattr(self._field, name)
+
+    def get_encoded_state(self, positions, env_offset):
+        from .xi_tables import xi_at
+
+        j = self._arena_at[(int(env_offset[0]), int(env_offset[1]))]
+        cells = np.asarray(positions).reshape(-1, 2)
+        size = self._tables[j].shape[0]
+        if not np.issubdtype(cells.dtype, np.integer) or (cells < 0).any() or (
+                cells >= size).any():
+            raise ValueError(f"arena {j}: positions {cells.tolist()} are not cells of a "
+                             f"{size} x {size} arena")
+        return xi_at(self._tables[j], cells)
+
+
+def field_vs_tables(field, xi, specs, device) -> dict:
+    """How the field's lookup differs from the xi tables at every cell."""
+    from .xi_tables import arena_table
+
+    n_diff = n_all = 0
+    worst = 0.0
+    for j, s in enumerate(specs):
+        a = arena_table(field, s)
+        b = np.asarray(xi[j])
+        ne = a != b
+        n_diff += int(ne.sum())
+        n_all += int(ne.size)
+        if ne.any():
+            worst = max(worst, float(np.abs(a.astype(np.float64)
+                                            - b.astype(np.float64)).max()))
+    dev = torch.device(device)
+    return {"equal": n_diff == 0, "max_abs_diff": worst, "n_differing": n_diff,
+            "n_entries": n_all,
+            "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else None}
+
 def _lifetime_args(cfg) -> dict:
     """``run_lifetime``'s epsilon and teacher, and the novelty, as
     ``train_navigate`` sets them for the checkpoint's last lifetime stage
@@ -469,6 +528,14 @@ def run_checkpoint(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas
     P.set_numerics()
     model = InContextModel.load(checkpoint, device=device)
     cfg = model.cfg
+    # The replay plays the lifetime's trials as protocol episodes, so the
+    # checkpoint's goal radius and trial length must be the protocol's (S1).
+    if float(cfg.env.goal_radius) != float(P.GOAL_RADIUS):
+        raise ValueError(f"{checkpoint}: goal radius {cfg.env.goal_radius}, the protocol's "
+                         f"is {P.GOAL_RADIUS}")
+    if int(cfg.steps_per_rollout) != int(P.STORE_CAP):
+        raise ValueError(f"{checkpoint}: trials of {cfg.steps_per_rollout} steps, the "
+                         f"protocol's store cap is {P.STORE_CAP}")
     kind = testsets.kind_of(protocol_seed)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, cfg.env, cfg.agent.movement_mode, cfg.env.goal_radius)
@@ -482,11 +549,17 @@ def run_checkpoint(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas
                      getattr(cfg.agent, "aux_disp_weight", 0.0) or 0.0) > 0,
                  "lifetime_args": largs, "n_arenas": n_arenas, "k": k,
                  "device": str(model.device), "runs": []}
+    lookup = field
     if model.embed_dim:
-        # The tables equal the field's lookup at every cell (B18's rule).
-        out["xi_tables_equal_field"] = all(
-            np.array_equal(xi_tables.arena_table(field, s), xi[j])
-            for j, s in enumerate(specs))
+        # The tables equal the field's lookup at every cell (B18's rule) on the
+        # GPU that built them; on another GPU they can differ by an ulp, and
+        # the collector then reads the tables' values (S10).
+        diff = field_vs_tables(field, xi, specs, model.device)
+        out["xi_tables_equal_field"] = diff["equal"]
+        out["xi_field_vs_tables"] = diff
+        if not diff["equal"]:
+            lookup = TableField(field, xi, specs)
+        out["collector_xi"] = "field" if lookup is field else "xi_tables"
     cfg.hopfield.novelty_reward = largs["novelty"]
     numerics = [("protocol", False)] + ([("training_tf32", True)] if tf32_training else [])
     for B in batches:
@@ -495,7 +568,7 @@ def run_checkpoint(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas
                 continue
             c = copy.deepcopy(cfg)
             c.batch_envs = int(B or cfg.batch_envs)
-            collector = RolloutCollector(field, c, model.embed_dim, model.device)
+            collector = RolloutCollector(lookup, c, model.embed_dim, model.device)
             envs = [copy.deepcopy(a.env) for a in arenas]
             old = torch.backends.cudnn.allow_tf32
             torch.backends.cudnn.allow_tf32 = tf32
@@ -522,7 +595,7 @@ def run_checkpoint(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas
     # an evaluation episode from a copy of the state, after a replayed lifetime
     c = copy.deepcopy(cfg)
     c.batch_envs = 1
-    collector = RolloutCollector(field, c, model.embed_dim, model.device)
+    collector = RolloutCollector(lookup, c, model.embed_dim, model.device)
     envs = [copy.deepcopy(a.env) for a in arenas]
     life = record_lifetime(collector, model.agent, envs, [a.offset for a in arenas],
                            n_envs=n_arenas, k=k, epsilon=largs["epsilon"],

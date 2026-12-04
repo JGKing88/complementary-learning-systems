@@ -413,8 +413,9 @@ def test_in_weights_runs_go_to_b11s_driver_with_its_method_tokens():
      "neither final nor a step target"),
     ({"pretraining": "T1-agenthash-noxi-s42@final", "checkpoint_path": "rel/navigate_final.pt",
       "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]}, "must be absolute"),
-    ({"pretraining": "T2-ictx-pre-noxi-s42@final", "method": "ewc", "schedules": [10],
-      "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'ictx'"),
+    # B14 round 2 (S9): ictx has a default driver now; a family with none is refused.
+    ({"pretraining": "T2-meta-pre-noxi-s42@final", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'meta'"),
     # B7 round 16: single hyphens join a method's parts (ppo-naive); no other.
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e--wc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),

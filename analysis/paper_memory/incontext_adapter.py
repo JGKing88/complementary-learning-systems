@@ -11,7 +11,9 @@ test its weights are frozen and the state carries across the protocol:
 - ``end_episode``: a store-allowed episode's final state becomes the true
   state; an evaluation episode's copy is dropped. Nothing is ever "stored"
   (``end_episode`` returns False), since there is no memory module.
-- ``block_boundary``: nothing.
+- ``block_boundary``: the weights are checked against their digest at the
+  load (``InContextModel.weights_sha256``), as at ``begin_block`` and at the
+  run's end (``finish``).
 - batched evaluation (per update: one episode per seen arena; after a block:
   20 per seen arena) starts every row from its own copy of the true state, in
   one forward pass per step, and the protocol continues from the true state.
@@ -256,6 +258,19 @@ class InContextModel:
             embed_dim = int(cfg.agent.encoded_state_dim or 0) if reads_xi(cfg) else 0
         self.embed_dim = int(embed_dim)
         self.meta = dict(meta or {})
+        #: sha256 of the weights as loaded (``weights_digest``); every run
+        #: checks the weights against it at each block start and boundary and
+        #: at its end (``check_weights``; round 2, S7).
+        self.weights_sha256 = weights_digest(self.agent)
+
+    def check_weights(self, where: str) -> None:
+        """Raise ``protocol.FingerprintChanged`` if the weights are not the
+        ones loaded."""
+        now = weights_digest(self.agent)
+        if now != self.weights_sha256:
+            raise P.FingerprintChanged(
+                f"{where}: the in-context agent's weights changed since the load "
+                f"(sha256 {self.weights_sha256[:16]} at the load, {now[:16]} now)")
 
     @classmethod
     def load(cls, checkpoint, device: str = "cuda") -> "InContextModel":
@@ -315,6 +330,38 @@ def policy_input(specs, obs: list, xi, device) -> torch.Tensor:
             [t.at(o.arena.index, env_xy_float(o.env)) for t, o in zip(tables, obs)])
         ).float().to(device)
     return channels.build_policy_input(specs, values, batch_size=B).unsqueeze(1)
+
+
+def weights_digest(module: torch.nn.Module) -> str:
+    """sha256 over the module's state dict: every entry's name, dtype, shape
+    and bytes, in the state dict's order."""
+    h = hashlib.sha256()
+    for name, t in module.state_dict().items():
+        t = t.detach()
+        h.update(f"{name}\x1f{t.dtype}\x1f{tuple(t.shape)}\x1e".encode())
+        h.update(t.cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+                 if t.numel() else b"")
+    return h.hexdigest()
+
+
+def check_xi_scaffold(cfg, tables) -> None:
+    """The xi tables were built from the scaffold the checkpoint's config
+    names: ``xi_tables._scaffold_of(cfg)`` equals the tables'
+    ``meta["scaffold"]`` on every ``xi_tables.SCAFFOLD_KEYS`` key (round 2,
+    S1). Raises ``protocol.ProtocolError`` naming every difference."""
+    from . import xi_tables
+
+    want = xi_tables._scaffold_of(cfg)
+    have = (getattr(tables, "meta", None) or {}).get("scaffold")
+    if not isinstance(have, dict):
+        raise P.ProtocolError("the xi tables record no scaffold settings (meta['scaffold']), "
+                              "so nothing shows they fit the checkpoint")
+    diff = {k: (have.get(k), want[k]) for k in xi_tables.SCAFFOLD_KEYS
+            if store.canonical_json(have.get(k)) != store.canonical_json(want[k])}
+    if diff:
+        raise P.ProtocolError("the xi tables were built from other scaffold settings than "
+                              "the checkpoint's config names, as (tables, checkpoint): "
+                              f"{diff}")
 
 
 def _module_scalars(module: torch.nn.Module) -> list:
@@ -416,10 +463,17 @@ class InContextAdapter(Adapter):
             if have != arena.spec:
                 raise P.ProtocolError(f"arena {arena.index}: the xi table holds another "
                                       "arena")
+        self.model.check_weights(f"block {k}'s start")
         self.block = int(k)
 
     def block_boundary(self, k: int) -> None:
-        """Nothing: the in-context agent has no block hooks."""
+        """The in-context agent has no block hooks; the weights are checked
+        against their digest at the load (S7)."""
+        self.model.check_weights(f"block {k}'s boundary")
+
+    def finish(self) -> None:
+        """The weights are still the ones loaded (S7)."""
+        self.model.check_weights("the run's end")
 
     # -- one episode at a time ------------------------------------------
 
@@ -545,6 +599,13 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         raise P.ProtocolError(f"{run_id}: " + "; ".join(wrong) + ". A model is tested on "
                               "its own stream, and the id names the run")
     parent = P.resolve_parent(run_id, pretraining=pretraining, checkpoint=checkpoint)
+    parent_model = store.parse_run_id(parent.training).model
+    if parent_model != rid.model:
+        # The store lets a method test (iw-ewc-pre) read a training named after
+        # its family (iw-pre); the in-context agent has no method (round 2, S9).
+        raise P.ProtocolError(f"{run_id}: the model part {rid.model!r} is not the parent "
+                              f"{parent.training}'s {parent_model!r}. The in-context agent "
+                              "takes no method, so a test reads its own training's model")
     train_config = parent.manifest.get("config")
     if not isinstance(train_config, dict):
         raise P.ProtocolError(f"{run_id}: the parent training {parent.training}'s "
@@ -565,6 +626,15 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         cfg, contract_kind="ictx-protocol" if paper else None, model=MODEL,
         parent_checkpoint=parent.path,
         note=None if paper else "smoke run: no contract check")
+    if episodes == P.K10PASS:
+        problems = P.k10pass_store_problems(fields)
+        if problems:
+            raise P.ProtocolError(
+                f"{run_id}: the store refuses the per_update record a {P.K10PASS} run "
+                "writes (one row per trial, no per-update evaluation), so the run would "
+                "fail at its end, after its GPU time. It needs the store change in "
+                "analysis/paper_memory/tests/b14_store_proposal.py (B4/B5). The store "
+                "says:\n  " + "\n  ".join(problems))
     return fields, parent
 
 
@@ -630,6 +700,8 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
     if reads_xi(model.cfg) and xi is None:
         from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
+    if reads_xi(model.cfg):
+        check_xi_scaffold(model.cfg, xi)
     adapter = InContextAdapter(model, xi=xi)
     d = paths.run_dir(run_id)
     m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None

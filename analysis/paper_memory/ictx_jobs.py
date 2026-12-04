@@ -86,7 +86,13 @@ def g2(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas: int, sched
 def smoke_parent(training: str, checkpoint: str) -> str:
     """Plan, record and complete smoke training ``training`` (``smoke--...``)
     in the store at PM_ROOT, with a copy of ``checkpoint`` as its
-    navigate_final.pt. Returns the copy's path."""
+    navigate_final.pt. Returns the copy's path.
+
+    The manifest's ``derived`` holds the copied checkpoint's DERIVED_FIELDS, as
+    a first link writes them (``store.TrainingHook.record_derived``). The
+    planned config names the copy's directory as save_dir, so without that
+    record a protocol run refuses the checkpoint's own save_dir (round 2, S8;
+    the reviewer's patch, which ran a 10x10 protocol run end to end)."""
     if not training.startswith("smoke--"):
         raise SystemExit(f"{training} is not a smoke id")
     if "PM_ROOT" not in os.environ:
@@ -97,6 +103,10 @@ def smoke_parent(training: str, checkpoint: str) -> str:
     raw = dict(ck["config"])
     raw["save_dir"] = str(ckpts)
     store.plan_run(training, "smoke", {"config": raw, "note": f"copy of {checkpoint}"})
+    flat = store._flatten(ck["config"])
+    m = store.read_manifest(training)
+    m["derived"] = {k: flat.get(k) for k in store.DERIVED_FIELDS}
+    store.atomic_write_json(store.manifest_path(paths.run_dir(training)), m)
     store.set_status(training, "running", job="smoke")
     f = ckpts / "navigate_final.pt"
     shutil.copyfile(checkpoint, f)
