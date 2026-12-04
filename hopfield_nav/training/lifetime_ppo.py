@@ -42,6 +42,11 @@ the update's longest lifetime with steps that are not alive. The losses
 divide by alive steps only, but ``ppo_update`` normalises the advantages
 over the whole pool, padding included (as zeros), unless
 ``PPOConfig.adv_norm_real_steps`` is set.
+
+``check_gpu_memory`` refuses, before the run starts, a GPU with less memory
+than the run's width and minibatch count need (``GPU_NEED_MIB``, measured).
+It is a guard, not a router: every GPU seen on the partitions the arm runs
+on has 80 GB, and only two minibatches at width 2048 come near that.
 """
 from __future__ import annotations
 
@@ -53,6 +58,22 @@ import time
 import torch
 
 from ..rollout import diagnostics as rollout_diag
+
+#: Peak GPU memory (nvidia-smi, MiB) of one lifetime PPO update by (hidden
+#: size, PPO minibatches), on the PPO arm's own configuration with the gate
+#: held at 10 arenas, the longest lifetimes it trains on: 16 rows of 27,995
+#: steps, batch_envs 8. Width 2048 from B16 job 31551244 (one full epoch at
+#: each count), width 512 from job 31505352. Activations grow with the rows
+#: in a minibatch (the update's rows over the minibatch count), so fewer
+#: minibatches need more.
+GPU_NEED_MIB = {(2048, 2): 66003, (2048, 4): 37855, (2048, 8): 23475,
+                (2048, 16): 17055, (512, 8): 13781}
+#: The share added to a measured need before comparing it with the device.
+GPU_MARGIN = 0.10
+
+
+class GPUMemoryError(RuntimeError):
+    """The GPU has less memory than the PPO run needs."""
 
 RECORD_NAME = "lifetime_ppo.jsonl"
 
@@ -240,5 +261,54 @@ def read(path: str) -> list[dict]:
     return [by_update[u] for u in sorted(by_update)]
 
 
-__all__ = ["RECORD_NAME", "append", "format_line", "pool_stats", "read", "record",
-           "replay_check", "wall_stats"]
+def gpu_need_mib(hidden: int, n_minibatches: int) -> float | None:
+    """The measured need, plus the margin, of a PPO lifetime update at this
+    width and minibatch count, in MiB; None where nothing measured bounds it.
+    Width 512, the contract's other size, takes width 2048's need at a count
+    it has no measurement of, an upper bound, since every layer is narrower.
+    Other widths (test and smoke networks) have none."""
+    key = (int(hidden), int(n_minibatches))
+    need = GPU_NEED_MIB.get(key)
+    if need is None and key[0] == 512:
+        need = GPU_NEED_MIB.get((2048, key[1]))
+    return None if need is None else need * (1.0 + GPU_MARGIN)
+
+
+def is_ppo_lifetime(stages) -> bool:
+    """True when the schedule has a lifetime stage trained by PPO (no sup)."""
+    return any(st.kind == "lifetime" and not getattr(st, "sup", None) for st in stages)
+
+
+def check_gpu_memory(cfg, stages, device, total_mib: float | None = None) -> str | None:
+    """Refuse a GPU too small for this PPO lifetime run, before it starts.
+
+    Applies to a run with a PPO lifetime stage on a CUDA device whose
+    (hidden size, minibatch count) ``gpu_need_mib`` knows. Raises
+    GPUMemoryError when the device's total memory (``total_mib``, default
+    the device's own) is below the need. Returns a line for the log when it
+    checked, None when it does not apply.
+    """
+    if not is_ppo_lifetime(stages) or torch.device(device).type != "cuda":
+        return None
+    hidden, nmb = int(cfg.agent.hidden_size), int(cfg.ppo.n_minibatches)
+    need = gpu_need_mib(hidden, nmb)
+    if need is None:
+        return None
+    if total_mib is None:
+        total_mib = torch.cuda.get_device_properties(torch.device(device)).total_memory / 2**20
+        name = torch.cuda.get_device_name(torch.device(device))
+    else:
+        name = "the device"
+    got = f"{name} has {total_mib / 1024:.1f} GiB"
+    want = (f"hidden {hidden} with {nmb} PPO minibatches needs {need / 1024:.1f} GiB "
+            f"(the peak measured at 10 arenas plus {GPU_MARGIN:.0%}; "
+            f"lifetime_ppo.GPU_NEED_MIB)")
+    if total_mib < need:
+        raise GPUMemoryError(f"GPU memory guard: {want}, but {got}. Run it on an 80 GB "
+                             "GPU (A100 80GB or H100).")
+    return f"GPU memory guard: {want}; {got}"
+
+
+__all__ = ["GPU_MARGIN", "GPU_NEED_MIB", "GPUMemoryError", "RECORD_NAME", "append",
+           "check_gpu_memory", "format_line", "gpu_need_mib", "is_ppo_lifetime",
+           "pool_stats", "read", "record", "replay_check", "wall_stats"]

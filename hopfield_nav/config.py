@@ -834,9 +834,10 @@ class TrainConfig:
     # A tuning run's budget: end training at the first update whose
     # cum_env_steps reaches this many environment steps, which must be one
     # of ckpt_step_targets, so the step-target checkpoint at the budget is
-    # the run's last. None = no budget, every run so far. The contract does
-    # not read it, so a tuning run keeps the final runs' step targets and
-    # stop_at_last_step_target and still passes ictx-ppo-train's check.
+    # the run's last. None = no budget, every run so far. A tuning run keeps
+    # the final runs' step targets and stop_at_last_step_target; the
+    # contract's ictx-ppo-tune kind pins this at 16M and ictx-ppo-train at
+    # None, so one config cannot pass both.
     stop_at_env_steps: int | None = None
 
 
