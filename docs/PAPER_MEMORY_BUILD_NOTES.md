@@ -1399,7 +1399,13 @@ turn (its output is `mutants_r16.out` next to it).
   output. Request an A100 for that job (`--gres=gpu:a100:1`): the golden
   values were recorded on an A100, and on an H100 even the arrays that never
   run training differ at about 1e-7 (B5's job 31387690 failed all three
-  golden tests on node2702; job 31390593 on an A100 passed them).
+  golden tests on node2702; job 31390593 on an A100 passed them). After
+  round 15's train_navigate change (a person's finish, heartbeat extras),
+  B5's job 31626299 on an A100 (code 30e7f6a) passed the golden test, all
+  28 of `test_continue.py`, and the paper_memory slow tests (75 passed, 3
+  skipped). In a job, export PM_ROOT to a job-local scratch directory; the
+  hopfield_nav tests keep the real CLS_RUNS for the scaffold cache, and
+  PM_ROOT alone decides the store's root.
 
 ## Forbidden for every agent (runbook §7.3)
 
