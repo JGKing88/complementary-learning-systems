@@ -286,8 +286,14 @@ class StackedPolicy:
             x = torch.cat([x[..., :a], x[..., a:b] * scale, x[..., b:]], dim=-1)
         return x
 
-    def trunk(self, params: dict, x: torch.Tensor, h0: torch.Tensor | None = None):
-        """``(features (R, N, T, H), h_last (R, N, H))``."""
+    def trunk(self, params: dict, x: torch.Tensor, h0: torch.Tensor | None = None,
+              alive: torch.Tensor | None = None):
+        """``(features (R, N, T, H), h_last (R, N, H))``. With ``alive`` (R,
+        N, T) bool, a sequence's state stops changing after its last alive
+        step, as the collector's ``freeze_done_state`` keeps it: a finished
+        trial's padding (its at-goal input repeated, or zeros) would
+        otherwise drive a ReLU network's state to inf, and the masked loss
+        would read 0 * inf. The alive steps are unchanged."""
         w_ih, w_hh = params["rnn.weight_ih_l0"], params["rnn.weight_hh_l0"]
         b_ih, b_hh = params["rnn.bias_ih_l0"], params["rnn.bias_hh_l0"]
         x = self._inputs(x, w_ih.dtype)
@@ -300,7 +306,8 @@ class StackedPolicy:
         outs = []
         for t in range(T):
             # nn.RNN's cell: relu(linear_hh(h) + linear_ih(x)).
-            h = torch.relu(torch.baddbmm(b_hh1, h, w_hh_t) + gi[:, :, t])
+            h_new = torch.relu(torch.baddbmm(b_hh1, h, w_hh_t) + gi[:, :, t])
+            h = h_new if alive is None else torch.where(alive[:, :, t, None], h_new, h)
             outs.append(h)
         return torch.stack(outs, dim=2), h
 
@@ -336,12 +343,14 @@ class StackedPolicy:
         value = F.linear(feats, a.value_head.weight.to(dt), a.value_head.bias.to(dt))
         return store.squeeze(-1), value.squeeze(-1)
 
-    def nll_sums(self, params: dict, obs, labels, mask, speed_weight: float):
+    def nll_sums(self, params: dict, obs, labels, mask, speed_weight: float,
+                 alive: torch.Tensor | None = None):
         """Per row and sequence, the sum over steps of mask * -(log
-        p(heading) + speed_weight log p(speed)): (R, N)."""
+        p(heading) + speed_weight log p(speed)): (R, N). ``alive`` as in
+        ``trunk``."""
         from hopfield_nav.continual.policy_io import step_logp
 
-        feats, _ = self.trunk(params, obs)
+        feats, _ = self.trunk(params, obs, alive=alive)
         dist = self.move(params, feats)
         dt = feats.dtype
         lp = step_logp(dist, labels.to(dt), speed_weight)
@@ -478,6 +487,13 @@ def _trial(r):
             alive.sum(1).to(torch.int64))
 
 
+def _alive(n_alive: torch.Tensor, length: int) -> torch.Tensor:
+    """(R, length) bool: step t of row r is alive when t < n_alive[r] (a
+    trial's alive steps are a prefix: it ends on arrival or at the cap)."""
+    t = torch.arange(length, device=n_alive.device)
+    return t.unsqueeze(0) < n_alive.unsqueeze(1)
+
+
 class MetaTrainer:
     """First-order meta-training of the agent's starting weights.
 
@@ -539,14 +555,15 @@ class MetaTrainer:
 
     def inner_step(self, theta: dict, opt: RowAdam, trial) -> tuple[dict, dict]:
         """One cloning step of every row that has a labelled step in
-        ``trial`` (``_trial``'s triple). Returns the new weights and the
+        ``trial`` (``_trial``'s tuple). Returns the new weights and the
         step's per-row loss, grad norm and which rows stepped."""
-        obs, labels, mask = trial[:3]
+        obs, labels, mask, n_alive = trial[:4]
         msum = mask.sum(1)
         active = msum > 0
         leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
         sums = self.policy.nll_sums(leaves, obs.unsqueeze(1), labels.unsqueeze(1),
-                                    mask.unsqueeze(1), self.inner["speed_weight"])[:, 0]
+                                    mask.unsqueeze(1), self.inner["speed_weight"],
+                                    alive=_alive(n_alive, obs.shape[1]).unsqueeze(1))[:, 0]
         loss = sums / msum.to(sums.dtype).clamp_min(1.0)
         if not bool(active.any()):
             return theta, {"loss": loss.detach(), "active": active,
@@ -675,12 +692,15 @@ class MetaTrainer:
             obs = torch.zeros(R, len(chunk), L, D, dtype=chunk[0][0].dtype, device=dev)
             labels = torch.zeros(R, len(chunk), L, 2, dtype=chunk[0][1].dtype, device=dev)
             mask = torch.zeros(R, len(chunk), L, dtype=chunk[0][2].dtype, device=dev)
-            for i, (o, lab, m, *_) in enumerate(chunk):
+            alive = torch.zeros(R, len(chunk), L, dtype=torch.bool, device=dev)
+            for i, (o, lab, m, n_alive) in enumerate(chunk):
                 n = o.shape[1]
                 obs[:, i, :n] = o
                 labels[:, i, :n] = lab
                 mask[:, i, :n] = m
-            sums = self.policy.nll_sums(leaves, obs, labels, mask, self.inner["speed_weight"])
+                alive[:, i] = _alive(n_alive, L)
+            sums = self.policy.nll_sums(leaves, obs, labels, mask, self.inner["speed_weight"],
+                                        alive=alive)
             wc = w[:, c0:c0 + len(chunk)].to(sums.dtype)
             part = (sums * wc).sum(1)
             grads = torch.autograd.grad(part.sum(), [leaves[n] for n in ADAPTED])

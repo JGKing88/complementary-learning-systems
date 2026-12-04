@@ -258,14 +258,77 @@ def test_a_row_whose_trial_has_no_labelled_step_takes_no_step():
     opt = t.new_optimizer(theta)
     obs, labels = _trial_tensors(agent.rnn.input_size)
     mask = torch.tensor([[1.0] * 6, [0.0] * 6])
-    new, st = t.inner_step(theta, opt, (obs, labels, mask))
+    n_alive = torch.tensor([6, 6])
+    new, st = t.inner_step(theta, opt, (obs, labels, mask, n_alive))
     assert st["active"].tolist() == [True, False] and opt.steps.tolist() == [1, 0]
     for n in M.ADAPTED:
         assert torch.equal(new[n][1], theta[n][1]), n
         assert torch.equal(opt.m[n][1], torch.zeros_like(opt.m[n][1])), n
     assert any(not torch.equal(new[n][0], theta[n][0]) for n in M.ADAPTED)
-    same, st = t.inner_step(new, opt, (obs, labels, torch.zeros(2, 6)))
+    same, st = t.inner_step(new, opt, (obs, labels, torch.zeros(2, 6), n_alive))
     assert same is new and opt.steps.tolist() == [1, 0] and not st["active"].any()
+
+
+def test_the_inner_loss_is_the_masked_mean_nll_and_its_norm_is_taken_before_the_clip():
+    """Adam hides a loss's scale from the weights, so the step's own record
+    says which loss it took: per row, the mean over labelled steps of
+    -(log p(heading) + 0.2 log p(speed)) (CloneLearner's), and the norm of
+    its gradient before the clip, which decides whether the clip acts."""
+    from hopfield_nav.continual.policy_io import step_logp
+
+    cfg, agent, t = lifetime_trainer(rows=2)
+    agent64 = copy.deepcopy(agent).double()
+    t64 = M.MetaTrainer(cfg, agent64)
+    theta = perturbed(t64.policy, 2, dtype=torch.float64)
+    obs, labels = _trial_tensors(agent.rnn.input_size, L=8)
+    mask = torch.tensor([[1.0] * 8, [1.0] * 3 + [0.0] * 5])
+    n_alive = torch.tensor([8, 4])
+    _, st = t64.inner_step(theta, t64.new_optimizer(theta), (obs, labels, mask, n_alive))
+    for r in range(2):
+        a = with_row(agent64, theta, r)
+        params = [dict(a.named_parameters())[n] for n in M.ADAPTED]
+        md, _, _, _ = a(obs[r:r + 1].double())
+        lp = step_logp(md, labels[r:r + 1].double(), 0.2)
+        loss = -(lp * mask[r:r + 1].double()).sum() / mask[r].sum()
+        g = torch.autograd.grad(loss, params)
+        norm = math.sqrt(sum(float((x ** 2).sum()) for x in g))
+        assert float(st["loss"][r]) == pytest.approx(float(loss), rel=1e-10)
+        assert float(st["grad_norm"][r]) == pytest.approx(norm, rel=1e-9)
+
+
+def test_a_finished_rows_padding_reaches_neither_the_state_nor_the_loss():
+    """A row that finished early holds its state over the rest of the
+    trial, as the collector's freeze_done_state does. Here the recurrent
+    weights double the state each step, so 300 steps of padding would reach
+    inf (G2's first run failed so, at a fresh init of width 1024). The inner
+    step and the outer loss stay finite and equal the ones on the rows cut
+    to their alive steps."""
+    cfg, agent, t = lifetime_trainer(rows=2)
+    D, H = agent.rnn.input_size, HIDDEN
+    theta = t.policy.stack(2)
+    theta["rnn.weight_hh_l0"] = 2.0 * torch.eye(H).expand(2, H, H).clone()
+    theta["rnn.bias_hh_l0"] = torch.full((2, H), 0.1)
+    obs, labels = _trial_tensors(D, R=2, L=300)
+    n_alive = torch.tensor([5, 7])
+    mask = M._alive(n_alive, 300).float()
+    mask[:, -1] = 0.0
+    feats, _ = t.policy.trunk(theta, obs.unsqueeze(1))
+    assert not torch.isfinite(feats).all()          # unfrozen, the padding overflows
+    new, st = t.inner_step(theta, t.new_optimizer(theta), (obs, labels, mask, n_alive))
+    assert all(torch.isfinite(v).all() for v in new.values())
+    assert torch.isfinite(st["loss"]).all() and st["active"].all()
+    for r in range(2):
+        n = int(n_alive[r])
+        one = {k: v[r:r + 1] for k, v in theta.items()}
+        cut = (obs[r:r + 1, :n], labels[r:r + 1, :n], mask[r:r + 1, :n], n_alive[r:r + 1])
+        ref, _ = t.inner_step(one, t.new_optimizer(one), cut)
+        for k in M.ADAPTED:
+            # float32 rounding of weights near 2.0 (one ulp is 2e-3 of a step)
+            assert torch.allclose(new[k][r], ref[k][0], rtol=1e-6, atol=1e-3 * LR), (r, k)
+    trial = (obs, labels, mask, n_alive)
+    out = t.outer_gradient(theta, [trial], [0], t.new_optimizer(theta))
+    assert torch.isfinite(out["loss"]).all()
+    assert all(torch.isfinite(v).all() for v in t.acc.values())
 
 
 def test_pass_trials_take_no_step_and_each_trial_runs_on_the_weights_so_far():
@@ -580,8 +643,9 @@ def test_the_log_alpha_gradient_is_first_order_through_the_summed_directions():
         assert torch.allclose(th[n].detach(), theta_f[n], rtol=0, atol=1e-15), n
     w = M.MetaTrainer.arena_weights(rec["trials"], rec["order"])
     total = 0.0
-    for i, (obs, lab, mask, _) in enumerate(rec["trials"]):
-        s = ta.policy.nll_sums(th, obs.unsqueeze(1), lab.unsqueeze(1), mask.unsqueeze(1), 0.2)
+    for i, (obs, lab, mask, n_alive) in enumerate(rec["trials"]):
+        s = ta.policy.nll_sums(th, obs.unsqueeze(1), lab.unsqueeze(1), mask.unsqueeze(1), 0.2,
+                               alive=M._alive(n_alive, obs.shape[1]).unsqueeze(1))
         total = total + (s[:, 0] * w[:, i]).sum()
     grads = torch.autograd.grad(total, [la[n] for n in M.ADAPTED])
     ta.outer_gradient(theta_f, rec["trials"], rec["order"], opt)
