@@ -4694,6 +4694,48 @@ def test_a_running_fork_ends_failed_at_its_next_link_or_its_end(monkeypatch):
     assert store.read_manifest(late)["status"] == "planned"
 
 
+def test_a_superseded_fork_comes_back_as_a_new_lineage():
+    """Round 13 item 14: a superseded fork is not planned again under its id;
+    the refusal names the new lineage's id, and the store plans, runs and
+    validates the new lineage under a new model token for both the
+    pretraining and the fork (gru512r2), with a protocol run of the new
+    fork. The old lineage stays superseded."""
+    assert store.new_lineage_model("ictx-gru512") == "ictx-gru512r2"
+    assert store.new_lineage_model("ictx-gru512-dpre") == "ictx-gru512r2-dpre"
+    assert store.new_lineage_model("ictx-gru2048r2") == "ictx-gru2048r3"
+    with pytest.raises(store.StoreError, match="has no GRU token"):
+        store.new_lineage_model("iw-pre")
+    f, ff = _fork_chain()
+    _pretraining_fails_by_hand()
+    _fresh_pretraining(supersede_dependents=True)
+    new_fork = FORK.replace("gru512", "gru512r2")
+    with pytest.raises(store.StoreError, match=re.escape(
+            "A new lineage takes a new model token for both the pretraining and the "
+            f"trainings that fork it, such as {new_fork}")):
+        store.plan_run(FORK, "training", {"config": store.read_manifest(FORK)["config"],
+                                          "contract_kind": "ictx-aided-train"},
+                       reason="its parent ran again")
+    new_dpre = DPRE_ID.replace("gru512", "gru512r2")
+    assert store.decode_parent_id(store.parse_run_id(new_fork),
+                                  contract.load()["kinds"]["ictx-aided-train"]) == new_dpre
+    f2 = make_dpre(new_dpre, body=b"the new lineage's decode pretraining")
+    ff2 = Path(make_parent(new_fork, label="16M", kind="ictx-aided-train",
+                           cfg=aided_config(42, f2)))
+    run2 = FORK_RUN.replace(FORK, new_fork)
+    sha = registered_testset()
+    store.plan_run(run2, "protocol", {
+        "config": protocol_config("ictx", store.read_manifest(new_fork)["config"], sha,
+                                  train_kind="ictx-aided-train"),
+        "testset_hash": sha, "final": True, "contract_kind": "ictx-protocol",
+        "parent_checkpoint": str(ff2)})
+    for rid in (new_dpre, new_fork):
+        v = store.validate(rid, write=False)
+        assert v.valid, (rid, v.problems)
+    assert store.read_manifest(run2)["parent"] == new_fork
+    assert store.superseded(store.read_manifest(FORK)) is not None
+    assert store.superseded(store.read_manifest(new_fork)) is None
+
+
 def test_superseded_reads_each_manifest_of_a_chain_once(monkeypatch):
     """Round 13 item 12: superseded()'s recursion shares superseded_reason's
     cache, so the index's walk over a chain reads each parent once (here
