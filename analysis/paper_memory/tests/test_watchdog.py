@@ -27,8 +27,9 @@ import cls_paths
 from analysis.paper_memory import cli, launcher, paths, store, watchdog
 from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401
 from analysis.paper_memory.tests.test_launcher import (  # noqa: F401
-    RID, SHA, FakeSlurm, _launch, _link, _missing_causes, _only_batch, _plan_protocol, _quiet,
-    _runs_root, _store_bytes, _training, _tranche, _worker, _writable_tmp, ckpt)
+    FAKE_TRAINER, RID, SHA, FakeSlurm, _launch, _link, _missing_causes, _only_batch,
+    _plan_protocol, _quiet, _runs_root, _store_bytes, _training, _tranche, _worker,
+    _writable_tmp, ckpt)
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
 
@@ -50,10 +51,12 @@ class WatchSlurm(FakeSlurm):
     """FakeSlurm with what the watchdog calls besides: ``squeue -O`` (the
     columns of watchdog.SQUEUE_FIELDS, from ``info``), ``sacct`` (from
     ``acct``, and as Slurm's, a record of a live job too: its state, End
-    Unknown), ``scancel`` (the job leaves squeue and its accounting record
-    reads ``CANCELLED by <uid>``; ``on_cancel[job]`` runs first, as the
-    signal reaching the job's processes) and ``scontrol update`` of a
-    partition list, a time limit or an exclude list."""
+    Unknown; only the fields ``-o`` asks for, as ``_sacct`` says, so
+    launcher.sacct_state reads a real state), ``scancel`` (the job leaves
+    squeue and its accounting record reads ``CANCELLED by <uid>``;
+    ``on_cancel[job]`` runs first, as the signal reaching the job's
+    processes) and ``scontrol update`` of a partition list, a time limit or
+    an exclude list."""
 
     def __init__(self):
         super().__init__()
@@ -100,6 +103,34 @@ class WatchSlurm(FakeSlurm):
             i.get("exc", ""), str(i.get("restarts", 0)), i.get("dependency", "(null)"),
             i.get("reason", "None" if running else "Priority")])
 
+    def _sacct(self, cmd) -> str:
+        """sacct's output as real sacct prints it for ``-j``, ``-o`` (or
+        ``--format``), ``-n`` (``--noheader``), ``-P`` and ``-D``: the fields
+        ``-o`` names, in its order; a header line without ``-n``; and without
+        ``-D`` only the newest record of a job that started more than once.
+        Each job's records come from ``acct``, plus one for a job squeue still
+        lists (its state, End Unknown). A command without ``-P`` or with a
+        field the fake does not know fails the test."""
+        args = list(cmd)
+        opt = "-o" if "-o" in args else "--format"
+        fields = [f.split("%")[0] for f in args[args.index(opt) + 1].split(",")]
+        assert "-P" in args or "--parsable2" in args, f"sacct without -P: {args}"
+        known = set(watchdog.SACCT_FIELDS)
+        assert set(fields) <= known, f"sacct asked for {sorted(set(fields) - known)}"
+        lines = [] if ("-n" in args or "--noheader" in args) else ["|".join(fields)]
+        for j in args[args.index("-j") + 1].split(","):
+            recs = list(self.acct.get(j, []))
+            if j in self.jobs:
+                name, state = self.jobs[j]
+                recs.append({"JobID": j, "JobName": name, "State": state,
+                             "ExitCode": "0:0", "ElapsedRaw": "0",
+                             "Partition": "ou_bcs_normal", "NodeList": "", "AllocTRES": "",
+                             "Start": "Unknown", "End": "Unknown", "User": self.me})
+            if not ("-D" in args or "--duplicates" in args):
+                recs = recs[-1:]
+            lines += ["|".join(r[f] for f in fields) for r in recs]
+        return "".join(ln + "\n" for ln in lines)
+
     def __call__(self, cmd, input=None, timeout=120):
         if cmd[0] == "sbatch":
             r = super().__call__(cmd, input, timeout)
@@ -118,19 +149,7 @@ class WatchSlurm(FakeSlurm):
             return launcher.subprocess.CompletedProcess(cmd, 0, out, "")
         if cmd[0] == "sacct":
             self.calls.append((list(cmd), input))
-            ids = cmd[cmd.index("-j") + 1].split(",")
-            out = ""
-            for j in ids:
-                recs = list(self.acct.get(j, []))
-                if j in self.jobs:
-                    name, state = self.jobs[j]
-                    recs.append({"JobID": j, "JobName": name, "State": state,
-                                 "ExitCode": "0:0", "ElapsedRaw": "0",
-                                 "Partition": "ou_bcs_normal", "NodeList": "", "AllocTRES": "",
-                                 "Start": "Unknown", "End": "Unknown", "User": self.me})
-                out += "".join("|".join(r[f] for f in watchdog.SACCT_FIELDS) + "\n"
-                               for r in recs)
-            return launcher.subprocess.CompletedProcess(cmd, 0, out, "")
+            return launcher.subprocess.CompletedProcess(cmd, 0, self._sacct(cmd), "")
         if cmd[0] == "scancel":
             self.calls.append((list(cmd), input))
             job = cmd[1]
@@ -941,23 +960,29 @@ def _stop(rid: str = RID) -> int:
 
 
 def _stop_record_only(rid: str = RID) -> None:
-    """pm stop's record alone, as when its scancel failed."""
+    """pm stop's record alone, as when its scancel failed, and for a
+    training the chain event pm stop writes with it."""
     m = store.read_manifest(rid)
     launcher.stops_dir().mkdir(parents=True, exist_ok=True)
     store.atomic_write_json(launcher.stop_path(rid), {
         "run_id": rid, "shape": store.shape_of(m), "reason": "test: a person stops it",
         "by": "someone", "time": store.now_iso(), "status_at_stop": m["status"]})
+    if store.shape_of(m) == "training":
+        launcher.chain_event(rid, launcher.STOPPED, by="someone",
+                             reason="test: a person stops it", status=m["status"])
 
 
-@pytest.mark.parametrize("how", ["node_fail", "stall_cancel", "lifted"])
+@pytest.mark.parametrize("how", ["node_fail", "stall_cancel", "lifted", "node_fail_lifted"])
 def test_a_stopped_training_is_never_resubmitted_whatever_its_end(tmp_path, wslurm, how):
     """node_fail: a link that ended on a node failure, then pm stop. stall_cancel:
     pm stop lands while the watchdog cancels a stalled link (the scancel
     reaches the job as pm stop runs), so the run is killed with cause signal
     after the watchdog's own stall cancel, a link of round 15 code that
     records no stopped outcome. lifted: a link that ended ``stopped`` whose
-    stop a person lifted without a new link. None is resubmitted or
-    reported; each is logged."""
+    stop a person lifted without a new link. node_fail_lifted: node_fail,
+    then the stop lifted with no new link, so only the run's cause stopped
+    says it was a person's decision. None is resubmitted or reported; each
+    is logged."""
     batch = _chain(tmp_path)
     _pass()
     if how == "stall_cancel":
@@ -968,9 +993,11 @@ def test_a_stopped_training_is_never_resubmitted_whatever_its_end(tmp_path, wslu
     else:
         _start_link(wslurm, "5001", batch)
         _resume_file()
-    if how == "node_fail":
+    if how in ("node_fail", "node_fail_lifted"):
         wslurm.finish("5001", "NODE_FAIL")
         assert _stop() == 0
+        if how == "node_fail_lifted":
+            assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
     elif how == "lifted":
         _stop_record_only()
         launcher.chain_event(RID, "link_end", job="5001", link=1, outcome=launcher.STOPPED,
@@ -988,7 +1015,8 @@ def test_a_stopped_training_is_never_resubmitted_whatever_its_end(tmp_path, wslu
     assert not _events("person") and not (paths.run_dir(RID) / store.RESUME_MARK).exists()
     (info,) = [e for e in _events("info") if e.get("job") == "5001"]
     assert "a person's decision" in info["action"]
-    assert ("lifted since" if how == "lifted" else "a person stopped the run") in info["reason"]
+    assert ("lifted since" if how.endswith("lifted") else "a person stopped the run") in \
+        info["reason"]
 
 
 def test_a_stopped_runs_links_are_neither_widened_nor_cancelled(tmp_path, wslurm):
@@ -1097,7 +1125,7 @@ def test_a_scancel_without_pm_stop_waits_for_a_person(tmp_path, wslurm, state):
     assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
     (p,) = _events("person")
     assert p["job"] == "5001" and "a scancel without pm stop" in p["reason"]
-    assert f"pm launch --resume {RID}" in p["reason"]
+    assert f"`pm launch B7-test --resume {RID}` continues it" in p["reason"]
 
 
 def test_the_watchdogs_own_scancel_is_not_a_persons(tmp_path, wslurm):
@@ -1139,6 +1167,7 @@ def test_a_chain_whose_last_link_never_started_is_a_persons(tmp_path, wslurm, mo
     assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
     (p,) = _events("person")
     assert p["job"] == "5001" and "never started" in p["reason"]
+    assert f"`pm launch B7-test --resume {RID}` continues it" in p["reason"]
     assert store.read_manifest(RID)["status"] == "planned"
 
 
@@ -1164,6 +1193,173 @@ def test_a_node_failure_before_link_start_waits_for_a_person(tmp_path, wslurm, s
     assert not _wd_submissions()
     (p,) = _events("person")
     assert p["job"] == "5002" and "never started" in p["reason"]
+
+
+def test_the_fake_sacct_answers_what_its_o_asks(tmp_path, wslurm):
+    """WatchSlurm's sacct prints the fields ``-o`` names, so the launcher's
+    sacct_state reads a state and the tests see round 17's refusal of a
+    chain whose last link ended before it started (unstarted_link)."""
+    batch = _chain(tmp_path)
+    assert launcher.sacct_state("5001") == "PENDING"
+    assert launcher.unstarted_link(RID) is None
+    wslurm.finish("5001", "CANCELLED by 12345")
+    assert launcher.sacct_state("5001") == "CANCELLED"
+    assert watchdog.acct_state(watchdog.sacct_records(["5001"])["5001"]) == "CANCELLED"
+    assert launcher.unstarted_link(RID) == ("5001", "CANCELLED")
+    with pytest.raises(launcher.LaunchError, match="ended CANCELLED before it started"):
+        launcher.submit_link(RID, launcher.read_batch(batch), 1, reason="test", out=_quiet)
+    # A job that started twice: -D lists both starts, without it only the newest.
+    wslurm.add("6001", f"pm-{RID}", "RUNNING")
+    wslurm.finish("6001", "NODE_FAIL")
+    wslurm.add("6001", f"pm-{RID}", "RUNNING")
+    wslurm.finish("6001", "COMPLETED")
+    assert [r["State"] for r in watchdog.sacct_records(["6001"])["6001"]] == ["NODE_FAIL",
+                                                                              "COMPLETED"]
+    assert launcher.sacct_state("6001") == "COMPLETED"
+
+
+# The events of B7 round 17: pm finish, moot stops and relabelled stops.
+
+def _finish_allowed(monkeypatch) -> None:
+    """pm finish of the fake trainer, on code git places after FINISH_SINCE."""
+    monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
+    monkeypatch.setattr(launcher, "code_has", lambda sha, since, repo=None: (True, "new code"))
+
+
+def test_a_finish_request_is_neither_an_end_nor_a_stop(tmp_path, wslurm, monkeypatch):
+    """pm finish on a running link records ``finish_requested`` in the chain
+    and a request in the run, and no stop. The watchdog reads neither an end
+    nor a stop in it: the link's node then fails before its trainer reads
+    the request, and the run is resubmitted (its next link reads the request
+    and ends the run complete)."""
+    _finish_allowed(monkeypatch)
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    _beat(paths.run_dir(RID), "5001", time.time() - 30)
+    assert launcher.finish_run(RID, "enough (test)", out=_quiet) == 0
+    assert launcher.chain_events(RID)[-1]["event"] == "finish_requested"
+    _pass()
+    assert not _events("info") and not _events("cancel") and not _events("person")
+    wslurm.finish("5001", "NODE_FAIL")
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    assert not _events("person") and not _events("info")
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["stopped"] == [] and store.finish_request(RID)["reason"] == "enough (test)"
+
+
+def test_a_training_a_person_finished_needs_nothing(tmp_path, wslurm, monkeypatch):
+    """Round 17's shapes, made by the launcher and the fake trainer: pm
+    finish between links, then link 2 ends the run complete at once, outcome
+    training_done with the finish. The watchdog submits, cancels and
+    reports nothing, and logs no stop."""
+    _finish_allowed(monkeypatch)
+    batch = _chain(tmp_path, extra=["--updates", "6"])
+    _pass()
+    assert _link(wslurm, monkeypatch, batch) == 0            # u1-u2, LINK_DONE: job 5002 next
+    wslurm.finish("5001")
+    assert launcher.finish_run(RID, "flat at 2 updates (test)", out=_quiet) == 0
+    _pass()
+    assert _link(wslurm, monkeypatch, batch) == 0
+    wslurm.finish("5002")
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["job"] == "5002" and end["outcome"] == "training_done"
+    assert end["finish"]["reason"] == "flat at 2 updates (test)"
+    assert store.read_manifest(RID)["finish"]["reason"] == "flat at 2 updates (test)"
+    _pass()
+    _pass()
+    assert watchdog.decide_link_end(RID, "5002", state="COMPLETED", cancelled=None,
+                                    live_link=False).action == "none"
+    assert len(wslurm.sbatches()) == 2 and not _wd_submissions()
+    assert not [a for a in wslurm.actions() if a[0] != "sbatch"]
+    assert not _events("person") and not _events("info")
+
+
+def test_a_stop_lifted_as_moot_is_no_stop(tmp_path, wslurm, monkeypatch):
+    """A person's stop recorded as the training's last link ended complete:
+    status.json lists it until pm launch finds the run complete and lifts
+    the stop as moot (B7 round 17 item 7: stops/lifted/ with "moot": true,
+    a stop_lifted chain event). Then no stop is listed, and the watchdog
+    reports, logs and submits nothing for the run."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0 and _launch(tp)[0] == 0
+    batch = _only_batch()
+    _pass()
+    assert _link(wslurm, monkeypatch, batch) == 0            # u1-u2, LINK_DONE
+    wslurm.finish("5001")
+    assert _link(wslurm, monkeypatch, batch) == 0            # u3-u4, TRAINING_DONE
+    wslurm.finish("5002")
+    _stop_record_only()
+    _pass()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert [r["run_id"] for r in st["stopped"]] == [RID]
+    assert _launch(tp)[0] == 0
+    assert launcher.person_stop(RID) is None
+    (lifted,) = (launcher.stops_dir() / "lifted").glob(f"{RID}.*.json")
+    assert json.loads(lifted.read_text())["lifted"]["moot"] is True
+    assert [e for e in launcher.chain_events(RID) if e["event"] == "stop_lifted"][-1]["moot"]
+    _pass()
+    _pass()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["stopped"] == [] and watchdog.stopped(RID) is None
+    assert not _events("person") and not _events("info") and not _wd_submissions()
+
+
+def test_a_signal_end_relabelled_as_a_stop_is_a_persons_decision(tmp_path, wslurm):
+    """B7 round 17 item 10's shape for a training: the trainer caught pm
+    stop's SIGTERM and recorded killed, cause signal, and its link died
+    before recording its end; pm stop relabelled the end stopped
+    (store.relabel_stopped, a stop_relabeled history entry). Once the stop is
+    lifted with nothing resumed, the run is a person's decision: no report,
+    no resume, logged once."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.on_cancel["5001"] = lambda: store.set_status(
+        RID, "killed", reason="signal 15 (a trainer that caught it)", cause="signal")
+    assert _stop() == 0
+    m = store.read_manifest(RID)
+    assert store.end_cause(m) == launcher.STOPPED and "stop_relabeled" in m["history"][-1]
+    assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
+    for _ in range(3):
+        _pass()
+    assert not _events("person") and not _wd_submissions()
+    assert not (paths.run_dir(RID) / store.RESUME_MARK).exists()
+    (info,) = [e for e in _events("info") if e.get("job") == "5001"]
+    assert "lifted since" in info["reason"] and "a person's decision" in info["action"]
+
+
+def test_a_link_resumed_after_a_stop_is_judged_as_any_other(tmp_path, wslurm, monkeypatch):
+    """pm launch --resume lifts the stop of a training killed by it and
+    records its resume mark; the run stays killed, cause stopped, until a
+    trainer starts. The link it submitted is from after the stop's end, so
+    a node failure after its link_start, before its trainer started, is
+    resubmitted on that mark, not left as the person's stop."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0 and _launch(tp)[0] == 0
+    batch = _only_batch()
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+    assert _stop() == 0
+    _pass()
+    assert _launch(tp, resume=[RID])[0] == 0
+    assert launcher.person_stop(RID) is None
+    (job2,) = [j for j, (_n, st) in wslurm.jobs.items() if st == "PENDING"]
+    wslurm.run(job2, start=time.time() - 60)
+    launcher.chain_event(RID, "link_start", job=job2, link=2, batch=batch)
+    wslurm.finish(job2, "NODE_FAIL")
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and store.end_cause(m) == launcher.STOPPED
+    assert watchdog.decide_link_end(RID, job2, state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "resume"
+    _pass()
+    (sub,) = _wd_submissions()
+    assert sub["job"] != job2 and not _events("person")
 
 
 def test_a_runaway_accounting_record_is_reported_once(tmp_path, wslurm):
@@ -1228,6 +1424,40 @@ def test_a_submit_that_keeps_failing_goes_to_a_person_once(tmp_path, wslurm, mon
     (p,) = _events("person")
     assert p["job"] == "5001" and "failed 3 times" in p["reason"]
     assert "snapshot is gone" in p["reason"] and len(_events("note")) == 5
+
+
+def test_a_successful_submit_resets_the_failure_count(tmp_path, wslurm, monkeypatch):
+    """Two refused resubmissions, then one that goes through: the count
+    starts again, so the next link's two refusals reach no person."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+    real, refuse = launcher.submit_link, [True]
+
+    def submit(*a, **k):
+        if refuse[0]:
+            raise launcher.LaunchError("sbatch timed out (test)")
+        return real(*a, **k)
+
+    monkeypatch.setattr(launcher, "submit_link", submit)
+    _pass()
+    _pass()
+    assert watchdog._read_json(watchdog.status_path(watchdog.STATE_JSON), {})[
+        "submit_fail"][RID]["n"] == 2
+    refuse[0] = False
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    assert RID not in watchdog._read_json(watchdog.status_path(watchdog.STATE_JSON),
+                                          {})["submit_fail"]
+    refuse[0] = True
+    _start_link(wslurm, "5002", batch)
+    _resume_file(2)
+    wslurm.finish("5002", "NODE_FAIL")
+    _pass()
+    _pass()
+    assert len(_events("note")) == 4 and not _events("person")
 
 
 def test_a_node_failure_is_resubmitted_at_most_twice_without_progress(tmp_path, wslurm):
@@ -1919,6 +2149,25 @@ def test_protocol_runs_in_done_rerun_only_on_infrastructure(tmp_path, ckpt, wslu
     assert "--beyond-limit" in p["reason"]
 
 
+def test_a_protocol_run_relabelled_stopped_is_a_persons_decision(tmp_path, ckpt, wslurm):
+    """store.relabel_stopped's shape on a protocol run (B7 round 17 item 10):
+    the driver's killed, cause signal, relabelled cause stopped with a
+    stop_relabeled history entry, and no stop record (lifted since). Whatever
+    outcome its done/ record names, the run is a person's decision: no rerun
+    and no report."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B8-relabel")
+    _pass()
+    for rid, outcome in zip(ids, (launcher.STOPPED, "killed")):
+        _to_done(rid, outcome, "killed", "signal 15 (the driver caught it)", "signal")
+        m = store.relabel_stopped(rid, "stopped by a person (pm stop, test)")
+        assert store.end_cause(m) == launcher.STOPPED and "stop_relabeled" in m["history"][-1]
+    _pass()
+    _pass()
+    assert not _events("person") and not _events("rerun")
+    left = {e["run_id"] for e in _events("info") if "a person's decision" in e["action"]}
+    assert left == set(ids)
+
+
 # ---------------------------------------------------------------------------
 # 4. Records, the first pass, the lock and the watchdog's own job
 # ---------------------------------------------------------------------------
@@ -2310,6 +2559,30 @@ def test_a_lock_left_in_a_live_interactive_job_is_judged_by_its_process(wslurm,
         watchdog.take_watchdog_lock()
 
 
+def test_a_lock_whose_pid_went_to_another_process_is_stale(wslurm):
+    """A lock on this host whose pid is alive is held only while that pid is
+    the process that wrote it: the lock records the process's start
+    (proc_start), and a pid the kernel gave to a new process reads another."""
+    me = watchdog.proc_start(os.getpid())
+    assert me is not None and me == watchdog.proc_start(os.getpid())
+    assert watchdog.proc_start(4194303 + 7) is None
+    p = watchdog.status_path(watchdog.LOCK)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    held = {"job": None, "job_name": None, "host": socket.gethostname(), "pid": os.getpid(),
+            "pid_start": me, "time": "2026-12-04T15:00:00+00:00"}
+    p.write_text(json.dumps(held))
+    with pytest.raises(launcher.LaunchError, match="another watchdog holds"):
+        watchdog.take_watchdog_lock()
+    boot, ticks = me.rsplit(":", 1)
+    p.write_text(json.dumps(dict(held, pid_start=f"{boot}:{int(ticks) - 1}")))
+    taken = watchdog.take_watchdog_lock()
+    assert taken["pid_start"] == me and json.loads(p.read_text()) == taken
+    # A lock from before round 6 records no start: its live pid holds it.
+    p.write_text(json.dumps({k: v for k, v in held.items() if k != "pid_start"}))
+    with pytest.raises(launcher.LaunchError, match="another watchdog holds"):
+        watchdog.take_watchdog_lock()
+
+
 def test_a_sigtermed_once_writes_status_and_drops_its_lock(tmp_path, wslurm, monkeypatch):
     """pm watchdog --once gets SIGTERM mid-pass (a scancel of the job it runs
     in): SystemExit, status.json written, the lock gone, handlers back. The
@@ -2332,7 +2605,8 @@ def test_a_sigtermed_once_writes_status_and_drops_its_lock(tmp_path, wslurm, mon
     assert state["unfinished_why"] == "the pass stopped on an error"
 
 
-def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, monkeypatch):
+def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, monkeypatch,
+                                                          capsys):
     """A successor that starts while its predecessor is COMPLETING finds the
     lock held: it tries again instead of exiting, and runs once it is free."""
     monkeypatch.setattr(watchdog, "LOCK_RETRY_S", 0.2)
@@ -2363,11 +2637,22 @@ def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, mon
     p.write_text(json.dumps({"job": "4243", "job_name": "pm-watchdog", "host": "elsewhere",
                             "pid": 1}))
     wslurm.add("4243", "pm-watchdog", "RUNNING")
+    before = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
     with pytest.raises(launcher.LaunchError, match="job 4243"):
         watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet)
     (rep,) = _events("person")
     assert "gave up waiting" in rep["reason"] and "job 4243" in rep["reason"]
     assert "no successor" in rep["action"]
+    # status.json says it too, and keeps the holder's last pass as it was.
+    after = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert after["lock_gave_up"] == rep and after["needs_person"][-1] == rep
+    assert after["recent_person_reports"][-1] == rep
+    assert {k: v for k, v in after.items()
+            if k not in ("lock_gave_up", "needs_person", "recent_person_reports")} == \
+        {k: v for k, v in before.items() if k not in ("needs_person", "recent_person_reports")}
+    capsys.readouterr()
+    assert watchdog.main(["status"]) == 0
+    assert "WATCHDOG JOB - GAVE UP at " in capsys.readouterr().out
 
 
 def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslurm, pm_root,
@@ -2443,6 +2728,42 @@ def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslu
             watchdog.submit_watchdog(code_dir=snap, out=_quiet)
     assert [c[0] for c in _slurm_stays_fake.calls] == ["squeue"]
     _slurm_stays_fake.calls.clear()
+    _store_stays_temporary.clear()
+
+
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_the_one_opt_out_reads_a_built_store_and_writes_nothing_there(
+        tmp_path, tmp_path_factory, monkeypatch, _store_stays_temporary):
+    """conftest's ``reads_real_store``, the slow xi parity test's opt-out: the
+    store root may lie in the store its variable names, the runs root may be
+    the real one, and a write in that store (the store's, xi_tables', a
+    chmod) fails the test before it touches anything. The built store here
+    is another temporary directory, never the real store, and the runs root
+    stays test_launcher's ``_runs_root`` in tmp_path: the real one is only
+    computed."""
+    from analysis.paper_memory import xi_tables
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("CLS_RUNS", str(cls_paths.DEFAULT_RUNS_ROOT))
+        assert cls_paths.runs_root() == cls_paths.DEFAULT_RUNS_ROOT
+    built = tmp_path_factory.mktemp("built_store")
+    (built / "kept.json").write_text("{}")
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(built))
+    monkeypatch.setenv("PM_ROOT", str(built))
+    assert paths.root() == built and json.loads((paths.root() / "kept.json").read_text()) == {}
+    before = sorted(built.rglob("*"))
+    mode = os.stat(built / "kept.json").st_mode
+    for write in (lambda: store.atomic_write_json(built / "new.json", {}),
+                  lambda: xi_tables.write_atomic(built / "t.npz", {}, {}),
+                  lambda: os.chmod(built / "kept.json", 0o444)):
+        with pytest.raises(pytest.fail.Exception, match="a write under the real roots"):
+            write()
+    assert sorted(built.rglob("*")) == before and os.stat(built / "kept.json").st_mode == mode
+    store.atomic_write_json(tmp_path / "own.json", {})          # its own directory is free
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("PM_TEST_BUILT_STORE")
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            paths.root()
+    assert _store_stays_temporary == [built]
     _store_stays_temporary.clear()
 
 
