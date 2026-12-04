@@ -216,6 +216,12 @@ def test_the_ppo_kinds_are_tied_to_tuning_and_final_ids():
     ("T4-ictx-gru512-ppo-cmb-xi-s44", "ictx-ppo-tune", None),
     ("T4-ictx-gru512r2-ppo-c03-xi-s44", "ictx-ppo-tune", None),
     ("T4-ictx-gru512r2-ppo-xi-s43", "ictx-ppo-train", None),
+    # Round 14 item 7: the PPO kinds' seeds are the contract's (its "seeds").
+    ("T4-ictx-gru512-ppo-xi-s44", "ictx-ppo-train", "an ictx-ppo-train training trains "
+     "at seed(s) [42, 43] only (the contract's seeds for the kind), not the run id's "
+     "seed 44"),
+    ("T4-ictx-gru512-ppo-c03-xi-s42", "ictx-ppo-tune", "an ictx-ppo-tune training trains "
+     "at seed(s) [44] only (the contract's seeds for the kind), not the run id's seed 42"),
     ("T4-ictx-gru512-ppo-c11-xi-s44", "ictx-ppo-tune", "is a tuning id's"),
     ("T4-ictx-gru512-ppo-c3-xi-s44", "ictx-ppo-tune", "is a tuning id's"),
     ("T4-ictx-gru512-xi-s42", "ictx-ppo-train", "is a final id's"),
