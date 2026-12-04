@@ -161,8 +161,15 @@ def _missing_parent_message(path: str, pm_run_dir: str | None) -> str:
     store training beside the file (its run directory is the file's
     directory or the one above, or any store run) recorded the retirement,
     the message names that run, when and why it retired the file, where it
-    kept it, the run's status now, and how to run this fork again."""
+    kept it, the run's status now, and how to run this fork again.
+
+    A store fork of a decode pretraining cannot run again under its own run
+    id: its config names the parent's sha256, so a new file changes the
+    config hash the store planned, and ``pm plan --rerun`` is refused. The
+    message then says the fork needs a new run id, with a new model token
+    for both the pretraining and the lifetimes (a new lineage)."""
     import glob
+    import re
 
     real = os.path.realpath(path)
     name = os.path.basename(real)
@@ -198,12 +205,27 @@ def _missing_parent_message(path: str, pm_run_dir: str | None) -> str:
         again = (f" and records {name} again at {now[0]} (sha256 {now[1]})"
                  if now is not None else "")
         me = os.path.basename(os.path.normpath(pm_run_dir)) if pm_run_dir else None
+        head = (f"{out}: the results store's training {rid} retired it at "
+                f"{e.get('retired')} ({e.get('why')}){kept}. {rid} is {status} "
+                f"now{again}.")
+        dpre = ((m.get("contract") or {}).get("kind") == "ictx-decode-pretrain"
+                or "-dpre-" in str(rid))
+        if me and dpre:
+            new = re.sub(r"^(T\d+-[a-z]+-)([a-z0-9]+)(-dpre-)", r"\g<1>\g<2>r2\g<3>",
+                         str(rid))
+            if new == str(rid):
+                new = "T4-ictx-gru512r2-dpre-xi-aided-s42"
+            return (f"{head} {me} cannot run again under its run id: its config names "
+                    f"the retired file's sha256, and a new one changes the config "
+                    f"hash the store planned, so the store refuses `pm plan --rerun "
+                    f"{me}`. A new decode pretraining is a new lineage, which takes a "
+                    f"new model token for both the pretraining and the lifetimes "
+                    f"(for example {new}): plan both under the new token and fork "
+                    f"the new pretraining's {name}")
         plan = (f"plan this run again (`pm plan --rerun {me} --reason TEXT`) and "
                 if me else "")
-        return (f"{out}: the results store's training {rid} retired it at "
-                f"{e.get('retired')} ({e.get('why')}){kept}. {rid} is {status} "
-                f"now{again}. Once {rid} is complete, {plan}run this command "
-                f"again, so the fork loads the {name} it records then")
+        return (f"{head} Once {rid} is complete, {plan}run this command again, so "
+                f"the fork loads the {name} it records then")
     if aside:
         return (f"{out}; it was renamed aside as {aside[-1]}, as the results store "
                 "retires a checkpoint, but no store training records the retirement")
