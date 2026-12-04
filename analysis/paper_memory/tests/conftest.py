@@ -18,3 +18,24 @@ def pm_root(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("PM_ROOT", str(root))
     return root
+
+
+class SlurmCalledInTest(RuntimeError):
+    """A test reached the real Slurm through store.slurm_run."""
+
+
+@pytest.fixture(autouse=True)
+def _store_runs_no_slurm(monkeypatch):
+    """The store's Slurm calls (squeue) all go through store.slurm_run (B4/B5
+    round 15 item 4); a test that needs an answer stubs it or
+    store._squeue_states. Anything else raises here, loudly: not an OSError,
+    which _squeue_states would read as "squeue failed". Child processes (a
+    real train_navigate) are not covered; their tests put a fake squeue on
+    PATH."""
+    from analysis.paper_memory import store
+
+    def refuse(cmd, *args, **kwargs):
+        raise SlurmCalledInTest(f"a test ran {list(cmd)} through store.slurm_run; stub "
+                                "store.slurm_run or store._squeue_states")
+
+    monkeypatch.setattr(store, "slurm_run", refuse)

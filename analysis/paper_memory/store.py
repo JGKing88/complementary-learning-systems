@@ -3878,14 +3878,24 @@ def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) ->
     return out
 
 
+def slurm_run(cmd: list[str], input: str | None = None,
+              timeout: float = 120) -> subprocess.CompletedProcess:
+    """Every Slurm command the store runs (squeue, ``_squeue_states``) goes
+    through here, so a test replaces this one function, as
+    ``launcher.slurm_run`` is the launcher's (round 15 item 4). The store
+    does not import the launcher, so the two are separate; the tests'
+    conftest refuses both."""
+    return subprocess.run(cmd, input=input, capture_output=True, text=True,
+                          timeout=timeout)
+
+
 def _squeue_states(job: str) -> list[str] | None:
     """The states squeue lists for ``job`` itself ([] once Slurm has
     forgotten it), or None if squeue failed or timed out. ``squeue -j`` with
     an array's base id lists every task of the array, so only the line whose
-    own job id (%A) is ``job`` counts."""
+    own job id (%A) is ``job`` counts. squeue runs through ``slurm_run``."""
     try:
-        r = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%A %T"],
-                           capture_output=True, text=True, timeout=30)
+        r = slurm_run(["squeue", "-h", "-j", str(job), "-o", "%A %T"], timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -4714,13 +4724,17 @@ def _is_fill(a: np.ndarray, fill: Any) -> np.ndarray:
 def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
                     E: int | None = None, T: int | None = None,
                     store_cap: int | None = None, eval_cap: int | None = None,
-                    schedule: int | None = None) -> list[str]:
+                    schedule: int | None = None, per_update_eval: bool = True,
+                    block_sizes: list[int] | None = None) -> list[str]:
     """Everything wrong with a record against its schema; [] if nothing.
 
     Checks names, dtypes and shapes, then that entries before an arena's
     arrival hold the fill value, that arrived entries are in range (steps
     within the cap, lengths finite and non-negative, cells non-negative), and
-    for per_update that blocks run 0..K-1 in order, ``schedule`` updates each.
+    for per_update that blocks run 0..K-1 in order, ``schedule`` updates each
+    or ``block_sizes[k]`` in block k. A schedule with no per-update
+    evaluation (``per_update_eval`` False: k10pass, one row per trial) holds
+    every eval entry at its fill value.
     """
     fields = RECORDS[name]
     problems = []
@@ -4764,7 +4778,12 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
             problems.append(f"{name}: every block 0..K-1 must appear")
         if schedule is not None and not (np.bincount(block, minlength=K) == schedule).all():
             problems.append(f"{name}: every block must hold {schedule} updates")
+        if block_sizes is not None and not np.array_equal(
+                np.bincount(block, minlength=K), np.asarray(block_sizes)):
+            problems.append(f"{name}: blocks must hold {list(block_sizes)} updates")
         arrived = np.arange(K)[None, :] <= block[:, None]           # [t, j]
+        if not per_update_eval:
+            arrived = np.zeros_like(arrived)                        # no eval entry arrives
         cap = eval_cap
         s = arrays["store_steps"]
         if (s < 0).any() or (store_cap is not None and (s > store_cap).any()):
@@ -4790,17 +4809,27 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
 
 
 def record_dims(m: Mapping) -> dict:
-    """K, E, T, caps and schedule for a protocol run, from its manifest."""
+    """K, E, T, caps and schedule for a protocol run, from its manifest.
+
+    The k10pass schedule (B14, ``protocol.run_k10pass``) has one per_update
+    row per trial, ``trials_per_new_arena + k`` in block k, and no
+    per-update evaluation."""
     ev = contract.load()["evaluation"]["protocol"]
     cfg = m.get("config") or {}
     sch = m.get("schedule")
     K = m.get("n_arenas")
+    n_new = cfg.get("trials_per_new_arena")
+    sizes = ([int(n_new) + k for k in range(K)]
+             if sch == "k10pass" and isinstance(n_new, int) and isinstance(K, int) else None)
     return {"K": K,
             "E": cfg.get("blockend_episodes", ev["blockend_episodes"]),
-            "T": K * sch if isinstance(sch, int) and K else None,
+            "T": (K * sch if isinstance(sch, int) and K else
+                  sum(sizes) if sizes is not None else None),
             "store_cap": cfg.get("store_cap", ev["store_cap"]),
             "eval_cap": cfg.get("eval_cap", ev["eval_cap"]),
-            "schedule": sch if isinstance(sch, int) else None}
+            "schedule": sch if isinstance(sch, int) else None,
+            "per_update_eval": sch != "k10pass",
+            "block_sizes": sizes}
 
 
 def write_record(run: str | os.PathLike, name: str, arrays: Mapping[str, np.ndarray]) -> Path:
