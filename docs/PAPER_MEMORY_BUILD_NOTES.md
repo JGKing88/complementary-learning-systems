@@ -1096,6 +1096,125 @@ turn (its output is `mutants_r16.out` next to it).
   TRAINER_ENV is unchanged; switching it to the new name would turn the
   setting off.
 
+## The watchdog (B8)
+
+`watchdog.py` gives `pm watchdog`, `pm status` and `pm ledger` (runbook §9,
+§5.2, §5.3). It acts only on jobs the launcher created in this store: a
+`pm-<run id>` link whose job id the run's chain log records as submitted,
+and a `pm-worker-<tranche>-<n>` worker that a batch record lists. Every
+other job is left alone whatever its name, and `status.json` lists the
+`pm-` jobs it left alone and why. Each pass reads the launcher's records,
+then squeue once, then sacct for the jobs that left squeue. It writes
+`status/status.json` at every pass, one line per action or report to
+`status/events.log`, and one row per finished job start to
+`status/ledger.csv`.
+
+- `scripts/pm watchdog --submit` makes a code snapshot and submits
+  `pm-watchdog`: 1 CPU, 2 GB, 6 h, on pi_fiete or ou_bcs_normal. Twenty
+  minutes before its limit the job submits its successor with
+  `--dependency=afterany` on itself and exits. `--submit --dry-run` prints
+  the sbatch and the job script and makes no snapshot.
+- `scancel --name=pm-watchdog -u $USER` stops the chain. It cancels the
+  running job and a successor pending on it. Cancelling the running job by
+  its id in its last 20 minutes leaves the successor to start.
+- `scripts/pm watchdog --once --dry-run` prints what one pass would do and
+  writes nothing.
+- The watchdog never passes `beyond_limit`, never changes a run's config,
+  and submits only through the launcher (`submit_link`, `rerun`,
+  `return_dead_claims_staged`, the launcher's sbatch for a worker) after
+  `store.mark_resume` where a failed or killed training needs it.
+
+**Proposed §0.4 rows.** Each row is how the code stands on
+`pm-B8-watchdog-r3`; the coordinator decides.
+
+1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
+   status.json and cancels nothing. It cancels a training only when 4 or
+   more readings under 10% span 30 minutes or more and the update and the
+   environment steps did not change across them (the coordinator's decision
+   in round 4). Healthy rollout-bound links read low: the 512 pilot had 4
+   of 32 readings under 10% (median 12), the 2048 pilot a median of 22, the
+   in-weights pretrainings medians of 17 and 18. Workers have no GPU rule.
+   The decode pretraining keeps it: at (0, 0) its numbers never change, so
+   for it the rule is 30 minutes under 10% (its readings ran 14 to 87).
+2. **The progress rule.** A training whose update and environment steps
+   stay the same across heartbeats spanning more than max(20 min, 3 ×
+   the profile's update_min) is stalled: 40 minutes for train-ictx, 20 for
+   train-iw. The heartbeat's daemon thread writes every 120 s whatever the
+   trainer does, so a hung trainer shows a fresh heartbeat with frozen
+   numbers. The span between heartbeats that show the same numbers is at
+   most the gap between two updates. The longest in-context update measured
+   is 800 s (train-ictx's update_min, B16); single updates at 10 arenas
+   took 380 to 483 s on an A100 (B13, B16). An eval adds 4.4 to 4.6 s (it
+   runs on the validation arenas, whatever the curriculum's arena count),
+   and a step-target save added no visible time in the pilot logs. So the
+   longest healthy gap is about 805 s against 2400 s, 3.0 times inside the
+   window. The 2-arena pilots took at most 105 s per update (512) and 59 s
+   (2048); in-weights updates take 12 to 14 s against 1200 s. In the
+   reviewer's heartbeat samples no update gap exceeded one heartbeat
+   interval. The watchdog sees heartbeats only at its passes, so a hang is
+   cancelled 40 to 50 minutes in.
+3. **The decode pretraining is exempt from the progress rule.** It beats
+   (0, 0) at every step (train_navigate's decode pretraining loop), so the
+   rule skips its contract kind (`ictx-decode-pretrain`) and any heartbeat at
+   update 0 with 0 steps. Its one link runs 2 to 3 h and its time limit
+   bounds it. Beating the pretraining's step count would let the rule cover
+   it; that trainer change is not made.
+4. **The throughput rule.** Off while `status/rates.json` does not exist.
+   Rates are keyed by contract kind and arena count, as `{"kinds":
+   {"ictx-train@10": steps per second, "iw-pretrain": steps per second}}`. A
+   heartbeat with `n_arenas` uses the kind at that count first, then the
+   kind alone. Samples at update 0 with 0 steps are skipped. Workers have no
+   throughput rule: a worker's heartbeat sums the steps of the runs it has
+   open. No trainer writes `n_arenas` yet (store.py's `TrainingHook.beat`
+   takes only the update and the steps), so until one does, only a
+   kind-level rate applies.
+5. **A first pass acts on nothing.** With no state file, a state file of
+   another store, or one whose last pass is over 2 h old, the pass is a
+   first pass. It takes every end before it into the baseline, cancels no
+   running job (a stall shows in events.log as "not cancelled in a first
+   pass"), and reports each run its baseline leaves running or planned with
+   no live link. A new baseline over an existing state file is reported
+   too. A first pass cut short by an error saves no state, so the next pass
+   is a first pass again. The state file records the store's root and the
+   last pass's time.
+6. **A link that died before the trainer started marks nothing.** The
+   watchdog marks a training failed (cause raised) only when the chain log
+   has a `trainer_start` for that job and the log ends in a code error;
+   otherwise a person hears of it.
+7. **Races with the launcher.** A pass reads the launcher's records before
+   squeue, so a link the launcher submits during the pass is in both or in
+   neither. A job whose sacct state is live, though squeue did not list it,
+   is not taken for ended. A resubmission reads squeue again under the
+   launch lock.
+8. **Errors stop only their own job.** An exception on one job, one ended
+   job or one done/ file is reported to a person once per distinct error,
+   listed in status.json's `errors_this_pass`, and the pass goes on. The
+   state is saved after every Slurm action; a cancel's record goes into the
+   state before the scancel.
+9. **Node exclusion.** A node goes on `status/exclude_nodes.json` when
+   heartbeat or progress stalls of 2 different runs happened on it within
+   24 h (a GPU or throughput stall counts no node). The watchdog lifts its
+   own entry 48 h after adding it; an entry a person wrote stays. Every
+   exclusion is reported to a person. A node lifted from the list, by expiry
+   or by hand, leaves the ExcNodeList of every pending job the watchdog put
+   it in; nodes the launcher gave a job stay.
+10. **The watchdog's own job.** `--partition pi_fiete,ou_bcs_normal` and a
+    6 h limit by default, so backfill can place it.
+    `launcher.PARTITION_MAX_MIN` gains `ou_bcs_normal: 1440` (sinfo,
+    12-04). A successor that finds the lock held (its predecessor still
+    COMPLETING) tries again every 30 s for up to 30 minutes.
+11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
+    `--widen-pi-evelina9`, off by default; a job started with it hands it to
+    its successors.
+12. **pm stop (B7 round 16).** `watchdog.stopped(run_id, tranche)` returns
+    None until round 16. Every action path reads it first: the end of a
+    link (so also the end after a stall cancel), a resubmission under the
+    lock, a done/ run and its rerun, a worker's replacement, the return of
+    dead claims, and a pending job's widening and shortening. status.json
+    lists stopped runs. `CAUSE_ACTIONS` maps every `store.END_CAUSES` value
+    to what the watchdog does with a failed training and a failed protocol
+    run, and a test checks it covers every cause.
+
 ## Where code runs
 
 - Your shell commands run in the orchestrator's Slurm job (node3905, 2 CPUs,
@@ -1131,13 +1250,25 @@ turn (its output is `mutants_r16.out` next to it).
 - Never call `monkeypatch.undo()` in a test. It also undoes conftest's
   `PM_ROOT` and `SLURM_*` changes, and the rest of the test, its fixtures'
   teardowns included, runs against the real store and the real Slurm. On
-  12-04 a B8 draft test wrote two files into the real store that way,
-  `status/status.json` and `status/watchdog_state.json`; the second would
-  have kept the real watchdog's first pass from taking its baseline. The
-  orchestrator moved both to `status/retired_b8_test_20261204T110319Z/`.
-  Use `pytest.MonkeyPatch.context()` for a change that must end inside the
-  test. `test_watchdog.py`'s `_store_stays_temporary` fails a test the
-  moment `paths.root()` resolves outside its temporary directory.
+  12-04 at 06:03 a B8 draft test did that. A pass wrote two files into the
+  real store, `status/status.json` and `status/watchdog_state.json`; the
+  second would have kept the real watchdog's first pass from taking its
+  baseline. The orchestrator moved both to
+  `status/retired_b8_test_20261204T110319Z/`. The teardown of
+  test_launcher's `_writable_tmp` then walked the real store and changed
+  modes: it made the three complete T1 run directories user-writable, though
+  the store had made them read-only. The orchestrator restored them with
+  `store.make_readonly`, and they validate. Use
+  `pytest.MonkeyPatch.context()` for a change that must end inside the test.
+- `conftest.py` has two guards for every test module, each with its own
+  MonkeyPatch that a test's `monkeypatch.undo()` does not undo.
+  `_store_stays_temporary` fails a test the moment `paths.root()` resolves
+  outside its temporary directory, before any file there is touched.
+  `_slurm_stays_fake` puts a stub in place of `launcher.slurm_run` that runs
+  nothing and fails the test at teardown if any command reached it; a test's
+  fake Slurm goes on top of the stub, so an undo lands on the stub. store.py
+  calls squeue directly in one place, outside `launcher.slurm_run`, which the
+  stub does not cover.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
