@@ -5525,8 +5525,10 @@ def test_the_store_root_refuses_the_real_store_under_pytest(monkeypatch, pm_root
            if k not in ("PM_ROOT", "PYTEST_CURRENT_TEST", "CLS_RUNS")}
     env["PYTHONPATH"] = str(cls_paths.REPO_ROOT)
     code = "from analysis.paper_memory import paths; print(paths.root())"
-    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=str(cls_paths.REPO_ROOT),
-                         capture_output=True, text=True, check=True).stdout.strip()
+    # -B: the child writes no bytecode into the repository either.
+    out = subprocess.run([sys.executable, "-B", "-c", code], env=env,
+                         cwd=str(cls_paths.REPO_ROOT), capture_output=True, text=True,
+                         check=True).stdout.strip()
     assert out == str(cls_paths.DEFAULT_RUNS_ROOT / "paper_memory")
 
 

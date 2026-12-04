@@ -17,6 +17,9 @@ test_store's teardown.
   CLS_RUNS (the environment variable, ``cls_paths.RUNS_ROOT`` and
   ``runs_root()``) at the temporary directory, so logs and the default
   store root stay there too, and fails a test whose runs root leaves it.
+  Its one opt-out, ``@pytest.mark.reads_real_store("VAR")``, lets the slow
+  xi parity test read a built store and the real runs root, and fails it
+  at any write there.
 - ``_slurm_stays_fake`` puts a stub in place of ``launcher.slurm_run`` that
   runs nothing and records the call, which fails the test at teardown. A
   test's fake Slurm goes on top of it, so ``monkeypatch.undo()`` lands on the
@@ -50,19 +53,44 @@ def _inside(p: Path, tmp_path: Path) -> bool:
     return p == tmp_path or tmp_path in p.parents
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "reads_real_store(var): the test reads, and never writes, the store "
+        "whose root the environment variable var names and the real runs root "
+        "(conftest's _store_stays_temporary)")
+
+
 @pytest.fixture(autouse=True)
-def _store_stays_temporary(tmp_path):
+def _store_stays_temporary(tmp_path, request):
     """Wrap ``paths.root`` and ``runs_root`` so a root outside ``tmp_path``
     fails the test (``pytest.fail``, a BaseException that an ``except
     Exception`` cannot swallow), and point CLS_RUNS at ``tmp_path/cls_runs``.
     Every store path this process computes comes from ``paths.root()``, read
     at call time, and a subprocess a test starts inherits PM_ROOT and
     CLS_RUNS. The path is computed, never touched, so the failure comes
-    before any write. Yields the list of roots it refused."""
+    before any write. Yields the list of roots it refused.
+
+    The one opt-out is ``@pytest.mark.reads_real_store("VAR")``, for a test
+    that checks files built in a real store (the slow xi parity test reads
+    tables, streams and the scaffold's source run). Its store root may also
+    lie under the directory the environment variable VAR names when the root
+    is read, and its runs root is the real one, cls_paths.DEFAULT_RUNS_ROOT,
+    whatever the shell exports. It writes nothing under either: the store's
+    and xi_tables' writes and ``os.chmod`` fail the test for a path there
+    (``_refuse_writes``)."""
     left: list[Path] = []
+    mark = request.node.get_closest_marker("reads_real_store")
+    runs = tmp_path / "cls_runs" if mark is None else cls_paths.DEFAULT_RUNS_ROOT
+
+    def real() -> list[Path]:
+        """The real roots a reads_real_store test reads: none for any other."""
+        if mark is None:
+            return []
+        named = os.environ.get(mark.args[0])
+        return [runs] + ([Path(named).expanduser()] if named else [])
 
     def check(r: Path, what: str) -> Path:
-        if not _inside(Path(r), tmp_path):
+        if not any(_inside(Path(r), a) for a in [tmp_path, *real()]):
             left.append(Path(r))
             pytest.fail(f"the {what} resolved to {r}, outside this test's {tmp_path} (did "
                         "the test undo conftest's PM_ROOT or CLS_RUNS?)", pytrace=True)
@@ -74,20 +102,51 @@ def _store_stays_temporary(tmp_path):
     def runs_root() -> Path:
         return check(_REAL_RUNS_ROOT(), "runs root (CLS_RUNS)")
 
-    runs = tmp_path / "cls_runs"
     guard = pytest.MonkeyPatch()
     guard.setenv("CLS_RUNS", str(runs))
     guard.setattr(cls_paths, "RUNS_ROOT", runs)
     guard.setattr(cls_paths, "runs_root", runs_root)
     guard.setattr(paths, "runs_root", runs_root)
     guard.setattr(paths, "root", root)
+    if mark is not None:
+        _refuse_writes(guard, real)
     try:
         yield left
-        if not _inside(Path(cls_paths.RUNS_ROOT), tmp_path):
+        if not any(_inside(Path(cls_paths.RUNS_ROOT), a) for a in [tmp_path, *real()]):
             left.append(Path(cls_paths.RUNS_ROOT))
     finally:
         guard.undo()
     assert not left, f"a root resolved outside the test's directory: {left}"
+
+
+def _refuse_writes(guard: pytest.MonkeyPatch, real) -> None:
+    """For a ``reads_real_store`` test: the store's writes (``store._atomic``,
+    under every atomic_write_*, ``write_into_run``, ``link_log``,
+    ``make_readonly``), xi_tables' ``write_atomic`` and ``os.chmod`` fail the
+    test for a path under one of the roots ``real()`` returns, before they
+    touch it."""
+    from analysis.paper_memory import xi_tables
+
+    def wrap(owner, name: str, where=lambda t: t):
+        real_fn = getattr(owner, name)
+
+        def refused(target, *args, **kwargs):
+            p = where(target)
+            if isinstance(p, (str, bytes, os.PathLike)):
+                p = Path(os.path.abspath(os.fsdecode(p)))
+                if any(_inside(p, r) for r in real()):
+                    pytest.fail(f"a reads_real_store test called {name}({target}), a write "
+                                f"under the real roots {real()}", pytrace=True)
+            return real_fn(target, *args, **kwargs)
+
+        guard.setattr(owner, name, refused)
+
+    for name in ("_atomic", "make_readonly"):
+        wrap(store, name)
+    for name in ("write_into_run", "link_log"):           # their first argument is a run
+        wrap(store, name, store.run_path)
+    wrap(xi_tables, "write_atomic")
+    wrap(os, "chmod")
 
 
 class RefusedSlurm:
