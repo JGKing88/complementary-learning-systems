@@ -249,26 +249,99 @@ block in `config.py` with a comment naming the build, and keep edits to
   `resumed from <path> at u<N>` in the history entry's reason and
   `resumed_from: {path, update}` in the entry (`set_status(...,
   resume_from, resume_update)`; the hook passes the update train_navigate
-  read from the checkpoint). A training whose next start trains from update
-  0 moves its recorded `checkpoints` to `retired_checkpoints` (each entry
-  with its `name`, the time `retired` and `why`) as soon as that is known:
-  at a fresh rerun's set-aside, at a re-plan with no resume point, and at a
-  move to running without one (a first link that died before its first
-  resume point). A protocol run then cannot plan on a file the new attempt
-  will write again, and the new attempt records the file again when it
-  writes it. Every "recorded no sha256" refusal names when the parent
-  retired the file.
-- A protocol run plans only on a checkpoint of a running or complete
+  read from the checkpoint). A training whose next start trains over the
+  update a recorded checkpoint was written at moves it from `checkpoints` to
+  `retired_checkpoints` (each entry with its `name`, the time `retired`,
+  `why`, its record, `readers` and `retired_path`) as soon as that is known:
+  at a fresh rerun's set-aside and at a re-plan with no resume point (all of
+  them), at a move to running without a resume point (all of them: a first
+  link that died before its first resume point), and at a move to running
+  from a resume point at u<N> (those recorded with an update above N: a link
+  that died between a step-target file and its next resume point). A
+  protocol run then cannot plan on a file the new attempt will write again,
+  and the new attempt records the file again when it writes it. Every
+  "recorded no sha256" or "does not exist" refusal names when the parent
+  retired the file and where it is kept. A record with no update is never
+  retired by a resume.
+- A new protocol run plans only on a checkpoint of a running or complete
   training (`@final` needs complete). A planned parent is refused: its next
   start, from update 0 or from a resume point before the file, may write the
-  file again. Plan once it runs again.
-- A protocol run planned again whose parent no longer records the sha256 it
-  first started on (the file was retired, or written again) has
-  `parent_checkpoint_sha256` cleared; the history entry says why and keeps
-  the old value under `parent_checkpoint_sha256_cleared`. Its next start
-  records the file the parent records then. plan_run still needs the parent
-  to record the file, so such a rerun waits until the parent runs again and
-  writes it.
+  file again. Planning an existing planned run again is a no-op even on a
+  planned parent (B6's driver does it before each start, so a run queued
+  before its parent was rerun is not stranded); its move to running checks
+  the file against the parent's record, and B7 keeps such runs in todo/.
+- Every protocol run planned again forgets the sha256 its last attempt read
+  (`parent_checkpoint_sha256` and `parent_checkpoint_record_time` cleared;
+  the entry keeps the old sha256 under `parent_checkpoint_sha256_cleared`
+  and says whether the parent still records it). Its next start records
+  the file the parent records then, so a planned run never counts as a
+  reader. plan_run still needs the parent to record the file, so a rerun
+  waits until the parent runs again and writes it.
+
+Retired files and superseded runs (round 11; Jack's policy, a runbook §0.4
+decision for Jack):
+
+- No file is deleted. `_set_aside_retired` renames each retired checkpoint
+  to `<path>.retired.<UTC time>` beside it (no run id names that, and no
+  `*.pt` glob matches it) and records `retired_path`, writing the manifest
+  after each rename. A training's move to running renames any retired file
+  still pending first and does not start if it cannot, so the new attempt
+  never overwrites a file a protocol run read. A file already gone or
+  written again before this round gets `retired_path` None and a
+  `retired_path_note`. The validator checks each kept file's sha256.
+- A protocol run is superseded when its parent retired the record it read:
+  the same sha256 and the same parent record time, which the move to running
+  now keeps in `parent_checkpoint_record_time`, so a file written again with
+  the same bytes is still another attempt's (`store.superseded(m)`). A run
+  that started before this round is matched by sha256 alone. Superseding is
+  derived from the parent's manifest; the store writes nothing into the
+  dependent's manifest, so it never races the dependent's own writer.
+- Nothing is counted from an abandoned attempt. `pm index` writes the reason
+  in a new `superseded` column; `results.runs()` drops those rows unless
+  `include_superseded=True`, `results.blockend`, `per_update` and `summary`
+  refuse one (`store.Superseded`) unless called so, and `results.table()`
+  always leaves it out. Since a complete run can become superseded after the
+  index was written, `table()` re-checks each run against its parent and
+  raises `results.StaleIndex` when the index missed one; `runs()` raises it
+  for an index without the column. `score.score` refuses a superseded run
+  (`store.Superseded`), and `pm score --all` lists it as left out. The validator gives a warning
+  (`superseded: ...`), not a problem, and checks the kept file the run read.
+- Each superseded run, complete, failed or killed, may be planned again on
+  the new attempt with a reason (`pm plan --rerun RUN --reason TEXT`), the
+  one exception to "a complete run is never redone". Every file in its run
+  directory but the manifest moves into `superseded.<UTC time>/` there,
+  read-only, logged file by file in a history entry at the old status
+  (`results_set_aside: {to, files}`); the planned entry has `superseded`,
+  `by`, the old `validation` and `results_set_aside`. The parent must record
+  the file anew first.
+- RESUBMIT_LIMIT: planning a superseded run again is not a resubmission
+  (its entry has `superseded`, which `_resubmissions` skips), and
+  `--beyond-limit` is refused for it. Earlier resubmissions still count; the
+  count does not reset.
+- A retirement a person asks for, a fresh plan or a re-plan with no resume
+  point, lists the protocol runs that read the files it retires
+  (`store.readers_of(training)`) and refuses with `store.DependentsExist`
+  (its `readers`: run_id, status, name) before changing anything, unless the
+  person passes `supersede_dependents=True` (`--supersede-dependents`, B7
+  wires it on `pm plan --rerun`). The acknowledgment is logged with who, job
+  and when in the history entry (`supersede_dependents`) and in each retired
+  entry (`readers_acknowledged`). It is refused where nothing retired was
+  read, and on a run never planned (so is `beyond_limit`).
+- A retirement at a training's start (a resume before the file, a start
+  from update 0) supersedes the readers without an acknowledgment, since no
+  person is there to give one; the retired entries list them and the running
+  entry's reason names them. Decision for Jack: whether such a start should
+  instead stop and wait for a person.
+- A protocol run whose parent file is retired while it runs cannot end
+  complete. Its move to complete re-checks the parent's record; on a change
+  it ends failed with the reason "parent checkpoint retired during the run:
+  ..." and raises `store.ParentRetired`. B6's `_stop` finds it failed and
+  leaves it.
+- A fresh plan is final: until a start follows a set-aside, a move to
+  running from a resume point raises `store.FreshStartRequired` (a
+  `RunBusy`, nothing changed), and a start without one whose resume point
+  survived a failed set-aside raises `ResumeRequired` naming the fresh plan
+  to run again.
 - `decode_pretrain_resume_every` is a segment field: a decode continuation
   may change it (B15's `_CONTINUE_LINK`).
 - `record_checkpoint` builds the training's directories from the run

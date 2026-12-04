@@ -65,8 +65,23 @@ for a training, continued from its resume point
 after it stopped at most RESUBMIT_LIMIT times (runbook §9). A training
 link that dies without LINK_DONE leaves the run running, and the next link
 takes it over (``TrainingHook``). A complete run never changes, and its
-directory is made read-only. Every file is written under a temporary name and
-renamed.
+directory is made read-only, with one exception: a superseded protocol run.
+Every file is written under a temporary name and renamed.
+
+Retired checkpoints and superseded runs. A training whose next start trains
+again over an update a recorded checkpoint was written at (a fresh start, a
+start from update 0, a resume from a point before the file) retires the
+checkpoint: the record moves to ``retired_checkpoints`` and the file is
+renamed aside, never deleted (``_set_aside_retired``), so the new attempt
+never overwrites a file a protocol run read. A protocol run that read a
+retired file is superseded (``superseded``): the index marks it with the
+reason, the loader and the scorer leave it out, a running one ends failed at
+its move to complete, and any of them may be planned again on the new
+attempt with a reason, its old results renamed into ``superseded.<UTC
+time>/`` in its run directory. A retirement a person asks for (a fresh plan,
+or a re-plan with no resume point) that would supersede runs needs
+``supersede_dependents``; one at a training's start (a resume before the
+file, a start from update 0) supersedes them and logs it.
 """
 from __future__ import annotations
 
@@ -148,6 +163,35 @@ class ResumeRequired(RunBusy):
     would start from update 0 in the same save_dir. The run is left as it is
     (a RunBusy, so train_navigate's main does not fail it); continue it from
     the resume point (``--continue_from``)."""
+
+
+class FreshStartRequired(RunBusy):
+    """A move to running from a resume point of a training that was set aside
+    for a fresh start (``set_aside_resume``) and has not started since: a
+    fresh plan is final. Nothing changed (a RunBusy, so train_navigate's main
+    does not fail the run); start it without --continue_from."""
+
+
+class DependentsExist(StoreError):
+    """A retirement a person asked for (a fresh plan, or a re-plan with no
+    resume point) would supersede protocol runs that read the files, and
+    ``supersede_dependents`` was not given. ``readers`` lists them (run_id,
+    status, name); nothing changed."""
+
+    def __init__(self, message: str, readers: list[dict]):
+        super().__init__(message)
+        self.readers = readers
+
+
+class Superseded(StoreError):
+    """The run read a checkpoint its parent has since retired
+    (``superseded``): the scorer and the loader do not read its results."""
+
+
+class ParentRetired(StoreError):
+    """A protocol run's move to complete found that its parent no longer
+    records the checkpoint the run read (retired, or written again, during
+    the run). set_status ended the run failed instead, with the reason."""
 
 
 def now_iso() -> str:
@@ -665,10 +709,13 @@ RESUBMIT_LIMIT = 2
 def _resubmissions(m: Mapping) -> list[Mapping]:
     """The history entries that resubmitted the run after it stopped: a move
     from failed or killed to planned (planned again) or to running (continued
-    after pm resume)."""
+    after pm resume). A superseded run planned again (its entry has
+    ``superseded``) is not one: its parent retired the file it read, which is
+    no failure of the run."""
     h = m.get("history") or []
     return [b for a, b in zip(h, h[1:])
-            if a.get("status") in STOPPED and b.get("status") in ("planned", "running")]
+            if a.get("status") in STOPPED and b.get("status") in ("planned", "running")
+            and not b.get("superseded")]
 
 
 def _resubmit_problem(m: Mapping) -> str | None:
@@ -748,14 +795,21 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     are the parent's (``_parent_model_problems``); and the parent is not
     failed or killed. At plan time the file exists, and ``@final`` reads a
     complete parent (a step-target or u<N> checkpoint may be read while its
-    training still runs). ``parent_checkpoint`` is judged by the file it
+    training still runs). A new protocol manifest does not plan on a planned
+    parent, whose next start may write the file again; planning an existing
+    one again does (B6's driver plans a queued run again before it starts
+    it), and its move to running checks the file against the parent's record
+    then (``_record_parent_sha``). ``parent_checkpoint`` is judged by the file it
     resolves to (symlinks followed): its name, its directory and its sha256.
     That file is the one the parent recorded (``recorded_checkpoint``: a
     registered training's checkpoint_sha256, a store training's
     ``record_checkpoint``), with the sha256 recorded; a file the parent never
     recorded is not read, whatever the parent's status. The move to running
     records the file's sha256 (``set_status``); the validator checks the file
-    still has it and that it is the parent's recorded one.
+    still has it and that it is the parent's recorded one. A superseded run
+    (``superseded``: its parent retired the file it read) is checked against
+    the retired file instead, which must still have the sha256 where it was
+    renamed aside.
     """
     out = []
     want = checkpoint_file(rid.checkpoint, rid.thread)
@@ -764,6 +818,8 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
                    "target as B13 labels it (16M, 500K)"
                    + (", nor u<N>" if rid.thread in UPDATE_LABEL_THREADS else ""))
     recorded = m.get("parent")
+    # plan_run on an existing manifest passes its recorded parent.
+    new = planning and not isinstance(recorded, str)
     if isinstance(recorded, str):
         # The validator, and plan_run on an existing manifest (planned again):
         # the recorded parent, never a fresh resolution.
@@ -811,14 +867,35 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     if planning:
         if rid.checkpoint == "final" and status != "complete":
             out.append(f"@final reads a complete training, and {parent} is {status}")
-        elif status == "planned":
+        elif status == "planned" and new:
             # Its next start, from update 0 or from a resume point before the
-            # file, may write the file again: plan once it runs again.
+            # file, may write the file again: plan once it runs again. A run
+            # planned before (queued, and planned again by B6's driver before
+            # it starts) is checked at its move to running instead.
             out.append(f"the parent training {parent} is planned; a protocol run plans on "
                        "a checkpoint of a running or complete training, since a planned "
                        "one's next start may write the file again")
         if not p.is_file():
-            return out + [f"parent_checkpoint {p} does not exist"]
+            note = (_retired_note(pm, real.name)
+                    if recorded_checkpoint(pm, real.name) is None else "")
+            return out + ([f"the parent training {parent} recorded no sha256 for "
+                           f"{real.name}{note}"] if note else []) + [
+                f"parent_checkpoint {p} does not exist"]
+    sup = None if planning else superseded(m, pm)
+    if sup is not None:
+        # Its parent retired the file it read: the kept file, renamed aside,
+        # still has the sha256, whatever the parent records now.
+        where = sup["retired_path"]
+        if where is None:
+            out.append(f"the file it read, {sup['name']} (sha256 {sup['sha256']}), was not "
+                       f"kept when {parent} retired it: {sup['retired_path_note']}")
+        else:
+            kept = contract._cached_sha256(str(where))
+            if kept != sup["sha256"]:
+                out.append(f"the retired file it read, {where}, "
+                           + ("no longer exists" if kept is None else
+                              f"has sha256 {kept}, not {sup['sha256']}"))
+        return out
     got = contract._cached_sha256(str(real))
     # The training's side: the sha256 it recorded when it wrote the file (a
     # registered training's, at registration).
@@ -1073,7 +1150,8 @@ def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
 
 
 def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
-             fresh: bool = False, beyond_limit: bool = False) -> dict:
+             fresh: bool = False, beyond_limit: bool = False,
+             supersede_dependents: bool = False) -> dict:
     """Write the planned manifest of ``run_id`` and return it.
 
     ``fields`` holds the manifest's identity (see PLAN_FIELDS); ``config`` is
@@ -1092,25 +1170,41 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     smoke or regression protocol run with a contract kind names its config's
     registered test set.
 
-    Refuses an id that exists as complete, or exists with a different config
-    hash. Planning a planned run again is a no-op; planning a failed or killed
-    run again (a rerun after an infrastructure failure, ``pm plan --rerun RUN
-    --reason TEXT``) needs the caller's ``reason``, sets it back to planned and
-    logs that in its history; a run already resubmitted RESUBMIT_LIMIT times
-    after it stopped is refused (runbook §9) unless a person passes
-    ``beyond_limit`` (`--beyond-limit`, logged with who and when), and so is a
-    running run. Planned again, a training with no resume point retires its
-    recorded checkpoints, and a protocol run whose parent no longer records
-    the sha256 it started on forgets it (``set_status``). A paper
-    run's ``code`` must be a clean tree (``dirty`` False). The code of a run
-    planned before its snapshot existed goes in later through
-    ``record_code``.
+    Refuses an id that exists as complete (unless superseded, below), or
+    exists with a different config hash. Planning a planned run again is a
+    no-op; planning a failed or killed run again (a rerun after an
+    infrastructure failure, ``pm plan --rerun RUN --reason TEXT``) needs the
+    caller's ``reason``, sets it back to planned and logs that in its
+    history; a run already resubmitted RESUBMIT_LIMIT times after it stopped
+    is refused (runbook §9) unless a person passes ``beyond_limit``
+    (`--beyond-limit`, logged with who and when), and so is a running run.
+    ``beyond_limit`` and ``supersede_dependents`` on a run never planned are
+    refused. Planned again, a training with no resume point retires its
+    recorded checkpoints, and a protocol run forgets the sha256 its last
+    attempt read (``set_status``). A paper run's ``code`` must be a clean
+    tree (``dirty`` False). The code of a run planned before its snapshot
+    existed goes in later through ``record_code``.
+
+    A superseded protocol run (``superseded``: complete, failed or killed, it
+    read a checkpoint its parent has since retired) is planned again on the
+    parent's new attempt with a reason, complete or not: its files go into
+    ``superseded.<UTC time>/`` in its run directory, logged, and the
+    resubmission does not count toward RESUBMIT_LIMIT. The parent must
+    record the file anew first, as for any plan.
 
     ``fresh`` (`pm plan --rerun RUN --fresh`), for a training planned again or
     still planned after a rerun, with a reason: its rerun starts from update
     0. Each save_dir's resume/ is renamed aside, never deleted
     (``set_aside_resume``), and the history records the rename and why, so a
     start without --continue_from is no longer ResumeRequired.
+
+    A fresh plan and a re-plan with no resume point retire every recorded
+    checkpoint (renamed aside, ``_set_aside_retired``). When protocol runs
+    read any of them (``readers_of``), plan_run lists them and refuses
+    (DependentsExist) unless the person passes ``supersede_dependents``
+    (`--supersede-dependents`), which supersedes them and is logged with who
+    and when; nothing changes before that check. The flag is refused where
+    nothing it would retire was read.
     """
     if kind not in KINDS:
         raise StoreError(f"kind {kind!r} is not one of {KINDS}")
@@ -1130,6 +1224,13 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                              "this run has never been planned")
         if not (isinstance(reason, str) and reason.strip()):
             raise StoreError(f"{run_id}: a fresh rerun needs a reason (runbook §7.3)")
+    if not (paths.run_dir(run_id) / MANIFEST).exists():
+        for flag, given in (("beyond_limit (--beyond-limit)", beyond_limit),
+                            ("supersede_dependents (--supersede-dependents)",
+                             supersede_dependents)):
+            if given:
+                raise StoreError(f"{run_id}: {flag} applies to a run planned again; this "
+                                 "run has never been planned")
     problems = _check_fields_agree(rid, fields)
     dirty = _dirty_problem(rid, fields.get("code"))
     if dirty:
@@ -1169,8 +1270,11 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
 
     if (d / MANIFEST).exists():
         old = read_manifest(run_id)
-        if old["status"] == "complete":
-            raise StoreError(f"{run_id} exists as complete; a complete run is never redone")
+        sup = superseded(old) if old["status"] in ("complete", *STOPPED) else None
+        if old["status"] == "complete" and sup is None:
+            raise StoreError(f"{run_id} exists as complete; a complete run is never redone "
+                             "(only a superseded one, whose parent retired the checkpoint "
+                             "it read, is planned again)")
         if old["config_hash"] != chash:
             raise StoreError(f"{run_id} exists with config hash {old['config_hash']}, "
                              f"not {chash}; a different config needs a different id")
@@ -1183,28 +1287,58 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
             if beyond_limit:
                 raise StoreError(f"{run_id} is planned; --beyond-limit resubmits a "
                                  "failed or killed run")
-            return set_aside_resume(run_id, reason) if fresh else old
+            if supersede_dependents and not fresh:
+                raise StoreError(f"{run_id} is planned and this plan retires nothing; "
+                                 "--supersede-dependents is for a fresh plan or a re-plan "
+                                 "with no resume point")
+            return (set_aside_resume(run_id, reason, supersede_dependents=supersede_dependents)
+                    if fresh else old)
         if old["status"] == "running":
             raise StoreError(f"{run_id} is running; mark it failed or killed first")
         if old.get("parent") != resolved["parent"]:
             raise StoreError(f"{run_id} was planned to read {old.get('parent')}, not "
                              f"{resolved['parent']}")
         if not (isinstance(reason, str) and reason.strip()):
+            if sup is not None:
+                raise StoreError(
+                    f"{run_id} is {old['status']} and superseded ({sup['reason']}); "
+                    "planning it again on the new attempt is a decision with a reason: "
+                    f"`pm plan --rerun {run_id} --reason TEXT` (store.plan_run(..., "
+                    "reason=...))")
             raise StoreError(
                 f"{run_id} is {old['status']} ({str(old.get('reason'))[:300]}); planning "
                 f"it again is a decision with a reason: `pm plan --rerun {run_id} --reason "
                 "TEXT` (store.plan_run(..., reason=...)). Runbook §9: a code error is "
                 "reported, not resubmitted; an infrastructure failure is resubmitted at "
                 f"most {RESUBMIT_LIMIT} times")
-        _override(old, beyond_limit)
-        why = f"planned again after {old['status']} ({old.get('reason')})"
+        if sup is None:
+            _override(old, beyond_limit)
+        # Every recorded checkpoint retires on a fresh plan or a re-plan with
+        # no resume point: refuse here, before anything changes, if protocol
+        # runs read one and no person acknowledged it. The re-plan retires
+        # when there is no resume point, the set-aside otherwise.
+        at_replan = rid.shape == "training" and not _resume_points(old)
+        if rid.shape == "training" and (fresh or at_replan):
+            _supersede_check(old, sorted(old.get("checkpoints") or {}), supersede_dependents,
+                             "a fresh plan" if fresh else
+                             "planning it again with no resume point")
+        elif supersede_dependents:
+            raise StoreError(f"{run_id}: planning it again retires nothing (a training "
+                             "with a resume point, or not a training); "
+                             "--supersede-dependents is for a fresh plan or a re-plan with "
+                             "no resume point")
+        why = (f"planned again after {old['status']}"
+               + (f" ({old.get('reason')})" if old["status"] in STOPPED else ""))
         busy = _live_claim(d) if fresh else None
         if busy:
             raise RunBusy(f"{run_id}: {busy}; a fresh rerun waits until no link is "
                           "starting")
         m = set_status(run_id, "planned", reason=f"{why}: {reason.strip()}",
-                       beyond_limit=beyond_limit)
-        return set_aside_resume(run_id, reason) if fresh else m
+                       beyond_limit=beyond_limit,
+                       supersede_dependents=supersede_dependents and at_replan)
+        return (set_aside_resume(run_id, reason,
+                                 supersede_dependents=supersede_dependents and not at_replan)
+                if fresh else m)
 
     m = {
         "schema": SCHEMA,
@@ -1231,6 +1365,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
         "parent": resolved["parent"],
         "parent_checkpoint": fields.get("parent_checkpoint"),
         "parent_checkpoint_sha256": None,
+        "parent_checkpoint_record_time": None,
         "testset_hash": fields.get("testset_hash"),
         "final": bool(fields.get("final", False)),
         "note": fields.get("note"),
@@ -1267,19 +1402,311 @@ def _ran(m: Mapping) -> bool:
     return any(h.get("status") == "running" for h in m.get("history") or [])
 
 
-def _retire_checkpoints(m: dict, t: str, why: str) -> list[str]:
-    """Move a training's recorded checkpoints to ``retired_checkpoints``,
-    each with its ``name``, the time ``retired`` and ``why`` (its next start
-    trains from update 0 and writes those files again, so no protocol run may
-    plan on them); return their names."""
+def _set_aside_pending(m: Mapping) -> Mapping | None:
+    """The last set-aside entry (a fresh plan, ``set_aside_resume``) when no
+    start followed it, else None. A fresh plan is final: until a start
+    follows it, the run starts from update 0, never from a resume point."""
+    for e in reversed(m.get("history") or []):
+        if e.get("status") == "running":
+            return None
+        if "set_aside" in e:
+            return e
+    return None
+
+
+def _retire_checkpoints(m: dict, t: str, why: str, names: list[str] | None = None,
+                        readers: list[dict] = (), ack: dict | None = None) -> list[str]:
+    """Move recorded checkpoints ``names`` of a training (by default all) to
+    ``retired_checkpoints``, each with its ``name``, the time ``retired``,
+    ``why`` (its next start writes the file again, so no protocol run may
+    plan on it), the protocol runs that read it (``readers``, from
+    ``readers_of``), and ``readers_acknowledged`` when a person passed
+    supersede_dependents; return their names. The caller writes the manifest
+    and then renames the files aside (``_set_aside_retired``)."""
     cks = dict(m.get("checkpoints") or {})
-    if not cks:
+    names = sorted(cks if names is None else [n for n in names if n in cks])
+    if not names:
         return []
-    m["retired_checkpoints"] = [*(m.get("retired_checkpoints") or []),
-                                *({"name": k, "retired": t, "why": why, **v}
-                                  for k, v in sorted(cks.items()))]
-    m["checkpoints"] = {}
-    return sorted(cks)
+    m["retired_checkpoints"] = [
+        *(m.get("retired_checkpoints") or []),
+        *({"name": k, "retired": t, "why": why, **cks[k],
+           "readers": [{"run_id": r["run_id"], "status": r["status"]}
+                       for r in readers if r["name"] == k],
+           **({"readers_acknowledged": ack} if ack else {})} for k in names)]
+    m["checkpoints"] = {k: v for k, v in cks.items() if k not in names}
+    return names
+
+
+RETIRED_SUFFIX = ".retired."
+
+
+def _set_aside_retired(d: Path, m: dict) -> list[dict]:
+    """Rename aside each retired checkpoint of training ``m`` (run directory
+    ``d``) not yet handled, to ``<path>.retired.<UTC time>`` beside it, so
+    the new attempt never overwrites a file a protocol run read; return the
+    renames made. Each entry records ``retired_path`` and the manifest is
+    written after each, so a failure part way leaves every rename made
+    logged and the rest pending for the next call (the training's next
+    move to running makes it, and refuses to start if it cannot). A file
+    that is gone, or no longer has the retired sha256 (written again before
+    the store renamed retired files aside), or is the file the training
+    records now, is not renamed: ``retired_path`` is None and
+    ``retired_path_note`` says why."""
+    pending = [e for e in m.get("retired_checkpoints") or [] if "retired_path" not in e]
+    if not pending:
+        return []
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    current = [e.get("path") for e in (m.get("checkpoints") or {}).values()]
+    done = []
+    for e in pending:
+        src = e.get("path")
+        got = contract._cached_sha256(str(src)) if src else None
+        note = None
+        if got is None:
+            note = f"{src} did not exist when it was to be renamed aside"
+        elif got != e.get("sha256"):
+            note = (f"{src} had sha256 {got}, not the retired {e.get('sha256')}: it was "
+                    "written again before it was renamed aside")
+        elif any(_same_path(src, p) for p in current):
+            note = (f"{src} is the file the training records now (written again with the "
+                    "same sha256)")
+        if note is not None:
+            e["retired_path"], e["retired_path_note"] = None, note
+        else:
+            dst, n = Path(f"{src}{RETIRED_SUFFIX}{stamp}"), 1
+            while dst.exists():
+                dst, n = Path(f"{src}{RETIRED_SUFFIX}{stamp}.{n}"), n + 1
+            os.rename(src, dst)
+            e["retired_path"] = str(dst)
+            done.append({"from": str(src), "to": str(dst)})
+        atomic_write_json(Path(d) / MANIFEST, m)
+    return done
+
+
+def _record_entry(pm: Mapping, name: str) -> dict | None:
+    """Training ``pm``'s record of checkpoint ``name``: sha256, path and the
+    ``time`` it recorded it (None for a registered training), or None."""
+    reg = pm.get("registered")
+    if reg:
+        sha = (reg.get("checkpoint_sha256") or {}).get(name)
+        return None if sha is None else {
+            "sha256": sha, "path": str(Path(reg.get("source") or "") / name), "time": None}
+    e = (pm.get("checkpoints") or {}).get(name)
+    return dict(e) if isinstance(e, Mapping) else None
+
+
+def _read_file(m: Mapping) -> tuple[str, str, str, str | None] | None:
+    """(parent training, file name, sha256, the parent's record time) of the
+    checkpoint protocol run ``m`` read, or None when it has not moved to
+    running since it was last planned (no parent_checkpoint_sha256) or names
+    no store parent."""
+    sha = m.get("parent_checkpoint_sha256")
+    parent, ckpt = m.get("parent"), m.get("parent_checkpoint")
+    if not sha or not isinstance(parent, str) or not isinstance(ckpt, (str, os.PathLike)):
+        return None
+    return (parent, Path(os.path.realpath(ckpt)).name, sha,
+            m.get("parent_checkpoint_record_time"))
+
+
+def _reads(read: tuple, name: str, e: Mapping) -> bool:
+    """Whether a run that read ``read`` (``_read_file``) read record ``e`` of
+    checkpoint ``name``: the same sha256 and, when the run recorded it, the
+    same record time (so a file written again with the same bytes is another
+    attempt's file)."""
+    return (read[1] == name and read[2] == e.get("sha256")
+            and (read[3] is None or read[3] == e.get("time")))
+
+
+def superseded(m: Mapping, pm: Mapping | None = None) -> dict | None:
+    """Whether protocol run ``m`` read a checkpoint its parent has since
+    retired (``pm``: the parent's manifest, read if not given). Returns
+    training, name, sha256, retired, why, retired_path (where the file was
+    kept; None if it was not, with retired_path_note) and reason, or None. A
+    run that recorded no record time (it started before the store kept one)
+    is matched by sha256, and is not superseded while its parent records the
+    same sha256 again. An unreadable parent gives None; the validator
+    reports it."""
+    read = _read_file(m)
+    if read is None:
+        return None
+    if pm is None:
+        try:
+            pm = read_manifest(read[0])
+        except (StoreError, OSError, ValueError):
+            return None
+    hits = [e for e in pm.get("retired_checkpoints") or [] if _reads(read, read[1], e)]
+    if not hits:
+        return None
+    if read[3] is None:
+        rec = recorded_checkpoint(pm, read[1])
+        if rec is not None and rec[1] == read[2]:
+            return None
+    e = hits[-1]
+    return {"training": read[0], "name": read[1], "sha256": read[2],
+            "retired": e.get("retired"), "why": e.get("why"),
+            "retired_path": e["retired_path"] if "retired_path" in e else e.get("path"),
+            "retired_path_note": e.get("retired_path_note"),
+            "reason": (f"its parent {read[0]} retired {read[1]} (sha256 {read[2]}), the "
+                       f"file it read, at {e.get('retired')} ({e.get('why')})")}
+
+
+def readers_of(training: str, names: list[str] | None = None, pm: Mapping | None = None,
+               runs_dir: Path | None = None) -> list[dict]:
+    """The protocol runs that read a recorded checkpoint of ``training``
+    (``names``, by default every one): run_id, status and name of each. A
+    run read a file when its parent_checkpoint_sha256 (and record time) is
+    the record's (``_reads``); a planned run has none. ``pm`` is the
+    training's manifest (read if not given); ``runs_dir`` the store's runs
+    directory (by default PM_ROOT's). Unreadable manifests are skipped (the
+    validator reports them)."""
+    if pm is None:
+        pm = read_manifest(training)
+    cks = pm.get("checkpoints") or {}
+    want = {n: cks[n] for n in (cks if names is None else names) if n in cks}
+    if not want:
+        return []
+    root = Path(runs_dir) if runs_dir is not None else paths.runs_dir()
+    out = []
+    for d in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
+        if "@" not in d.name:                    # trainings read no checkpoint
+            continue
+        try:
+            m = read_manifest(d)
+        except (StoreError, OSError, ValueError):
+            continue
+        read = _read_file(m)
+        if (read is not None and read[0] == training and read[1] in want
+                and _reads(read, read[1], want[read[1]])):
+            out.append({"run_id": m["run_id"], "status": m.get("status"), "name": read[1]})
+    return out
+
+
+def _supersede_check(m: Mapping, names: list[str], ack: bool, what: str,
+                     runs_dir: Path | None = None) -> tuple[list[dict], dict | None]:
+    """For a retirement a person asked for (``what``: a fresh plan, a re-plan
+    with no resume point) of checkpoints ``names`` of training ``m``: the
+    protocol runs that read them and the acknowledgment to log. Raises
+    DependentsExist, listing them, when some read them and ``ack`` is False,
+    and StoreError when ``ack`` is given and none did."""
+    rid = m["run_id"]
+    readers = readers_of(rid, names, pm=m, runs_dir=runs_dir) if names else []
+    if readers and not ack:
+        listed = "; ".join(f"{r['run_id']} ({r['status']}, read {r['name']})"
+                           for r in readers)
+        raise DependentsExist(
+            f"{rid}: {what} retires its recorded checkpoints {sorted(names)}, and "
+            f"{len(readers)} protocol run(s) read them: {listed}. Retiring them supersedes "
+            "those runs: the index marks them, the loader and the scorer leave their "
+            "results out, a running one ends failed, the file each read is renamed aside "
+            "and kept, and each may be planned again on the new attempt (`pm plan --rerun "
+            "RUN --reason TEXT`). To go ahead, pass --supersede-dependents "
+            "(supersede_dependents=True); it is logged with who and when", readers)
+    if ack and not readers:
+        raise StoreError(
+            f"{rid}: {what} retires "
+            + (f"{sorted(names)}, which no protocol run read" if names else
+               "no recorded checkpoint")
+            + "; --supersede-dependents is only for a retirement that supersedes "
+            "protocol runs")
+    return readers, ({"by": _who(), "job": os.environ.get("SLURM_JOB_ID") or None,
+                      "time": now_iso()} if ack else None)
+
+
+def _superseded_note(readers: list[dict]) -> str:
+    return ("" if not readers else
+            f"; that supersedes the protocol runs that read them: "
+            f"{sorted({r['run_id'] for r in readers})}")
+
+
+SUPERSEDED_DIR = "superseded"
+
+
+def _set_results_aside(d: Path, m: dict, t: str, sup: Mapping) -> str | None:
+    """Before superseded protocol run ``m`` (run directory ``d``, writable)
+    is planned again: rename every file of ``d`` but the manifest, dot files
+    and earlier set-asides into ``superseded.<UTC time>/``, never deleting
+    one; return that directory, or None if there was nothing to move. A
+    history entry at the current status, written first, records each move
+    as it is made, so a failure part way leaves them logged. The directory
+    is made read-only after."""
+    names = sorted(p.name for p in d.iterdir()
+                   if p.name != MANIFEST and not p.name.startswith(".")
+                   and not p.name.startswith(f"{SUPERSEDED_DIR}."))
+    if not names:
+        return None
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dst, n = d / f"{SUPERSEDED_DIR}.{stamp}", 1
+    while dst.exists():
+        dst, n = d / f"{SUPERSEDED_DIR}.{stamp}.{n}", n + 1
+    aside = {"to": str(dst), "files": []}
+    m["history"].append({"status": m["status"], "time": t,
+                         "reason": f"its results set aside to plan it again: superseded: "
+                                   f"{sup['reason']}",
+                         "job": None, "env_steps": None, "results_set_aside": aside})
+    atomic_write_json(d / MANIFEST, m)
+    dst.mkdir()
+    for name in names:
+        os.rename(d / name, dst / name)
+        aside["files"].append(name)
+        atomic_write_json(d / MANIFEST, m)
+    make_readonly(dst)
+    return str(dst)
+
+
+def _parent_record_gone(m: Mapping) -> str | None:
+    """At a paper protocol run's move to complete: how its parent's record
+    of the checkpoint the run read has changed since the run started
+    (retired, or written again), or None if it has not. StoreError if the
+    parent's manifest cannot be read."""
+    read = _read_file(m)
+    if read is None or m.get("kind") != "protocol":
+        return None
+    try:
+        pm = read_manifest(read[0])
+    except (StoreError, OSError, ValueError) as exc:
+        raise StoreError(f"{m['run_id']}: its parent {read[0]}'s manifest cannot be read "
+                         f"({exc}), so the move to complete cannot check the checkpoint "
+                         "the run read") from None
+    e = _record_entry(pm, read[1])
+    if e is not None and _reads(read, read[1], e):
+        return None
+    now = ("records no sha256 for it" if e is None else
+           f"records sha256 {e.get('sha256')} for it, recorded at {e.get('time')}")
+    return (f"the run read {read[1]} with sha256 {read[2]}"
+            + (f" (recorded at {read[3]})" if read[3] else "")
+            + f", and its parent {read[0]} {now}{_retired_note(pm, read[1])}")
+
+
+def _clear_parent_sha(m: dict) -> tuple[str, str] | None:
+    """A protocol run planned again forgets the sha256 (and record time) of
+    the checkpoint its last attempt read, so its next start records the file
+    its parent records then and a planned run never counts as a reader.
+    Returns (the old sha256, a note), or None if it had none."""
+    sha = m.get("parent_checkpoint_sha256")
+    if sha is None or shape_of(m) != "protocol":
+        return None
+    m["parent_checkpoint_sha256"] = None
+    m["parent_checkpoint_record_time"] = None
+    ckpt, parent = m.get("parent_checkpoint"), m.get("parent")
+    now = "its parent records then"
+    if isinstance(parent, str) and isinstance(ckpt, (str, os.PathLike)):
+        name = Path(os.path.realpath(ckpt)).name
+        try:
+            pm = read_manifest(parent)
+        except (StoreError, OSError, ValueError):
+            pm = None
+        if pm is not None:
+            rec = recorded_checkpoint(pm, name)
+            if rec is None:
+                return sha, (f"parent_checkpoint_sha256 {sha} cleared: the parent training "
+                             f"{parent} records no sha256 for it{_retired_note(pm, name)}, "
+                             "so the next start records the file it records then")
+            if rec[1] != sha:
+                return sha, (f"parent_checkpoint_sha256 {sha} cleared: the parent training "
+                             f"{parent} records sha256 {rec[1]} for it now (written again), "
+                             "so the next start records the file it records then")
+            now = "its parent records then (the same sha256 now)"
+    return sha, f"parent_checkpoint_sha256 {sha} cleared, so the next start records the file {now}"
 
 
 def _retired_note(pm: Mapping, name: str) -> str:
@@ -1288,8 +1715,10 @@ def _retired_note(pm: Mapping, name: str) -> str:
     if not hits:
         return ""
     e = hits[-1]
+    kept = (f", kept at {e['retired_path']}" if e.get("retired_path") else
+            f", not kept ({e.get('retired_path_note')})" if "retired_path" in e else "")
     return (f"; it retired its {name} (sha256 {e.get('sha256')}) at {e.get('retired')} "
-            f"({e.get('why')})")
+            f"({e.get('why')}){kept}")
 
 
 def _read_claim_file(path: Path) -> dict:
@@ -1321,19 +1750,23 @@ def _live_claim(d: Path) -> str | None:
     return f"{_describe(rec)} holds the start claim {path}, and {why}" if live else None
 
 
-def set_aside_resume(run_id: str, reason: str) -> dict:
+def set_aside_resume(run_id: str, reason: str, supersede_dependents: bool = False) -> dict:
     """Set planned training ``run_id`` up to start over from update 0
     (``plan_run(..., fresh=True)``) and return the manifest.
 
     One history entry, written before anything moves, records ``reason`` and
     retires the recorded checkpoints (``retired_checkpoints``), so no
     protocol run plans on a file the fresh start writes again while it waits
-    in the queue. Then each save_dir's resume/ is renamed to
-    resume.set_aside.<UTC time> (never deleted), and the entry's
-    ``set_aside`` gains each rename as it is made, so a failure part way
-    leaves every rename made logged. Refused while a live writer holds the
-    start claim (``_live_claim``); a dead writer's claim is left for the
-    next start to take over.
+    in the queue. When protocol runs read them (``readers_of``) it is refused
+    (DependentsExist, listing them) unless ``supersede_dependents``, which
+    supersedes them and is logged with who and when. Then each save_dir's
+    resume/ is renamed to resume.set_aside.<UTC time> (never deleted), and
+    the entry's ``set_aside`` gains each rename as it is made, so a failure
+    part way leaves every rename made logged. Last, each retired file is
+    renamed aside (``_set_aside_retired``). Refused while a live writer
+    holds the start claim (``_live_claim``); a dead writer's claim is left
+    for the next start to take over. Until a start follows, the run moves to
+    running only from update 0 (``FreshStartRequired``).
     """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError(f"{run_id}: setting the resume point aside needs a reason")
@@ -1346,17 +1779,23 @@ def set_aside_resume(run_id: str, reason: str) -> dict:
     if busy:
         raise RunBusy(f"{run_id}: {busy}; the resume point is set aside only while no "
                       "link is starting")
+    names = sorted(m.get("checkpoints") or {})
+    readers, ack = _supersede_check(m, names, supersede_dependents, "a fresh plan",
+                                    runs_dir=d.parent)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     todo = [sd / RESUME_POINT[0] for sd in _save_dirs(m) if (sd / RESUME_POINT[0]).exists()]
     t = now_iso()
-    retired = _retire_checkpoints(m, t, f"set aside for a fresh start: {reason.strip()}")
+    retired = _retire_checkpoints(m, t, f"set aside for a fresh start: {reason.strip()}",
+                                  names, readers, ack)
     note = ("set aside for a fresh start" if todo else
             "a fresh start: no resume point to set aside")
     if retired:
-        note += f"; its recorded checkpoints {retired} are retired"
+        note += f"; its recorded checkpoints {retired} are retired" + _superseded_note(readers)
     entry = {"status": m["status"], "time": t, "reason": f"{note}: {reason.strip()}",
              "job": None, "env_steps": None, "set_aside": [],
              "retired_checkpoints": retired}
+    if ack:
+        entry["supersede_dependents"] = ack
     m["history"].append(entry)
     atomic_write_json(d / MANIFEST, m)
     for src in todo:
@@ -1366,6 +1805,7 @@ def set_aside_resume(run_id: str, reason: str) -> dict:
         os.rename(src, dst)
         entry["set_aside"].append({"from": str(src), "to": str(dst)})
         atomic_write_json(d / MANIFEST, m)
+    _set_aside_retired(d, m)
     return m
 
 
@@ -1373,7 +1813,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                env_steps: int | None = None, job: str | None = None,
                host: str | None = None, gpu: str | None = None,
                resume_from: str | os.PathLike | None = None,
-               resume_update: int | None = None, beyond_limit: bool = False) -> dict:
+               resume_update: int | None = None, beyond_limit: bool = False,
+               supersede_dependents: bool = False) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
@@ -1383,45 +1824,87 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     its author, time and reason go in the history entry. Every move to
     running with ``resume_from`` records "resumed from <path> at u<N>"
     (``resume_update``, the resume point's update) in its reason and the
-    entry's ``resumed_from``. A training that ran before and moves to running
-    without one starts from update 0: the reason says so, and its recorded
-    checkpoints move to ``retired_checkpoints``, so no protocol run plans on
-    a file the new attempt will write again. failed or killed -> planned needs
-    a reason and stays within RESUBMIT_LIMIT unless ``beyond_limit``; a
-    training planned again with no resume point retires its checkpoints
-    then, not at its later start, and a protocol run whose parent no longer
-    records the sha256 it first started on (retired or written again) has
-    its ``parent_checkpoint_sha256`` cleared, with a note. Running records the
-    Slurm job (one per segment), host and GPU and the first start, and for a
-    protocol run that reads a checkpoint, the sha256 of the real file
-    (``parent_checkpoint_sha256``); a later move to running refuses a file
-    whose sha256 changed, and a paper protocol run whose file is missing or is
-    not the file its parent training recorded. Complete, failed and killed
-    record the end. Complete makes the directory read-only.
+    entry's ``resumed_from``; it is refused (FreshStartRequired) while a
+    set-aside for a fresh start has no start after it. A training that ran
+    before and moves to running without one starts from update 0: the reason
+    says so, and its recorded checkpoints move to ``retired_checkpoints``,
+    so no protocol run plans on a file the new attempt will write again. One
+    that resumes at u<N> retires the recorded checkpoints written after
+    update N, which the continuation writes again. Both supersede the
+    protocol runs that read those files and log them. Before a training's
+    move to running every retired file not yet renamed aside is
+    (``_set_aside_retired``); the move is refused if one cannot be.
+
+    failed or killed -> planned needs a reason and stays within
+    RESUBMIT_LIMIT unless ``beyond_limit``; a training planned again with no
+    resume point retires its checkpoints then, not at its later start
+    (DependentsExist when protocol runs read them, unless
+    ``supersede_dependents``); a protocol run planned again forgets the
+    sha256 its last attempt read, with a note. A superseded protocol run
+    (``superseded``) may also move from complete to planned: its files go
+    into ``superseded.<UTC time>/`` (``_set_results_aside``), its old verdict
+    into the history entry, and the entry's ``superseded`` keeps the move out
+    of RESUBMIT_LIMIT.
+
+    Running records the Slurm job (one per segment), host and GPU and the
+    first start, and for a protocol run that reads a checkpoint, the sha256
+    of the real file (``parent_checkpoint_sha256``) and the time its parent
+    recorded it; a later move to running refuses a file whose sha256 or
+    record changed, and a paper protocol run whose file is missing or is not
+    the file its parent training recorded. Complete, failed and killed
+    record the end. Complete makes the directory read-only. A paper protocol
+    run's move to complete re-checks its parent's record of the file it
+    read: when it changed (retired during the run), the run ends failed with
+    the reason "parent checkpoint retired during the run" and ParentRetired
+    is raised.
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
     d = run_path(run)
     m = read_manifest(d)
-    old = m["status"]
-    if status not in TRANSITIONS[old]:
-        raise StoreError(f"{m['run_id']}: {old} -> {status} is not allowed"
-                         + ("; a complete run never changes" if old == "complete" else ""))
+    rid, old = m["run_id"], m["status"]
+    is_training = shape_of(m) == "training"
+    replan = status == "planned" and old in (*STOPPED, "complete")
+    sup = superseded(m) if replan else None
+    if status not in TRANSITIONS[old] and not (old == "complete" and sup is not None):
+        raise StoreError(f"{rid}: {old} -> {status} is not allowed"
+                         + ("; a complete run never changes" if old == "complete" else "")
+                         + (" (one whose parent retired the checkpoint it read is "
+                            "planned again)" if replan else ""))
     if status in ("failed", "killed") and not reason:
-        raise StoreError(f"{m['run_id']}: {status} needs a reason")
-    if status == "planned" and old in STOPPED:
-        if not (isinstance(reason, str) and reason.strip()):
-            raise StoreError(f"{m['run_id']}: {old} -> planned needs the reason it runs "
-                             f"again (`pm plan --rerun {m['run_id']} --reason TEXT`)")
-    override = _override(m, beyond_limit) if status == "planned" and old in STOPPED else None
-    if beyond_limit and override is None and not (status == "planned" and old in STOPPED):
-        raise StoreError(f"{m['run_id']}: beyond_limit applies to failed or killed -> "
-                         "planned")
+        raise StoreError(f"{rid}: {status} needs a reason")
+    if replan and not (isinstance(reason, str) and reason.strip()):
+        raise StoreError(f"{rid}: {old} -> planned needs the reason it runs "
+                         f"again (`pm plan --rerun {rid} --reason TEXT`)")
+    if beyond_limit and sup is not None:
+        raise StoreError(f"{rid} is superseded ({sup['reason']}); planning it again is "
+                         "not a resubmission after a failure, so --beyond-limit does not "
+                         "apply")
+    override = (_override(m, beyond_limit) if replan and old in STOPPED and sup is None
+                else None)
+    if beyond_limit and override is None and not (replan and old in STOPPED):
+        raise StoreError(f"{rid}: beyond_limit applies to failed or killed -> planned")
+    retire_at_plan = replan and is_training and not _resume_points(m)
+    if supersede_dependents and not retire_at_plan:
+        raise StoreError(f"{rid}: supersede_dependents applies to a training planned again "
+                         "with no resume point (or a fresh plan, set_aside_resume)")
+    readers, ack = (_supersede_check(m, sorted(m.get("checkpoints") or {}),
+                                     supersede_dependents,
+                                     "planning it again with no resume point",
+                                     runs_dir=d.parent)
+                    if retire_at_plan else ([], None))
     mark = None
     t = now_iso()
     where = None if resume_from is None else os.path.abspath(resume_from)
     at = "" if resume_update is None else f" at u{int(resume_update)}"
     why = None
+    if status == "running" and where is not None:
+        pending = _set_aside_pending(m)
+        if pending is not None:
+            raise FreshStartRequired(
+                f"{rid} was set aside for a fresh start at {pending.get('time')} "
+                f"({pending.get('reason')}), and no start has followed: a fresh plan is "
+                f"final, so it starts from update 0, not from {where}; nothing changed")
     if status == "running" and old in STOPPED:
         mark = _resume_mark_for(d, m, resume_from)
         why = (f"resumed from {where}{at} after it was {old} "
@@ -1431,24 +1914,53 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                   if mark.get("beyond_limit") else ""))
     elif status == "running" and where is not None:
         why = f"resumed from {where}{at}"
-    elif status == "running" and _ran(m) and shape_of(m) == "training":
-        retired = _retire_checkpoints(m, t, "started again from update 0 without a "
-                                      "resume point")
-        why = ("started again from update 0 without a resume point"
-               + (f"; its recorded checkpoints {retired} are retired" if retired else ""))
-    cleared = None
-    if status == "planned" and old in STOPPED:
+    elif status == "running" and _ran(m) and is_training:
+        why = "started again from update 0 without a resume point"
+    if status == "running" and is_training:
+        # Retire what this start trains over again, then rename every
+        # retired file aside, all before the move: a start that cannot set a
+        # file aside does not run, so it never overwrites one a protocol run
+        # read.
+        cks = m.get("checkpoints") or {}
+        retire, retire_why = [], None
+        if where is not None and resume_update is not None:
+            retire = sorted(k for k, v in cks.items() if v.get("update") is not None
+                            and int(v["update"]) > int(resume_update))
+            retire_why = (f"the run resumed from {where} at u{int(resume_update)}, before "
+                          "the update the file was written at, so the continuation writes "
+                          "it again")
+        elif where is None and _ran(m):
+            retire = sorted(cks)
+            retire_why = "started again from update 0 without a resume point"
+        if retire:
+            run_readers = readers_of(rid, retire, pm=m, runs_dir=d.parent)
+            _retire_checkpoints(m, t, retire_why, retire, run_readers)
+            atomic_write_json(d / MANIFEST, m)
+            why += (f"; its recorded checkpoints {retire} are retired"
+                    + (f", written after u{int(resume_update)}" if where is not None else "")
+                    + _superseded_note(run_readers))
+        _set_aside_retired(d, m)
+    cleared = aside = None
+    if replan:
         notes = []
         if override is not None:
             notes.append(f"beyond the runbook §9 limit of {RESUBMIT_LIMIT} resubmissions "
                          f"(this is number {override['resubmission']}), by {override['by']}")
-        if shape_of(m) == "training" and not _resume_points(m):
+        if sup is not None:
+            mode = os.stat(d).st_mode
+            if not mode & stat.S_IWUSR:
+                os.chmod(d, mode | stat.S_IWUSR)
+            aside = _set_results_aside(d, m, t, sup)
+            notes.append(f"superseded: {sup['reason']}; not a resubmission (runbook §9)"
+                         + (f"; its files are set aside in {aside}" if aside else ""))
+        if retire_at_plan:
             retired = _retire_checkpoints(m, t, "planned again with no resume point, so "
-                                          "it starts from update 0")
+                                          "it starts from update 0", None, readers, ack)
             if retired:
                 notes.append(f"it has no resume point, so it starts from update 0 and its "
-                             f"recorded checkpoints {retired} are retired")
-        cleared = _stale_parent_sha(m)
+                             f"recorded checkpoints {retired} are retired"
+                             + _superseded_note(readers))
+        cleared = _clear_parent_sha(m)
         if cleared is not None:
             notes.append(cleared[1])
         why = "; ".join(notes) or None
@@ -1462,7 +1974,16 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
             m["slurm_jobs"].append(str(job))
         m["host"] = host or m["host"]
         m["gpu"] = gpu or m["gpu"]
-    elif status in ("complete", "failed", "killed"):
+    elif status == "complete":
+        gone = _parent_record_gone(m)
+        if gone is not None:
+            why = f"parent checkpoint retired during the run: {gone}"
+            set_status(d, "failed", reason=why, env_steps=env_steps, job=job)
+            raise ParentRetired(f"{rid} did not end complete: {why}. It ended failed; plan "
+                                f"it again on the new attempt (`pm plan --rerun {rid} "
+                                "--reason TEXT`)")
+        m["ended"] = t
+    elif status in STOPPED:
         m["ended"] = t
     if env_steps is not None:
         m["env_steps"] = int(env_steps)
@@ -1475,6 +1996,17 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
             None if resume_update is None else int(resume_update))}
     if override is not None:
         entry["beyond_limit"] = override
+    if sup is not None:
+        entry["superseded"] = {k: sup[k] for k in ("training", "name", "sha256", "retired",
+                                                   "why")}
+        entry["by"] = _who()
+        if aside is not None:
+            entry["results_set_aside"] = aside
+        if m.get("validation") is not None:
+            entry["validation"] = m["validation"]
+        m["validation"] = None
+    if ack:
+        entry["supersede_dependents"] = ack
     if cleared is not None:
         entry["parent_checkpoint_sha256_cleared"] = cleared[0]
     if mark is not None:
@@ -1488,6 +2020,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if mark is not None:
         with contextlib.suppress(FileNotFoundError):
             (d / RESUME_MARK).unlink()
+    if replan and is_training:
+        _set_aside_retired(d, m)
     if status == "complete":
         make_readonly(d)
     return m
@@ -1583,37 +2117,14 @@ def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
     return mark
 
 
-def _stale_parent_sha(m: dict) -> tuple[str, str] | None:
-    """A protocol run planned again whose parent training no longer records
-    the sha256 it first started on (the parent retired the file, or wrote it
-    again): clear ``parent_checkpoint_sha256``, so its next start records the
-    file the parent records now, and return (the old sha256, a note)."""
-    sha = m.get("parent_checkpoint_sha256")
-    ckpt = m.get("parent_checkpoint")
-    parent = m.get("parent")
-    if (shape_of(m) != "protocol" or sha is None or not isinstance(parent, str)
-            or not isinstance(ckpt, (str, os.PathLike))):
-        return None
-    name = Path(os.path.realpath(ckpt)).name
-    try:
-        pm = read_manifest(parent)
-    except (StoreError, OSError, ValueError):
-        return None
-    rec = recorded_checkpoint(pm, name)
-    if rec is not None and rec[1] == sha:
-        return None
-    now = ("records no sha256 for it" + _retired_note(pm, name) if rec is None else
-           f"records sha256 {rec[1]} for it now (written again)")
-    m["parent_checkpoint_sha256"] = None
-    return sha, (f"parent_checkpoint_sha256 {sha} cleared: the parent training {parent} "
-                 f"{now}, so the next start records the file it records then")
-
-
 def _record_parent_sha(m: dict) -> None:
     """At a protocol run's move to running: record the sha256 of its
     checkpoint (the real file, symlinks resolved), or check it against the
     one recorded at its first start. A paper protocol run's file must also
-    be the one its parent training recorded, with the same sha256."""
+    be the one its parent training recorded, with the same sha256; the time
+    the parent recorded it goes in ``parent_checkpoint_record_time``, so a
+    file the parent retires and writes again with the same bytes is told
+    apart (``superseded``)."""
     ckpt = m.get("parent_checkpoint")
     if shape_of(m) != "protocol" or not isinstance(ckpt, (str, os.PathLike)):
         return
@@ -1622,20 +2133,34 @@ def _record_parent_sha(m: dict) -> None:
     old = m.get("parent_checkpoint_sha256")
     if sha is None:
         if m.get("kind") == "protocol":
-            raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} does not exist")
+            note = ""
+            if isinstance(m.get("parent"), str) and real:
+                with contextlib.suppress(StoreError, OSError, ValueError):
+                    note = _retired_note(read_manifest(m["parent"]), Path(real).name)
+            raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} does not exist"
+                             + (f"; its training {m['parent']} says{note[1:]}"
+                                if note else ""))
         return
     if old is not None and old != sha:
         raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, not "
                          f"{old}, which it had when the run first started")
     if m.get("kind") == "protocol" and isinstance(m.get("parent"), str):
         pm = read_manifest(m["parent"])
-        rec = recorded_checkpoint(pm, Path(real).name)
-        if rec is None or rec[1] != sha:
+        name = Path(real).name
+        e = _record_entry(pm, name)
+        if e is None or e["sha256"] != sha:
             raise StoreError(
                 f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, but its "
                 f"training {m['parent']} recorded "
-                + ("no sha256 for it" + _retired_note(pm, Path(real).name)
-                   if rec is None else f"{rec[1]}"))
+                + ("no sha256 for it" + _retired_note(pm, name)
+                   if e is None else f"{e['sha256']}"))
+        was = m.get("parent_checkpoint_record_time")
+        if old is not None and was is not None and e.get("time") != was:
+            raise StoreError(
+                f"{m['run_id']}: its training {m['parent']} recorded {name} again at "
+                f"{e.get('time')}; the run first started on the one recorded at {was}"
+                + _retired_note(pm, name))
+        m["parent_checkpoint_record_time"] = e.get("time")
     m["parent_checkpoint_sha256"] = sha
 
 
@@ -1701,7 +2226,8 @@ def record_checkpoint(run: str | os.PathLike, path: str | os.PathLike,
 
 
 def _checkpoint_problems(m: Mapping) -> list[str]:
-    """A store training's recorded checkpoints still have their sha256."""
+    """A store training's recorded checkpoints still have their sha256, and
+    so does each retired file where it was renamed aside (never deleted)."""
     if m.get("registered"):
         return []
     out = []
@@ -1712,6 +2238,15 @@ def _checkpoint_problems(m: Mapping) -> list[str]:
                        + ("no longer exists" if got is None else
                           f"has sha256 {got}, not {e.get('sha256')}, recorded when it was "
                           "written"))
+    for e in m.get("retired_checkpoints") or []:
+        if not e.get("retired_path"):
+            continue
+        got = contract._cached_sha256(str(e["retired_path"]))
+        if got != e.get("sha256"):
+            out.append(f"retired checkpoint {e.get('name')}, renamed aside to "
+                       f"{e['retired_path']}, "
+                       + ("no longer exists" if got is None else
+                          f"has sha256 {got}, not {e.get('sha256')}"))
     return out
 
 
@@ -2743,7 +3278,10 @@ class TrainingHook:
         ``update`` and ``env_steps`` its counters: the first heartbeat carries
         them, and a link that runs no update still finishes with them.
         ResumeRequired, with nothing changed, for a fresh start (no
-        ``resume_from``) of a run that already ran and has a resume point."""
+        ``resume_from``) of a run that already ran and has a resume point;
+        FreshStartRequired (from set_status) for a continuation of a run set
+        aside for a fresh start. set_status retires the recorded checkpoints
+        written after ``update`` and renames them aside before the move."""
         read_manifest(self.run_dir)
         self.claim()
         try:
@@ -2752,6 +3290,15 @@ class TrainingHook:
             reason = self._start_reason(m, None if resume_from is None else str(resume_from))
             if resume_from is None and _ran(m):
                 points = _resume_points(m, config)
+                pending = _set_aside_pending(m) if points else None
+                if pending is not None:
+                    raise ResumeRequired(
+                        f"{m['run_id']} was set aside for a fresh start at "
+                        f"{pending.get('time')}, but the resume point {points[0]} is "
+                        "still in place (the set-aside stopped part way). A fresh plan "
+                        "is final, so it does not continue from it: finish the set-aside "
+                        f"with `pm plan --rerun {m['run_id']} --fresh --reason TEXT` "
+                        "(store.plan_run(..., fresh=True)); the run is left as it is")
                 if points:
                     fresh = ("" if m["status"] != "planned" else
                              f", or start it over from update 0: `pm plan --rerun "
@@ -3199,6 +3746,13 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
     warnings = _mark_warnings(d, m)
+    sup = superseded(m) if shape == "protocol" else None
+    if sup is not None:
+        # Not a problem of the run: its results are left out, and it may be
+        # planned again on the parent's new attempt.
+        warnings.append(f"superseded: {sup['reason']}; the index, the loader and the "
+                        "scorer leave it out, and it may be planned again (`pm plan "
+                        f"--rerun {m['run_id']} --reason TEXT`)")
     if (m.get("code") or {}).get("dirty") is True and shape is not None and \
             parse_run_id(m["run_id"]).kind in NONPAPER_KINDS:
         warnings.append(f"its recorded code {m['code'].get('sha')} is a dirty tree")
@@ -3250,7 +3804,7 @@ def all_runs() -> list[Path]:
 # ---------------------------------------------------------------------------
 
 INDEX_COLUMNS = (
-    "run_id", "kind", "status", "reason", "valid", "thread", "model", "method",
+    "run_id", "kind", "status", "reason", "valid", "superseded", "thread", "model", "method",
     "arm", "seed", "stream", "protocol_seed", "schedule", "n_arenas", "checkpoint",
     "training_id", "grid", "probe", "final", "contract_kind", "contract_sha256",
     "config_hash", "code_sha", "snapshot", "testset_hash", "parent_checkpoint",
@@ -3273,7 +3827,25 @@ def _kind_from_name(name: str) -> str | None:
     return None
 
 
-def _index_row(d: Path) -> dict:
+def superseded_reason(m: Mapping, parents: dict | None = None) -> str | None:
+    """``superseded(m)``'s reason, or None; ``parents`` caches the parents'
+    manifests by id (None for one that cannot be read)."""
+    read = _read_file(m)
+    if read is None:
+        return None
+    if parents is None:
+        parents = {}
+    if read[0] not in parents:
+        try:
+            parents[read[0]] = read_manifest(read[0])
+        except (StoreError, OSError, ValueError):
+            parents[read[0]] = None
+    pm = parents[read[0]]
+    sup = None if pm is None else superseded(m, pm)
+    return None if sup is None else sup["reason"]
+
+
+def _index_row(d: Path, parents: dict | None = None) -> dict:
     try:
         m = read_manifest(d)
     except (StoreError, json.JSONDecodeError) as exc:
@@ -3294,6 +3866,7 @@ def _index_row(d: Path) -> dict:
         # Text, since it may be a name ("k10pass"); never 200.0.
         "schedule": None if m.get("schedule") is None else str(m["schedule"]),
         "has_summary": (d / SUMMARY).exists(),
+        "superseded": superseded_reason(m, parents),
     })
     return row
 
@@ -3303,10 +3876,13 @@ def build_index(nonpaper: bool = False):
 
     Failed, killed and unreadable runs stay in. Smoke and regression runs are
     left out unless ``nonpaper``, so a table of paper results never counts them.
+    ``superseded`` holds the reason a protocol run is superseded (its parent
+    retired the checkpoint it read), else empty; the loader leaves those out.
     """
     import pandas as pd
 
-    rows = [_index_row(d) for d in all_runs()]
+    parents: dict = {}
+    rows = [_index_row(d, parents) for d in all_runs()]
     if not nonpaper:
         rows = [r for r in rows if r.get("kind") not in NONPAPER_KINDS]
     df = pd.DataFrame(rows, columns=list(INDEX_COLUMNS))
@@ -3365,6 +3941,11 @@ def _cmd_index(args) -> int:
     print(f"wrote {path}: {len(df)} runs{left_out}")
     for (status, valid), n in counts.items():
         print(f"  {status:<10} valid={valid}  {n}")
+    sup = df[df["superseded"].notna()]
+    if len(sup):
+        print(f"  superseded (left out of the loader and the scorer): {len(sup)}")
+        for rid, why in zip(sup["run_id"], sup["superseded"]):
+            print(f"    {rid}: {why}")
     return 0
 
 

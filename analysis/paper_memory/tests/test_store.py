@@ -16,6 +16,7 @@ from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     AIDED_ID, DPRE_ID, DPRE_RECORD, aided_config, dpre_config, dpre_file, make_dpre,
     PAPER_RUN, TRANSPLANT_SOURCE, agenthash_config, complete_protocol_run,
     contract_protocol_run, iw_config, make_parent, parent_checkpoint, parent_config,
+    patterned_blockend,
     pretraining, pretraining_id, protocol_config, registered_testset, repo_contract, stream_file,
     synthetic_blockend, synthetic_per_update, train_config, transplant_config,
 )
@@ -2795,11 +2796,17 @@ def test_a_fresh_start_retires_the_checkpoints_of_the_failed_attempt():
     f = Path(make_parent(NATIVE, label="16M", status="running"))
     e = store.read_manifest(NATIVE)["checkpoints"]["navigate_s16M.pt"]
     fields = _fields(sha, rid16, ckpt=str(f))
+    body = f.read_bytes()
     m = store.set_status(NATIVE, "running", job="101")     # the requeued link, at u0
     assert m["checkpoints"] == {}
+    # Round 11: the entry lists the protocol runs that read it (none) and
+    # where the file was renamed aside.
+    kept = m["retired_checkpoints"][0].pop("retired_path")
     assert m["retired_checkpoints"] == [{
         "name": "navigate_s16M.pt", "retired": m["history"][-1]["time"],
-        "why": "started again from update 0 without a resume point", **e}]
+        "why": "started again from update 0 without a resume point", **e, "readers": []}]
+    assert kept.startswith(f"{f}.retired.") and Path(kept).read_bytes() == body
+    assert not f.exists()
     assert m["history"][-1]["reason"] == (
         "started again from update 0 without a resume point; its recorded checkpoints "
         "['navigate_s16M.pt'] are retired")
@@ -3239,22 +3246,27 @@ def test_a_fresh_rerun_retires_the_checkpoints_while_it_waits(tmp_path):
     planned while the fresh job waits in the queue cannot read the abandoned
     file."""
     f, rid16, fields = _native_with_16m(tmp_path)
+    sha = contract.file_sha256(f)
     store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    # Round 11: rid16 read the file, so the person acknowledges superseding it.
     m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                              "contract_kind": "iw-pretrain"},
-                       reason="the bug corrupted the run", fresh=True)
+                       reason="the bug corrupted the run", fresh=True,
+                       supersede_dependents=True)
     assert m["status"] == "planned" and m["checkpoints"] == {}
     entry = m["history"][-1]
     assert entry["retired_checkpoints"] == ["navigate_s16M.pt"]
     assert entry["reason"] == ("set aside for a fresh start; its recorded checkpoints "
-                               "['navigate_s16M.pt'] are retired: the bug corrupted the run")
+                               "['navigate_s16M.pt'] are retired; that supersedes the "
+                               f"protocol runs that read them: ['{rid16}']: the bug "
+                               "corrupted the run")
     assert m["retired_checkpoints"][-1]["why"] == (
         "set aside for a fresh start: the bug corrupted the run")
     other = ID.replace("@final", "@16M").replace("--p0", "--p1")
     sha1 = registered_testset(seed=1)
     with pytest.raises(store.StoreError, match=re.escape(
             f"the parent training {NATIVE} recorded no sha256 for navigate_s16M.pt; it "
-            f"retired its navigate_s16M.pt (sha256 {contract.file_sha256(f)}) at")):
+            f"retired its navigate_s16M.pt (sha256 {sha}) at")):
         store.plan_run(other, "protocol", _fields(sha1, other, ckpt=str(f)))
 
 
@@ -3263,12 +3275,26 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
     update 0, so set_status retires its checkpoints at the re-plan."""
     f, rid16, fields = _native_with_16m(tmp_path, resume=False)
     store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ")
-    m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
-                                             "contract_kind": "iw-pretrain"},
-                       reason="Ctrl-C by mistake")
+    tf = {"config": store.read_manifest(NATIVE)["config"], "contract_kind": "iw-pretrain"}
+    # Round 11 item 2(e): rid16 read the file; plan_run and set_status list it
+    # and refuse without the acknowledgment, and nothing changes.
+    before = store.read_manifest(NATIVE)
+    for replan in (lambda: store.plan_run(NATIVE, "training", tf, reason="Ctrl-C by mistake"),
+                   lambda: store.set_status(NATIVE, "planned", reason="Ctrl-C by mistake")):
+        with pytest.raises(store.DependentsExist, match=re.escape(
+                "planning it again with no resume point retires its recorded checkpoints "
+                f"['navigate_s16M.pt'], and 1 protocol run(s) read them: {rid16} (running, "
+                "read navigate_s16M.pt)")):
+            replan()
+    assert store.read_manifest(NATIVE) == before and f.exists()
+    m = store.plan_run(NATIVE, "training", tf, reason="Ctrl-C by mistake",
+                       supersede_dependents=True)
     assert m["checkpoints"] == {} and m["history"][-1]["reason"].endswith(
         "Ctrl-C by mistake; it has no resume point, so it starts from update 0 and its "
-        "recorded checkpoints ['navigate_s16M.pt'] are retired")
+        "recorded checkpoints ['navigate_s16M.pt'] are retired; that supersedes the "
+        f"protocol runs that read them: ['{rid16}']")
+    assert m["history"][-1]["supersede_dependents"]["by"] == \
+        m["retired_checkpoints"][-1]["readers_acknowledged"]["by"]
     assert m["retired_checkpoints"][-1]["why"] == (
         "planned again with no resume point, so it starts from update 0")
 
@@ -3276,9 +3302,12 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
 def test_a_rerun_with_a_resume_point_keeps_its_checkpoints(tmp_path):
     f, rid16, fields = _native_with_16m(tmp_path)
     store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
-    m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
-                                             "contract_kind": "iw-pretrain"},
-                       reason="node1 Xid 79")
+    tf = {"config": store.read_manifest(NATIVE)["config"], "contract_kind": "iw-pretrain"}
+    # Round 11: the acknowledgment is refused where the plan retires nothing.
+    with pytest.raises(store.StoreError, match="planning it again retires nothing"):
+        store.plan_run(NATIVE, "training", tf, reason="node1 Xid 79",
+                       supersede_dependents=True)
+    m = store.plan_run(NATIVE, "training", tf, reason="node1 Xid 79")
     assert set(m["checkpoints"]) == {"navigate_s16M.pt"}
     assert "retired_checkpoints" not in m
 
@@ -3307,14 +3336,16 @@ def test_a_protocol_rerun_forgets_a_sha256_its_parent_no_longer_records(tmp_path
     """Item 2: a protocol run that started on a file its parent later retired
     (or wrote again) is planned again with parent_checkpoint_sha256 cleared
     and a note, so its next start records the file the parent records then;
-    without the clear it could never run again."""
+    without the clear it could never run again. Round 11: such a run is
+    superseded (not counted toward the limit), and every re-plan clears the
+    sha256, so a planned run never counts as a reader of a file."""
     f, rid16, fields = _native_with_16m(tmp_path)
     old = store.read_manifest(rid16)["parent_checkpoint_sha256"]
     store.set_status(rid16, "failed", reason="RuntimeError: driver error")
     store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
     store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                          "contract_kind": "iw-pretrain"},
-                   reason="the bug corrupted the run", fresh=True)
+                   reason="the bug corrupted the run", fresh=True, supersede_dependents=True)
     # The fresh attempt runs, writes the file again and records it.
     store.set_status(NATIVE, "running", job="10")
     f.write_bytes(b"written again from update 0")
@@ -3323,14 +3354,21 @@ def test_a_protocol_rerun_forgets_a_sha256_its_parent_no_longer_records(tmp_path
     assert m["parent_checkpoint_sha256"] is None
     h = m["history"][-1]
     assert h["parent_checkpoint_sha256_cleared"] == old
+    assert h["superseded"]["sha256"] == old and store._resubmissions(m) == []
     assert (f"parent_checkpoint_sha256 {old} cleared: the parent training {NATIVE} records "
             f"sha256 {new} for it now (written again)") in h["reason"]
     assert store.set_status(rid16, "running", job="11")["parent_checkpoint_sha256"] == new
-    # A parent that still records the sha256: nothing is cleared.
+    # A parent that still records the sha256: cleared all the same, counted.
     store.set_status(rid16, "failed", reason="RuntimeError: driver error")
     m = store.plan_run(rid16, "protocol", fields, reason="again")
-    assert m["parent_checkpoint_sha256"] == new
-    assert "parent_checkpoint_sha256_cleared" not in m["history"][-1]
+    h = m["history"][-1]
+    assert m["parent_checkpoint_sha256"] is None and h["parent_checkpoint_sha256_cleared"] == new
+    assert h["reason"].endswith(f"parent_checkpoint_sha256 {new} cleared, so the next start "
+                                "records the file its parent records then (the same sha256 "
+                                "now)")
+    assert "superseded" not in h and len(store._resubmissions(m)) == 1
+    assert store.readers_of(NATIVE) == []
+    assert store.set_status(rid16, "running", job="12")["parent_checkpoint_sha256"] == new
 
 
 def test_a_retired_file_is_named_with_when_it_was_retired(tmp_path):
@@ -3348,15 +3386,20 @@ def test_a_retired_file_is_named_with_when_it_was_retired(tmp_path):
     store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
     store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                          "contract_kind": "iw-pretrain"},
-                   reason="start over", fresh=True)
+                   reason="start over", fresh=True, supersede_dependents=True)
     retired = f"it retired its navigate_s16M.pt (sha256 {old}) at"
-    problems = store.validate(rid16, write=False).problems
-    assert any(f"recorded no sha256 for navigate_s16M.pt; {retired}" in x
-               for x in problems), problems
+    # Round 11: rid16 is superseded, a warning; the validator checks the file
+    # it read where it was renamed aside.
+    v = store.validate(rid16, write=False)
+    assert v.valid, v.problems
+    assert any(w.startswith(f"superseded: its parent {NATIVE} retired navigate_s16M.pt "
+                            f"(sha256 {old}), the file it read, at") for w in v.warnings)
     with pytest.raises(store.StoreError, match=re.escape(retired)):
         store.plan_run(rid16, "protocol", fields, reason="the parent starts over")
-    with pytest.raises(store.StoreError, match=re.escape(f"recorded no sha256 for it; "
-                                                         f"{retired}")):
+    # The file is renamed aside, so the waiting run finds none; the message
+    # says the training retired it and where it is kept.
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"does not exist; its training {NATIVE} says {retired}")):
         store.set_status(waiting, "running", job="12")
     # set_status itself (no parent check at the re-plan) forgets the sha256
     # and says why.
@@ -3480,3 +3523,441 @@ def test_a_decode_continuation_may_change_its_resume_cadence():
     assert store.config_changes(planned, dict(planned, decode_pretrain_resume_every=250)) == []
     assert store.config_changes(planned, dict(planned, decode_pretrain_steps=100)) == [
         "decode_pretrain_steps (20000 -> 100)"]
+
+
+# ---------------------------------------------------------------------------
+# Round 11: queued runs on a re-planned parent, retired files renamed aside,
+# superseded runs, resumes before a recorded file, final fresh plans
+# ---------------------------------------------------------------------------
+
+def _me():
+    import getpass
+    import socket
+    return f"{getpass.getuser()}@{socket.gethostname()}"
+
+
+def _native_fields():
+    return {"config": store.read_manifest(NATIVE)["config"], "contract_kind": "iw-pretrain"}
+
+
+def _complete_16m(tmp_path):
+    """``_native_with_16m``, with the protocol run complete, scored and
+    validated (written records, as B6's driver writes them)."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    store.write_record(rid16, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(rid16, store.PER_UPDATE, synthetic_per_update(10, 100))
+    store.set_status(rid16, "complete")
+    score.score(rid16)
+    v = store.validate(rid16)
+    assert v.valid, v.problems
+    return f, rid16, fields
+
+
+def _retire_fresh(reason="the bug corrupted the run"):
+    """NATIVE failed and planned again fresh, superseding its readers."""
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    return store.plan_run(NATIVE, "training", _native_fields(), reason=reason, fresh=True,
+                          supersede_dependents=True)
+
+
+def _new_attempt_writes(f, body=b"written again from update 0", update=40):
+    """NATIVE's new attempt starts, writes ``f`` again and records it."""
+    store.set_status(NATIVE, "running", job="10")
+    f.write_bytes(body)
+    return store.record_checkpoint(NATIVE, f, update=update)
+
+
+def test_a_queued_protocol_run_starts_after_its_parent_is_planned_again(tmp_path):
+    """Item 1: B6's driver plans a queued run again (a no-op) before it
+    starts it. A run planned while its parent ran still starts after the
+    parent was planned again (an infrastructure rerun that keeps its
+    checkpoints); its move to running checks the file against the parent's
+    record and keeps the record's time. A new manifest on a planned parent is
+    still refused."""
+    sha = registered_testset()
+    rid16 = ID.replace("@final", "@16M")
+    f = Path(make_parent(NATIVE, label="16M", status="running"))
+    _resume_point(f.parent, b"resume point at u40")
+    fields = _fields(sha, rid16, ckpt=str(f))
+    store.plan_run(rid16, "protocol", fields)                   # queued
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    store.plan_run(NATIVE, "training", _native_fields(), reason="node1 Xid 79")
+    assert store.read_manifest(NATIVE)["status"] == "planned"
+    assert store.plan_run(rid16, "protocol", fields)["status"] == "planned"      # B6's
+    m = store.set_status(rid16, "running", job="7")
+    rec = store.read_manifest(NATIVE)["checkpoints"]["navigate_s16M.pt"]
+    assert m["parent_checkpoint_sha256"] == rec["sha256"]
+    assert m["parent_checkpoint_record_time"] == rec["time"]
+    other = rid16.replace("--p0", "--p1")
+    with pytest.raises(store.StoreError, match=f"the parent training {NATIVE} is planned; "
+                       "a protocol run plans on"):
+        store.plan_run(other, "protocol", _fields(registered_testset(seed=1), other,
+                                                  ckpt=str(f)))
+
+
+def test_a_fresh_plan_lists_the_runs_that_read_its_files_and_keeps_the_files(tmp_path):
+    """Items 2(d) and 2(e): a fresh plan lists the protocol runs that read
+    the files it would retire and refuses, changing nothing, until a person
+    passes supersede_dependents; that is logged with who and when in the
+    history and in each retired entry. A retired file is renamed aside
+    beside the original, never deleted, and the retired entry keeps its
+    sha256 and new path, so the new attempt writes a new file. The validator
+    checks the kept file. The flag is refused where nobody read the files."""
+    f, rid16, fields = _complete_16m(tmp_path)
+    body, sha = f.read_bytes(), contract.file_sha256(f)
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    before = store.read_manifest(NATIVE)
+    with pytest.raises(store.DependentsExist, match=re.escape(
+            "a fresh plan retires its recorded checkpoints ['navigate_s16M.pt'], and 1 "
+            f"protocol run(s) read them: {rid16} (complete, read navigate_s16M.pt)")) as exc:
+        store.plan_run(NATIVE, "training", _native_fields(), reason="start over", fresh=True)
+    assert exc.value.readers == [{"run_id": rid16, "status": "complete",
+                                  "name": "navigate_s16M.pt"}]
+    assert store.read_manifest(NATIVE) == before
+    assert f.exists() and (f.parent / "resume" / "latest.pt").exists()
+    assert store.readers_of(NATIVE) == exc.value.readers
+    m = store.plan_run(NATIVE, "training", _native_fields(), reason="start over", fresh=True,
+                       supersede_dependents=True)
+    e = m["retired_checkpoints"][-1]
+    assert e["readers"] == [{"run_id": rid16, "status": "complete"}]
+    assert e["readers_acknowledged"]["by"] == _me()
+    assert m["history"][-1]["supersede_dependents"] == e["readers_acknowledged"]
+    kept = Path(e["retired_path"])
+    assert kept.parent == f.parent and kept.name.startswith("navigate_s16M.pt.retired.")
+    assert kept.read_bytes() == body and e["sha256"] == sha and not f.exists()
+    assert store.checkpoint_label(kept.name, "T2") is None          # no run id names it
+    _new_attempt_writes(f)
+    assert kept.read_bytes() == body
+    assert store.validate(NATIVE, write=False).valid
+    kept.write_bytes(b"changed")
+    assert any(f"retired checkpoint navigate_s16M.pt, renamed aside to {kept}, has sha256"
+               in p for p in store.validate(NATIVE, write=False).problems)
+    kept.write_bytes(body)
+    # The new file was read by nobody: the flag is refused.
+    store.set_status(NATIVE, "failed", reason="RuntimeError: again")
+    with pytest.raises(store.StoreError, match=re.escape(
+            "a fresh plan retires ['navigate_s16M.pt'], which no protocol run read; "
+            "--supersede-dependents is only for")):
+        store.plan_run(NATIVE, "training", _native_fields(), reason="x", fresh=True,
+                       supersede_dependents=True)
+
+
+def test_a_superseded_run_is_left_out_of_the_index_loader_and_scorer(tmp_path, capsys):
+    """Item 2(b): a run that read a retired file is superseded. An index
+    written before the retirement is stale: the table refuses it rather than
+    count the run. Rebuilt, the index marks the run with the reason, runs()
+    and table() leave it out, pm score refuses it and score --all lists it as
+    left out. The validator warns, and checks the kept file it read."""
+    f, rid16, fields = _complete_16m(tmp_path)
+    sha = contract.file_sha256(f)
+    store.write_index()
+    assert results.table(model="iw")["run_id"].unique().tolist() == [rid16]
+    _retire_fresh()
+    why = (f"its parent {NATIVE} retired navigate_s16M.pt (sha256 {sha}), the file it "
+           "read, at ")
+    sup = store.superseded(store.read_manifest(rid16))
+    assert sup["reason"].startswith(why)
+    assert sup["retired_path"] == store.read_manifest(NATIVE)["retired_checkpoints"][-1][
+        "retired_path"]
+    with pytest.raises(results.StaleIndex, match=re.escape(f"{rid16}: {why}")):
+        results.table(model="iw")
+    assert cli.main(["index"]) == 0
+    assert "superseded (left out of the loader and the scorer): 1" in capsys.readouterr().out
+    assert results.runs(run_id=rid16).empty
+    row = results.runs(include_superseded=True, run_id=rid16)
+    assert row["superseded"].iloc[0].startswith(why) and bool(row["valid"].iloc[0])
+    assert results.table(model="iw").empty
+    for load in (results.blockend, results.per_update, results.summary):
+        with pytest.raises(store.Superseded, match=re.escape(f"{rid16} is superseded ({why}")):
+            load(rid16)
+        assert load(rid16, include_superseded=True)
+    with pytest.raises(score.Superseded, match=re.escape(f"{rid16} is superseded ({why}")):
+        score.score(rid16)
+    assert cli.main(["score", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert f"left out {rid16}: " in out and "0 scored, 0 failed, 1 superseded" in out
+    v = store.validate(rid16, write=False)
+    assert v.valid, v.problems
+    assert any(w.startswith(f"superseded: {why}") for w in v.warnings)
+    Path(sup["retired_path"]).write_bytes(b"changed")
+    assert any(f"the retired file it read, {sup['retired_path']}, has sha256" in p
+               for p in store.validate(rid16, write=False).problems)
+
+
+def test_an_old_index_is_refused():
+    """The loader refuses an index without the superseded column."""
+    import pandas as pd
+    store.write_index()
+    path = store.index_path()
+    df = pd.read_csv(path).drop(columns=["superseded"])
+    path.write_text(df.to_csv(index=False))
+    with pytest.raises(results.StaleIndex, match=r"lacks the columns \['superseded'\]"):
+        results.runs()
+
+
+def test_a_superseded_run_is_planned_again_with_its_results_set_aside(tmp_path):
+    """Item 2(c): a superseded complete run is planned again on the new
+    attempt with a reason, the one exception to "a complete run is never
+    redone". Its files go into superseded.<time>/ inside its run directory,
+    read-only and logged file by file; the old verdict goes into the history;
+    the resubmission does not count toward RESUBMIT_LIMIT. The parent must
+    record the file anew first. It then runs on the new file and completes."""
+    f, rid16, fields = _complete_16m(tmp_path)
+    d = store.run_path(rid16)
+    old = store.read_manifest(rid16)
+    files = sorted(p.name for p in d.iterdir() if p.name != store.MANIFEST)
+    assert files == [store.BLOCKEND, store.PER_UPDATE, store.SUMMARY]
+    blockend = (d / store.BLOCKEND).read_bytes()
+    with pytest.raises(store.StoreError, match="exists as complete; a complete run is never "
+                       "redone"):
+        store.plan_run(rid16, "protocol", fields, reason="not superseded")
+    _retire_fresh()
+    with pytest.raises(store.StoreError, match=re.escape(
+            "recorded no sha256 for navigate_s16M.pt; it retired its navigate_s16M.pt")):
+        store.plan_run(rid16, "protocol", fields, reason="before the new attempt has it")
+    new = _new_attempt_writes(f)["sha256"]
+    with pytest.raises(store.StoreError, match="superseded .*a decision with a reason"):
+        store.plan_run(rid16, "protocol", fields)
+    with pytest.raises(store.StoreError, match="not a resubmission after a failure"):
+        store.plan_run(rid16, "protocol", fields, reason="x", beyond_limit=True)
+    m = store.plan_run(rid16, "protocol", fields, reason="its parent ran again from u0")
+    moved, h = m["history"][-2:]
+    assert moved["status"] == "complete" and moved["results_set_aside"]["files"] == files
+    aside = Path(moved["results_set_aside"]["to"])
+    assert aside.parent == d and aside.name.startswith("superseded.")
+    assert sorted(p.name for p in aside.iterdir()) == files
+    assert (aside / store.BLOCKEND).read_bytes() == blockend
+    assert store.writable_paths(aside) == []
+    assert m["status"] == "planned" and h["results_set_aside"] == str(aside)
+    assert h["superseded"]["sha256"] == old["parent_checkpoint_sha256"]
+    assert h["by"] == _me() and h["validation"] == old["validation"]
+    assert m["validation"] is None and m["parent_checkpoint_sha256"] is None
+    assert h["parent_checkpoint_sha256_cleared"] == old["parent_checkpoint_sha256"]
+    assert h["reason"].startswith("planned again after complete: its parent ran again from "
+                                  f"u0; superseded: its parent {NATIVE} retired")
+    assert "not a resubmission (runbook §9)" in h["reason"]
+    assert store._resubmissions(m) == [] and store.superseded(m) is None
+    store.write_record(rid16, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(rid16, store.PER_UPDATE, synthetic_per_update(10, 100))
+    assert store.set_status(rid16, "running", job="13")["parent_checkpoint_sha256"] == new
+    store.set_status(rid16, "complete")
+    score.score(rid16)
+    v = store.validate(rid16)
+    assert v.valid and v.warnings == [], (v.problems, v.warnings)
+
+
+def test_a_superseded_rerun_does_not_count_toward_the_limit(tmp_path):
+    """Item 2, the RESUBMIT_LIMIT decision: superseding is no failure of the
+    run, so planning a superseded run again is not counted (its entry has
+    ``superseded``), and is allowed at the limit; earlier resubmissions still
+    count."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    for i in range(2):
+        store.set_status(rid16, "failed", reason="RuntimeError: driver")
+        store.plan_run(rid16, "protocol", fields, reason=f"infrastructure {i}")
+        store.set_status(rid16, "running", job=str(20 + i))
+    store.set_status(rid16, "failed", reason="RuntimeError: driver")
+    with pytest.raises(store.StoreError, match="was resubmitted 2 times"):
+        store.plan_run(rid16, "protocol", fields, reason="third")
+    _retire_fresh()
+    _new_attempt_writes(f)
+    m = store.plan_run(rid16, "protocol", fields, reason="its parent ran again")
+    assert m["history"][-1]["superseded"] and len(store._resubmissions(m)) == 2
+
+
+def test_a_run_whose_parent_file_is_retired_while_it_runs_cannot_end_complete(tmp_path):
+    """Item 2(f): the move to complete re-checks the parent's record of the
+    file the run read. Retired during the run, it ends failed with the
+    reason "parent checkpoint retired during the run" (ParentRetired), not
+    read-only; planned again it is superseded and its records are set
+    aside."""
+    f, rid16, fields = _native_with_16m(tmp_path)
+    _retire_fresh()
+    store.write_record(rid16, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(rid16, store.PER_UPDATE, synthetic_per_update(10, 100))
+    with pytest.raises(store.ParentRetired, match="did not end complete: parent checkpoint "
+                       "retired during the run"):
+        store.set_status(rid16, "complete", env_steps=123)
+    m = store.read_manifest(rid16)
+    assert m["status"] == "failed" and m["env_steps"] == 123
+    assert m["reason"].startswith("parent checkpoint retired during the run: the run read "
+                                  "navigate_s16M.pt with sha256 ")
+    assert (f"its parent {NATIVE} records no sha256 for it; it retired its navigate_s16M.pt"
+            in m["reason"])
+    assert store.writable_paths(store.run_path(rid16))
+    _new_attempt_writes(f)
+    m = store.plan_run(rid16, "protocol", fields, reason="its parent ran again")
+    assert m["history"][-1]["superseded"]
+    assert m["history"][-2]["results_set_aside"]["files"] == [store.BLOCKEND,
+                                                              store.PER_UPDATE]
+
+
+def test_a_file_written_again_with_the_same_bytes_is_another_attempts_file(monkeypatch,
+                                                                             tmp_path):
+    """A run records the time its parent recorded the file, so a file the
+    parent retires and writes again with the same bytes does not make a run
+    of the old attempt count again, and a run across the rewrite cannot end
+    complete. A run that started before the store kept the time is matched
+    by sha256 alone."""
+    clock = iter(f"2026-12-03T10:{i // 60:02d}:{i % 60:02d}+00:00" for i in range(3600))
+    monkeypatch.setattr(store, "now_iso", lambda: next(clock))
+    f, rid16, fields = _complete_16m(tmp_path)
+    body = f.read_bytes()
+    other = rid16.replace("--p0", "--p1")
+    store.plan_run(other, "protocol", _fields(registered_testset(seed=1), other, ckpt=str(f)))
+    store.set_status(other, "running", job="8")
+    _retire_fresh()
+    _new_attempt_writes(f, body=body)
+    m = store.read_manifest(rid16)
+    assert store.superseded(m) is not None
+    assert store.superseded(dict(m, parent_checkpoint_record_time=None)) is None
+    with pytest.raises(store.ParentRetired, match="recorded at"):
+        store.set_status(other, "complete")
+
+
+def test_a_resume_from_before_a_recorded_step_target_retires_it(tmp_path):
+    """Item 3: a link wrote navigate_s16M.pt at u50 and died before its next
+    resume point; the next one resumes from u40 and will write the file
+    again. Its move to running retires the file (renamed aside), supersedes
+    the run that read it and logs it, with no acknowledgment (the start is
+    not a person's decision); that run cannot end complete. A resume at or
+    after the file's update keeps it."""
+    sha = registered_testset()
+    rid16 = ID.replace("@final", "@16M")
+    f = Path(make_parent(NATIVE, label="16M", status="running", record=False))
+    store.record_checkpoint(NATIVE, f, update=50)
+    body = f.read_bytes()
+    r = _resume_point(f.parent, b"resume point at u40")
+    store.plan_run(rid16, "protocol", _fields(sha, rid16, ckpt=str(f)))
+    store.set_status(rid16, "running", job="5")
+    m = store.set_status(NATIVE, "running", job="11", resume_from=r, resume_update=40)
+    assert m["checkpoints"] == {}
+    e = m["retired_checkpoints"][-1]
+    assert e["update"] == 50 and e["readers"] == [{"run_id": rid16, "status": "running"}]
+    assert "readers_acknowledged" not in e
+    assert e["why"] == (f"the run resumed from {r} at u40, before the update the file was "
+                        "written at, so the continuation writes it again")
+    assert m["history"][-1]["reason"] == (
+        f"resumed from {r} at u40; its recorded checkpoints ['navigate_s16M.pt'] are "
+        f"retired, written after u40; that supersedes the protocol runs that read them: "
+        f"['{rid16}']")
+    assert Path(e["retired_path"]).read_bytes() == body and not f.exists()
+    with pytest.raises(store.ParentRetired):
+        store.set_status(rid16, "complete")
+    f.write_bytes(b"16M again at u50")
+    store.record_checkpoint(NATIVE, f, update=50)
+    m = store.set_status(NATIVE, "running", job="12", resume_from=r, resume_update=50)
+    assert set(m["checkpoints"]) == {"navigate_s16M.pt"} and len(m["retired_checkpoints"]) == 1
+
+
+def test_the_hook_retires_what_a_continuation_trains_over_again(monkeypatch, tmp_path):
+    """Item 3 through TrainingHook.start: the continuation's resume point
+    update decides which recorded files retire."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    early, late = save / "navigate_s16M.pt", save / "navigate_s32M.pt"
+    save.mkdir(parents=True, exist_ok=True)
+    early.write_bytes(b"16M at u2")
+    late.write_bytes(b"32M at u10")
+    hook.record_checkpoint(early, update=2)
+    hook.record_checkpoint(late, update=10)
+    resume = _resume_point(save, b"resume point at u3")
+    hook.fail("RuntimeError: node lost")
+    store.mark_resume(rid, "node lost")
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    m = store.read_manifest(rid)
+    assert set(m["checkpoints"]) == {"navigate_s16M.pt"}
+    assert [e["name"] for e in m["retired_checkpoints"]] == ["navigate_s32M.pt"]
+    assert Path(m["retired_checkpoints"][0]["retired_path"]).read_bytes() == b"32M at u10"
+    assert early.exists() and not late.exists()
+
+
+def test_a_fresh_plan_is_final(monkeypatch, tmp_path):
+    """Item 5: after a set-aside, no move to running continues from a resume
+    point until a start follows (FreshStartRequired, a RunBusy, nothing
+    changed), even when the set-aside's first rename failed and left the
+    resume point in place; a start without one names the unfinished
+    set-aside; the fresh plan run again finishes it."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save)
+    hook.fail("RuntimeError: a code error")
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="fixed")
+    real = os.rename
+
+    def failing(src, dst):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, "rename", failing)
+    with pytest.raises(OSError, match="Input/output error"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
+    monkeypatch.setattr(os, "rename", real)
+    assert resume.exists()
+    before = store.read_manifest(rid)
+    with pytest.raises(store.FreshStartRequired, match="a fresh plan is final"):
+        store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    with pytest.raises(store.FreshStartRequired, match="a fresh plan is final"):
+        store.set_status(rid, "running", job="1", resume_from=resume, resume_update=3)
+    assert store.read_manifest(rid) == before
+    with pytest.raises(store.ResumeRequired, match="finish the set-aside"):
+        store.TrainingHook(d).start(cfg)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
+    assert not resume.exists()
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    resume = _resume_point(save, b"the new attempt's")
+    hook.link_done()
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=2)
+    assert store.read_manifest(rid)["history"][-1]["resumed_from"]["update"] == 2
+
+
+def test_override_flags_on_a_run_never_planned_are_refused():
+    """Item 4: beyond_limit, like fresh, applies only to a run planned before;
+    so does supersede_dependents. Nothing is written."""
+    rid = "smoke--T0-toy-noxi-s7"
+    for kw in ({"beyond_limit": True}, {"supersede_dependents": True}):
+        with pytest.raises(store.StoreError, match="applies to a run planned again; this "
+                           "run has never been planned"):
+            store.plan_run(rid, "smoke", {"config": {}}, **kw)
+    assert not store.manifest_path(rid).exists()
+
+
+def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch, tmp_path):
+    """Item 2(d): when the rename aside fails, the retirement stays logged
+    with the file pending; the next start renames it first and does not run
+    if it cannot, so the new attempt never overwrites the file. A retirement
+    from before files were renamed aside, whose file was written again, is
+    noted and not renamed."""
+    f, rid16, fields = _native_with_16m(tmp_path, resume=False)
+    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ")
+    real = os.rename
+
+    def failing(src, dst):
+        if store.RETIRED_SUFFIX in str(dst):
+            raise OSError(5, "Input/output error")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", failing)
+    with pytest.raises(OSError, match="Input/output error"):
+        store.plan_run(NATIVE, "training", _native_fields(), reason="Ctrl-C by mistake",
+                       supersede_dependents=True)
+    m = store.read_manifest(NATIVE)
+    assert m["status"] == "planned" and "retired_path" not in m["retired_checkpoints"][-1]
+    assert f.exists()
+    with pytest.raises(OSError, match="Input/output error"):
+        store.set_status(NATIVE, "running", job="13")
+    assert store.read_manifest(NATIVE)["status"] == "planned"
+    monkeypatch.setattr(os, "rename", real)
+    m = store.read_manifest(NATIVE)
+    legacy = f.parent / "navigate_s32M.pt"
+    legacy.write_bytes(b"written again by the new attempt")
+    m["retired_checkpoints"].append({"name": legacy.name, "path": str(legacy),
+                                     "sha256": "0" * 64, "retired": "x", "why": "old"})
+    store.atomic_write_json(store.manifest_path(NATIVE), m)
+    m = store.set_status(NATIVE, "running", job="14")
+    first, old = m["retired_checkpoints"]
+    assert not f.exists() and Path(first["retired_path"]).exists()
+    assert old["retired_path"] is None and legacy.exists()
+    assert old["retired_path_note"].startswith(f"{legacy} had sha256 ")
