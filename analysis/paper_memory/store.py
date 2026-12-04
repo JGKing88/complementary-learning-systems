@@ -181,8 +181,16 @@ class RetiredFileBusy(RunBusy):
     in a history entry at the current status (``retired_rename_refused``)
     and changes nothing else; as a RunBusy, train_navigate's main does not
     fail the run, and the next link tries again with no counted failure.
-    After RETIRED_RENAME_REFUSALS such refusals in a row, the next one is a
-    plain StoreError, which fails the run."""
+    After RETIRED_RENAME_REFUSALS such refusals in a row, the next one is
+    RetiredRenameFailed, which fails the run."""
+
+
+class RetiredRenameFailed(StoreError):
+    """A training's start could not rename a retired checkpoint aside after
+    RETIRED_RENAME_REFUSALS starts in a row were refused for the same reason
+    (RetiredFileBusy). Nothing changed; it
+    is not a RunBusy, so train_navigate's main fails the run, and the end's
+    cause is ``retired_rename`` (``end_cause_of``)."""
 
 
 class DependentsExist(StoreError):
@@ -720,8 +728,75 @@ def _parent_model_problems(cfg: Mapping, pm: Mapping) -> list[str]:
 STOPPED = ("failed", "killed")
 # Runbook §9: a failed or killed run is resubmitted at most twice (planned
 # again, or continued after pm resume); a code error is reported, not
-# resubmitted, which the caller decides from the cause.
+# resubmitted, which the caller decides from the cause (``end_cause``).
 RESUBMIT_LIMIT = 2
+
+# Round 13 item 1: why a run ended failed or killed, recorded in the
+# manifest's ``end_cause`` and the history entry's ``cause`` at every such
+# move (set_status's ``cause``), and read with ``end_cause``.
+#   signal          a signal ended it: SIGTERM or SIGINT that the run caught
+#                   (preemption, a Slurm time limit, scancel, a worker's
+#                   stop), or a SIGKILL that the process which saw it (a
+#                   worker, the watchdog) records. Usually status killed.
+#   raised          the run's own code raised an error (a code error), or
+#                   the trainer stopped before its finish without one.
+#   refused         a check refused the run after it was planned: a store or
+#                   contract check, the parent file written again after the
+#                   load, a preflight's SystemExit with its message.
+#   parent_retired  its parent retired the checkpoint it read, or is itself
+#                   superseded (ParentRetired).
+#   retired_rename  a training's start could not rename a retired file
+#                   aside RETIRED_RENAME_REFUSALS times in a row
+#                   (RetiredRenameFailed).
+#   lost            its process ended without recording an end, and another
+#                   process records it with no signal to name (a driver that
+#                   exited without an end, a node lost, a stale heartbeat).
+END_CAUSES = ("signal", "raised", "refused", "parent_retired", "retired_rename", "lost")
+
+
+def end_cause(m: Mapping | str | os.PathLike) -> str | None:
+    """Why run ``m`` (a manifest, a run id or a run directory) ended: one of
+    END_CAUSES while it is failed or killed, else None. A manifest written
+    before round 13 has no ``end_cause`` and reads as None."""
+    if not isinstance(m, Mapping):
+        m = read_manifest(run_path(m))
+    if m.get("status") not in STOPPED:
+        return None
+    cause = m.get("end_cause")
+    return cause if cause in END_CAUSES else None
+
+
+def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
+    """The END_CAUSES entry for an end that ``exc`` caused (None: no error,
+    so ``signal`` for killed and ``raised`` for failed). KeyboardInterrupt
+    is ``signal``; ParentRetired ``parent_retired``; RetiredRenameFailed
+    ``retired_rename``; any other StoreError, a ContractError, and a
+    SystemExit with a nonzero code or a message (a preflight's refusal)
+    ``refused``; SystemExit 0 or None before the run finished, and any
+    other error, ``raised``. A caller with errors of its own (the protocol
+    driver's ProtocolError) maps those first."""
+    if exc is None:
+        return "signal" if status == "killed" else "raised"
+    if isinstance(exc, KeyboardInterrupt):
+        return "signal"
+    if isinstance(exc, ParentRetired):
+        return "parent_retired"
+    if isinstance(exc, RetiredRenameFailed):
+        return "retired_rename"
+    if isinstance(exc, (StoreError, contract.ContractError)):
+        return "refused"
+    if isinstance(exc, SystemExit):
+        return "raised" if exc.code in (0, None) else "refused"
+    return "raised"
+
+
+def _cause_problem(rid: str, status: str, cause: Any) -> str | None:
+    if status in STOPPED and cause not in END_CAUSES:
+        return (f"{rid}: {status} needs a cause, one of {list(END_CAUSES)} "
+                f"(store.END_CAUSES), not {cause!r}")
+    if status not in STOPPED and cause is not None:
+        return f"{rid}: a cause ({cause!r}) goes with failed or killed, not {status}"
+    return None
 
 
 def _resubmissions(m: Mapping) -> list[Mapping]:
@@ -1455,6 +1530,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
         "env_steps": None,
         "status": "planned",
         "reason": None,
+        "end_cause": None,
         "history": [{"status": "planned", "time": now_iso(), "reason": reason,
                      "job": None, "env_steps": None}],
         "validation": None,
@@ -2054,11 +2130,14 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                host: str | None = None, gpu: str | None = None,
                resume_from: str | os.PathLike | None = None,
                resume_update: int | None = None, beyond_limit: bool = False,
-               supersede_dependents: bool = False) -> dict:
+               supersede_dependents: bool = False, cause: str | None = None) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
-    reason. failed or killed -> running is a decision someone made: it needs
+    reason or without a ``cause`` from END_CAUSES (a cause with any other
+    status too). The cause goes in the manifest's ``end_cause`` (None after
+    any other move) and the history entry's ``cause``; ``end_cause`` reads
+    it. failed or killed -> running is a decision someone made: it needs
     ``resume_from``, an existing resume point, and the run's resume mark
     answering its last failure (``mark_resume``); the mark is consumed and
     its author, time and reason go in the history entry. Every move to
@@ -2100,8 +2179,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     run or fork re-checks its parent's record of the file it read: when it
     changed (retired during the run), or the parent is itself superseded,
     the run ends failed with the reason "parent checkpoint retired during
-    the run" and ParentRetired is raised. A superseded training is not
-    planned again (``_refuse_superseded_training``).
+    the run" and the cause ``parent_retired``, and ParentRetired is raised.
+    A superseded training is not planned again
+    (``_refuse_superseded_training``).
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
@@ -2120,6 +2200,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                             "planned again)" if replan else ""))
     if status in ("failed", "killed") and not reason:
         raise StoreError(f"{rid}: {status} needs a reason")
+    bad_cause = _cause_problem(rid, status, cause)
+    if bad_cause:
+        raise StoreError(bad_cause)
     if replan and not (isinstance(reason, str) and reason.strip()):
         raise StoreError(f"{rid}: {old} -> planned needs the reason it runs "
                          f"again (`pm plan --rerun {rid} --reason TEXT`)")
@@ -2232,7 +2315,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         gone = _parent_record_gone(m)
         if gone is not None:
             why = f"parent checkpoint retired during the run: {gone}"
-            set_status(d, "failed", reason=why, env_steps=env_steps, job=job)
+            set_status(d, "failed", reason=why, env_steps=env_steps, job=job,
+                       cause="parent_retired")
             raise ParentRetired(f"{rid} did not end complete: {why}. It ended failed; plan "
                                 f"it again on the new attempt (`pm plan --rerun {rid} "
                                 "--reason TEXT`)")
@@ -2241,10 +2325,12 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         m["ended"] = t
     if env_steps is not None:
         m["env_steps"] = int(env_steps)
-    m["status"], m["reason"] = status, reason
+    m["status"], m["reason"], m["end_cause"] = status, reason, cause
     entry = {"status": status, "time": t, "reason": reason,
              "job": str(job) if job else None,
              "env_steps": None if env_steps is None else int(env_steps)}
+    if cause is not None:
+        entry["cause"] = cause
     if status == "running" and where is not None:
         entry["resumed_from"] = {"path": where, "update": (
             None if resume_update is None else int(resume_update))}
@@ -2297,8 +2383,9 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
     """A training's move to running could not rename a retired file aside
     (``exc``): log the refusal in a history entry at the current status,
     counted among the refusals in a row at the end of the history, and raise
-    RetiredFileBusy; once RETIRED_RENAME_REFUSALS came in a row, raise a
-    StoreError instead, writing nothing, so the trainer fails the run."""
+    RetiredFileBusy; once RETIRED_RENAME_REFUSALS came in a row, raise
+    RetiredRenameFailed instead, writing nothing, so the trainer fails the
+    run (cause ``retired_rename``)."""
     rid, status = m["run_id"], m["status"]
     n = 0
     for e in reversed(m.get("history") or []):
@@ -2308,7 +2395,7 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
     pending = [e.get("name") for e in m.get("retired_checkpoints") or []
                if "retired_path" not in e]
     if n >= RETIRED_RENAME_REFUSALS:
-        raise StoreError(
+        raise RetiredRenameFailed(
             f"{rid}: this start could not rename the retired checkpoints {pending} aside "
             f"({exc}), after {n} starts in a row were refused for the same reason "
             f"(RETIRED_RENAME_REFUSALS = {RETIRED_RENAME_REFUSALS}); the run fails, since "
@@ -3708,7 +3795,8 @@ class TrainingHook:
         why = f"parent checkpoint retired {when}: {sup['reason']}"
         ended = m["status"] in ("planned", "running")
         if ended:
-            set_status(self.run_dir, "failed", reason=why, job=self.me["job"])
+            set_status(self.run_dir, "failed", reason=why, job=self.me["job"],
+                       cause="parent_retired")
         raise ParentRetired(
             f"{m['run_id']} did not start: {why}. "
             + ("It ended failed. " if ended else f"It is left {m['status']}. ")
@@ -3780,11 +3868,17 @@ class TrainingHook:
         """A chained link ended early; the run goes on in the next link."""
         self._end("link_done")
 
-    def fail(self, reason: str, status: str = "failed") -> None:
+    def fail(self, reason: str, status: str = "failed", cause: str | None = None) -> None:
         """Record a failure, unless there is no manifest to record it in, the
         run already ended, or this hook never started the run and another
         process may be live (its claim or its running heartbeat): then the
-        run is that process's. The caller re-raises the original error."""
+        run is that process's. The caller re-raises the original error.
+        ``cause`` (END_CAUSES) defaults to the one the error being handled
+        gives (``end_cause_of(sys.exc_info()[1], status)``), so the trainer's
+        ``except`` block, which calls this with the error in hand, records
+        it without naming it."""
+        if cause is None:
+            cause = end_cause_of(sys.exc_info()[1], status)
         self.heartbeat.stop_thread()
         try:
             if not manifest_path(self.run_dir).exists():
@@ -3801,7 +3895,7 @@ class TrainingHook:
                 self._end(status)
             self.ended = True
             set_status(self.run_dir, status, reason=reason[:2000],
-                       env_steps=self.env_steps)
+                       env_steps=self.env_steps, cause=cause)
         finally:
             self._release_claim()
 

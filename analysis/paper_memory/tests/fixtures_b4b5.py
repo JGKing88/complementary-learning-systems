@@ -170,7 +170,8 @@ def make_dpre(tid: str = DPRE_ID, status: str = "complete", record: dict | None 
     if status == "complete":
         store.set_status(tid, "complete", env_steps=0)
     elif status != "running":
-        store.set_status(tid, status, reason="test: an infrastructure failure")
+        store.set_status(tid, status, reason="test: an infrastructure failure",
+                         cause="signal" if status == "killed" else "lost")
     return f
 
 
@@ -361,7 +362,8 @@ def make_parent(tid: str, label: str = "final", status: str = "complete",
             store.set_status(tid, "complete",
                              env_steps=0 if kind == "iw-transplant" else 1_000_000)
         elif status in ("failed", "killed"):
-            store.set_status(tid, status, reason="test: an infrastructure failure")
+            store.set_status(tid, status, reason="test: an infrastructure failure",
+                             cause="signal" if status == "killed" else "lost")
     return str(f)
 
 

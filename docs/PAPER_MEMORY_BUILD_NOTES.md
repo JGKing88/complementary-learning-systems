@@ -202,6 +202,28 @@ block in `config.py` with a comment naming the build, and keep edits to
   free text. A dead link's takeover (SIGKILL, node failure, preemption, a
   link's timeout) continues a running run and is not counted here; the
   watchdog's own count covers it.
+- Every end has a cause (round 13 item 1). A move to failed or killed needs
+  `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
+  caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
+  limit, a cancel), `raised` (a code error, or a trainer that stopped
+  before its finish), `refused` (a store or contract check, the parent file
+  written again after the load, a preflight's SystemExit with a message),
+  `parent_retired` (ParentRetired), `retired_rename` (a start that could
+  not rename a retired file aside 3 times in a row, now
+  `store.RetiredRenameFailed`), and `lost` (the process ended without an
+  end and another process records it with no signal to name). set_status
+  refuses a missing or unknown cause, and a cause with any other status.
+  The cause goes in the manifest's `end_cause` (None after any other move)
+  and the history entry's `cause`. `store.end_cause(m)` (a manifest, run id
+  or directory) returns it while the run is failed or killed, else None; a
+  manifest from before round 13 reads as None. `store.end_cause_of(exc,
+  status)` maps an error to its cause, and `TrainingHook.fail` uses it on
+  the error in hand (`sys.exc_info`) when no cause is named, so
+  train_navigate's except block records the cause unchanged and
+  train_navigate.py did not change. B6's driver records `signal` for
+  SIGTERM and SIGINT and `protocol.end_cause_of(exc)` otherwise (a
+  ProtocolError is `refused`). The store's own ends: ParentRetired at the
+  move to complete and at a fork's next link are `parent_retired`.
 - The limit binds automated resubmissions. Past it the run is reported, and
   a person who read the report may go on with an explicit override:
   `pm resume RUN --reason TEXT --beyond-limit`
@@ -310,7 +332,8 @@ decision for Jack):
   run alone and the next link tries again with no counted failure. The
   store logs each refusal in a history entry at the current status
   (`retired_rename_refused: k`, k counting refusals in a row). After 3 in a
-  row (`RETIRED_RENAME_REFUSALS`) the next start is a plain StoreError, and
+  row (`RETIRED_RENAME_REFUSALS`) the next start is a StoreError
+  (`RetiredRenameFailed` since round 13, cause `retired_rename`), and
   the trainer fails the run as before. A refusal entry is neither a
   resubmission nor the failure a resume mark answers. A file already gone or
   written again before this round gets `retired_path` None and a
