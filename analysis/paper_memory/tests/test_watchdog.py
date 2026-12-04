@@ -1,8 +1,11 @@
 """B8: the watchdog (runbook §9). CPU only. Slurm is ``WatchSlurm``, the
 launcher tests' FakeSlurm with squeue's ``-O`` columns, sacct, scancel and
-scontrol added; PM_ROOT and CLS_RUNS are temporary directories. Most tests
-write a link's chain events, manifest and heartbeat directly, as run_link
-and the trainer would; one runs the fake trainer for real and makes it hang.
+scontrol added; PM_ROOT and CLS_RUNS are temporary directories, and
+conftest's guards stop a test whose store leaves them or whose Slurm calls
+reach no fake. Most tests write a link's chain events, manifest and
+heartbeat directly, as run_link and the trainer would; one runs the fake
+trainer for real and makes its main thread hang while its heartbeat thread
+goes on.
 """
 from __future__ import annotations
 
@@ -45,7 +48,8 @@ def _t(unix: float | None) -> str:
 class WatchSlurm(FakeSlurm):
     """FakeSlurm with what the watchdog calls besides: ``squeue -O`` (the
     columns of watchdog.SQUEUE_FIELDS, from ``info``), ``sacct`` (from
-    ``acct``), ``scancel`` (the job leaves squeue and its accounting record
+    ``acct``, and as Slurm's, a record of a live job too: its state, End
+    Unknown), ``scancel`` (the job leaves squeue and its accounting record
     reads ``CANCELLED by <uid>``; ``on_cancel[job]`` runs first, as the
     signal reaching the job's processes) and ``scontrol update`` of a
     partition list, a time limit or an exclude list."""
@@ -114,8 +118,17 @@ class WatchSlurm(FakeSlurm):
         if cmd[0] == "sacct":
             self.calls.append((list(cmd), input))
             ids = cmd[cmd.index("-j") + 1].split(",")
-            out = "".join("|".join(r[f] for f in watchdog.SACCT_FIELDS) + "\n"
-                          for j in ids for r in self.acct.get(j, []))
+            out = ""
+            for j in ids:
+                recs = list(self.acct.get(j, []))
+                if j in self.jobs:
+                    name, state = self.jobs[j]
+                    recs.append({"JobID": j, "JobName": name, "State": state,
+                                 "ExitCode": "0:0", "ElapsedRaw": "0",
+                                 "Partition": "ou_bcs_normal", "NodeList": "", "AllocTRES": "",
+                                 "Start": "Unknown", "End": "Unknown", "User": self.me})
+                out += "".join("|".join(r[f] for f in watchdog.SACCT_FIELDS) + "\n"
+                               for r in recs)
             return launcher.subprocess.CompletedProcess(cmd, 0, out, "")
         if cmd[0] == "scancel":
             self.calls.append((list(cmd), input))
@@ -142,46 +155,8 @@ class WatchSlurm(FakeSlurm):
         return [c for c, _ in self.calls if c[0] in ("scancel", "scontrol", "sbatch")]
 
 
+# Read at import, before conftest's guard wraps paths.root for a test.
 _REAL_ROOT = paths.root
-
-
-@pytest.fixture(autouse=True)
-def _store_stays_temporary(pm_root, tmp_path):
-    """Stop a test before it reads or writes a store outside its temporary
-    directory. ``monkeypatch.undo()`` also undoes conftest's PM_ROOT and
-    SLURM_* changes, and the rest of the test then runs against the real store
-    and the real Slurm: on 2026-12-04 a draft of a test here wrote
-    status/status.json and status/watchdog_state.json into the real store that
-    way (the coordinator moved both to status/retired_b8_test_20261204T110319Z/).
-
-    Every store path this process computes, the watchdog's status files
-    included, comes from ``paths.root()``, read at call time (no module
-    keeps one from import time), and a subprocess the test starts inherits
-    PM_ROOT after the launcher has read the run's records through it. This
-    fixture wraps ``paths.root`` with its own MonkeyPatch, which a test's
-    ``monkeypatch.undo()`` does not undo, and fails the test
-    (``pytest.fail``, a BaseException that the watchdog's ``except
-    Exception`` cannot swallow) when the root resolves outside
-    ``tmp_path``. The path is computed, never touched, so the failure comes
-    before any write of any file."""
-    left: list[Path] = []
-
-    def root() -> Path:
-        r = _REAL_ROOT()
-        if r != tmp_path and tmp_path not in r.parents:
-            left.append(r)
-            pytest.fail(f"the store resolved to {r}, outside this test's {tmp_path} (did the "
-                        "test undo conftest's PM_ROOT?)", pytrace=True)
-        return r
-
-    guard = pytest.MonkeyPatch()
-    guard.setattr(paths, "root", root)
-    try:
-        yield left
-    finally:
-        guard.undo()
-    assert not left, f"the store resolved outside the test's directory: {left}"
-    assert os.environ.get("PM_ROOT") == str(pm_root), "PM_ROOT left the test's store"
 
 
 @pytest.fixture
@@ -260,7 +235,8 @@ def _wd_submissions() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def test_jobs_the_launcher_did_not_create_are_never_touched(tmp_path, wslurm):
-    _chain(tmp_path)
+    batch = _chain(tmp_path)
+    _set_overflow(batch, "smoke-train", ["mit_normal_gpu"])
     protocol_id = f"{RID}@u0--2x3--p0"
     assert store.parse_run_id(protocol_id).shape == "protocol"
     old = time.time() - 3 * 3600
@@ -350,20 +326,24 @@ def test_a_link_pending_an_hour_gains_only_the_partitions_it_lacks(tmp_path, wsl
     _pass()
     _pass()
     assert [a for a in wslurm.actions() if a[0] == "scontrol"] == [
-        ["scontrol", "update", "JobId=5001",
-         "Partition=ou_bcs_normal,pi_fiete,mit_normal_gpu,pi_evelina9"]]
+        ["scontrol", "update", "JobId=5001", "Partition=ou_bcs_normal,pi_fiete,mit_normal_gpu"]]
     assert len(_events("partitions")) == 1
     assert len(_events("wait")) == 1                    # listed already: said once
-    assert "adds mit_normal_gpu,pi_evelina9" in _events("partitions")[0]["reason"]
+    assert "adds mit_normal_gpu" in _events("partitions")[0]["reason"]
+    assert "pi_evelina9" not in json.dumps(_events())   # held for Jack's decision
 
 
-def test_widening_respects_partition_limits_and_caps(tmp_path, wslurm):
+def test_widening_respects_partition_limits_and_caps(tmp_path, wslurm, monkeypatch):
     batch = _chain(tmp_path)
     _set_overflow(batch, "smoke-train", ["mit_normal_gpu"])
     _pass()
     old = time.time() - 2 * 3600
-    # A 7 h limit does not fit mit_normal_gpu's 6 h.
+    # A 7 h limit does not fit mit_normal_gpu's 6 h: nothing to add.
     wslurm.set("5001", reason="Resources", submit=old, eligible=old, limit_min=420)
+    _pass()
+    assert not [a for a in wslurm.actions() if a[0] == "scontrol"]
+    # pi_evelina9 only with --widen-pi-evelina9.
+    monkeypatch.setattr(watchdog, "WIDEN_HELD", True)
     _pass()
     assert [a[3] for a in wslurm.actions() if a[0] == "scontrol"] == [
         "Partition=ou_bcs_normal,pi_fiete,pi_evelina9"]
@@ -374,13 +354,16 @@ def test_widening_respects_partition_limits_and_caps(tmp_path, wslurm):
     assert not wslurm.actions()
 
 
-def test_a_worker_pending_an_hour_gains_pi_evelina9(tmp_path, ckpt, wslurm):
+def test_a_worker_gains_pi_evelina9_only_with_the_flag(tmp_path, ckpt, wslurm, monkeypatch):
     _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B8-wide")
     rc, _ = _launch(tmp_path / "B8-wide.yaml", k=1)
     (wjob,) = [j for j, (n, _s) in wslurm.jobs.items() if n == "pm-worker-B8-wide-1"]
     _pass()
     old = time.time() - 2 * 3600
     wslurm.set(wjob, reason="Priority", submit=old, eligible=old)
+    _pass()
+    assert not [a for a in wslurm.actions() if a[0] == "scontrol"]
+    monkeypatch.setattr(watchdog, "WIDEN_HELD", True)
     _pass()
     assert [a for a in wslurm.actions() if a[0] == "scontrol"] == [
         ["scontrol", "update", f"JobId={wjob}",
@@ -450,35 +433,107 @@ def _job(start_ago=3600.0, restarts=0, now=None):
                         restarts=restarts)
 
 
+def _rows(now, gaps_s, *, steps, gpu, update, state="running"):
+    """Samples [time, steps, gpu, state, update] at ``now - g`` for g in gaps_s."""
+    return [[now - g, steps(k), gpu(k), state, update(k)] for k, g in enumerate(gaps_s)]
+
+
 def test_stall_rules_on_synthetic_heartbeats():
     now = time.time()
     hb = {"job": "42", "restart": 0, "unix": now - 21 * 60, "state": "running", "update": 9}
     sr = watchdog.stall_reason
-    assert "21.0 min old" in sr(_job(), hb, [], role="train", rate=None, now=now)
+
+    st = sr(_job(), hb, [], role="train", rate=None, now=now)
+    assert st.kind == "heartbeat" and "21.0 min old" in st.why
     assert sr(_job(), dict(hb, unix=now - 19 * 60), [], role="train", rate=None, now=now) is None
     # Another job's heartbeat is no sign of this one's life.
     other = dict(hb, job="41", unix=now)
-    assert "no heartbeat of its own" in sr(_job(), other, [], role="train", rate=None, now=now)
+    assert "no heartbeat of its own" in sr(_job(), other, [], role="train", rate=None,
+                                           now=now).why
     assert sr(_job(start_ago=600), other, [], role="train", rate=None, now=now) is None
     assert "no heartbeat" in sr(_job(restarts=1), dict(hb, unix=now), [], role="train",
-                                rate=None, now=now)
+                                rate=None, now=now).why
 
     fresh = dict(hb, unix=now)
-    # Throughput: under half the type's rate over 30 minutes.
-    slow = [[now - 1800 + 600 * k, 40 * 600 * k, 90.0, "running"] for k in range(4)]
-    assert "40.0 steps/s" in sr(_job(), fresh, slow, role="train", rate=100.0, now=now)
-    ok = [[s[0], 60 * 600 * k, 90.0, "running"] for k, s in enumerate(slow)]
+    # Throughput: under half the kind's rate over 30 minutes.
+    slow = _rows(now, [1800, 1200, 600, 0], steps=lambda k: 40 * 600 * k, gpu=lambda k: 90.0,
+                 update=lambda k: k + 1)
+    st = sr(_job(), fresh, slow, role="train", rate=100.0, now=now)
+    assert st.kind == "throughput" and "40.0 steps/s" in st.why
+    ok = _rows(now, [1800, 1200, 600, 0], steps=lambda k: 60 * 600 * k, gpu=lambda k: 90.0,
+               update=lambda k: k + 1)
     assert sr(_job(), fresh, ok, role="train", rate=100.0, now=now) is None
     assert sr(_job(), fresh, slow, role="train", rate=None, now=now) is None   # no rate, no rule
     assert sr(_job(), fresh, slow[1:], role="train", rate=100.0, now=now) is None  # 20 min only
+    assert sr(_job(), fresh, slow, role="worker", rate=100.0, now=now) is None  # trainings only
+    # The decode pretraining beats (0, 0) at every step: no throughput reading
+    # (the reviewer's probe, rate 800 for its kind).
+    pre = _rows(now, [1800, 1200, 600, 0], steps=lambda k: 0, gpu=lambda k: 45.0,
+                update=lambda k: 0)
+    assert sr(_job(), fresh, pre, role="train", rate=800.0, now=now) is None
 
-    # GPU: under 10% for 15 minutes, for a training only.
-    idle = [[now - 1200 + 600 * k, 1000 * k, 3.0, "running"] for k in range(3)]
-    assert "under 10%" in sr(_job(), fresh, idle, role="train", rate=None, now=now)
+    # Progress: update and steps the same over more than the window.
+    frozen = _rows(now, [2600, 1900, 1300, 700, 100], steps=lambda k: 5000,
+                   gpu=lambda k: 60.0, update=lambda k: 30)
+    st = sr(_job(), fresh, frozen, role="train", rate=None, now=now, progress_s=40 * 60)
+    assert st.kind == "progress" and "update (30)" in st.why and "over 40 min" in st.why
+    assert sr(_job(), fresh, frozen[1:], role="train", rate=None, now=now,
+              progress_s=40 * 60) is None                               # 30 min only
+    assert sr(_job(), fresh, frozen, role="train", rate=None, now=now) is None   # no window
+    assert sr(_job(), fresh, frozen, role="worker", rate=None, now=now,
+              progress_s=40 * 60) is None
+    moving = [r[:4] + [30 + (k == 4)] for k, r in enumerate(frozen)]           # u31 at the end
+    assert sr(_job(), fresh, moving, role="train", rate=None, now=now,
+              progress_s=40 * 60) is None
+    assert sr(_job(), fresh, pre, role="train", rate=None, now=now,
+              progress_s=60) is None                                    # (0, 0): exempt
+    # The longest healthy gap between updates (an in-context update at 10
+    # arenas, 380 to 483 s on an A100, plus a 4.6 s eval, read up to a
+    # heartbeat interval late: 608 s) is a quarter of train-ictx's window.
+    win = watchdog.progress_window_s(launcher.PROFILES["train-ictx"])
+    for span, stalls in ((608, False), (win - 1, False), (win + 1, True)):
+        two = _rows(now, [span, 0], steps=lambda k: 5000, gpu=lambda k: 60.0,
+                    update=lambda k: 30)
+        st = sr(_job(), fresh, two, role="train", rate=None, now=now, progress_s=win)
+        assert (st is not None and st.kind == "progress") == stalls
+
+    # GPU: under 10% cancels only with 4 readings over 30 minutes and no
+    # progress across them; for a training only.
+    idle = _rows(now, [1800, 1200, 600, 0], steps=lambda k: 1000, gpu=lambda k: 3.0,
+                 update=lambda k: 30)
+    st = sr(_job(), fresh, idle, role="train", rate=None, now=now)
+    assert st.kind == "gpu" and "under 10%" in st.why and "4 readings" in st.why
     assert sr(_job(), fresh, idle, role="worker", rate=None, now=now) is None
-    assert sr(_job(), fresh, idle[1:], role="train", rate=None, now=now) is None  # 10 min
-    busy_mid = [idle[0], [idle[1][0], 1000, 50.0, "running"], idle[2]]
+    assert sr(_job(), fresh, idle[1:], role="train", rate=None, now=now) is None  # 20 min
+    three = [idle[0], idle[2], idle[3]]                                 # 30 min, 3 readings
+    assert sr(_job(), fresh, three, role="train", rate=None, now=now) is None
+    four_short = _rows(now, [1200, 800, 400, 0], steps=lambda k: 1000, gpu=lambda k: 3.0,
+                       update=lambda k: 30)                             # 4 readings, 20 min
+    assert sr(_job(), fresh, four_short, role="train", rate=None, now=now) is None
+    assert watchdog.gpu_low(four_short)["readings"] == 4
+    busy_mid = [idle[0], idle[1][:2] + [50.0] + idle[1][3:], idle[2], idle[3]]
     assert sr(_job(), fresh, busy_mid, role="train", rate=None, now=now) is None
+    # The reviewer's probes: a rollout-bound link at 9% whose steps and update
+    # advance, and two low readings 16 minutes apart, stall nothing.
+    advancing = _rows(now, [1800, 1200, 600, 0], steps=lambda k: 1_000_000 + 500_000 * k,
+                      gpu=lambda k: 9.0, update=lambda k: 30 + k)
+    assert sr(_job(), fresh, advancing, role="train", rate=None, now=now) is None
+    assert sr(_job(), fresh, [[now - 960, 1_000_000, 9.0, "running", 30],
+                              [now, 1_800_000, 8.0, "running", 31]],
+              role="train", rate=None, now=now) is None
+    # status.json still shows the low GPU.
+    assert watchdog.gpu_low(advancing) == {"minutes": 30.0, "readings": 4,
+                                           "progress_unchanged": False}
+    assert watchdog.gpu_low(idle[2:]) is None                           # 10 min
+    # Samples kept before the update was added read as no update.
+    assert sr(_job(), fresh, [r[:4] for r in idle], role="train", rate=None,
+              now=now).kind == "gpu"
+
+
+def test_the_progress_window_follows_the_profile():
+    assert watchdog.progress_window_s(launcher.PROFILES["train-ictx"]) == pytest.approx(2400)
+    assert watchdog.progress_window_s(launcher.PROFILES["train-iw"]) == 1200
+    assert watchdog.progress_window_s(None) == 1200
 
 
 def test_a_stalled_link_is_cancelled_and_its_training_resubmitted(tmp_path, wslurm):
@@ -494,6 +549,7 @@ def test_a_stalled_link_is_cancelled_and_its_training_resubmitted(tmp_path, wslu
     assert sub["job"] == "5002" and "heartbeat is 25" in sub["reason"]
     kinds = [e["event"] for e in _events()]
     assert kinds == ["stall", "cancel", "resubmit"]
+    assert _events("stall")[0]["stall"] == "heartbeat"
     rs = _events("resubmit")[0]
     assert (rs["job"], rs["run_id"], rs["new_job"]) == ("5001", RID, "5002")
     assert "submitted link 2 as job 5002" in rs["action"]
@@ -501,17 +557,63 @@ def test_a_stalled_link_is_cancelled_and_its_training_resubmitted(tmp_path, wslu
     _pass()
     assert len(wslurm.actions()) == n
 
-    # Link 2 stalls on the same node: the node goes on the exclude list,
-    # and link 3, pending, gets it.
+    # Link 2 stalls on the same node: two stalls of one run exclude nothing.
     _start_link(wslurm, "5002", batch, started_ago=40 * 60, node="node7")
     _beat(paths.run_dir(RID), "5002", time.time() - 25 * 60)
     _pass()
-    excl = json.loads(watchdog.status_path(watchdog.EXCLUDE_JSON).read_text())["nodes"]
-    assert list(excl) == ["node7"] and [s["job"] for s in excl["node7"]["stalls"]] == [
-        "5001", "5002"]
     assert [e["job"] for e in _wd_submissions()] == ["5002", "5003"]
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert [(s["job"], s["run"], s["kind"]) for s in state["node_stalls"]["node7"]] == [
+        ("5001", RID, "heartbeat"), ("5002", RID, "heartbeat")]
+    assert not watchdog.status_path(watchdog.EXCLUDE_JSON).exists()
     _pass()
-    assert ["scontrol", "update", "JobId=5003", "ExcNodeList=node7"] in wslurm.actions()
+    assert not [a for a in wslurm.actions() if a[0] == "scontrol"]
+
+
+def test_a_node_is_excluded_after_stalls_of_two_runs_and_lifted_again(tmp_path, wslurm):
+    _chain(tmp_path)
+    _pass()
+    now = time.time()
+    w = _wd()
+    job = watchdog.Job(job="900", name="x", state="RUNNING", nodes="node[7-8]")
+    hb = watchdog.Stall("heartbeat", "its heartbeat is 25 min old")
+    a, b = watchdog.Owned("link", run_id="runA"), watchdog.Owned("link", run_id="runB")
+    # Two stalls of one run, and one of another run more than a day before.
+    w._count_node_stall(job, a, hb, now - 25 * 3600)
+    w._count_node_stall(job, a, hb, now - 60)
+    w._count_node_stall(job, a, watchdog.Stall("progress", "frozen"), now)
+    assert not watchdog.status_path(watchdog.EXCLUDE_JSON).exists()
+    assert len(w.state["node_stalls"]["node7"]) == 2            # the day-old one dropped
+    w._count_node_stall(job, b, hb, now)
+    excl = json.loads(watchdog.status_path(watchdog.EXCLUDE_JSON).read_text())["nodes"]
+    assert sorted(excl) == ["node7", "node8"]
+    assert excl["node7"]["expires_unix"] == pytest.approx(now + 48 * 3600)
+    assert {s["run"] for s in excl["node7"]["stalls"]} == {"runA", "runB"}
+    reports = [e for e in w.events if e["event"] == "person"]
+    assert len(reports) == 2 and "node7 is on the exclude list for 48 h" in reports[0]["reason"]
+
+    # A pending link gets the listed nodes besides the one it had.
+    wslurm.set("5001", exc="node3")
+    _pass()
+    assert ["scontrol", "update", "JobId=5001", "ExcNodeList=node3,node7,node8"] in \
+        wslurm.actions()
+    # 48 h on, the watchdog's entries are lifted, from the pending link too;
+    # an entry a person wrote (no expiry) stays.
+    excl["node7"]["expires_unix"] = excl["node8"]["expires_unix"] = time.time() - 60
+    excl["node9"] = {"added": "by hand"}
+    store.atomic_write_json(watchdog.status_path(watchdog.EXCLUDE_JSON), {"nodes": excl})
+    _pass()
+    assert sorted(json.loads(watchdog.status_path(watchdog.EXCLUDE_JSON).read_text())[
+        "nodes"]) == ["node9"]
+    assert "lifted node7, node8" in _events("exclude")[-2]["action"]
+    assert wslurm.actions()[-1] == ["scontrol", "update", "JobId=5001", "ExcNodeList=node3,node9"]
+    # Removing an entry by hand lifts it too; the link's own node3 stays.
+    store.atomic_write_json(watchdog.status_path(watchdog.EXCLUDE_JSON), {"nodes": {}})
+    _pass()
+    assert wslurm.actions()[-1] == ["scontrol", "update", "JobId=5001", "ExcNodeList=node3"]
+    n = len(wslurm.actions())
+    _pass()
+    assert len(wslurm.actions()) == n
 
 
 def test_a_dry_run_prints_and_changes_nothing(tmp_path, wslurm):
@@ -536,20 +638,78 @@ def test_a_dry_run_prints_and_changes_nothing(tmp_path, wslurm):
     assert "would submit link 2" in text and f"--job-name=pm-{RID}" in text
 
 
+def test_a_dry_run_marks_no_run_failed_and_writes_no_exclude_list(tmp_path, wslurm):
+    batch = _chain(tmp_path)
+    _pass()
+    wslurm.run("5001", start=time.time() - 60)
+    launcher.chain_event(RID, "link_start", job="5001", link=1, batch=batch)
+    launcher.chain_event(RID, "trainer_start", job="5001", link=1, mode="fresh",
+                         resume_at_start=None)
+    log = launcher.slurm_log("5001")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("Traceback (most recent call last):\n  File \"t.py\", line 3, in <module>\n"
+                   "ValueError: --arena_stream names no file\n")
+    wslurm.finish("5001", "FAILED", exit_code="1:0")
+    before = _store_bytes()
+    w = _pass(dry_run=True)
+    assert "would mark the run failed" in "\n".join(w.lines)
+    # The exclude list: a dry run counts the stalls and writes nothing.
+    job = watchdog.Job(job="900", name="x", state="RUNNING", nodes="node7")
+    for run in ("runA", "runB"):
+        w._count_node_stall(job, watchdog.Owned("link", run_id=run),
+                            watchdog.Stall("heartbeat", "old"), time.time())
+    assert "DRY RUN exclude" in "\n".join(w.lines)
+    assert _store_bytes() == before
+    assert store.read_manifest(RID)["status"] == "planned"
+    assert not wslurm.actions()[1:]                         # pm launch's sbatch only
+
+
+def test_a_dry_run_reruns_replaces_and_returns_nothing(tmp_path, ckpt, wslurm):
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B8-dry")
+    assert _launch(tmp_path / "B8-dry.yaml", k=1)[0] == 0
+    (wjob,) = [j for j, (n, _s) in wslurm.jobs.items() if n == "pm-worker-B8-dry-1"]
+    _pass()
+    # A worker dies on a node with a claim; a run failed on an ECC error.
+    wslurm.run(wjob, start=time.time() - 600, node="node9")
+    d = launcher.claimed_dir(wjob)
+    d.mkdir(parents=True)
+    os.rename(launcher.todo_dir() / f"{ids[0]}.json", d / f"{ids[0]}.json")
+    store.set_status(ids[0], "running", job=wjob)
+    _beat(launcher.workers_dir() / wjob, wjob, time.time() - 30)
+    _pass()
+    wslurm.finish(wjob, "NODE_FAIL")
+    _to_done(ids[1], "failed", "failed", "RuntimeError: CUDA error: uncorrectable ECC error "
+             "encountered", "raised")
+    before = _store_bytes()
+    n = len(wslurm.actions())
+    w = _pass(dry_run=True)
+    text = "\n".join(w.lines)
+    assert "would return them to the queue" in text
+    assert "would plan it again" in text
+    assert _store_bytes() == before
+    assert len(wslurm.actions()) == n
+    assert "would submit pm-worker-B8-dry-2" in text
+    assert d.exists() and store.read_manifest(ids[1])["status"] == "failed"
+
+
 def test_a_hung_trainer_is_cancelled_and_its_chain_goes_on(tmp_path, wslurm, monkeypatch):
-    """The fake trainer stops its heartbeat at u2 and hangs. The watchdog
-    finds the stale heartbeat, cancels the link (the signal kills the
-    trainer, the link records unclear), and submits link 2, which continues
-    from u1. Link 2 ends LINK_DONE and chains link 3 itself; the watchdog
-    leaves that alone, and the run completes."""
-    monkeypatch.setattr(watchdog, "HEARTBEAT_STALE_S", 3.0)
-    batch = _chain(tmp_path, extra=["--hang_at", "2"])
+    """The fake trainer's main thread hangs at u2; its heartbeat thread goes
+    on writing every 0.5 s, as a real hang's would. The heartbeat stays
+    fresh, the update stays at 2: the progress rule (its window cut to 2 s)
+    cancels the link (the signal kills the trainer, the link records
+    unclear) and the watchdog submits link 2, which continues from u1. Link 2
+    ends LINK_DONE and chains link 3 itself; the watchdog leaves that alone,
+    and the run completes."""
+    monkeypatch.setattr(watchdog, "PROGRESS_MIN_S", 2.0)
+    monkeypatch.setattr(watchdog, "PROGRESS_UPDATES", 0.0)
+    batch = _chain(tmp_path, extra=["--hang_at", "2", "--hang_beat_s", "0.5"])
     _pass()
     job = "5001"
     wslurm.run(job, start=time.time(), node="node5")
     hung = paths.run_dir(RID) / "ckpts" / "hung"
     errors: list[BaseException] = []
     pid: list[int] = []
+    beats: list[dict] = []
 
     def link_ended() -> bool:
         return any(e["event"] == "link_end" and e.get("job") == job
@@ -567,14 +727,18 @@ def test_a_hung_trainer_is_cancelled_and_its_chain_goes_on(tmp_path, wslurm, mon
             pid.append(json.loads((paths.run_dir(RID) / store.HEARTBEAT).read_text())["pid"])
 
             def signal_the_job():
+                beats.append(json.loads((paths.run_dir(RID) / store.HEARTBEAT).read_text()))
                 os.kill(pid[0], signal.SIGTERM)
                 deadline = time.time() + 30
                 while not link_ended() and time.time() < deadline:
                     time.sleep(0.1)
 
             wslurm.on_cancel[job] = signal_the_job
-            time.sleep(3.5)
-            _pass()
+            time.sleep(1.0)
+            _pass()                       # u2, first reading
+            assert job not in [a[1] for a in wslurm.actions() if a[0] == "scancel"]
+            time.sleep(3.0)
+            _pass()                       # u2 again, 3 s on
         except BaseException as exc:      # noqa: BLE001 -- re-raised in the test's thread
             errors.append(exc)
         finally:
@@ -594,6 +758,11 @@ def test_a_hung_trainer_is_cancelled_and_its_chain_goes_on(tmp_path, wslurm, mon
     if errors:
         raise errors[0]
     assert ["scancel", job] in wslurm.actions()
+    (st,) = _events("stall")
+    assert st["stall"] == "progress" and "update (2)" in st["reason"]
+    # The heartbeat was fresh when the watchdog cancelled the link.
+    (hb,) = beats
+    assert hb["update"] == 2 and time.time() - hb["unix"] < 30
     end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
     assert (end["job"], end["outcome"]) == (job, "unclear")
     (sub,) = _wd_submissions()
@@ -613,38 +782,103 @@ def test_a_hung_trainer_is_cancelled_and_its_chain_goes_on(tmp_path, wslurm, mon
     assert len(wslurm.sbatches()) == 3 and len(_wd_submissions()) == 1
 
 
-def test_a_gpu_idle_for_15_minutes_stalls_a_training(tmp_path, wslurm):
-    batch = _chain(tmp_path)
-    t0 = time.time()
+def _readings(wslurm, batch, t0, rows, **extra):
+    """Start link 5001 at ``t0`` and run a pass 10 minutes apart for each
+    (update, env_steps, gpu_util) in ``rows``, its heartbeat 30 s before."""
     _pass(clock=lambda: t0)
     _start_link(wslurm, "5001", batch, started_ago=0)
     wslurm.set("5001", start=t0)
-    for k, util in enumerate([3.0, 2.0, 4.0]):
+    cancelled_at = None
+    for k, (u, n, util) in enumerate(rows):
         t = t0 + 600 * (k + 1)
-        _beat(paths.run_dir(RID), "5001", t - 30, update=k + 1, env_steps=100 * (k + 1),
-              gpu_util=util)
+        _beat(paths.run_dir(RID), "5001", t - 30, update=u, env_steps=n, gpu_util=util, **extra)
         _pass(clock=lambda t=t: t)
-        assert (["scancel", "5001"] in wslurm.actions()) == (k == 2)
+        if cancelled_at is None and ["scancel", "5001"] in wslurm.actions():
+            cancelled_at = k
+    return cancelled_at
+
+
+def test_a_low_gpu_cancels_only_a_training_that_stopped(tmp_path, wslurm, monkeypatch):
+    batch = _chain(tmp_path)
+    # Keep the progress rule out of the way, to see the GPU rule alone.
+    monkeypatch.setattr(watchdog, "PROGRESS_MIN_S", 24 * 3600.0)
+    t0 = time.time()
+    # Rollout-bound: 9% for 50 min while the update climbs: status only.
+    rows = [(k + 1, 1000 * (k + 1), 9.0) for k in range(5)]
+    assert _readings(wslurm, batch, t0, rows) is None
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["jobs"][0]["gpu_low"] == {"minutes": 40.0, "readings": 5,
+                                        "progress_unchanged": False}
+    assert not _events("stall")
+
+
+def test_a_low_gpu_with_no_progress_for_30_minutes_cancels(tmp_path, wslurm, monkeypatch):
+    batch = _chain(tmp_path)
+    monkeypatch.setattr(watchdog, "PROGRESS_MIN_S", 24 * 3600.0)
+    t0 = time.time()
+    rows = [(1, 100, 50.0)] + [(2, 200, util) for util in (3.0, 2.0, 4.0, 1.0)]
+    assert _readings(wslurm, batch, t0, rows) == 4           # 4 low readings over 30 min
     (st,) = _events("stall")
-    assert "GPU utilisation" in st["reason"]
+    assert st["stall"] == "gpu" and "GPU utilisation" in st["reason"]
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert "node7" not in state["node_stalls"]                  # a GPU stall counts no node
+
+
+def test_no_progress_for_the_window_cancels_a_training(tmp_path, wslurm):
+    batch = _chain(tmp_path)
+    t0 = time.time()
+    # smoke-train: update_min 0.95, so the window is PROGRESS_MIN_S (20 min).
+    rows = [(1, 100, 60.0)] + [(2, 200, 60.0)] * 4
+    assert _readings(wslurm, batch, t0, rows) == 4           # u2 from 10 to 40 min: 30 > 20
+    (st,) = _events("stall")
+    assert st["stall"] == "progress"
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert [s["kind"] for s in state["node_stalls"]["node7"]] == ["progress"]
+
+
+@pytest.mark.parametrize("kind,frozen", [
+    ("ictx-decode-pretrain", (5, 500)),      # frozen, but exempt by its kind
+    ("ictx-train", (0, 0)),                  # (0, 0): exempt for any kind
+])
+def test_the_decode_pretraining_is_exempt_from_the_progress_rule(tmp_path, wslurm,
+                                                               monkeypatch, kind, frozen):
+    batch = _chain(tmp_path)
+    monkeypatch.setattr(watchdog.Watchdog, "contract_kind", lambda self, rid: kind)
+    rows = [(*frozen, 60.0)] * 6
+    assert _readings(wslurm, batch, time.time(), rows) is None
+    assert not _events("stall")
 
 
 @pytest.mark.parametrize("per_s,stalls", [(40, True), (60, False)])
-def test_throughput_under_half_the_types_rate_for_30_minutes_stalls(tmp_path, wslurm, per_s,
-                                                                   stalls):
+def test_throughput_under_half_the_kinds_rate_for_30_minutes_stalls(tmp_path, wslurm,
+                                                                    monkeypatch, per_s, stalls):
     batch = _chain(tmp_path)
-    store.atomic_write_json(watchdog.status_path(watchdog.RATES_JSON),
-                            {"profiles": {"smoke-train": 100.0}})
-    t0 = time.time()
-    _pass(clock=lambda: t0)
-    _start_link(wslurm, "5001", batch, started_ago=0)
-    wslurm.set("5001", start=t0)
-    for k in range(4):
-        t = t0 + 600 * (k + 1)
-        _beat(paths.run_dir(RID), "5001", t - 30, update=k, env_steps=per_s * 600 * k,
-              gpu_util=90.0)
-        _pass(clock=lambda t=t: t)
-        assert (["scancel", "5001"] in wslurm.actions()) == (stalls and k == 3)
+    monkeypatch.setattr(watchdog.Watchdog, "contract_kind", lambda self, rid: "ictx-train")
+    # By kind and arena count; the kind alone, and a profile, give no rate here.
+    store.atomic_write_json(watchdog.status_path(watchdog.RATES_JSON), {
+        "kinds": {"ictx-train@10": 100.0, "ictx-train": 1000.0},
+        "profiles": {"smoke-train": 1.0}})
+    rows = [(k + 1, 1000 + per_s * 600 * k, 90.0) for k in range(4)]
+    got = _readings(wslurm, batch, time.time(), rows, n_arenas=10)
+    assert got == (3 if stalls else None)
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["rates"] == {"ictx-train@10": 100.0, "ictx-train": 1000.0}
+    if stalls:
+        assert "under 0.5 of its kind's 100" in _events("stall")[0]["reason"]
+    else:
+        assert st["jobs"][0]["throughput"]["rate_key"] == "ictx-train@10"
+
+
+@pytest.mark.parametrize("rates", [None, {"profiles": {"smoke-train": 1000.0}},
+                                   {"kinds": {"iw-pretrain": 1000.0}}])
+def test_no_rate_for_the_kind_no_throughput_rule(tmp_path, wslurm, monkeypatch, rates):
+    batch = _chain(tmp_path)
+    monkeypatch.setattr(watchdog.Watchdog, "contract_kind", lambda self, rid: "ictx-train")
+    if rates is not None:            # the old shape (by profile), or another kind
+        store.atomic_write_json(watchdog.status_path(watchdog.RATES_JSON), rates)
+    rows = [(k + 1, 1000 + 10 * 600 * k, 90.0) for k in range(4)]
+    assert _readings(wslurm, batch, time.time(), rows) is None
+    assert not _events("stall")
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +1120,296 @@ def test_a_refused_start_waits_for_a_person(tmp_path, wslurm):
     assert "refused to start" in p["reason"] and "ran code abc" in p["reason"]
 
 
+def test_a_live_link_of_the_run_leaves_any_end_alone(tmp_path, wslurm):
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+    stall = {"for": "stall", "why": "its heartbeat is 25 min old"}
+    dec = watchdog.decide_link_end
+    assert dec(RID, "5001", state="NODE_FAIL", cancelled=None, live_link=True).action == "none"
+    assert dec(RID, "5001", state="NODE_FAIL", cancelled=None,
+               live_link=False).action == "resubmit"
+    assert dec(RID, "5001", state="CANCELLED", cancelled=stall, live_link=True).action == "none"
+    store.set_status(RID, "killed", reason="SIGTERM (test)", cause="signal")
+    assert dec(RID, "5001", state="CANCELLED", cancelled=stall, live_link=True).action == "none"
+    assert dec(RID, "5001", state="CANCELLED", cancelled=stall,
+               live_link=False).action == "resume"
+
+
+def test_resubmit_reads_squeue_again_under_the_lock(tmp_path, wslurm):
+    """The pass read squeue before; by the time it holds the launch lock, a
+    link of the run (a person's, here) is pending: nothing is submitted."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    wslurm.finish("5001", "NODE_FAIL")
+    wslurm.add("5100", f"pm-{RID}")
+    w = _wd()
+    w.book = watchdog.read_book()
+    assert w.resubmit_link("5001", RID, "Slurm ended it with NODE_FAIL", resume=False) is True
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    assert "live link ['5100']" in "\n".join(w.lines)
+
+
+def test_a_time_limit_with_no_recorded_end_and_no_progress_waits(tmp_path, wslurm):
+    batch = _chain(tmp_path)
+    _pass()
+    _resume_file(update=2)
+    _start_link(wslurm, "5001", batch)        # its trainer started from that resume file
+    wslurm.finish("5001", "TIMEOUT")
+    _pass()
+    _pass()
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    (p,) = _events("person")
+    assert "resume point did not advance" in p["reason"]
+
+
+@pytest.mark.parametrize("state", ["CANCELLED by 12345", "FAILED", "COMPLETED"])
+def test_a_training_a_person_killed_is_never_resumed(tmp_path, wslurm, state):
+    """Neither the watchdog nor a node failure ended it: a person's SIGINT to
+    the trainer, say. It waits for that person."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    store.set_status(RID, "killed", reason="KeyboardInterrupt: a person's SIGINT (test)",
+                     cause="signal")
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="unclear", rc=-2,
+                         status="killed")
+    wslurm.finish("5001", state)
+    _pass()
+    _pass()
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    assert not (paths.run_dir(RID) / store.RESUME_MARK).exists()
+    assert store.read_manifest(RID)["status"] == "killed"
+    (p,) = _events("person")
+    assert "it was killed" in p["reason"]
+
+
+def test_a_launcher_crash_before_the_trainer_marks_nothing(tmp_path, wslurm):
+    """Link 2's job dies in run_link before it starts the trainer (no
+    trainer_start for job 5002; its log ends in a launcher traceback). The
+    run is still running from link 1: the watchdog reports it and leaves the
+    training alone (the reviewer's probe)."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="link_done", rc=0)
+    launcher.submit_link(RID, launcher.read_batch(batch), 2, reason="LINK_DONE",
+                         after="5001", out=_quiet)
+    wslurm.finish("5001")
+    _pass()
+    wslurm.run("5002", start=time.time() - 60)
+    launcher.chain_event(RID, "link_start", job="5002", link=2, batch=batch)
+    log = launcher.slurm_log("5002")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("Traceback (most recent call last):\n  File \"x\", line 1, in <module>\n"
+                   "PermissionError: [Errno 13] Permission denied: '/some/queue/file'\n")
+    wslurm.finish("5002", "FAILED", exit_code="1:0")
+    before = store.manifest_path(RID).read_bytes()
+    _pass()
+    assert store.manifest_path(RID).read_bytes() == before
+    assert store.read_manifest(RID)["status"] == "running"
+    assert not _events("code_error")
+    (p,) = _events("person")
+    assert "before it started the trainer" in p["reason"] and "PermissionError" in p["reason"]
+
+
+def test_a_link_squeue_did_not_list_yet_is_not_an_end(tmp_path, wslurm, monkeypatch):
+    """Link 1 chains link 2 while a pass runs. The book is read before
+    squeue, so a link submitted during the pass is either in both or in
+    neither (the reviewer's probe: submitted while the book is read). And a
+    job the book lists that squeue misses but sacct calls live (PENDING) is
+    not taken for ended. When link 2 later dies on a node failure, the
+    watchdog resubmits it."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    real_read_book = watchdog.read_book
+    fired = []
+
+    def racing_book():
+        if not fired:
+            fired.append(1)
+            launcher.submit_link(RID, launcher.read_batch(batch), 2, reason="LINK_DONE",
+                                 after="5001", out=_quiet)
+        return real_read_book()
+
+    monkeypatch.setattr(watchdog, "read_book", racing_book)
+    _pass()
+    monkeypatch.setattr(watchdog, "read_book", real_read_book)
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert "5002" not in state["handled"]
+    # squeue misses 5002 for one pass; sacct has it PENDING.
+    real_squeue = watchdog.squeue_jobs
+    monkeypatch.setattr(watchdog, "squeue_jobs", lambda user=None: [
+        j for j in real_squeue(user) if j.job != "5002"])
+    _pass()
+    monkeypatch.setattr(watchdog, "squeue_jobs", real_squeue)
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert "5002" not in state["handled"] and "5002" not in state["gone_since"]
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="link_done", rc=0)
+    wslurm.finish("5001")
+    _pass()
+    _start_link(wslurm, "5002", batch)
+    wslurm.finish("5002", "NODE_FAIL")
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5003"]
+    assert not _events("person")
+
+
+def _ecc_failure_before(wslurm, batch) -> None:
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    store.set_status(RID, "failed", reason="RuntimeError: uncorrectable ECC error encountered",
+                     cause="raised")
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="code_error", rc=1)
+    wslurm.finish("5001", "FAILED", exit_code="1:0")
+
+
+@pytest.mark.parametrize("state,trusted", [
+    # the 06:03 draft's file: a baseline, empty maps, no root, no last pass
+    ({"baseline": "2026-12-04T11:03:19+00:00", "handled": {}, "started": "x"}, False),
+    ({"root": "/elsewhere/paper_memory", "last_pass_unix": "now", "handled": {}}, False),
+    ({"root": "here", "last_pass_unix": -3 * 3600, "handled": {}}, False),
+    ({"root": "here", "last_pass_unix": -5 * 60, "handled": {}}, True),
+])
+def test_a_foreign_or_stale_state_file_takes_a_new_baseline(tmp_path, wslurm, state, trusted):
+    """A training that failed on an ECC error before the state file was
+    written: a trusted state file acts on its end (resumes it); one with no
+    root, another store's root, or a last pass 3 h ago takes a new baseline,
+    acts on nothing and tells a person (the reviewer's probe)."""
+    batch = _chain(tmp_path)
+    _ecc_failure_before(wslurm, batch)
+    if state.get("root") == "here":
+        state = dict(state, root=watchdog.store_root())
+    if isinstance(state.get("last_pass_unix"), (int, float)):
+        state = dict(state, last_pass_unix=time.time() + state["last_pass_unix"])
+    elif state.get("last_pass_unix") == "now":
+        state = dict(state, last_pass_unix=time.time())
+    watchdog.status_path(watchdog.STATE_JSON).parent.mkdir(parents=True, exist_ok=True)
+    store.atomic_write_json(watchdog.status_path(watchdog.STATE_JSON), state)
+    w = _pass()
+    _pass()
+    if trusted:
+        assert [e["job"] for e in _wd_submissions()] == ["5002"]
+        assert (paths.run_dir(RID) / store.RESUME_MARK).exists()
+        return
+    assert "first pass" in "\n".join(w.lines)
+    assert not _wd_submissions() and not (paths.run_dir(RID) / store.RESUME_MARK).exists()
+    (p,) = _events("person")
+    assert p["reason"].startswith("a new baseline: ")
+    saved = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert saved["root"] == watchdog.store_root() and saved["handled"]["5001"] == "baseline"
+    assert time.time() - saved["last_pass_unix"] < 60
+
+
+def test_the_first_pass_cancels_nothing_and_the_next_pass_does(tmp_path, wslurm):
+    """No state file, and a link whose heartbeat is 25 min old: the first
+    pass cancels nothing (its baseline would take the end and orphan the
+    run); the next pass cancels it and resubmits (the reviewer's probe)."""
+    batch = _chain(tmp_path)
+    _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    w = _pass()
+    assert "first pass" in "\n".join(w.lines)
+    assert not [a for a in wslurm.actions() if a[0] == "scancel"]
+    (st,) = _events("stall")
+    assert "not cancelled in a first pass" in st["action"]
+    _pass()
+    assert ["scancel", "5001"] in wslurm.actions()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+
+
+def test_an_error_on_one_job_is_reported_and_the_pass_goes_on(tmp_path, wslurm, monkeypatch):
+    """A pass cancels a stalled link, then raises before it reads the end
+    (the reviewer's probe: an OSError in _ended). The pass goes on and saves
+    the cancel, so the next pass resubmits the link instead of reading the
+    end as a person's cancel."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    boom = []
+    real_ended = watchdog.Watchdog._ended
+
+    def ended(self, now):
+        if not boom:
+            boom.append(1)
+            raise OSError("Stale file handle")
+        return real_ended(self, now)
+
+    monkeypatch.setattr(watchdog.Watchdog, "_ended", ended)
+    _pass()
+    assert ["scancel", "5001"] in wslurm.actions()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["errors_this_pass"][0]["error"] == "OSError: Stale file handle"
+    (p,) = _events("person")
+    assert "ended jobs raised OSError" in p["reason"]
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    assert len(_events("person")) == 1
+
+
+def test_a_bad_record_stops_only_its_own_job(tmp_path, wslurm, monkeypatch):
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    wslurm.finish("5001", "NODE_FAIL")
+    real = watchdog.decide_link_end
+
+    def bad(rid, job, **kw):
+        raise ValueError(f"{rid}: manifest.json is not JSON (test)")
+
+    monkeypatch.setattr(watchdog, "decide_link_end", bad)
+    # A done/ file that is no queue record, beside it.
+    launcher.done_dir().mkdir(parents=True, exist_ok=True)
+    (launcher.done_dir() / "junk.json").write_text("[1, 2]")
+    for _ in range(2):
+        _pass()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert {e["what"] for e in st["errors_this_pass"]} == {"ended job", "done run"}
+    assert len([e for e in _events("person") if "ended job raised" in e["reason"]]) == 1
+    assert len([e for e in _events("person") if "done run raised" in e["reason"]]) == 1
+    assert not _wd_submissions() and st["pass_complete"]
+    monkeypatch.setattr(watchdog, "decide_link_end", real)
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+
+
+@pytest.mark.parametrize("cause,reason", [
+    ("parent_retired", "ParentRetired: the pretraining retired its checkpoint (test)"),
+    ("parent_changed", "ParentChanged: the checkpoint's bytes changed (test)"),
+])
+def test_a_protocol_run_whose_parent_changed_is_the_launchers(tmp_path, ckpt, wslurm,
+                                                             monkeypatch, cause, reason):
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B8-par")
+    _pass()
+    _to_done(rid, "failed", "failed", reason, cause)
+    called = []
+    monkeypatch.setattr(launcher, "rerun", lambda *a, **k: called.append(a))
+    _pass()
+    _pass()
+    assert called == [] and not _events("person") and not _events("rerun")
+
+
+def test_the_first_pass_acts_on_no_done_file_from_before_it(tmp_path, ckpt, wslurm,
+                                                           monkeypatch):
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B8-old")
+    _to_done(rid, "failed", "failed", "RuntimeError: CUDA error: uncorrectable ECC error "
+             "encountered", "raised")
+    called = []
+    monkeypatch.setattr(launcher, "rerun", lambda *a, **k: called.append(a))
+    _pass()
+    _pass()
+    assert called == [] and not _events("rerun")
+    assert json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())["done_seen"][rid]
+
+
 # ---------------------------------------------------------------------------
 # Protocol runs and workers
 # ---------------------------------------------------------------------------
@@ -930,6 +1454,9 @@ def test_a_dead_node_returns_the_claim_with_cause_lost_and_replaces_the_worker(t
     _beat(launcher.workers_dir() / wjob, wjob, time.time() - 30)
     _pass()
     assert not [a for a in wslurm.actions() if a[0] != "sbatch"]
+    # A queue file with no run id among the waiting runs stops nothing.
+    (launcher.todo_dir() / "zz-no-run-id.json").write_text(json.dumps(
+        {"tranche": "B8-node", "profile": "smoke-worker"}))
     wslurm.finish(wjob, "NODE_FAIL", gpus=1)
     _pass()
     m = store.read_manifest(ids[0])
@@ -1129,17 +1656,22 @@ def test_the_first_pass_acts_on_no_end_from_before_it(tmp_path, wslurm):
     assert "first pass" in "\n".join(w.lines)
     assert len(wslurm.sbatches()) == 1
     assert watchdog.read_ledger()[0]["state"] == "NODE_FAIL"
+    # The run is left running with no live link: a person hears of it.
+    (p,) = _events("person")
+    assert p["run_id"] == RID and "took the end of job(s) 5001 into its baseline" in p["reason"]
     _pass()
     assert len(wslurm.sbatches()) == 1 and not _events("resubmit")
+    assert len(_events("person")) == 1
 
 
 def test_nothing_is_decided_when_squeue_or_sacct_cannot_answer(tmp_path, wslurm):
     batch = _chain(tmp_path)
     # A first pass that squeue does not answer leaves no state, so the next
-    # pass is the first one.
+    # pass is the first one; status.json is written all the same.
     wslurm.fail_squeue = True
     _pass()
     assert not watchdog.status_path(watchdog.STATE_JSON).exists()
+    assert not json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())["squeue_ok"]
     wslurm.fail_squeue = False
     assert "first pass" in "\n".join(_pass().lines)
     _start_link(wslurm, "5001", batch)
@@ -1155,15 +1687,95 @@ def test_nothing_is_decided_when_squeue_or_sacct_cannot_answer(tmp_path, wslurm)
     assert [e["job"] for e in _wd_submissions()] == ["5002"]
 
 
+def test_a_first_pass_cut_short_stays_a_first_pass(tmp_path, wslurm, monkeypatch):
+    batch = _chain(tmp_path)
+    _start_link(wslurm, "5001", batch)
+    wslurm.finish("5001", "NODE_FAIL")
+    real = watchdog.Watchdog._report_orphan
+    monkeypatch.setattr(watchdog.Watchdog, "_report_orphan",
+                        lambda *a: (_ for _ in ()).throw(OSError("Input/output error")))
+    _pass()
+    assert not watchdog.status_path(watchdog.STATE_JSON).exists()
+    monkeypatch.setattr(watchdog.Watchdog, "_report_orphan", real)
+    assert "first pass" in "\n".join(_pass().lines)
+    assert not _wd_submissions()
+
+
+def test_every_pass_writes_status_json(tmp_path, wslurm):
+    """The coordinator alerts on status.json's age: an idle pass (no launcher
+    job at all) writes it too."""
+    _pass()
+    first = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert first["jobs"] == [] and first["squeue_ok"] and first["pass_complete"]
+    os.utime(watchdog.status_path(watchdog.STATUS_JSON), (1, 1))
+    _pass()
+    assert watchdog.status_path(watchdog.STATUS_JSON).stat().st_mtime > 1
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["stopped"] == [] and st["watchdog"]["widens_to"] == []
+    assert st["watchdog"]["store"] == watchdog.store_root()
+
+
+def _calls_named(tree, name):
+    out = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            f = n.func
+            fname = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+            if fname == name:
+                out.append(n)
+    return out
+
+
 def test_the_watchdog_never_passes_beyond_limit_and_names_every_cause():
+    """No call passes beyond_limit by keyword, by position (mark_resume's
+    third argument) or through ``**`` (a dict built elsewhere); the name and
+    the string appear nowhere in the code, so no getattr, partial or dict
+    can carry it. A name built at run time ("beyond" + "_limit") is beyond
+    what a source check can see; the store's own refusal past its limits is
+    the backstop (test_a_training_at_the_store_limit_is_left_for_a_person)."""
     src = Path(watchdog.__file__).read_text()
-    calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)]
+    tree = ast.parse(src)
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
     assert not [c for c in calls if any(k.arg == "beyond_limit" for k in c.keywords)]
+    store_calls = [c for name in ("mark_resume", "rerun", "set_status", "set_stopped",
+                                  "submit_link", "plan_run") for c in _calls_named(tree, name)]
+    assert not [c for c in store_calls if any(k.arg is None for k in c.keywords)]   # no **kw
+    assert all(len(c.args) <= 2 for c in _calls_named(tree, "mark_resume"))
+    assert len(_calls_named(tree, "mark_resume")) == 1
+    docstrings = {id(n.body[0].value) for n in ast.walk(tree)
+                  if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef))
+                  and n.body and isinstance(n.body[0], ast.Expr)
+                  and isinstance(n.body[0].value, ast.Constant)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            assert "beyond" not in n.id.lower()
+        elif isinstance(n, ast.Attribute):
+            assert "beyond" not in n.attr.lower()
+        elif isinstance(n, ast.arg):
+            assert "beyond" not in n.arg.lower()
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and \
+                id(n) not in docstrings:
+            assert "beyond_limit" not in n.value and "--beyond-limit" not in n.value
+            assert n.value != "mark_resume"
+    # No store or launcher function is looked up by name.
+    assert not [c for c in _calls_named(tree, "getattr") if c.args
+                and isinstance(c.args[0], ast.Name) and c.args[0].id in ("store", "launcher")]
     n, bad = _missing_causes(src, "watchdog.py")
     assert bad == [] and n == 1
     # Submissions and queue moves only through the launcher and the store.
     assert '"sbatch"' not in src and "os.rename" not in src and "shutil" not in src
     assert "move_claim" not in src and "return_claim(" not in src
+
+
+def test_every_end_cause_maps_to_an_action():
+    assert set(watchdog.CAUSE_ACTIONS) == set(store.END_CAUSES)
+    for training, protocol in watchdog.CAUSE_ACTIONS.values():
+        assert training in ("classify", "person")
+        assert protocol in ("classify", "person", "launcher")
+    assert {c for c, (_t, p) in watchdog.CAUSE_ACTIONS.items() if p == "launcher"} == \
+        set(launcher.PARENT_CAUSES)
+    # Until B7 round 16's pm stop, nothing is stopped.
+    assert watchdog.stopped(run_id=RID) is None and watchdog.stopped(tranche="x") is None
 
 
 def test_one_watchdog_at_a_time(wslurm):
@@ -1182,18 +1794,60 @@ def test_one_watchdog_at_a_time(wslurm):
     assert watchdog.take_watchdog_lock()["pid"] == os.getpid()
 
 
+def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, monkeypatch):
+    """A successor that starts while its predecessor is COMPLETING finds the
+    lock held: it tries again instead of exiting, and runs once it is free."""
+    monkeypatch.setattr(watchdog, "LOCK_RETRY_S", 0.2)
+    monkeypatch.setattr(watchdog, "LOCK_WAIT_S", 30.0)
+    p = watchdog.status_path(watchdog.LOCK)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"job": "4242", "host": "elsewhere", "pid": 1}))
+    wslurm.add("4242", "pm-watchdog", "COMPLETING")
+    real_take = watchdog.take_watchdog_lock
+    tries = []
+
+    def take():
+        tries.append(1)
+        if len(tries) == 3:
+            wslurm.finish("4242")         # the predecessor has gone
+        return real_take()
+
+    monkeypatch.setattr(watchdog, "take_watchdog_lock", take)
+    lines: list[str] = []
+    assert watchdog.run_loop(every_s=0.0, max_cycles=1, out=lines.append) == 0
+    assert len(tries) == 3
+    assert sum("another watchdog holds" in ln and "job 4242" in ln
+               and "trying again in 0.2 s" in ln for ln in lines) == 2
+    assert watchdog.status_path(watchdog.STATUS_JSON).exists() and not p.exists()
+    # A lock held past LOCK_WAIT_S: the loop gives up with the holder's name.
+    monkeypatch.setattr(watchdog, "LOCK_WAIT_S", 0.5)
+    p.write_text(json.dumps({"job": "4243", "host": "elsewhere", "pid": 1}))
+    wslurm.add("4243", "pm-watchdog", "RUNNING")
+    with pytest.raises(launcher.LaunchError, match="job 4243"):
+        watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet)
+
+
 def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslurm, pm_root,
                                                          monkeypatch, request,
-                                                         _store_stays_temporary):
+                                                         _store_stays_temporary,
+                                                         _slurm_stays_fake):
     """The 2026-12-04 incident's shape, pointed at another temporary directory
-    and never at the real store: a write of watchdog_state.json alone, and a
-    whole pass (status.json and watchdog_state.json), fail before anything is
-    written; and the guard outlives a test's ``monkeypatch.undo()``."""
+    and never at the real store: a write of watchdog_state.json alone, a
+    whole pass (status.json and watchdog_state.json), and _writable_tmp's
+    teardown walk fail before anything is touched; and both of conftest's
+    guards outlive a test's ``monkeypatch.undo()``."""
     names = request.fixturenames
-    # _writable_tmp (test_launcher's) walks paths.root() at teardown: the guard
-    # must be set up before it, so it is torn down after it.
-    assert names.index("_store_stays_temporary") < names.index("_writable_tmp")
+    # _writable_tmp (test_launcher's) walks paths.root() at teardown: the
+    # guards must be set up before it and before monkeypatch, so they are
+    # torn down after both.
+    for guard in ("_store_stays_temporary", "_slurm_stays_fake"):
+        assert names.index(guard) < names.index("_writable_tmp")
+        assert names.index(guard) < names.index("monkeypatch")
     elsewhere = tmp_path_factory.mktemp("elsewhere")
+    ro = elsewhere / "runs" / "done"
+    ro.mkdir(parents=True)
+    os.chmod(ro, 0o555)
+    before = sorted(elsewhere.rglob("*"))
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("PM_ROOT", str(elsewhere))
         with pytest.raises(pytest.fail.Exception, match="outside this test's"):
@@ -1205,17 +1859,30 @@ def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslu
             watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet)
         # The lock is taken before the loop's handlers replace these.
         assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
-    assert list(elsewhere.rglob("*")) == []
-    assert len(_store_stays_temporary) == 3
-    # What the draft did: monkeypatch.undo() drops conftest's PM_ROOT. The guard
-    # has its own MonkeyPatch, so it stays. PM_ROOT goes straight to another
-    # temporary directory, so no path here resolves to the real store.
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            for dirpath, _dirs, _files in os.walk(paths.root()):      # _writable_tmp's walk
+                os.chmod(dirpath, os.stat(dirpath).st_mode | 0o200)
+    assert sorted(elsewhere.rglob("*")) == before
+    assert oct(os.stat(ro).st_mode & 0o777) == "0o555"
+    os.chmod(ro, 0o755)
+    assert len(_store_stays_temporary) == 4
+    # What the draft did: monkeypatch.undo() drops conftest's PM_ROOT and the
+    # fake Slurm. The guards have their own MonkeyPatch, so they stay: the
+    # store still resolves through the guard, and Slurm is the refusing stub.
     monkeypatch.undo()
+    assert launcher.slurm_run is _slurm_stays_fake
     monkeypatch.setenv("PM_ROOT", str(elsewhere))
     assert paths.root is not _REAL_ROOT
     with pytest.raises(pytest.fail.Exception, match="outside this test's"):
         paths.root()
     monkeypatch.setenv("PM_ROOT", str(pm_root))
+    snap = elsewhere / "snap"
+    snap.mkdir()
+    (snap / "GIT_COMMIT").write_text(json.dumps({"sha": SHA, "branch": "x"}))
+    with pytest.raises(launcher.LaunchError, match="squeue did not answer"):
+        watchdog.submit_watchdog(code_dir=snap, out=_quiet)      # never reaches sbatch
+    assert [c[0] for c in _slurm_stays_fake.calls] == ["squeue"]
+    _slurm_stays_fake.calls.clear()
     _store_stays_temporary.clear()
 
 
@@ -1244,14 +1911,17 @@ def test_the_loop_submits_its_successor_unless_it_is_bounded(tmp_path, wslurm, m
     args, script = wslurm.sbatches()[-1]
     assert "--job-name=pm-watchdog" in args and "--dependency=afterany:777" in args
     assert "scripts/pm watchdog --loop" in script
-    assert "--partition=pi_fiete" in args and "--partition" not in script
-    # A job submitted on other partitions hands them, and its limit, on.
+    assert "--partition=pi_fiete,ou_bcs_normal" in args and "--time=6:00:00" in args
+    assert "--partition" not in script and "--widen-pi-evelina9" not in script
+    # A job submitted on other partitions, with another limit and pi_evelina9
+    # widening, hands them all on.
     wslurm.finish(str(wslurm.next))
-    assert watchdog.run_loop(every_s=0.0, partition="pi_fiete,ou_bcs_normal", time_min=1440,
+    monkeypatch.setattr(watchdog, "WIDEN_HELD", True)
+    assert watchdog.run_loop(every_s=0.0, partition="ou_bcs_normal", time_min=1440,
                              out=_quiet) == 0
     args, script = wslurm.sbatches()[-1]
-    assert "--partition=pi_fiete,ou_bcs_normal" in args
-    assert "--partition pi_fiete,ou_bcs_normal --time-min 1440" in script
+    assert "--partition=ou_bcs_normal" in args
+    assert "--partition ou_bcs_normal --time-min 1440 --widen-pi-evelina9" in script
 
 
 def test_the_watchdog_job_takes_other_partitions_within_their_limits(tmp_path, wslurm):
@@ -1264,6 +1934,8 @@ def test_the_watchdog_job_takes_other_partitions_within_their_limits(tmp_path, w
     with pytest.raises(launcher.LaunchError, match="mit_normal_gpu's limit of 360"):
         watchdog.watchdog_args(name="pm-watchdog", partition="pi_fiete,mit_normal_gpu",
                                time_min=1440, now=far)
+    with pytest.raises(launcher.LaunchError, match="ou_bcs_normal's limit of 1440"):
+        watchdog.watchdog_args(name="pm-watchdog", time_min=1441, now=far)
     assert watchdog.main(["watchdog", "--submit", "--partition", "pi_fiete,mit_normal_gpu",
                           "--time-min", "1440"]) == 1
     assert not wslurm.sbatches()
@@ -1271,14 +1943,16 @@ def test_the_watchdog_job_takes_other_partitions_within_their_limits(tmp_path, w
 
 def test_the_watchdog_job_fits_the_maintenance_window(tmp_path, wslurm, monkeypatch):
     args = watchdog.watchdog_args(name="pm-watchdog", now=W0 - 2 * 86400)
-    fit = launcher.fit_window(7 * 1440, 60, now=datetime.fromtimestamp(W0 - 2 * 86400))
-    assert fit.action == "shortened"
-    limit = f"--time={fit.time_min // 60}:{fit.time_min % 60:02d}:00"
-    for a in ("--job-name=pm-watchdog", "--partition=pi_fiete", "--cpus-per-task=1",
-              "--mem=2G", "--no-requeue", limit):
+    for a in ("--job-name=pm-watchdog", "--partition=pi_fiete,ou_bcs_normal",
+              "--cpus-per-task=1", "--mem=2G", "--no-requeue", "--time=6:00:00"):
         assert a in args
+    near = W0 - 3 * 3600
+    fit = launcher.fit_window(360, 60, now=datetime.fromtimestamp(near))
+    assert fit.action == "shortened"
+    assert f"--time={fit.time_min // 60}:{fit.time_min % 60:02d}:00" in watchdog.watchdog_args(
+        name="pm-watchdog", now=near)
     held = watchdog.watchdog_args(name="pm-watchdog", now=W0 + 3600)
-    assert "--begin=2026-12-15T21:00:00" in held and "--time=168:00:00" in held
+    assert "--begin=2026-12-15T21:00:00" in held and "--time=6:00:00" in held
 
     monkeypatch.setattr(launcher, "tree_code", _TREE_CODE)
     plain = tmp_path / "not_a_snapshot"
@@ -1290,7 +1964,7 @@ def test_the_watchdog_job_fits_the_maintenance_window(tmp_path, wslurm, monkeypa
     (snap / "GIT_COMMIT").write_text(json.dumps({"sha": SHA, "branch": "b", "dirty": False}))
     job = watchdog.submit_watchdog(code_dir=snap, out=_quiet)
     args, script = wslurm.sbatches()[-1]
-    assert "--job-name=pm-watchdog" in args and "--partition=pi_fiete" in args
+    assert "--job-name=pm-watchdog" in args and "--partition=pi_fiete,ou_bcs_normal" in args
     assert f"cd {snap}" in script and f"PM_ROOT={paths.root()}" in script
     assert "scripts/pm watchdog --loop --every 600 --job-name pm-watchdog" in script
     with pytest.raises(launcher.LaunchError, match="is live"):
@@ -1306,6 +1980,26 @@ def test_the_watchdog_job_fits_the_maintenance_window(tmp_path, wslurm, monkeypa
     args, script = wslurm.sbatches()[-1]
     assert "--heartbeat-stale-min 4 --max-cycles 30" in script and "--time=1:00:00" in args
     wslurm.finish(last)
+
+
+def test_a_dry_run_submit_makes_no_snapshot(tmp_path, wslurm, monkeypatch, capsys):
+    # main() sets the module's WIDEN_HELD; this puts it back after the test.
+    monkeypatch.setattr(watchdog, "WIDEN_HELD", False)
+    made = []
+
+    def snapshot(*a, **k):
+        made.append(a)
+        raise launcher.LaunchError("no snapshot in this test")
+
+    monkeypatch.setattr(launcher, "snapshot", snapshot)
+    assert watchdog.main(["watchdog", "--submit", "--dry-run", "--widen-pi-evelina9"]) == 0
+    out = capsys.readouterr().out
+    assert made == [] and not wslurm.sbatches()
+    assert "would make a code snapshot (scripts/snapshot_code.sh)" in out
+    assert "sbatch --job-name=pm-watchdog" in out and "--widen-pi-evelina9" in out
+    # Without --dry-run the snapshot comes first.
+    assert watchdog.main(["watchdog", "--submit"]) == 1
+    assert len(made) == 1 and not wslurm.sbatches()
 
 
 def test_hostlists_and_failure_text():
