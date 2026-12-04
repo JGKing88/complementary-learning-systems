@@ -2689,11 +2689,15 @@ def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) ->
 NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped")
 
 
-def _failure_of(m: Mapping) -> dict:
-    """The failure a resume mark answers: the run's last history entry, not
-    counting refused starts (``retired_rename_refused``) and contract
-    re-stamps (``contract_restamped``), which leave the failure the mark
-    answered in place."""
+def resume_mark_answers(m: Mapping) -> dict:
+    """The failure a resume mark for run ``m`` must answer (its ``answers``,
+    ``mark_resume``): status, time and reason of the run's last history
+    entry, not counting the entries that record something without moving
+    the run (NOTE_ENTRIES: a refused start's rename, a contract re-stamp),
+    which leave the failure the mark answered in place. The store compares
+    a mark with this (set_status, the validator); a launcher deciding
+    whether a mark answers the run's failure should too, not compare it
+    with the last history entry."""
     last = next((e for e in reversed(m["history"])
                  if not any(k in e for k in NOTE_ENTRIES)),
                 m["history"][-1])
@@ -2730,7 +2734,7 @@ def mark_resume(run: str | os.PathLike, reason: str, beyond_limit: bool = False)
         raise StoreError(f"{m['run_id']} is {m['status']}; pm resume answers a failed "
                          "or killed run (a run a dead link left running needs none)")
     override = _override(m, beyond_limit)
-    failure = _failure_of(m)
+    failure = resume_mark_answers(m)
     old = _read_mark(d)
     if old is not None and old.get("answers") == failure:
         raise StoreError(f"{m['run_id']} already has a resume mark for this failure, by "
@@ -2770,10 +2774,11 @@ def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
     if mark is None:
         raise StoreError(f"{rid} is {status} ({str(m.get('reason'))[:300]}); running it "
                          f"again is a decision: record it with `{cmd}` first")
-    if mark.get("answers") != _failure_of(m):
+    failure = resume_mark_answers(m)
+    if mark.get("answers") != failure:
         raise StoreError(f"{rid}: its resume mark (by {mark.get('by')} at "
                          f"{mark.get('time')}) answers an earlier failure, not this one "
-                         f"({status} at {m['history'][-1].get('time')}); `{cmd}` again")
+                         f"({status} at {failure['time']}); `{cmd}` again")
     return mark
 
 
@@ -4591,7 +4596,7 @@ def _mark_warnings(d: Path, m: Mapping) -> list[str]:
     who = f"{RESUME_MARK} by {mark.get('by')} at {mark.get('time')}"
     if m.get("status") not in STOPPED:
         return [f"{who} is left over: the run is {m.get('status')}"]
-    if mark.get("answers") != _failure_of(m):
+    if mark.get("answers") != resume_mark_answers(m):
         return [f"{who} answers an earlier failure, not the run's last"]
     return []
 
