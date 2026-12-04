@@ -660,9 +660,39 @@ def test_sigint_marks_the_run_killed_and_it_is_not_rerun(model, tmp_path):
                   contract_kind=None, model="agenthash")
     m = store.read_manifest(rid)
     assert m["status"] == "killed" and "SIGINT" in m["reason"]
+    assert store.end_cause(m) == "signal"                      # round 13 item 1
     with pytest.raises(P.ProtocolError, match="is killed .SIGINT.*pm plan --rerun"):
         P.execute(rid, RandomWalkAdapter(), arenas_for(model, 1, 2.5), cfg,
                   contract_kind=None, model="agenthash")
+
+
+class BrokenWalk(RandomWalkAdapter):
+    """A code error at the first step."""
+
+    def act(self, obs):
+        raise RuntimeError("index out of range (test)")
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_driver_records_why_the_run_ended(model, tmp_path):
+    """Round 13 item 1: a code error in the run ends it failed with cause
+    raised; a ProtocolError after the move to running (a check) with cause
+    refused (end_cause_of)."""
+    contract.install()
+    ck = tmp_path / "ck.pt"
+    ck.write_bytes(b"x")
+    rid = "smoke--T1-agenthash-fake-noxi-s42@final--1x1--p0"
+    cfg = _plain_config(ck, 1, 1)
+    with pytest.raises(RuntimeError, match="index out of range"):
+        P.execute(rid, BrokenWalk(), arenas_for(model, 1, 2.5), cfg,
+                  contract_kind=None, model="agenthash")
+    m = store.read_manifest(rid)
+    assert (m["status"], store.end_cause(m), m["history"][-1]["cause"]) == (
+        "failed", "raised", "raised")
+    assert P.end_cause_of(P.ProtocolError("x")) == "refused"
+    assert P.end_cause_of(P.FingerprintChanged("x")) == "refused"
+    assert P.end_cause_of(store.ParentRetired("x")) == "parent_retired"
+    assert P.end_cause_of(RuntimeError("x")) == "raised"
 
 
 @pytest.mark.usefixtures("repo_contract")
@@ -859,6 +889,7 @@ def test_a_run_whose_parent_file_changed_after_the_load_ends_failed(tmp_path, mo
     assert m["status"] == "failed" and m["parent_checkpoint_sha256"] == store.file_sha256(final)
     assert m["reason"].startswith("ProtocolError: ") and "written again after the load" in \
         m["reason"]
+    assert store.end_cause(m) == "refused"                     # round 13 item 1
     assert not (paths.run_dir(PAPER) / store.BLOCKEND).exists()
 
 
@@ -1020,7 +1051,7 @@ def test_a_run_reads_only_a_checkpoint_its_parent_recorded(tmp_path):
         P.resolve_parent(smoke.replace("@final", "@32M"), pretraining=f"{run}@32M")
     assert P.resolve_parent(smoke.replace("@final", "@16M"),
                             pretraining=f"{run}@16M").label == "16M"
-    store.set_status(run, "failed", reason="NaN loss at update 900")
+    store.set_status(run, "failed", reason="NaN loss at update 900", cause="raised")
     with pytest.raises(P.ProtocolError, match=f"{run} is failed .NaN loss"):
         P.resolve_parent(smoke.replace("@final", "@16M"), pretraining=f"{run}@16M")
     # Planned again after it stopped, with a resume point, the training still

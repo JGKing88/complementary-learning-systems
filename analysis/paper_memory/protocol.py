@@ -1030,15 +1030,26 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
         raise ProtocolError(f"arenas {bad} are not the specs of {source}")
 
 
-def _stop(d, status: str, reason: str, env_steps: int) -> None:
-    """Mark a running run that has not finished failed or killed. A run still
+def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
+    """The store's END_CAUSES entry for a protocol run that ``exc`` ended: a
+    ProtocolError (a check refused the run, such as the parent file written
+    again after the load) is ``refused``; anything else as
+    ``store.end_cause_of`` reads it."""
+    if isinstance(exc, ProtocolError):
+        return "refused"
+    return store.end_cause_of(exc, status)
+
+
+def _stop(d, status: str, reason: str, env_steps: int, cause: str) -> None:
+    """Mark a running run that has not finished failed or killed, with its
+    ``cause`` (store.END_CAUSES). A run still
     planned stays planned: its move to running raised (the store refused the
     parent's file, store.ParentRetired, or another StoreError) or was
     interrupted, so nothing ran and nothing is counted against it, and B7's
     PARENT_WAITS keeps it in todo/. Anything else was decided already."""
     now = store.read_manifest(d)["status"]
     if now == "running":
-        store.set_status(d, status, reason=reason[:2000], env_steps=env_steps)
+        store.set_status(d, status, reason=reason[:2000], env_steps=env_steps, cause=cause)
     elif now == "planned":
         print(f"protocol: {d.name} did not start and stays planned: "
               f"{reason.splitlines()[0][:300]}", file=sys.stderr, flush=True)
@@ -1065,8 +1076,8 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     to running, writes heartbeats, ``arenas.json``, ``adapter.json``
     (``Adapter.run_record``) and both records, and marks it complete. An
     error marks it failed, and SIGTERM or SIGINT marks it killed, with the
-    reason; a run whose move to running itself raised stays planned
-    (``_stop``).
+    reason and the cause (``signal``, or ``end_cause_of`` the error); a run
+    whose move to running itself raised stays planned (``_stop``).
 
     ``loaded_sha256`` is the sha256 of the parent file the adapter's weights
     came from (``AgentHashModel.checkpoint_sha256``). After the move to
@@ -1154,14 +1165,14 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
                 elapsed_s=round(time.time() - t0, 1))
         return store.set_status(d, "complete", env_steps=rec["env_steps"])
     except _Killed as exc:
-        _stop(d, "killed", str(exc), state["env_steps"])
+        _stop(d, "killed", str(exc), state["env_steps"], "signal")
         raise SystemExit(143)
     except KeyboardInterrupt:
-        _stop(d, "killed", "SIGINT (KeyboardInterrupt)", state["env_steps"])
+        _stop(d, "killed", "SIGINT (KeyboardInterrupt)", state["env_steps"], "signal")
         raise
     except BaseException as exc:
         reason = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc()[-1500:]
-        _stop(d, "failed", reason, state["env_steps"])
+        _stop(d, "failed", reason, state["env_steps"], end_cause_of(exc))
         raise
     finally:
         signal.signal(signal.SIGTERM, old_handler)

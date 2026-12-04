@@ -559,7 +559,7 @@ def test_a_store_training_under_the_ids_training_part_is_the_parent():
             "T2-iw-pre-noxi-s42")):
         store.plan_run(ID, "protocol", _fields(sha, ckpt=mine))
     store.set_status(ID, "running", job="1")
-    store.set_status(ID, "failed", reason="test: a node failure")
+    store.set_status(ID, "failed", reason="test: a node failure", cause="lost")
     m = store.plan_run(ID, "protocol", _protocol_fields(sha), reason="test: node failure")
     assert m["status"] == "planned" and m["parent"] == NATIVE
     assert store.validate(ID, write=False).valid
@@ -690,7 +690,7 @@ def test_the_parents_status_and_file_decide_what_may_be_read():
     Path(ck).write_bytes(f"checkpoint {run} 16M".encode())
     assert store.validate(at16, write=False).valid
     # The parent failed after the test started: its checkpoints are not tested.
-    store.set_status(run, "failed", reason="NaN loss at update 900")
+    store.set_status(run, "failed", reason="NaN loss at update 900", cause="raised")
     v = store.validate(at16, write=False)
     assert any("T2-iw-run-noxi-s42 is failed (NaN loss" in p for p in v.problems), v.problems
     # A running or complete paper protocol run without the recorded sha.
@@ -1038,7 +1038,7 @@ def test_plan_run_refuses_a_complete_id_and_a_different_config():
     store.set_status(rid, "running", job="1")
     with pytest.raises(store.StoreError, match="is running"):
         store.plan_run(rid, "smoke", {"config": {"lr": 1}})
-    store.set_status(rid, "failed", reason="node failure")
+    store.set_status(rid, "failed", reason="node failure", cause="lost")
     # Round 9 item 8: planning a failed run again needs the caller's reason.
     with pytest.raises(store.StoreError, match="planning it again is a decision"):
         store.plan_run(rid, "smoke", {"config": {"lr": 1}})
@@ -1054,7 +1054,7 @@ def test_plan_run_refuses_a_complete_id_and_a_different_config():
 def test_a_rerun_keeps_its_code():
     rid = "smoke--T2-iw-pre-noxi-s42"
     store.plan_run(rid, "smoke", {"config": {}, "code": {"sha": "aaa", "snapshot": "s"}})
-    store.set_status(rid, "killed", reason="preempted")
+    store.set_status(rid, "killed", reason="preempted", cause="signal")
     with pytest.raises(store.StoreError, match="reuses its code"):
         store.plan_run(rid, "smoke", {"config": {}, "code": {"sha": "bbb", "snapshot": "t"}})
 
@@ -2010,7 +2010,7 @@ def test_record_code_writes_the_launch_code_once():
     store.set_status(other, "running", job="1")
     with pytest.raises(store.StoreError, match="is running; its code is recorded before"):
         store.record_code(other, code)
-    store.set_status(other, "killed", reason="preempted")
+    store.set_status(other, "killed", reason="preempted", cause="signal")
     assert store.record_code(other, code)["code"] == code   # before its rerun
 
 
@@ -2176,7 +2176,7 @@ def test_validator_on_a_missing_record_and_a_failed_run():
     v = store.validate(rid)
     assert any("without per_update.npz" in p for p in v.problems)
     rid2 = _planned_protocol("smoke--T2-iw-ewc-noxi-s42@final--3x2--p1")
-    store.set_status(rid2, "failed", reason="out of memory")
+    store.set_status(rid2, "failed", reason="out of memory", cause="raised")
     assert store.validate(rid2).valid                  # its record is consistent
     assert store.read_manifest(rid2)["validation"]["verdict"] == "valid"
 
@@ -2209,7 +2209,7 @@ def test_index_keeps_every_run_and_the_loader_reads_it(capsys):
     score.score(rid)
     store.validate(rid)
     rid2 = contract_protocol_run("T2-iw-ewc-pre-xi-s42@final--10x10--p0", complete=False)
-    store.set_status(rid2, "killed", reason="preempted")
+    store.set_status(rid2, "killed", reason="preempted", cause="signal")
     store.validate(rid2)
     # Each protocol run's pretraining is a complete store training
     # (T2-iw-pre-noxi-s42, -xi-s42).
@@ -3111,7 +3111,8 @@ def test_a_failed_or_killed_run_is_planned_again_only_with_a_reason():
         store.plan_run(rid, "smoke", {"config": {"a": 1}})
         store.set_status(rid, "running", job="1")
         for status in ("failed", "killed"):
-            store.set_status(rid, status, reason="RuntimeError: a code error")
+            store.set_status(rid, status, reason="RuntimeError: a code error",
+                             cause="signal" if status == "killed" else "raised")
             for reason in (None, "", "   "):
                 with pytest.raises(store.StoreError, match=re.escape(
                         f"`pm plan --rerun {rid} --reason TEXT`")):
@@ -3251,7 +3252,7 @@ def test_a_fresh_rerun_retires_the_checkpoints_while_it_waits(tmp_path):
     file."""
     f, rid16, fields = _native_with_16m(tmp_path)
     sha = contract.file_sha256(f)
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error", cause="raised")
     # Round 11: rid16 read the file, so the person acknowledges superseding it.
     m = store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                              "contract_kind": "iw-pretrain"},
@@ -3278,7 +3279,7 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
     """Item 1: planned again with no resume point, a training starts from
     update 0, so set_status retires its checkpoints at the re-plan."""
     f, rid16, fields = _native_with_16m(tmp_path, resume=False)
-    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ")
+    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ", cause="signal")
     tf = {"config": store.read_manifest(NATIVE)["config"], "contract_kind": "iw-pretrain"}
     # Round 11 item 2(e): rid16 read the file; plan_run and set_status list it
     # and refuse without the acknowledgment, and nothing changes.
@@ -3305,7 +3306,7 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
 
 def test_a_rerun_with_a_resume_point_keeps_its_checkpoints(tmp_path):
     f, rid16, fields = _native_with_16m(tmp_path)
-    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error", cause="raised")
     tf = {"config": store.read_manifest(NATIVE)["config"], "contract_kind": "iw-pretrain"}
     # Round 11: the acknowledgment is refused where the plan retires nothing.
     with pytest.raises(store.StoreError, match="planning it again retires nothing"):
@@ -3322,7 +3323,7 @@ def test_a_protocol_run_does_not_plan_on_a_planned_parent(tmp_path):
     a resume point before the file) may write the file again; plan once it
     runs again."""
     f, rid16, fields = _native_with_16m(tmp_path)
-    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error", cause="raised")
     store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                          "contract_kind": "iw-pretrain"},
                    reason="node1 Xid 79")
@@ -3345,8 +3346,8 @@ def test_a_protocol_rerun_forgets_a_sha256_its_parent_no_longer_records(tmp_path
     sha256, so a planned run never counts as a reader of a file."""
     f, rid16, fields = _native_with_16m(tmp_path)
     old = store.read_manifest(rid16)["parent_checkpoint_sha256"]
-    store.set_status(rid16, "failed", reason="RuntimeError: driver error")
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.set_status(rid16, "failed", reason="RuntimeError: driver error", cause="raised")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error", cause="raised")
     store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                          "contract_kind": "iw-pretrain"},
                    reason="the bug corrupted the run", fresh=True, supersede_dependents=True)
@@ -3363,7 +3364,7 @@ def test_a_protocol_rerun_forgets_a_sha256_its_parent_no_longer_records(tmp_path
             f"sha256 {new} for it now (written again)") in h["reason"]
     assert store.set_status(rid16, "running", job="11")["parent_checkpoint_sha256"] == new
     # A parent that still records the sha256: cleared all the same, counted.
-    store.set_status(rid16, "failed", reason="RuntimeError: driver error")
+    store.set_status(rid16, "failed", reason="RuntimeError: driver error", cause="raised")
     m = store.plan_run(rid16, "protocol", fields, reason="again")
     h = m["history"][-1]
     assert m["parent_checkpoint_sha256"] is None and h["parent_checkpoint_sha256_cleared"] == new
@@ -3386,8 +3387,8 @@ def test_a_retired_file_is_named_with_when_it_was_retired(tmp_path):
     waiting = rid16.replace("--p0", "--p1")             # planned, not started
     store.plan_run(waiting, "protocol",
                    _fields(registered_testset(seed=1), waiting, ckpt=str(f)))
-    store.set_status(rid16, "killed", reason="signal 15")
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.set_status(rid16, "killed", reason="signal 15", cause="signal")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error", cause="raised")
     store.plan_run(NATIVE, "training", {"config": store.read_manifest(NATIVE)["config"],
                                          "contract_kind": "iw-pretrain"},
                    reason="start over", fresh=True, supersede_dependents=True)
@@ -3563,7 +3564,7 @@ def _complete_16m(tmp_path):
 
 def _retire_fresh(reason="the bug corrupted the run"):
     """NATIVE failed and planned again fresh, superseding its readers."""
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error", cause="raised")
     return store.plan_run(NATIVE, "training", _native_fields(), reason=reason, fresh=True,
                           supersede_dependents=True)
 
@@ -3588,7 +3589,7 @@ def test_a_queued_protocol_run_starts_after_its_parent_is_planned_again(tmp_path
     _resume_point(f.parent, b"resume point at u40")
     fields = _fields(sha, rid16, ckpt=str(f))
     store.plan_run(rid16, "protocol", fields)                   # queued
-    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: CUDA error", cause="raised")
     store.plan_run(NATIVE, "training", _native_fields(), reason="node1 Xid 79")
     assert store.read_manifest(NATIVE)["status"] == "planned"
     assert store.plan_run(rid16, "protocol", fields)["status"] == "planned"      # B6's
@@ -3613,7 +3614,7 @@ def test_a_fresh_plan_lists_the_runs_that_read_its_files_and_keeps_the_files(tmp
     checks the kept file. The flag is refused where nobody read the files."""
     f, rid16, fields = _complete_16m(tmp_path)
     body, sha = f.read_bytes(), contract.file_sha256(f)
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error", cause="raised")
     before = store.read_manifest(NATIVE)
     with pytest.raises(store.DependentsExist, match=re.escape(
             "a fresh plan retires its recorded checkpoints ['navigate_s16M.pt'], and 1 "
@@ -3642,7 +3643,7 @@ def test_a_fresh_plan_lists_the_runs_that_read_its_files_and_keeps_the_files(tmp
                in p for p in store.validate(NATIVE, write=False).problems)
     kept.write_bytes(body)
     # The new file was read by nobody: the flag is refused.
-    store.set_status(NATIVE, "failed", reason="RuntimeError: again")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: again", cause="raised")
     with pytest.raises(store.StoreError, match=re.escape(
             "a fresh plan retires ['navigate_s16M.pt'], which no run read; "
             "--supersede-dependents is only for")):
@@ -3761,10 +3762,10 @@ def test_a_superseded_rerun_does_not_count_toward_the_limit(tmp_path):
     count."""
     f, rid16, fields = _native_with_16m(tmp_path)
     for i in range(2):
-        store.set_status(rid16, "failed", reason="RuntimeError: driver")
+        store.set_status(rid16, "failed", reason="RuntimeError: driver", cause="raised")
         store.plan_run(rid16, "protocol", fields, reason=f"infrastructure {i}")
         store.set_status(rid16, "running", job=str(20 + i))
-    store.set_status(rid16, "failed", reason="RuntimeError: driver")
+    store.set_status(rid16, "failed", reason="RuntimeError: driver", cause="raised")
     with pytest.raises(store.StoreError, match="was resubmitted 2 times"):
         store.plan_run(rid16, "protocol", fields, reason="third")
     _retire_fresh()
@@ -3788,6 +3789,7 @@ def test_a_run_whose_parent_file_is_retired_while_it_runs_cannot_end_complete(tm
         store.set_status(rid16, "complete", env_steps=123)
     m = store.read_manifest(rid16)
     assert m["status"] == "failed" and m["env_steps"] == 123
+    assert store.end_cause(m) == m["history"][-1]["cause"] == "parent_retired"  # round 13
     assert m["reason"].startswith("parent checkpoint retired during the run: the run read "
                                   "navigate_s16M.pt with sha256 ")
     assert (f"its parent {NATIVE} records no sha256 for it; it retired its navigate_s16M.pt"
@@ -3943,7 +3945,7 @@ def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch
     from before files were renamed aside, whose file was written again, is
     noted and not renamed."""
     f, rid16, fields = _native_with_16m(tmp_path, resume=False)
-    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ")
+    store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ", cause="signal")
     real = os.rename
 
     def failing(src, dst):
@@ -4219,14 +4221,18 @@ def test_a_start_that_cannot_rename_a_retired_file_is_retried_then_fails(monkeyp
         {"history": m["history"][:-3]})                    # no refusal counts
     before = store.read_manifest(rid)
     hook = store.TrainingHook(d)
-    with pytest.raises(store.StoreError, match=re.escape(
+    with pytest.raises(store.RetiredRenameFailed, match=re.escape(
             "after 3 starts in a row were refused for the same reason "
             "(RETIRED_RENAME_REFUSALS = 3); the run fails")) as exc:
         hook.start(cfg, resume_from=resume, update=3)
     assert not isinstance(exc.value, store.RunBusy)
     assert store.read_manifest(rid) == before
-    hook.fail(f"StoreError: {exc.value}")                  # as train_navigate's main does
+    try:                                                   # as train_navigate's main does
+        raise exc.value
+    except store.StoreError as e:
+        hook.fail(f"StoreError: {e}")
     assert store.read_manifest(rid)["status"] == "failed" and target.exists()
+    assert store.end_cause(rid) == "retired_rename"        # round 13 item 1
 
 
 def test_a_refused_start_keeps_the_resume_mark_and_the_count_resets(monkeypatch, tmp_path):
@@ -4417,6 +4423,7 @@ def test_a_running_fork_ends_failed_at_its_next_link_or_its_end(monkeypatch):
     assert "It ended failed." in str(exc.value)
     m = store.read_manifest(FORK)
     assert m["status"] == "failed" and m["slurm_jobs"][-1] == "100"
+    assert store.end_cause(FORK) == "parent_retired"                     # round 13
     assert m["reason"].startswith("parent checkpoint retired during the run: its parent "
                                   f"{DPRE_ID} retired navigate_final.pt")
     assert not hook.claim_path.exists()
@@ -4427,6 +4434,7 @@ def test_a_running_fork_ends_failed_at_its_next_link_or_its_end(monkeypatch):
                        "checkpoint retired during the run: the run read navigate_final.pt"):
         store.set_status(other, "complete", env_steps=1_000_000)
     assert store.read_manifest(other)["status"] == "failed"
+    assert store.end_cause(other) == "parent_retired"
     store.write_record(FORK_RUN, store.BLOCKEND, patterned_blockend(10, 20))
     store.write_record(FORK_RUN, store.PER_UPDATE, synthetic_per_update(10, 100))
     with pytest.raises(store.ParentRetired, match=re.escape(
@@ -4456,3 +4464,89 @@ def test_a_fork_with_a_live_writer_is_left_to_it(monkeypatch):
     with pytest.raises(store.RunBusy, match="written by job 222"):
         live.start(store.read_manifest(FORK)["config"])
     assert store.read_manifest(FORK) == before
+
+
+# ---------------------------------------------------------------------------
+# Round 13 item 1: every end records its cause
+# ---------------------------------------------------------------------------
+
+def test_every_end_records_a_cause_from_a_fixed_set():
+    """A move to failed or killed needs a cause from END_CAUSES; it goes in
+    the manifest's end_cause and the history entry's cause, and end_cause
+    reads it (by manifest, run id or directory) while the run is stopped.
+    Any other move clears it, a cause with another status is refused, and a
+    manifest written before round 13 reads as None."""
+    assert store.END_CAUSES == ("signal", "raised", "refused", "parent_retired",
+                                "retired_rename", "lost")
+    rid = "smoke--T2-iw-pre-noxi-s42"
+    m = store.plan_run(rid, "smoke", {"config": {}})
+    assert m["end_cause"] is None and store.end_cause(m) is None
+    store.set_status(rid, "running", job="1")
+    for bad in (None, "preempted", "SIGTERM"):
+        with pytest.raises(store.StoreError, match=re.escape(
+                f"failed needs a cause, one of {list(store.END_CAUSES)}")):
+            store.set_status(rid, "failed", reason="x", cause=bad)
+    with pytest.raises(store.StoreError, match="goes with failed or killed, not running"):
+        store.set_status(rid, "running", job="2", cause="signal")
+    assert store.read_manifest(rid)["history"][-1]["status"] == "running"
+    m = store.set_status(rid, "killed", reason="signal 15", cause="signal")
+    assert m["end_cause"] == m["history"][-1]["cause"] == "signal"
+    assert (store.end_cause(m) == store.end_cause(rid)
+            == store.end_cause(store.run_path(rid)) == "signal")
+    m = store.plan_run(rid, "smoke", {"config": {}}, reason="test: preempted")
+    assert m["end_cause"] is None and store.end_cause(m) is None
+    assert "cause" not in m["history"][-1] and m["history"][-2]["cause"] == "signal"
+    store.set_status(rid, "running", job="3")
+    m = store.set_status(rid, "failed", reason="RuntimeError: x", cause="raised")
+    assert store.end_cause(rid) == "raised"
+    old = {k: v for k, v in m.items() if k != "end_cause"}          # before round 13
+    assert store.end_cause(old) is None
+    assert store.end_cause({**m, "end_cause": "gremlins"}) is None
+
+
+def test_end_cause_of_maps_an_error_to_its_cause():
+    """end_cause_of: no error is signal for killed and raised for failed;
+    KeyboardInterrupt signal; ParentRetired parent_retired;
+    RetiredRenameFailed retired_rename; any other StoreError, a
+    ContractError and a SystemExit with a code or message refused; a
+    SystemExit 0 or None, and any other error, raised."""
+    cases = [(None, "killed", "signal"), (None, "failed", "raised"),
+             (KeyboardInterrupt(), "killed", "signal"),
+             (store.ParentRetired("p"), "failed", "parent_retired"),
+             (store.RetiredRenameFailed("r"), "failed", "retired_rename"),
+             (store.StoreError("s"), "failed", "refused"),
+             (store.DependentsExist("d", []), "failed", "refused"),
+             (contract.ContractError("c"), "failed", "refused"),
+             (SystemExit(2), "failed", "refused"), (SystemExit("bad flag"), "failed", "refused"),
+             (SystemExit(0), "failed", "raised"), (SystemExit(None), "failed", "raised"),
+             (RuntimeError("CUDA error"), "failed", "raised"),
+             (ValueError("v"), "failed", "raised")]
+    for exc, status, want in cases:
+        got = store.end_cause_of(exc, status)
+        assert got == want and got in store.END_CAUSES, (exc, status, got)
+
+
+def test_the_hook_records_the_cause_of_the_error_in_hand():
+    """TrainingHook.fail, called from train_navigate's except block with the
+    error in hand, records the cause end_cause_of gives it; outside an
+    except block, raised (killed: signal); a cause given by name wins."""
+    cases = [(RuntimeError("CUDA error"), "failed", {}, "raised"),
+             (KeyboardInterrupt(), "killed", {}, "signal"),
+             (store.StoreError("the config differs"), "failed", {}, "refused"),
+             (None, "failed", {}, "raised"), (None, "killed", {}, "signal"),
+             (RuntimeError("x"), "failed", {"cause": "lost"}, "lost")]
+    for i, (exc, status, kw, want) in enumerate(cases):
+        rid = f"smoke--T2-iw-c{i}-noxi-s42"
+        store.plan_run(rid, "smoke", {"config": {"anything": 1}})
+        hook = store.TrainingHook(store.run_path(rid))
+        hook.start({"anything": 1})
+        if exc is None:
+            hook.fail("no error in hand", status=status, **kw)
+        else:
+            try:
+                raise exc
+            except BaseException as e:
+                hook.fail(f"{type(e).__name__}: {e}", status=status, **kw)
+        m = store.read_manifest(rid)
+        assert (m["status"], store.end_cause(m), m["history"][-1]["cause"]) == (
+            status, want, want), (exc, status, kw)
