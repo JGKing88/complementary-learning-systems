@@ -663,6 +663,8 @@ def test_grid_loads_and_expands_one_knob_at_a_time():
     assert g["counts"]["trainings_at_most"] == 34
     assert g["counts"]["protocol_runs_at_most"] == 4 * 34
     assert g["counts"]["probe_runs"] == 2 * len(g["lr_probe"]["candidates"]) == 12
+    assert g["counts"]["probe_updates_each"] == g["lr_probe"]["updates"] == 4
+    assert g["lr_probe"]["judged_updates"] == [2, 3, 4]
     # Tuning at seed 44 on stream 44's tuning sets; the finals are 42 and 43.
     assert g["training_seeds"] == [44] and g["tuning_sets"]["stream"] == 44
     assert g["tuning_sets"]["protocol_seeds"] == [9001, 9002]
@@ -673,9 +675,15 @@ def test_grid_loads_and_expands_one_knob_at_a_time():
     assert "fresh run" in g["seeds_reason"]
     assert "overrides" in g["not_knobs"]["freeze_log_std"]
     reg = g["registration"]["before_results"]
-    for job in ("31501621", "31501622", "31505352", "31542165", "31543270"):
+    for job in ("31501621", "31501622", "31505352", "31542165", "31543270", "31551244"):
         assert job in reg
     assert "none scored on tuning or test sets" in reg
+    probes = g["registration"]["probe_runs"]
+    assert "pre-registered measurements" in probes and "no rule reads" in probes
+    # The lr reason gives each arm's smoke: only xi stopped early at every update.
+    lr_reason = next(a for a in g["axes"] if a["knob"] == "lr")["reason"]
+    assert "every update stopped after its second minibatch" not in lr_reason
+    assert "noxi" in lr_reason and "updates 2 to 5" in lr_reason
 
 
 def test_the_lr_axis_resolves_on_the_ladder():
@@ -775,7 +783,15 @@ def test_grid_refuses_a_file_whose_parts_disagree(tmp_path):
                               ("lr_probe", dict(g["lr_probe"], candidates=[1e-5, 2e-5]),
                                "ladder"),
                               ("lr_probe", dict(g["lr_probe"], candidates=[1e-5, 1e-6]),
-                               "increasing")):
+                               "increasing"),
+                              ("lr_probe", dict(g["lr_probe"], judged_updates=[2, 5]),
+                               "judged_updates"),
+                              ("lr_probe", dict(g["lr_probe"], judged_updates=[]),
+                               "judged_updates"),
+                              ("lr_probe", dict(g["lr_probe"],
+                                                schedule="lifetime:2,envs=10,k=10"),
+                               "schedule"),
+                              ("lr_probe", dict(g["lr_probe"], dir=""), "dir")):
         bad = copy.deepcopy(g)
         bad[key] = value
         refused(bad, match)
@@ -898,7 +914,7 @@ def test_train_navigate_runs_the_gpu_guard_before_it_claims_the_run(monkeypatch,
 # The lr probe
 # ---------------------------------------------------------------------------
 
-def test_probe_runs_are_two_update_measurements_at_each_candidate(tmp_path):
+def test_probe_runs_are_four_update_measurements_at_each_candidate(tmp_path, monkeypatch):
     g = ppo_grid.load()
     runs = ppo_grid.probe_runs(g, hidden=2048, arm="noxi", save_root=tmp_path)
     assert [r["lr"] for r in runs] == g["lr_probe"]["candidates"]
@@ -907,10 +923,10 @@ def test_probe_runs_are_two_update_measurements_at_each_candidate(tmp_path):
         a = r["argv"]
         assert r["seed"] == 44 and a[a.index("--seed") + 1] == "44"
         assert a[a.index("--arena_stream") + 1] == str(ppo_grid.stream_for(g, 44))
-        assert a[a.index("--schedule") + 1] == "lifetime:2,envs=10,k=10"
+        assert a[a.index("--schedule") + 1] == "lifetime:4,envs=10,k=10"
         assert a[a.index("--lr") + 1] == repr(r["lr"])
         assert a[a.index("--save_dir") + 1] == r["save_dir"]
-        assert Path(r["save_dir"]).parent == tmp_path
+        assert r["save_dir"] == str(tmp_path / f"gru2048_noxi_lr{r['lr']:g}")
         assert "--pm_run_dir" not in a and "--stop_at_env_steps" not in a
         assert a[a.index("--hidden_size") + 1] == "2048"
         # Everything else is the tuning run's at the center.
@@ -921,42 +937,95 @@ def test_probe_runs_are_two_update_measurements_at_each_candidate(tmp_path):
             a, t = a[:i] + a[i + 2:], t[:j] + t[j + 2:]
         assert a == t
     assert len({r["save_dir"] for r in runs}) == len(runs)
+    # By default the records go to the grid's probe directory in the store.
+    monkeypatch.setenv("PM_ROOT", str(tmp_path / "pm"))
+    d = ppo_grid.probe_dir(g)
+    assert d == tmp_path / "pm" / "probes" / "ictx_ppo_grid_v1" / "lr"
+    assert {Path(r["save_dir"]).parent for r in ppo_grid.probe_runs(g, hidden=512,
+                                                                     arm="xi")} == {d}
 
 
-def _probe_recs(steps, rows=16):
+def _probe_recs(lr, steps, rows=16):
+    """A probe run's records at candidate ``lr``, one update per entry of
+    ``steps`` (its grad_steps), every one judgeable."""
     return [{"update": u + 1, "grad_steps": float(s), "pool_rows": float(rows),
-             "epochs_run": 1.0, "approx_kl": 0.5} for u, s in enumerate(steps)]
+             "epochs_run": 1.0, "approx_kl": 0.5, "lr": lr, "nonfinite_steps": 0.0,
+             "replay_dlogp_max": 1e-6} for u, s in enumerate(steps)]
 
 
-def test_probe_center_is_the_largest_candidate_with_a_full_epoch_in_both_updates():
+def _probe(steps_by_lr, rows=16):
+    return {lr: _probe_recs(lr, s, rows) for lr, s in steps_by_lr.items()}
+
+
+def test_probe_center_is_the_largest_candidate_with_a_full_epoch_in_updates_2_to_4():
     g = ppo_grid.load()
     # 16 rows in 8 minibatches: 8 steps an epoch. 8 passes (the stop fired
     # on the epoch's last minibatch, which is still applied); 7 fails.
-    recs = {1e-6: _probe_recs([80, 80]), 3e-6: _probe_recs([80, 41]),
-            1e-5: _probe_recs([8, 12]), 3e-5: _probe_recs([16, 7]),
-            1e-4: _probe_recs([2, 2]), 3e-4: _probe_recs([1, 1])}
-    res = ppo_grid.probe_center(g, recs)
-    assert res["center"] == 1e-5 and res["any_passed"]
+    # Update 1 is not judged, so 1e-5 and 3e-6 pass.
+    steps = {1e-6: [80, 80, 80, 80], 3e-6: [3, 80, 41, 80], 1e-5: [2, 8, 12, 8],
+             3e-5: [80, 16, 7, 80], 1e-4: [2, 2, 2, 2], 3e-4: [1, 1, 1, 1]}
+    res = ppo_grid.probe_center(g, _probe(steps))
+    assert res["center"] == 1e-5 and not res["needs_person"]
     assert [t["passed"] for t in res["table"]] == [True, True, True, False, False, False]
     assert res["levels"] == ppo_grid.ladder_levels(1e-5)
-    assert res["table"][2]["updates"][0]["steps_per_epoch"] == 8
-    # A third update is not read; the pool's size sets the epoch.
-    recs[3e-5] = _probe_recs([16, 9, 1])
+    u = res["table"][2]["updates"]
+    assert [x["judged"] for x in u] == [False, True, True, True]
+    assert u[0]["steps_per_epoch"] == 8 and not u[0]["full_epoch"]
+    # A fifth update is not read.
+    steps[3e-5] = [80, 16, 9, 8, 1]
+    assert ppo_grid.probe_center(g, _probe(steps))["center"] == 3e-5
+    # The pool's size sets the epoch. 10 rows in 8 minibatches: minibatches
+    # of 1 row, 10 steps an epoch.
+    recs = _probe(steps)
+    recs[1e-4] = _probe_recs(1e-4, [1, 10, 9, 10], rows=10)
     assert ppo_grid.probe_center(g, recs)["center"] == 3e-5
-    # 10 rows in 8 minibatches: minibatches of 1 row, 10 steps an epoch.
-    recs[1e-4] = _probe_recs([9, 10], rows=10)
-    assert ppo_grid.probe_center(g, recs)["center"] == 3e-5
-    recs[1e-4] = _probe_recs([10, 10], rows=10)
+    recs[1e-4] = _probe_recs(1e-4, [1, 10, 10, 10], rows=10)
     assert ppo_grid.probe_center(g, recs)["center"] == 1e-4
-    # None passes: the smallest candidate, said so.
-    none = {lr: _probe_recs([1, 1]) for lr in g["lr_probe"]["candidates"]}
-    res = ppo_grid.probe_center(g, none)
-    assert res["center"] == 1e-6 and not res["any_passed"]
-    with pytest.raises(ppo_grid.GridError, match="no probe records"):
-        ppo_grid.probe_center(g, {1e-5: _probe_recs([8, 8])})
-    with pytest.raises(ppo_grid.GridError, match="needs 2"):
-        ppo_grid.probe_center(g, {**none, 3e-4: _probe_recs([8])})
     assert ppo_grid.steps_per_epoch(16, 2) == 2 and ppo_grid.steps_per_epoch(16, 16) == 16
+    # Every candidate needs all 4 updates.
+    with pytest.raises(ppo_grid.GridError, match="no probe records"):
+        ppo_grid.probe_center(g, {1e-5: _probe_recs(1e-5, [8] * 4)})
+    with pytest.raises(ppo_grid.GridError, match=r"updates \[4\] are not recorded"):
+        ppo_grid.probe_center(g, {**recs, 3e-4: _probe_recs(3e-4, [8, 8, 8])})
+
+
+def test_a_probe_with_no_center_goes_to_a_person():
+    g = ppo_grid.load()
+    cands = g["lr_probe"]["candidates"]
+    none = _probe({lr: [80, 1, 1, 1] for lr in cands})
+    res = ppo_grid.probe_center(g, none)
+    assert res["center"] is None and res["levels"] is None and res["needs_person"]
+    assert res["reason"].startswith("no candidate passed") and "person" in res["reason"]
+    # Only the smallest candidate passing goes to a person too.
+    only = {**none, 1e-6: _probe_recs(1e-6, [80, 80, 80, 80])}
+    res = ppo_grid.probe_center(g, only)
+    assert res["center"] is None and res["needs_person"]
+    assert res["reason"].startswith("only the smallest candidate, 1e-06, passed")
+    # The next one up is a center.
+    only[3e-6] = _probe_recs(3e-6, [80, 8, 8, 8])
+    res = ppo_grid.probe_center(g, only)
+    assert res["center"] == 3e-6 and not res["needs_person"]
+
+
+@pytest.mark.parametrize("field, value, match", [
+    ("lr", 3e-5, "it ran at lr 3e-05, not its candidate 1e-05"),
+    ("nonfinite_steps", 1.0, "1 nonfinite steps"),
+    ("replay_dlogp_max", 2e-3, "replay_dlogp_max 0.002 is above 0.001"),
+    ("replay_dlogp_max", float("nan"), "replay_dlogp_max nan"),
+    ("nonfinite_steps", None, "no nonfinite_steps in the record"),
+])
+def test_probe_center_refuses_a_record_it_cannot_judge(field, value, match):
+    """Update 1 is not judged but its record is checked like the rest."""
+    g = ppo_grid.load()
+    recs = _probe({lr: [8, 8, 8, 8] for lr in g["lr_probe"]["candidates"]})
+    r = recs[1e-5][0]
+    if value is None:
+        del r[field]
+    else:
+        r[field] = value
+    with pytest.raises(ppo_grid.GridError,
+                       match=rf"cannot be judged: lr 1e-05 update 1: {match}"):
+        ppo_grid.probe_center(g, recs)
 
 
 def test_probe_cli_prints_the_runs_and_reads_the_center(tmp_path, capsys):
@@ -964,16 +1033,28 @@ def test_probe_cli_prints_the_runs_and_reads_the_center(tmp_path, capsys):
     assert ppo_grid._main(["--probe", "--hidden", "512", "--arm", "xi",
                            "--save_root", str(tmp_path)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 6 and all("--schedule lifetime:2,envs=10,k=10" in x for x in lines)
-    steps = {1e-6: [80, 80], 3e-6: [8, 8], 1e-5: [8, 2], 3e-5: [2, 2], 1e-4: [2, 2],
-             3e-4: [1, 1]}
-    for r in ppo_grid.probe_runs(g, hidden=512, arm="xi", save_root=tmp_path):
-        for rec in _probe_recs(steps[r["lr"]]):
-            lifetime_ppo.append(r["save_dir"], rec)
-    assert ppo_grid._main(["--probe_center", "--hidden", "512", "--arm", "xi",
-                           "--save_root", str(tmp_path)]) == 0
+    assert len(lines) == 6 and all("--schedule lifetime:4,envs=10,k=10" in x for x in lines)
+
+    def write(steps):
+        for r in ppo_grid.probe_runs(g, hidden=512, arm="xi", save_root=tmp_path):
+            path = Path(r["save_dir"]) / lifetime_ppo.RECORD_NAME
+            if path.exists():
+                path.unlink()
+            for rec in _probe_recs(r["lr"], steps[r["lr"]]):
+                lifetime_ppo.append(r["save_dir"], rec)
+    center = ["--probe_center", "--hidden", "512", "--arm", "xi", "--save_root", str(tmp_path)]
+    write({1e-6: [80] * 4, 3e-6: [2, 8, 8, 8], 1e-5: [8, 8, 2, 8], 3e-5: [2] * 4,
+           1e-4: [2] * 4, 3e-4: [1] * 4})
+    assert ppo_grid._main(center) == 0
     out = capsys.readouterr().out
-    assert "xi center 3e-06" in out and "xi lr=1e-05 fail (u1 8/8, u2 2/8)" in out
+    assert "xi center 3e-06" in out
+    assert "xi lr=3e-06 pass (u1* 2/8, u2 8/8, u3 8/8, u4 8/8)" in out
+    assert "xi lr=1e-05 fail (u1* 8/8, u2 8/8, u3 2/8, u4 8/8)" in out
+    # No center: the command says so and exits 1.
+    write({lr: [80, 1, 1, 1] for lr in g["lr_probe"]["candidates"]})
+    assert ppo_grid._main(center) == 1
+    out = capsys.readouterr().out
+    assert "xi NO CENTER: no candidate passed" in out and "xi center" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -1111,9 +1192,9 @@ def _values(g, cid, cmb=None):
 
 
 def _scores(g=None, cmb_values=None, **kw):
-    """Scores by id: each value an (acc, p, success, pin) tuple, with the
+    """Scores by id: each value an (acc, p, svn, pin) tuple, with the
     values of the configuration the id names in ``g`` (stage 2's: ``cmb_values``)."""
-    return {i: {"acc": a, "p": p, "success": s, "pin": pin,
+    return {i: {"acc": a, "p": p, "svn": s, "pin": pin,
                 "values": _values(g, i, cmb_values) if g is not None else {}}
             for i, (a, p, s, pin) in kw.items()}
 
@@ -1125,11 +1206,11 @@ def test_the_selection_rule():
     # Within 0.02 of the best ACC (the margin itself included), P decides.
     assert sel(g, _scores(c00=(0.80, 0.5, 0.5, 0.1), c01=(0.82, 0.4, 0.9, 0.0))) == "c00"
     assert sel(g, _scores(c00=(0.79, 0.9, 0.5, 0.1), c01=(0.82, 0.4, 0.5, 0.0))) == "c01"
-    # Within 0.02 of the best P, training-time success decides when it is
-    # more than 0.02 apart, before wall pinning.
+    # Within 0.02 of the best P, svn (the held-out mean of success_vs_n)
+    # decides when it is more than 0.02 apart, before wall pinning.
     assert sel(g, _scores(c00=(0.8, 0.50, 0.40, 0.0), c03=(0.8, 0.51, 0.43, 0.9))) == "c03"
     assert sel(g, _scores(c00=(0.8, 0.51, 0.43, 0.9), c03=(0.8, 0.50, 0.40, 0.0))) == "c00"
-    # A near tie in success (the margin itself included): the lower pinned
+    # A near tie in svn (the margin itself included): the lower pinned
     # share decides, compared exactly.
     assert sel(g, _scores(c00=(0.8, 0.50, 0.40, 0.0), c03=(0.8, 0.51, 0.41, 0.9))) == "c00"
     assert sel(g, _scores(c00=(0.8, 0.51, 0.42, 0.3), c03=(0.8, 0.50, 0.40, 0.2))) == "c03"
@@ -1151,22 +1232,38 @@ def test_the_selection_rule():
 
 def test_training_scores_are_means_over_the_last_tenth_of_updates():
     g = ppo_grid.load()
-    recs = [{"update": u, "pin_step_frac": u / 100, "success_known_reached": u / 50}
-            for u in range(20, 0, -1)]
+    recs = [{"update": u, "pin_step_frac": u / 100} for u in range(20, 0, -1)]
     assert ppo_grid.pin_score(recs) == pytest.approx((0.19 + 0.20) / 2)
     assert ppo_grid.pin_score(recs[:5]) == pytest.approx(0.20)    # at least one
-    assert ppo_grid.training_scores(g, recs) == pytest.approx(
-        {"success": (0.38 + 0.40) / 2, "pin": (0.19 + 0.20) / 2})
+    # Training gives the pin only: the third criterion is held out.
+    assert ppo_grid.training_scores(g, recs) == pytest.approx({"pin": (0.19 + 0.20) / 2})
     # 30 updates: the last 3, not 4 (0.1 * 30 is 3.0000000000000004).
-    r30 = [{"update": u, "pin_step_frac": float(u), "success_known_reached": 0.0}
-           for u in range(1, 31)]
+    r30 = [{"update": u, "pin_step_frac": float(u)} for u in range(1, 31)]
     assert ppo_grid.pin_score(r30) == pytest.approx(29.0)
-    # An update with no known trial is left out; none at all scores 0.
-    recs[0]["success_known_reached"] = float("nan")              # update 20
-    assert ppo_grid.success_score(recs) == pytest.approx(0.38)
-    assert ppo_grid.success_score([{"update": 1, "success_known_reached": float("nan")}]) == 0.0
     with pytest.raises(ppo_grid.GridError):
         ppo_grid.pin_score([])
+
+
+def _budget_recs(updates, step=1_000_000):
+    """Training records whose update u has run u * ``step`` env steps."""
+    return [{"update": u, "cum_env_steps": u * step, "pin_step_frac": u / 100}
+            for u in updates]
+
+
+def test_budget_records_are_one_run_from_update_1_to_the_first_past_16m():
+    g = ppo_grid.load()
+    ok = ppo_grid.budget_record_problems
+    assert ok(g, _budget_recs(range(1, 17))) == []            # 16M exactly at update 16
+    assert ok(g, _budget_recs(range(1, 6), step=3_300_000)) == []
+    assert ok(g, []) == ["no records"]
+    (msg,) = ok(g, _budget_recs(range(1, 16)))
+    assert "the last update reaches 15000000 env steps, under the budget 16000000" in msg
+    (msg,) = ok(g, _budget_recs(range(1, 18)))
+    assert "the update before the last already reached 16000000" in msg
+    (msg,) = ok(g, _budget_recs([2, *range(3, 17)]))
+    assert "do not run contiguously from 1" in msg
+    (msg,) = ok(g, _budget_recs([1, 2, 4, *range(5, 17)]))
+    assert "do not run contiguously from 1" in msg
 
 
 def _stage1(g, **override):
@@ -1232,11 +1329,68 @@ def test_the_edge_rule_extends_each_axis_once_the_reviewer_s_case():
     s.update(_scores(g, c02x=(0.70, 0.5, 0.5, 0.1)))
     p = plan(g, s)
     assert p["stage_1"]["id"] == "c02" and len(p["extensions"]) == 2
+    assert p["at_unextended_edge"] is False            # c02's own edge ran, as c02x
     # Stage 2: lr's winner is c02, the minibatch axis's is its extension.
     assert [c["id"] for c in p["run"]] == ["cmb"]
     assert p["combined"]["winners"]["lr"] == "c02"
     assert p["combined"]["winners"]["n_minibatches"] == "c05x"
     assert p["run"][0]["values"] == dict(g["center"], lr=3e-4, n_minibatches=2)
+
+
+def test_the_edge_rule_extends_an_axis_once_not_each_edge():
+    """c02 (lr 3e-4, the high edge) is selected and extended; c02x scores
+    0.815, which puts c02 out of the ACC margin, and the reselection moves
+    to c01, the same axis's low edge. The axis is extended, so the rule
+    ends there: no c01x (tracking edges instead of axes would run it). The
+    plan says the selection sits at an edge that was never extended."""
+    g = _grid()
+    plan = ppo_grid.tuning_plan
+    s = _stage1(g, c01=(0.80, 0.55, 0.5, 0.1), c02=(0.794, 0.60, 0.5, 0.1))
+    p = plan(g, s)
+    assert [c["id"] for c in p["run"]] == ["c02x"] and p["at_unextended_edge"] is False
+    s.update(_scores(g, c02x=(0.815, 0.50, 0.5, 0.1)))
+    p = plan(g, s)
+    assert [e["id"] for e in p["extensions"]] == ["c02x"]
+    assert "c01x" not in p["known"]
+    assert p["stage_1"]["id"] == "c01" and p["at_unextended_edge"] is True
+    # lr's winner is c01 and every other axis's the center, so stage 2's
+    # configuration is c01 itself: nothing more to run.
+    assert p["run"] == [] and p["combined"] is None and p["selected"]["id"] == "c01"
+    # An edge with no extension on an extended axis is not flagged: c06 (16
+    # minibatches) after c05x ran.
+    s = _stage1(g, c05=(0.794, 0.60, 0.5, 0.1), c06=(0.80, 0.55, 0.5, 0.1))
+    s.update(_scores(g, c05x=(0.815, 0.40, 0.5, 0.1)))
+    p = plan(g, s)
+    assert p["stage_1"]["id"] == "c06" and p["at_unextended_edge"] is False
+    # Nor is a selection on an extension.
+    s.update(_scores(g, c05x=(0.9, 0.40, 0.5, 0.1)))
+    p = plan(g, s)
+    assert p["stage_1"]["id"] == "c05x" and p["at_unextended_edge"] is False
+
+
+def test_plan_cli_prints_the_scores_the_selection_and_what_is_left(monkeypatch, capsys):
+    g = _grid()
+    s = _stage1(g, c01=(0.80, 0.55, 0.5, 0.1), c02=(0.794, 0.60, 0.5, 0.1))
+    asked = []
+
+    def scores(grid, *, hidden, arm):
+        asked.append((hidden, arm, ppo_grid.has_placeholders(grid)))
+        return s
+    monkeypatch.setattr(ppo_grid, "store_scores", scores)
+    argv = ["--plan", "--arm", "xi", "--lr_center", "1e-4", "--hidden", "2048"]
+    assert ppo_grid._main(argv) == 0
+    out = capsys.readouterr().out
+    assert asked == [(2048, "xi", True)]
+    assert "c01   acc=0.8000 p=0.5500 svn=0.5000 pin=0.1000" in out
+    assert "to run: c02x" in out and "selected" not in out
+    s.update(_scores(g, c02x=(0.815, 0.50, 0.5, 0.1)))
+    assert ppo_grid._main(argv) == 0
+    out = capsys.readouterr().out
+    assert "extensions: c02x" in out
+    assert "one-axis selection: c01  (at_unextended_edge" in out
+    assert "selected: c01 " in out and "to run" not in out
+    with pytest.raises(ppo_grid.GridError, match="needs --arm and --lr_center"):
+        ppo_grid._main(["--plan", "--arm", "xi"])
 
 
 def test_the_edge_rule_can_extend_all_five_axes_and_no_more():
@@ -1309,12 +1463,15 @@ def test_tuning_plan_skips_what_has_already_run():
     assert p["run"][0]["values"] == dict(g["center"], n_minibatches=16, init_log_kappa=1.25)
 
 
-def _index_rows(g, training, acc, p, **override):
-    """results.table's rows for a training's tuning protocol runs: ACC and
-    P each, with the index columns a tuning run has."""
+def _index_rows(g, training, acc, p, svn=None, **override):
+    """results.table's rows for a training's tuning protocol runs: ACC, P
+    and success_vs_n at N = 1 to 10 (each run's curve in ``svn``, default
+    0.5 throughout), with the index columns a tuning run has."""
     from analysis.paper_memory import results, store
+    pids = ppo_grid.tuning_protocol_ids(g, training)
+    svn = [[0.5] * 10] * len(pids) if svn is None else svn
     rows = []
-    for pid, a, pp in zip(ppo_grid.tuning_protocol_ids(g, training), acc, p):
+    for pid, a, pp, curve in zip(pids, acc, p, svn):
         rid = store.parse_run_id(pid)
         ident = {c: None for c in results.ID_COLUMNS}
         ident.update(run_id=pid, thread="T4", model="ictx", arm=rid.arm, seed=44, stream=44,
@@ -1325,7 +1482,20 @@ def _index_rows(g, training, acc, p, **override):
         rows += [dict(ident, metric="ACC", position=None, value=a),
                  dict(ident, metric="P", position=None, value=pp),
                  dict(ident, metric="forgetting", position=None, value=9.0)]
+        rows += [dict(ident, metric="success_vs_n", position=n + 1, value=v)
+                 for n, v in enumerate(curve)]
     return rows
+
+
+def _manifest(v, save, kind="ictx-ppo-tune"):
+    """A store manifest's parts store_scores reads: the contract kind and
+    the planned config with the axes' values and the save dir."""
+    return {"contract": {"kind": kind},
+            "config": {"ppo": {"lr": v["lr"], "ent_coef": v["ent_coef"],
+                               "n_minibatches": v["n_minibatches"]},
+                       "epsilon_explore": v["epsilon"],
+                       "agent": {"init_log_kappa": v["init_log_kappa"]},
+                       "save_dir": str(save)}}
 
 
 def test_store_scores_read_the_tuning_protocol_runs_and_the_training(tmp_path, monkeypatch):
@@ -1335,7 +1505,10 @@ def test_store_scores_read_the_tuning_protocol_runs_and_the_training(tmp_path, m
     g = _grid(1e-5)
     tid = {c: ppo_grid.run_id(g, hidden=512, arm="xi", seed=44, config_id=c)
            for c in ("c00", "c01", "c02x")}
-    rows = (_index_rows(g, tid["c00"], [0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8])
+    # c00's four curves: (k + 1) / 10 at N = k + 1, plus 0.01 per run, so
+    # each run's svn is 0.55 plus its offset.
+    curves = [[(k + 1) / 10 + 0.01 * i for k in range(10)] for i in range(4)]
+    rows = (_index_rows(g, tid["c00"], [0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8], curves)
             + _index_rows(g, tid["c01"], [0.9, 0.9, 0.9], [0.9, 0.9, 0.9])     # 3 of 4
             + _index_rows(g, tid["c02x"], [0.5] * 4, [0.5] * 4))
     asked = {}
@@ -1347,19 +1520,10 @@ def test_store_scores_read_the_tuning_protocol_runs_and_the_training(tmp_path, m
     configs = {tid["c00"]: (g["center"], tmp_path / "c00"),
                tid["c01"]: (ppo_grid.config(g, "c01")["values"], tmp_path / "c01"),
                tid["c02x"]: (ppo_grid.extension(g, "c02")["values"], tmp_path / "c02x")}
-
-    def manifest(run):
-        v, save = configs[run]
-        return {"config": {"ppo": {"lr": v["lr"], "ent_coef": v["ent_coef"],
-                                   "n_minibatches": v["n_minibatches"]},
-                           "epsilon_explore": v["epsilon"],
-                           "agent": {"init_log_kappa": v["init_log_kappa"]},
-                           "save_dir": str(save)}}
-    monkeypatch.setattr(store, "read_manifest", manifest)
+    monkeypatch.setattr(store, "read_manifest", lambda run: _manifest(*configs[run]))
     for name in ("c00", "c02x"):
-        for u in range(1, 21):
-            lifetime_ppo.append(str(tmp_path / name), {
-                "update": u, "pin_step_frac": u / 100, "success_known_reached": u / 50})
+        for rec in _budget_recs(range(1, 17)):
+            lifetime_ppo.append(str(tmp_path / name), rec)
     got = ppo_grid.store_scores(raw, hidden=512, arm="xi")
     assert asked["tuning"] is True
     assert set(asked["run_id"]) == {p for c in ppo_grid.candidate_ids(raw)
@@ -1369,7 +1533,9 @@ def test_store_scores_read_the_tuning_protocol_runs_and_the_training(tmp_path, m
     assert set(got) == {"c00", "c02x"}                   # c01 has 3 of its 4 runs
     c00 = got["c00"]
     assert c00["acc"] == pytest.approx(0.25) and c00["p"] == pytest.approx(0.65)
-    assert c00["success"] == pytest.approx(0.39) and c00["pin"] == pytest.approx(0.195)
+    assert c00["svn"] == pytest.approx(0.55 + 0.015)
+    assert c00["pin"] == pytest.approx((0.15 + 0.16) / 2)     # updates 15 and 16 of 16
+    assert set(c00) == {"acc", "p", "svn", "pin", "values", "training", "protocol_runs"}
     assert c00["values"] == g["center"] and c00["training"] == tid["c00"]
     assert got["c02x"]["values"] == dict(g["center"], lr=1e-4)
     # The plan reads them: the scored values match the grid resolved at
@@ -1401,6 +1567,58 @@ def test_store_scores_refuse_a_run_that_is_not_on_a_tuning_set(override, match, 
     monkeypatch.setattr(results, "table", lambda **kw: pd.DataFrame(rows))
     with pytest.raises(ppo_grid.GridError, match=match):
         ppo_grid.store_scores(g, hidden=512, arm="noxi")
+
+
+def _first_run(rows, metric, position=None):
+    """The index of the first protocol run's row of ``metric``."""
+    pid = rows[0]["run_id"]
+    return next(i for i, r in enumerate(rows) if r["run_id"] == pid and r["metric"] == metric
+                and (position is None or r["position"] == position))
+
+
+def _drop(rows, metric, position=None):
+    i = _first_run(rows, metric, position)
+    return rows[:i] + rows[i + 1:]
+
+
+def _set_value(rows, metric, value, position=None):
+    rows = [dict(r) for r in rows]
+    rows[_first_run(rows, metric, position)]["value"] = value
+    return rows
+
+
+@pytest.mark.parametrize("edit, kind, updates, match", [
+    (lambda rows: rows + [dict(rows[_first_run(rows, "ACC")])], None, None,
+     "2 ACC and 1 P rows, not one each"),
+    (lambda rows: _drop(rows, "P"), None, None, "1 ACC and 0 P rows, not one each"),
+    (lambda rows: _set_value(rows, "ACC", float("nan")), None, None,
+     "acc is not finite in every tuning protocol run"),
+    (lambda rows: _set_value(rows, "success_vs_n", float("nan"), position=4), None, None,
+     "svn is not finite in every tuning protocol run"),
+    (lambda rows: _drop(rows, "success_vs_n", position=10), None, None,
+     r"success_vs_n at positions \[1, 2, 3, 4, 5, 6, 7, 8, 9\], not 1 to 10"),
+    (None, "ictx-ppo-train", None,
+     "planned under contract kind 'ictx-ppo-train', not 'ictx-ppo-tune'"),
+    (None, None, range(1, 16), "under the budget 16000000"),
+    (None, None, range(1, 18), "the update before the last already reached 16000000"),
+    (None, None, [1, 2, *range(4, 18)], "do not run contiguously from 1"),
+])
+def test_store_scores_refuse_what_cannot_be_scored(edit, kind, updates, match, tmp_path,
+                                                   monkeypatch):
+    """One training, c00, scored from the store: each case breaks one part."""
+    import pandas as pd
+    from analysis.paper_memory import results, store
+    g = _grid()
+    tid = ppo_grid.run_id(g, hidden=512, arm="noxi", seed=44, config_id="c00")
+    rows = _index_rows(g, tid, [0.5] * 4, [0.5] * 4)
+    rows = edit(rows) if edit else rows
+    monkeypatch.setattr(results, "table", lambda **kw: pd.DataFrame(rows))
+    monkeypatch.setattr(store, "read_manifest", lambda run: _manifest(
+        g["center"], tmp_path / "c00", kind or "ictx-ppo-tune"))
+    for rec in _budget_recs(range(1, 17) if updates is None else updates):
+        lifetime_ppo.append(str(tmp_path / "c00"), rec)
+    with pytest.raises(ppo_grid.GridError, match=match):
+        ppo_grid.store_scores(ppo_grid.load(), hidden=512, arm="noxi", ids=["c00"])
 
 
 # ---------------------------------------------------------------------------

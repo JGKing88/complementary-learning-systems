@@ -11,8 +11,10 @@ seed, stream, encoder and save directory.
 The lr axis is set per arm by the lr probe (the grid's ``lr_probe``): the
 file holds placeholders (``{lr_center}`` and so on) for its levels, and
 ``resolve`` fills them from the probe's center (``probe_center``, which
-reads the probe runs' records; ``probe_runs`` gives those runs). The other
-four axes are numbers in the file.
+reads the probe runs' records; ``probe_runs`` gives those runs, whose
+records go to the grid's probe directory under the store root). When no
+candidate passes, or only the smallest does, there is no center: the probe
+goes to a person. The other four axes are numbers in the file.
 
 This module loads the grid, checks that its ``configs`` are exactly the
 one-at-a-time expansion of its ``axes`` (so the file cannot drift from what
@@ -24,22 +26,23 @@ Each arm (noxi, xi) runs the grid on its own. ``runs`` names every tuning or
 final training of the arms with its contract kind (``ictx-ppo-tune`` for a
 tuning run, ``ictx-ppo-train`` for a final run) and arguments, so a launcher
 or a test can check each one against its kind (``check_run``).
-``store_scores`` reads an arm's scores from the store's tuning protocol runs,
-and ``tuning_plan`` applies the selection rule, the edge rule and stage 2 to
-them: it says which configurations are still to run and, once none are, the
-arm's selection.
+``store_scores`` reads an arm's scores from the store's tuning protocol runs
+(ACC, P and the mean of success_vs_n over N = 1 to 10) and its tuning
+trainings' records (pin_step_frac), and ``tuning_plan`` applies the
+selection rule, the edge rule and stage 2 to them: it says which
+configurations are still to run and, once none are, the arm's selection.
 
     python -m analysis.paper_memory.ppo_grid                    # the grid as a table
-    python -m analysis.paper_memory.ppo_grid --probe --hidden 512 \\
-        --save_root /path/to/probe                              # the lr probe's runs
-    python -m analysis.paper_memory.ppo_grid --probe_center --hidden 512 \\
-        --save_root /path/to/probe                              # each arm's lr center
+    python -m analysis.paper_memory.ppo_grid --probe --hidden 512   # the lr probe's runs
+    python -m analysis.paper_memory.ppo_grid --probe_center --hidden 512   # each arm's center
     python -m analysis.paper_memory.ppo_grid --args c00 --lr_center 1e-5 --hidden 512 \\
         --arm xi --seed 44 --save_dir /path/to/run              # one tuning run's arguments
     python -m analysis.paper_memory.ppo_grid --runs tuning --hidden 512 \\
         --lr_center noxi=1e-5 --lr_center xi=3e-6               # every tuning run
     python -m analysis.paper_memory.ppo_grid --runs final --hidden 512 \\
         --lr_center 1e-5 --select noxi=c00 --select xi=c03      # the final runs
+    python -m analysis.paper_memory.ppo_grid --plan --hidden 512 --arm xi \\
+        --lr_center 1e-5                                        # one arm's plan, from the store
 """
 from __future__ import annotations
 
@@ -59,9 +62,14 @@ HIDDEN_SIZES = (512, 2048)
 #: The stages a run belongs to; the grid's contract_kind names one kind each.
 STAGES = ("tuning", "final")
 #: The selection rule's order of criteria (the grid's selection.order).
-ORDER = ("acc", "p", "success", "pin", "center", "id")
+ORDER = ("acc", "p", "svn", "pin", "center", "id")
 #: What a score holds besides its configuration's values.
-SCORE_KEYS = ("acc", "p", "success", "pin")
+SCORE_KEYS = ("acc", "p", "svn", "pin")
+#: The criteria that tie within the selection's margin; pin compares exactly.
+MARGIN_KEYS = ("acc", "p", "svn")
+#: A probe update whose replay check moved a log-probability more than this
+#: is refused: its PPO did not start from the policy that collected the data.
+PROBE_DLOGP_MAX = 1e-3
 #: The lr axis's placeholders, filled by ``resolve`` from the probe's center.
 LR_PLACEHOLDERS = {"levels": ["{lr_low}", "{lr_center}", "{lr_high}"],
                    "center": "{lr_center}",
@@ -219,8 +227,17 @@ def _problems(grid: dict) -> list[str]:
             problems.append(f"lr_probe candidates {cands} are not increasing ladder values")
     if not (isinstance(probe.get("updates"), int) and probe["updates"] >= 1):
         problems.append(f"lr_probe updates {probe.get('updates')!r} is not a positive count")
-    if not str(probe.get("schedule", "")).startswith("lifetime:"):
-        problems.append(f"lr_probe schedule {probe.get('schedule')!r} is not a lifetime stage")
+    if not str(probe.get("schedule", "")).startswith(f"lifetime:{probe.get('updates')},"):
+        problems.append(f"lr_probe schedule {probe.get('schedule')!r} is not a lifetime "
+                        f"stage of {probe.get('updates')} updates")
+    judged = probe.get("judged_updates")
+    if (not isinstance(judged, list) or not judged or judged != sorted(set(judged))
+            or not all(isinstance(u, int) and 1 <= u <= probe.get("updates", 0)
+                       for u in judged)):
+        problems.append(f"lr_probe judged_updates {judged!r} are not increasing updates "
+                        f"of the {probe.get('updates')}")
+    if not probe.get("dir"):
+        problems.append("lr_probe has no dir for its records")
     return problems
 
 
@@ -415,21 +432,30 @@ def _set_flag(argv: list[str], flag: str, value: str) -> list[str]:
     return out
 
 
-def probe_runs(grid: dict, *, hidden: int, arm: str, save_root: str | Path,
+def probe_dir(grid: dict) -> Path:
+    """Where the lr probe's runs write their records: the grid's
+    ``lr_probe.dir`` under the store root (PM_ROOT when set)."""
+    from . import paths
+    return paths.root() / grid["lr_probe"]["dir"]
+
+
+def probe_runs(grid: dict, *, hidden: int, arm: str, save_root: str | Path | None = None,
                stream: str | None = None, encoder: str | None = None) -> list[dict]:
     """The lr probe's runs for one arm at width ``hidden``: one per
     candidate, each a fresh run at the tuning seed and its stream with every
     other knob at its center, cut to the probe's schedule (its updates).
-    Measurements, not store runs: no ``--pm_run_dir`` and no budget. Each is
-    a dict with ``lr``, ``arm``, ``hidden``, ``seed``, ``save_dir`` (under
-    ``save_root``) and ``argv``."""
+    Pre-registered measurements, not store runs: no ``--pm_run_dir`` and no
+    budget, and no rule reads their end-of-run eval. Each is a dict with
+    ``lr``, ``arm``, ``hidden``, ``seed``, ``save_dir`` (under ``save_root``,
+    default ``probe_dir``) and ``argv``."""
     p = grid["lr_probe"]
+    root = Path(save_root) if save_root is not None else probe_dir(grid)
     seed = int(grid["training_seeds"][0])
     center = config(grid, "c00")["values"]
     out = []
     for lr in p["candidates"]:
         vals = dict(center, lr=float(lr))
-        save = Path(save_root) / f"lr_probe_{arm}_gru{hidden}_lr{float(lr):g}"
+        save = root / f"gru{hidden}_{arm}_lr{float(lr):g}"
         argv = train_args(grid, {"id": f"probe-lr{float(lr):g}", "axis": "lr", "values": vals},
                           hidden=hidden, arm=arm, seed=seed, save_dir=str(save),
                           tuning=False, stream=stream, encoder=encoder)
@@ -446,48 +472,87 @@ def steps_per_epoch(rows: float, n_minibatches: int) -> int:
     return len(range(0, N, max(1, N // n_mb)))
 
 
+def _probe_record_problems(lr: float, r: dict) -> list[str]:
+    out = []
+    for k in ("grad_steps", "pool_rows", "lr", "nonfinite_steps", "replay_dlogp_max"):
+        if k not in r:
+            out.append(f"no {k} in the record")
+    if out:
+        return out
+    if not math.isclose(float(r["lr"]), lr, rel_tol=1e-9):
+        out.append(f"it ran at lr {r['lr']!r}, not its candidate {lr!r}")
+    if float(r["nonfinite_steps"]) > 0:
+        out.append(f"{r['nonfinite_steps']:g} nonfinite steps (a skipped minibatch still "
+                   "counts in grad_steps)")
+    d = float(r["replay_dlogp_max"])
+    if not (math.isfinite(d) and d <= PROBE_DLOGP_MAX):
+        out.append(f"replay_dlogp_max {d:g} is above {PROBE_DLOGP_MAX:g}")
+    return out
+
+
 def probe_center(grid: dict, records_by_lr: dict) -> dict:
     """Each candidate's verdict and the arm's lr center, from the probe
     runs' ``lifetime_ppo.jsonl`` records (``records_by_lr``: candidate ->
     list of records, ``lifetime_ppo.read``).
 
-    A candidate passes if, in each of the probe's first ``updates`` updates,
-    the KL stop did not fire before one full epoch completed: ``grad_steps``
-    is at least ``steps_per_epoch(pool_rows, n_minibatches)`` at the center's
-    minibatch count. The center is the largest passing candidate; if none
-    passes, the smallest candidate, with ``any_passed`` False. Returns
-    ``center``, ``any_passed``, ``levels`` (``ladder_levels``) and
-    ``table``, one entry per candidate with its updates' numbers.
+    A candidate passes if, in each of the probe's ``judged_updates`` (2 to
+    4: update 1 is Adam's first step, a transient), the KL stop did not fire
+    before one full epoch completed: ``grad_steps`` is at least
+    ``steps_per_epoch(pool_rows, n_minibatches)`` at the center's minibatch
+    count. The center is the largest passing candidate. When none passes,
+    or only the smallest does, ``center`` is None and ``needs_person`` True:
+    a fail at the smallest candidate means the KL check is measuring
+    something other than learning. Raises GridError on a missing update or a
+    record that cannot be judged: a lr other than its candidate's, a
+    nonfinite step, or a replay check above ``PROBE_DLOGP_MAX``.
+
+    Returns ``center``, ``needs_person``, ``levels`` (``ladder_levels``, or
+    None), ``reason`` and ``table``, one entry per candidate.
     """
     p = grid["lr_probe"]
     n_mb = int(config(grid, "c00")["values"]["n_minibatches"])
     by_lr = {float(k): v for k, v in records_by_lr.items()}
-    table = []
+    judged = list(p["judged_updates"])
+    table, bad = [], []
     for lr in (float(c) for c in p["candidates"]):
         if lr not in by_lr:
             raise GridError(f"no probe records for lr {lr:g}")
-        recs = sorted(by_lr[lr], key=lambda r: r["update"])[:p["updates"]]
-        if len(recs) < p["updates"]:
-            raise GridError(f"lr {lr:g}: {len(recs)} probe updates recorded, the probe "
-                            f"needs {p['updates']}")
+        by_update = {int(r["update"]): r for r in by_lr[lr]}
+        missing = [u for u in range(1, p["updates"] + 1) if u not in by_update]
+        if missing:
+            raise GridError(f"lr {lr:g}: updates {missing} are not recorded; the probe "
+                            f"runs {p['updates']}")
         ups = []
-        for r in recs:
-            for k in ("grad_steps", "pool_rows"):
-                if k not in r:
-                    raise GridError(f"lr {lr:g} update {r['update']}: no {k} in the record")
+        for u in range(1, p["updates"] + 1):
+            r = by_update[u]
+            bad += [f"lr {lr:g} update {u}: {x}" for x in _probe_record_problems(lr, r)]
+            if "grad_steps" not in r or "pool_rows" not in r:
+                continue
             need = steps_per_epoch(r["pool_rows"], n_mb)
-            ups.append({"update": int(r["update"]), "grad_steps": int(r["grad_steps"]),
-                        "steps_per_epoch": need, "epochs_run": r.get("epochs_run"),
-                        "approx_kl": r.get("approx_kl"), "pool_rows": int(r["pool_rows"]),
+            ups.append({"update": u, "judged": u in judged,
+                        "grad_steps": int(r["grad_steps"]), "steps_per_epoch": need,
+                        "epochs_run": r.get("epochs_run"), "approx_kl": r.get("approx_kl"),
+                        "pool_rows": int(r["pool_rows"]),
                         "full_epoch": int(r["grad_steps"]) >= need})
-        table.append({"lr": lr, "passed": all(u["full_epoch"] for u in ups), "updates": ups})
+        table.append({"lr": lr, "updates": ups,
+                      "passed": all(x["full_epoch"] for x in ups if x["judged"])})
+    if bad:
+        raise GridError("probe records that cannot be judged: " + "; ".join(bad))
     passing = [t["lr"] for t in table if t["passed"]]
-    center = max(passing) if passing else min(t["lr"] for t in table)
-    return {"center": center, "any_passed": bool(passing), "levels": ladder_levels(center),
-            "table": table}
+    smallest = min(t["lr"] for t in table)
+    if not passing or max(passing) == smallest:
+        reason = ("no candidate passed" if not passing else
+                  f"only the smallest candidate, {smallest:g}, passed")
+        return {"center": None, "needs_person": True, "levels": None, "table": table,
+                "reason": (f"{reason}: the probe goes to a person (a fail at {smallest:g} "
+                           "means the KL check is measuring something other than learning)")}
+    center = max(passing)
+    return {"center": center, "needs_person": False, "levels": ladder_levels(center),
+            "table": table, "reason": f"the largest passing candidate is {center:g}"}
 
 
-def probe_records(grid: dict, *, hidden: int, arm: str, save_root: str | Path) -> dict:
+def probe_records(grid: dict, *, hidden: int, arm: str,
+                  save_root: str | Path | None = None) -> dict:
     """The probe runs' records by candidate, read from their save dirs."""
     from hopfield_nav.training import lifetime_ppo
     out = {}
@@ -624,24 +689,31 @@ def pin_score(records: list[dict], window: float = 0.1) -> float:
     return sum(float(r["pin_step_frac"]) for r in tail) / len(tail)
 
 
-def success_score(records: list[dict], window: float = 0.1) -> float:
-    """Training-time success: the mean ``success_known_reached`` (the
-    lifetime's known trials that reached the goal) over the last ``window``
-    of a run's updates, at least one. An update with no known trial (NaN) is
-    left out; a run with none in the window scores 0, since no row there
-    found a goal to come back to."""
-    vals = [float(r.get("success_known_reached", float("nan")))
-            for r in _tail(records, window)]
-    vals = [v for v in vals if math.isfinite(v)]
-    return sum(vals) / len(vals) if vals else 0.0
-
-
 def training_scores(grid: dict, records: list[dict]) -> dict[str, float]:
-    """A run's training-time scores, ``success`` and ``pin``, over the
-    windows the grid's selection names."""
-    s = grid["selection"]
-    return {"success": success_score(records, s["success_window"]),
-            "pin": pin_score(records, s["pin_window"])}
+    """A run's training-time score, ``pin``, over the window the grid's
+    selection names."""
+    return {"pin": pin_score(records, grid["selection"]["pin_window"])}
+
+
+def budget_record_problems(grid: dict, records: list[dict]) -> list[str]:
+    """How a tuning training's records fail to be one whole run to its
+    budget: updates contiguous from 1, the last at or past the budget's env
+    steps, the one before it under. [] if they are."""
+    from hopfield_nav.training import step_targets as step_targets_io
+    budget = step_targets_io.parse_target(grid["budget"]["env_steps"])
+    ups = [int(r["update"]) for r in records]
+    if not ups:
+        return ["no records"]
+    out = []
+    if ups != list(range(1, len(ups) + 1)):
+        out.append(f"updates {ups[:3]}...{ups[-3:]} do not run contiguously from 1")
+    last = int(records[-1]["cum_env_steps"])
+    if last < budget:
+        out.append(f"the last update reaches {last} env steps, under the budget {budget}")
+    if len(records) > 1 and int(records[-2]["cum_env_steps"]) >= budget:
+        out.append(f"the update before the last already reached {records[-2]['cum_env_steps']} "
+                   f"env steps, the budget {budget}")
+    return out
 
 
 def _not_tuning(grid: dict, row: dict, training: str) -> list[str]:
@@ -687,13 +759,20 @@ def store_scores(grid: dict, *, hidden: int, arm: str, ids=None) -> dict:
     For each id (default ``candidate_ids``) whose tuning training has all
     four tuning protocol runs complete in the store (``results.table`` with
     ``tuning=True`` over ``tuning_protocol_ids``): ``acc`` and ``p``, ACC
-    and P averaged over the four; ``success`` and ``pin``
-    (``training_scores``) from the training's ``lifetime_ppo.jsonl`` in its
-    save_dir; and ``values``, the axes' values read from the training's
-    planned config (each axis's ``config`` key), so ``tuning_plan`` can
-    refuse a score that belongs to other values. Ids with fewer than four
-    complete protocol runs are left out. Raises GridError if any row the
-    store returns is not a tuning protocol run on the grid's tuning sets.
+    and P averaged over the four; ``svn``, each run's success_vs_n averaged
+    over N = 1 to the arena count (the area under the curve), averaged over
+    the four; ``pin`` (``training_scores``) from the training's
+    ``lifetime_ppo.jsonl`` in its save_dir; and ``values``, the axes' values
+    read from the training's planned config (each axis's ``config`` key), so
+    ``tuning_plan`` can refuse a score that belongs to other values. Ids
+    with fewer than four complete protocol runs are left out.
+
+    Raises GridError if any row the store returns is not a tuning protocol
+    run on the grid's tuning sets; if a protocol run has other than one ACC
+    and one P row, or success_vs_n at other than positions 1 to the arena
+    count; if a NaN would enter a mean; if the training's manifest is not
+    under the tuning kind (``contract_kind["tuning"]``); or if its records
+    are not one whole run to the budget (``budget_record_problems``).
     """
     from hopfield_nav.training import lifetime_ppo
     from . import results, store
@@ -704,7 +783,7 @@ def store_scores(grid: dict, *, hidden: int, arm: str, ids=None) -> dict:
         want[cid] = (tid, tuning_protocol_ids(grid, tid))
     pids = [p for _, ps in want.values() for p in ps]
     df = results.table(tuning=True, run_id=pids)
-    df = df[df["metric"].isin(["ACC", "P"])]
+    df = df[df["metric"].isin(["ACC", "P", "success_vs_n"])]
     training_of = {p: tid for tid, ps in want.values() for p in ps}
     bad = []
     for row in df.drop_duplicates("run_id").to_dict("records"):
@@ -713,22 +792,50 @@ def store_scores(grid: dict, *, hidden: int, arm: str, ids=None) -> dict:
             bad.append(f"{row['run_id']}: " + ", ".join(why))
     if bad:
         raise GridError("not tuning protocol runs on the tuning sets: " + "; ".join(bad))
+    n = int(grid["tuning_sets"]["n_arenas"])
+    kind = grid["contract_kind"]["tuning"]
     out = {}
     for cid, (tid, ps) in want.items():
         rows = df[df["run_id"].isin(ps)]
         if set(rows["run_id"]) != set(ps):
             continue
-        mean = {m: float(rows[rows["metric"] == m]["value"].astype(float).mean())
-                for m in ("ACC", "P")}
-        cfg = store._flatten(store.read_manifest(tid).get("config"))
+        per_run = {}
+        for pid in ps:
+            r = rows[rows["run_id"] == pid]
+            got = {m: r[r["metric"] == m]["value"].astype(float) for m in ("ACC", "P")}
+            if len(got["ACC"]) != 1 or len(got["P"]) != 1:
+                raise GridError(f"{pid}: {len(got['ACC'])} ACC and {len(got['P'])} P rows, "
+                                "not one each")
+            svn = r[r["metric"] == "success_vs_n"]
+            pos = sorted(int(x) for x in svn["position"].dropna())
+            if len(pos) != len(svn) or pos != list(range(1, n + 1)):
+                raise GridError(f"{pid}: success_vs_n at positions "
+                                f"{pos + ['NA'] * (len(svn) - len(pos))}, not 1 to {n}")
+            per_run[pid] = {"acc": float(got["ACC"].iloc[0]), "p": float(got["P"].iloc[0]),
+                            "svn": float(svn["value"].astype(float).mean(skipna=False))}
+        mean = {}
+        for k in ("acc", "p", "svn"):
+            vals = [per_run[pid][k] for pid in ps]
+            if not all(math.isfinite(v) for v in vals):
+                raise GridError(f"{tid}: {k} is not finite in every tuning protocol run: "
+                                f"{vals}")
+            mean[k] = sum(vals) / len(vals)
+        m = store.read_manifest(tid)
+        got_kind = (m.get("contract") or {}).get("kind")
+        if got_kind != kind:
+            raise GridError(f"{tid}: planned under contract kind {got_kind!r}, not {kind!r}")
+        cfg = store._flatten(m.get("config"))
         missing = [a["config"] for a in grid["axes"] if a["config"] not in cfg]
         if missing or not cfg.get("save_dir"):
             raise GridError(f"{tid}: the planned config lacks {missing or ['save_dir']}")
         path = Path(cfg["save_dir"]) / lifetime_ppo.RECORD_NAME
         if not path.exists():
             raise GridError(f"{tid}: no training records at {path}")
-        out[cid] = {"acc": mean["ACC"], "p": mean["P"],
-                    **training_scores(grid, lifetime_ppo.read(str(path))),
+        recs = lifetime_ppo.read(str(path))
+        problems = budget_record_problems(grid, recs)
+        if problems:
+            raise GridError(f"{tid}: {path}: " + "; ".join(problems))
+        out[cid] = {**mean, **training_scores(grid, recs),
                     "values": {a["knob"]: cfg[a["config"]] for a in grid["axes"]},
                     "training": tid, "protocol_runs": sorted(ps)}
     return out
@@ -746,12 +853,13 @@ _EPS = 1e-9
 def select(grid: dict, scores: dict, ids=None) -> str:
     """The selection rule over ``ids`` (default every scored id).
 
-    ``scores[id]`` holds ``acc`` (ACC at 10 arenas), ``p`` (P), ``success``
-    and ``pin`` (``training_scores``), each averaged as the grid's selection
-    says. The ids within the margin of the best ACC tie; among them those
-    within the margin of the best P; among them those within the margin of
-    the best success; among them the lowest pin, compared exactly; then the
-    center if it is left; then the lowest id as a string.
+    ``scores[id]`` holds ``acc`` (ACC at 10 arenas), ``p`` (P), ``svn``
+    (the mean of success_vs_n over N = 1 to 10) and ``pin``
+    (``training_scores``), each averaged as the grid's selection says. The
+    ids within the margin of the best ACC tie; among them those within the
+    margin of the best P; among them those within the margin of the best
+    svn; among them the lowest pin, compared exactly; then the center if it
+    is left; then the lowest id as a string.
     """
     ids = sorted(scores if ids is None else ids)
     if not ids:
@@ -765,7 +873,7 @@ def select(grid: dict, scores: dict, ids=None) -> str:
                 raise GridError(f"configuration {i}: {k} = {v!r} is not a finite number")
     m = float(grid["selection"]["margin"])
     tied = list(ids)
-    for k in ("acc", "p", "success"):
+    for k in MARGIN_KEYS:
         best = max(scores[i][k] for i in tied)
         tied = [i for i in tied if scores[i][k] >= best - m - _EPS]
     low = min(scores[i]["pin"] for i in tied)
@@ -835,8 +943,10 @@ def tuning_plan(grid: dict, scores: dict) -> dict:
     stage 2's), and, once ``run`` is empty, ``selected``: the arm's final
     configuration (a dict). Also ``stage_1`` (the one-axis selection after
     the last extension), ``extensions`` (in the order the rule added them),
-    ``combined`` (a dict or None) and ``known`` (every configuration the
-    plan has called for, by id).
+    ``at_unextended_edge`` (True when ``stage_1`` sits at an edge that has
+    an extension the rule never ran, because it had already extended the
+    axis at its other edge), ``combined`` (a dict or None) and ``known`` (every
+    configuration the plan has called for, by id).
 
     The edge rule, per axis: after each selection, if the selected
     configuration sits at an edge of an axis not yet extended and that
@@ -855,7 +965,7 @@ def tuning_plan(grid: dict, scores: dict) -> dict:
     stage1 = list(grid["configs"])
     known = {c["id"]: c for c in stage1}
     out = {"run": [], "selected": None, "stage_1": None, "extensions": [],
-           "combined": None, "known": known}
+           "at_unextended_edge": False, "combined": None, "known": known}
     missing = [c for c in stage1 if c["id"] not in scores]
     if missing:
         out["run"] = missing
@@ -877,6 +987,11 @@ def tuning_plan(grid: dict, scores: dict) -> dict:
             out["run"] = [ext]
             return out
     out["stage_1"] = known[s1]
+    # An edge whose axis the rule extended from its other edge: this edge
+    # has an extension that never ran.
+    edge_ext = (extension(grid, c) if c["axis"] in extended and not c.get("extends")
+                else None)
+    out["at_unextended_edge"] = edge_ext is not None and edge_ext["id"] not in known
     cmb = combined(grid, scores, known)
     if cmb is None:
         out["selected"] = known[s1]
@@ -925,9 +1040,13 @@ def _main(argv=None) -> int:
     ap.add_argument("--probe", action="store_true",
                     help="print the lr probe's runs (measurements, not store runs)")
     ap.add_argument("--probe_center", action="store_true",
-                    help="read the lr probe's records under --save_root and print each "
-                         "arm's verdicts, center and levels")
-    ap.add_argument("--save_root", default="PROBE_ROOT", help="the lr probe's directory")
+                    help="read the lr probe's records and print each arm's verdicts, "
+                         "center and levels; exits 1 when an arm's probe goes to a person")
+    ap.add_argument("--save_root", default=None,
+                    help="the lr probe's directory (default: the grid's, under the store)")
+    ap.add_argument("--plan", action="store_true",
+                    help="one arm's tuning plan and selection from the store's scores "
+                         "(needs --arm and --lr_center)")
     a = ap.parse_args(argv)
     grid = load(a.grid)
     arms = [a.arm] if a.arm else list(grid["arms"])
@@ -938,18 +1057,45 @@ def _main(argv=None) -> int:
                       + shlex.join(["python", "-m", "hopfield_nav.train_navigate", *r["argv"]]))
         return 0
     if a.probe_center:
+        code = 0
         for arm in arms:
             res = probe_center(grid, probe_records(grid, hidden=a.hidden, arm=arm,
                                                    save_root=a.save_root))
             for t in res["table"]:
-                steps = ", ".join(f"u{u['update']} {u['grad_steps']}/{u['steps_per_epoch']}"
+                steps = ", ".join(f"u{u['update']}{'' if u['judged'] else '*'} "
+                                  f"{u['grad_steps']}/{u['steps_per_epoch']}"
                                   for u in t["updates"])
                 print(f"{arm} lr={t['lr']:g} {'pass' if t['passed'] else 'fail'} ({steps})")
-            note = "" if res["any_passed"] else "  (no candidate passed)"
-            print(f"{arm} center {res['center']:g}{note}  levels "
-                  + json.dumps({k: float(f"{v:g}") for k, v in res["levels"].items()}))
-        return 0
+            if res["needs_person"]:
+                print(f"{arm} NO CENTER: {res['reason']}")
+                code = 1
+            else:
+                print(f"{arm} center {res['center']:g}  levels "
+                      + json.dumps({k: float(f"{v:g}") for k, v in res["levels"].items()}))
+        print("(* update 1, not judged: Adam's first step is a transient)")
+        return code
     centers = _lr_centers(a.lr_center)
+    if a.plan:
+        if a.arm is None or centers is None:
+            raise GridError("--plan needs --arm and --lr_center")
+        g = _arm_grid(grid, a.arm, centers)
+        scores = store_scores(grid, hidden=a.hidden, arm=a.arm)
+        plan = tuning_plan(g, scores)
+        for cid, sc in sorted(scores.items()):
+            print(f"{cid:<5} acc={sc['acc']:.4f} p={sc['p']:.4f} svn={sc['svn']:.4f} "
+                  f"pin={sc['pin']:.4f}")
+        print("extensions: " + (" ".join(e["id"] for e in plan["extensions"]) or "none"))
+        if plan["stage_1"] is not None:
+            print(f"one-axis selection: {plan['stage_1']['id']}"
+                  + ("  (at_unextended_edge: its axis was extended on the other side)"
+                     if plan["at_unextended_edge"] else ""))
+        if plan["combined"] is not None:
+            print(f"stage 2: cmb {json.dumps(plan['combined']['values'])}")
+        if plan["run"]:
+            print("to run: " + " ".join(c["id"] for c in plan["run"]))
+        else:
+            print(f"selected: {plan['selected']['id']} {json.dumps(plan['selected']['values'])}")
+        return 0
     if a.runs:
         sel = dict(x.split("=", 1) for x in a.select) if a.select else None
         for r in runs(grid, hidden=a.hidden, stage=a.runs, lr_center=centers, selected=sel,
