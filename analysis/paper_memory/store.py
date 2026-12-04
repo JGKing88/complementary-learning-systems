@@ -417,9 +417,10 @@ def writable_paths(run_dir: Path) -> list[str]:
 def write_into_run(run: str | os.PathLike, name: str, write) -> Path:
     """Write ``name`` into a run directory, read-only or not.
 
-    For the store's two sanctioned writers into a complete run: the validator's
-    verdict in the manifest and ``pm score``'s summary.json. The directory gets
-    its owner's write bit for the rename and loses it again after.
+    For the store's sanctioned writers into a complete run: the validator's
+    verdict in the manifest, ``pm score``'s summary.json and the trainer's
+    last heartbeat (state complete, ``TrainingHook.finish``). The directory
+    gets its owner's write bit for the rename and loses it again after.
     """
     d = run_path(run)
     mode = os.stat(d).st_mode
@@ -1774,8 +1775,22 @@ def _reads(read: tuple, name: str, e: Mapping) -> bool:
             and (read[3] is None or read[3] == e.get("time")))
 
 
+def _cached_manifest(run_id: str, parents: dict | None) -> Mapping | None:
+    """Run ``run_id``'s manifest, None if it cannot be read; ``parents``, if
+    given, caches it by id (None for one that cannot be read)."""
+    if parents is not None and run_id in parents:
+        return parents[run_id]
+    try:
+        pm = read_manifest(run_id)
+    except (StoreError, OSError, ValueError):
+        pm = None
+    if parents is not None:
+        parents[run_id] = pm
+    return pm
+
+
 def superseded(m: Mapping, pm: Mapping | None = None,
-               _seen: frozenset = frozenset()) -> dict | None:
+               _seen: frozenset = frozenset(), parents: dict | None = None) -> dict | None:
     """Whether run ``m`` (a protocol run, or a training that forked a file)
     read a checkpoint its parent has since retired, or read a checkpoint of
     a parent that is itself superseded, at any depth (``pm``: the parent's
@@ -1790,14 +1805,14 @@ def superseded(m: Mapping, pm: Mapping | None = None,
     recorded no record time (it started before the store kept one) is
     matched by sha256, and is not superseded while its parent records the
     same sha256 again. An unreadable parent gives None; the validator
-    reports it."""
+    reports it. ``parents`` caches the manifests read on the way, at every
+    depth, by id (``superseded_reason``'s cache)."""
     read = _read_file(m)
     if read is None:
         return None
     if pm is None:
-        try:
-            pm = read_manifest(read[0])
-        except (StoreError, OSError, ValueError):
+        pm = _cached_manifest(read[0], parents)
+        if pm is None:
             return None
     hits = [e for e in pm.get("retired_checkpoints") or [] if _reads(read, read[1], e)]
     rec = recorded_checkpoint(pm, read[1])
@@ -1816,7 +1831,7 @@ def superseded(m: Mapping, pm: Mapping | None = None,
     seen = _seen | {str(m.get("run_id"))}
     if pm.get("run_id") in seen:
         return None
-    up = superseded(pm, None, seen)
+    up = superseded(pm, None, seen, parents)
     if up is None:
         return None
     here = None if rec is None or rec[1] != read[2] else str(rec[0])
@@ -4026,7 +4041,11 @@ class TrainingHook:
         update reported one (``env_steps=0`` for a run that trains nothing,
         B12's --warm_start_only); StoreError, with nothing changed, for a
         count the validator would refuse, so the run fails (and can be run
-        again) instead of ending complete and invalid."""
+        again) instead of ending complete and invalid. The heartbeat's state
+        becomes complete only after the move to complete succeeded (written
+        into the now read-only directory, ``write_into_run``); if the move
+        raised and the store ended the run itself (ParentRetired: failed),
+        the heartbeat says that status."""
         if env_steps is not None:
             self.env_steps = int(env_steps)
             self.heartbeat.latest["env_steps"] = int(env_steps)
@@ -4035,8 +4054,22 @@ class TrainingHook:
         problems = _env_steps_problems({**m, "env_steps": steps})
         if problems:
             raise StoreError(f"{m['run_id']} is not marked complete: " + "; ".join(problems))
-        self._end("complete")
-        set_status(self.run_dir, "complete", env_steps=self.env_steps)
+        # No thread beat may land while the move makes the directory
+        # read-only; the heartbeat says complete only once the run is.
+        self.heartbeat.stop_thread()
+        self._release_claim()
+        try:
+            set_status(self.run_dir, "complete", env_steps=self.env_steps)
+        except BaseException:
+            # The store may have ended the run itself (ParentRetired moves a
+            # fork to failed): the heartbeat says that end. A run left
+            # running is the caller's to fail.
+            with contextlib.suppress(Exception):
+                now = read_manifest(self.run_dir)["status"]
+                if now in STOPPED:
+                    self._end(now)
+            raise
+        write_into_run(self.run_dir, HEARTBEAT, lambda p: self._end("complete"))
 
     def link_done(self) -> None:
         """A chained link ended early; the run goes on in the next link."""
@@ -4483,20 +4516,12 @@ def _kind_from_name(name: str) -> str | None:
 
 
 def superseded_reason(m: Mapping, parents: dict | None = None) -> str | None:
-    """``superseded(m)``'s reason, or None; ``parents`` caches the parents'
-    manifests by id (None for one that cannot be read)."""
-    read = _read_file(m)
-    if read is None:
+    """``superseded(m)``'s reason, or None; ``parents`` caches the manifests
+    of the parents, and of their parents at any depth, by id (None for one
+    that cannot be read), so each is read once however many runs share it."""
+    if _read_file(m) is None:
         return None
-    if parents is None:
-        parents = {}
-    if read[0] not in parents:
-        try:
-            parents[read[0]] = read_manifest(read[0])
-        except (StoreError, OSError, ValueError):
-            parents[read[0]] = None
-    pm = parents[read[0]]
-    sup = None if pm is None else superseded(m, pm)
+    sup = superseded(m, None, parents={} if parents is None else parents)
     return None if sup is None else sup["reason"]
 
 
