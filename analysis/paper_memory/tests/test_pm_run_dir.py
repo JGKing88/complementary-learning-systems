@@ -397,7 +397,7 @@ import signal
 from analysis.paper_memory import store
 
 
-def finish(self, env_steps=None):
+def finish(self, env_steps=None, end_reason=None):
     os.kill(os.getpid(), signal.SIGKILL)
 
 
