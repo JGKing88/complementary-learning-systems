@@ -1038,8 +1038,14 @@ def _cmd_reinstall(args) -> int:
     if rep["install"]:
         print(f"install  {CONTRACT_PATH} -> {installed_path()}")
     for r in rep["restamped"]:
-        print(f"re-stamp {r['run_id']} ({r['status']}, kind {r['kind']}): "
+        how = ("its config under its kind" if r["check"] == "kind" else
+               "its config against its model's groups")
+        print(f"re-stamp {r['run_id']} ({r['status']}, kind {r['kind']}, {how}): "
               f"{r['from']} -> {rep['new_sha256']}")
+    for r in rep["unchecked"]:
+        print(f"unchecked {r['run_id']} ({r['status']}, kind None): re-stamped "
+              f"{r['from']} -> {rep['new_sha256']} without a config check, since the "
+              "contract pins nothing of a run with no kind")
     for r in rep["reruns"]:
         more = f" (and {len(r['problems']) - 1} more)" if len(r["problems"]) > 1 else ""
         print(f"rerun    {r['run_id']} ({r['status']}, kind {r['kind']}, under "
@@ -1054,8 +1060,8 @@ def _cmd_reinstall(args) -> int:
     for r in rep["unreadable"]:
         print(f"unreadable {r['run_id']}: {r['why']}")
     print(f"{rep['current']} run(s) already under {rep['new_sha256']}; "
-          f"{len(rep['restamped'])} re-stamped, {len(rep['reruns'])} need a rerun under "
-          "the new contract")
+          f"{len(rep['restamped'])} re-stamped, {len(rep['unchecked'])} re-stamped "
+          f"unchecked, {len(rep['reruns'])} need a rerun under the new contract")
     for v in rep["validated"]:
         more = f" (and {len(v['problems']) - 1} more)" if len(v["problems"]) > 1 else ""
         print(f"validate {v['run_id']}: "
