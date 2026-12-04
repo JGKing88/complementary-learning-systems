@@ -651,10 +651,19 @@ class CloneLearner:
         self.runner.block_start(k)
 
     def learn(self, batch, k: int) -> bool:
+        from hopfield_nav.continual.cost import COUNTER
+
         if float(batch.move_label_mask.sum()) == 0.0:
             self.n_skipped += 1
             return False
-        self.last_stats = self.runner.learn(batch, k)
+        before = COUNTER.snapshot()
+        stats = dict(self.runner.learn(batch, k))
+        # CloneRunner.learn reports COUNTER's running totals for the whole
+        # process; the record keeps this update's trunk steps, so it does not
+        # depend on what ran earlier in the process.
+        for key, total in COUNTER.snapshot().items():
+            stats[key] = float(total - before[key])
+        self.last_stats = stats
         self.n_updates += 1
         return True
 
