@@ -2485,7 +2485,8 @@ against the real store. The reviewer's dry run from ee9046e, under an
 audit hook, wrote nothing and decided "none, another link is live" for
 all four links.
 
-**Round 6, review fixes** (same branch, ebdd874). The review approved part
+**Round 6, review fixes** (ebdd874 on `pm-B8-watchdog-r6`, 429e11d on
+`pm-B8-watchdog-r6b`). The review approved part
 A with three should-fix items.
 1. `stop_end` anchored only on pm stop's `stopped` chain event. When that
    write failed (the review's f3: a full disk, then a second pm stop, which
@@ -2508,11 +2509,43 @@ A with three should-fix items.
    killed, and only `end_stopped` and `store.relabel_stopped` write cause
    `stopped`, both with status killed.
 Row 14 now says that a link dying before its `link_start` after a finish
-request is part B's case. test_watchdog.py has 130 tests. The 27 new mutants (`tools/mutate6b.py`: stop_end's anchor, the reviewer's procstart and stopend ones, and the audit hook, one per write kind) all died in a local run; the Slurm runs of the fast suite and all mutants are on `pm-B8-watchdog-r6b`.
+request is part B's case. test_watchdog.py had 130 tests. The 27 new
+mutants (`tools/mutate6b.py`: stop_end's anchor, the reviewer's procstart
+and stopend ones, and the audit hook, one per write kind) all died in a
+local run. The Slurm runs are on `pm-B8-watchdog-r6b`, below.
+
+**Round 6, part B** (branch `pm-B8-watchdog-r6b`: all of round 6 rebased
+onto B7 round 18 at 5b141d7, with no conflict).
+1. S2, the review's f1. `never_started` is now
+   `launcher.last_link_unstarted(run) == job`, the launcher's one rule, with
+   no Slurm call. A `finish_requested`, a `stop_lifted` or pm stop's
+   `scancel` between a link's submit and its end no longer turns a link
+   that never started into a resubmit that submit_link refuses (row 13).
+2. S1, round 17's probe. resubmit_link passes `own_cancel=job` to
+   submit_link when the state file records the watchdog's own stall cancel
+   of that job, in a dry run too, so a link that hung before its
+   link_start and that the watchdog cancelled is resubmitted (row 13). It
+   never reads that from sacct, where a person's scancel looks the same,
+   nor from the `submitted` event's `own_cancel`, which round 18 leaves out
+   when sacct fails (its N1).
+New tests: the review's f1 through `launcher.finish_run`; a pm stop whose
+scancel meets a node failure on a pending first link, lifted with nothing
+resumed (`stopped`, `scancel` and `stop_lifted` after the submit); each of
+the three events between a submit and the end, through decide_link_end;
+round 17's S1 probe with the launcher's sacct answering and failing, and
+a person's cancel of the new link after it; and resubmit_link's guard
+with no record, a dependency record, a stall record and a dry run.
+test_watchdog.py has 138 tests. The reviewer's round 17 probes both pass on
+this branch. Round 18's `test_probe_s1_launcher_half` now fails at its
+`unstarted_link(RID) == ("5001", "CANCELLED")` line, as it should: it
+records the state before part B, and the watchdog has since resubmitted
+job 5002. Two round 4 mutants named `never_started(events, job)`; their
+part B forms replace them (`tools/mutate6c.py`).
 
 **Proposed §0.4 rows.** Each row is how the code stands on
-`pm-B8-watchdog-r6` (on B7 round 17, 3d26ade); the coordinator decides.
-Rows 10, 12 and 13 change in round 6, and row 14 is new.
+`pm-B8-watchdog-r6b` (on B7 round 18, 5b141d7); the coordinator decides.
+Rows 10, 12 and 13 change in round 6, and row 14 is new. Part B changes
+rows 13 and 14 again.
 
 1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
    status.json and cancels nothing. It cancels a training only when 4 or
@@ -2661,25 +2694,39 @@ Rows 10, 12 and 13 change in round 6, and row 14 is new.
     time limit with no stop record: a scancel without pm stop) is reported
     once and left, whatever Slurm's end state, unless the watchdog sent that
     scancel itself for a stall; then it resubmits as before. A chain whose
-    last event is the `submitted` of a job with no `link_start`, where the
-    job is no longer live and the watchdog did not cancel it, is reported
-    once and left: pm launch and submit_link refuse it without `--resume`
-    (B7 round 17). Such a job that a node failure ended before its start was
-    resubmitted until round 4. Both reports name the command that continues
-    the run, `pm launch TRANCHE --resume RUN` with the run's tranche
-    (`launcher.resume_cmd`).
+    last link never started (`launcher.last_link_unstarted`, B7 round 18:
+    no `link_start` or `link_end` of the last submitted job, whatever else
+    follows its submit, such as a `finish_requested`, a `stop_lifted` or pm
+    stop's `scancel`), where the job is no longer live and the watchdog did
+    not cancel it, is reported once and left: pm launch and submit_link
+    refuse it without `--resume` (B7 round 17). Such a job that a node
+    failure ended before its start was resubmitted until round 4. Until
+    part B the watchdog needed the submit to be the chain's last event, so
+    a later event made it decide resubmit, which submit_link refused at
+    every pass: a person heard after 3 refusals, as "the resubmission failed
+    3 times", and the watchdog kept trying. When the watchdog cancelled
+    such a link itself for a stall (it hung before its `link_start`), its
+    resubmit passes the job as submit_link's `own_cancel` (B7 round 18),
+    and the launcher lets that end through; until part B submit_link
+    refused it at every pass, and a person heard after 3. The watchdog
+    knows its own cancels from its state file only, never from sacct (a
+    person's scancel reads the same) or from the `submitted` event's
+    `own_cancel`, which round 18 leaves out when sacct fails. Both reports
+    name the command that continues the run, `pm launch TRANCHE --resume
+    RUN` with the run's tranche (`launcher.resume_cmd`).
 14. **A person's finish (B7 round 17).** `pm finish` writes a
     `finish_requested` chain event and a request in the run, and no stop.
     The watchdog reads neither an end nor a stop in it: the run's links are
     watched and their ends decided as before. A link that dies after its
     `link_start`, before its trainer reads the request, is resubmitted (the
-    next link reads it and ends the run complete). Until part B, one that
-    dies before its `link_start`, with the `finish_requested` after its
-    `submitted`, is decided resubmit, `submit_link` refuses it as an
-    unstarted chain at every pass, and a person hears of it after 3 failed
-    submits (the review's f1). A training that ended through the finish
-    (outcome `training_done` with the finish, the manifest complete) needs
-    nothing.
+    next link reads it and ends the run complete). One that dies before
+    its `link_start`, with the `finish_requested` after its `submitted`,
+    never started (row 13): a person hears of it once. Until part B the
+    watchdog decided resubmit, `submit_link` refused it as an unstarted
+    chain at every pass, and a person heard of it after 3 failed submits,
+    with the wrong cause (the review's f1). A training that ended through
+    the finish (outcome `training_done` with the finish, the manifest
+    complete) needs nothing.
 
 ## Where code runs
 
