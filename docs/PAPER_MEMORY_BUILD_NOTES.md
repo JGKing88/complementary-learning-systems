@@ -350,9 +350,32 @@ holds what other builds and Jack need.
   bit and the rest agree within 1e-5 (largest 9.5e-7 on κ; 2.4e-7 on h and
   θ), from GEMM rounding at another batch shape.
 - Numerics. B13's training leaves cuDNN TF32 at torch's default (on); the
-  protocol turns TF32 off (`protocol.set_numerics`) for every model. On a GPU
-  the adapter therefore differs from a training lifetime at float level by
-  design. The GPU job records lifetimes both ways and reports both.
+  protocol turns TF32 off (`protocol.set_numerics`) for every model. The GPU
+  job recorded each checkpoint's batch-1 lifetime both ways, and both replay
+  bit for bit (below), so on an A100 the setting does not reach this model's
+  outputs.
+- Equivalence on a GPU (job 31606790, A100, snapshot pm-build-B14-15c1a5d,
+  `smoke/pm_build/B14/equiv_31606790/equivalence.json`). Five checkpoints
+  on tuning set 9001 of stream 42 (4 arenas, k = 10, 46 trials per
+  lifetime, the last lifetime stage's settings: no teacher, ε 0 for the
+  cloned arms and 0.1 for PPO): B13's main arm at 512 (`mem_31374327/h512_a1`)
+  and 2048 (`mem_31374328/h2048_a2`), the pilot's 2M checkpoint
+  (`T4-ictx-gru512-pilot-xi-s42/ckpts/navigate_s2M.pt`, read only), B15's
+  aided arm (`fork512_31522304/R`) and B16's PPO arm
+  (`costfull_31505352/h512`). For every one, the batch-1 lifetime (6520 to
+  8291 steps) replays bit for bit under the protocol's numerics and under
+  training's TF32, all 46 trial boundaries correct, and the xi tables equal
+  the field's lookup. At the checkpoints' own batch of 8 rows (8 rows each,
+  57k to 63k steps) the inputs stay bit for bit, every trial ends as the
+  collector's did, and the largest differences are 2.1e-5 on θ and κ and
+  5.8e-7 on h for the main, pilot and PPO arms, and 1.3e-4 on θ and 2.0e-4
+  on h for the aided arm, from batch-shape rounding carried through about
+  8000 steps of state. An evaluation episode from a copy of the state
+  replays bit for bit and leaves the state and the fingerprint unchanged
+  (4 arenas per checkpoint). The first attempt (job 31605440) stopped at a
+  device mismatch in the comparison itself (the collector keeps h_final on
+  the host); 15c1a5d fixed it with a GPU-only test, which passed in the
+  same job.
 - Store integration, as B11. Protocol run ids
   `T4-ictx-gru{H}-{arm}-s{seed}@{label}--{n}x{schedule}--p{seed}`; the parent
   at a step target or @final, read from the parent's record; the train kinds
@@ -454,7 +477,57 @@ checkpoint.
   whether it recognises an arena on return.
 - Cost. A probe plays 192 lifetimes of 30 x S episodes in one batch of 192
   rows, and the recognition episodes (40 per lifetime, 5 passes) in a second
-  batch. The probe smoke below gives the rate.
+  batch.
+- The probe smoke (job 31605449, A100, snapshot pm-build-B14-c05039f,
+  `smoke/pm_build/B14/probe_31605449/`): B13's 512 checkpoint as the smoke
+  training `smoke--T4-ictx-gru512-xi-s42` in a scratch store, run id
+  `smoke--T4-ictx-gru512-xi-s42@final--probe-arenaid-10`, tuning sets 9001
+  and 9002 (10 arenas), the design's 24 lifetimes per set (16 to train), 10
+  episodes per arena, 20 permutations. It completed in the store: 4800
+  episodes and 808,590 forward passes (rows) in 128.9 s, 480 recognition
+  episodes in 0.8 s, 0.09 GB of GPU memory. This weak model ran 168 steps
+  per episode on average, mostly to the cap. Its readouts show only that
+  the code runs (accuracy 1.00 on 160 scored block ends against chance
+  0.10). At its rate (about 6,300 row passes per second at 48 rows), a full
+  probe of a model this weak would take about 4.3 h at 100 episodes per arena
+  and 8.6 h at 200, over the 6 h job limit; a trained model's revisits are
+  several times shorter. If a probe needs it, running each test set in its
+  own job and pooling the states before `analyse` would cut the wall time
+  several fold; I have not built that.
+
+**B14: G2 and GPU sharing** (A100 80GB, snapshot pm-build-B14-c05039f,
+`ictx_jobs.py g2`, outside the store; B13's smoke checkpoints on test set 0
+of stream 42, timing only, no result read).
+
+- One 30 x 200 run: at width 512 (job 31605444), 5390 s (1.50 h), 6000
+  updates, 10.43M environment steps (1935 per second), 1.68M forward calls
+  carrying 10.44M rows, GPU peak 0.34 GB allocated and 0.60 GB reserved; at
+  2048 (job 31605445), 5760 s (1.60 h), 11.00M environment steps, 1.76M
+  calls, 1.35 GB allocated and 11.6 GB reserved (the caching allocator holds
+  blocks for each batch shape). Both models are weak, so most episodes run
+  to their caps (200 store, 100 evaluation), and these are close to the
+  longest a 30 x 200 run can take. Width barely matters: the run is bound by
+  per-step work on the host and by kernel launches, not by the GRU's size.
+- Sharing (job 31605447): 10 arenas x 20 episodes on test set 0, K identical
+  processes on one GPU, two CPU threads each. At 512 one process takes 152
+  s; two at once take 366 s each and four 648 to 671 s each, so the GPU's
+  total throughput falls to 0.83 and 0.92 of one process. At 2048: 179 s,
+  449 s, 844 to 863 s (0.80 and 0.83). nvidia-smi shows the GPU busy 85% of
+  the time on average over the job. So K = 1: one in-context protocol run per
+  GPU (without MPS). Memory never limits it.
+
+**B14: tests.** `tests/test_b14_incontext.py` (49, one GPU-only),
+`tests/test_b14_store.py` (15, one strict xfail on the store as it is),
+`tests/test_b14_probe.py` (19). At c05039f the fast suite (`pytest
+analysis/paper_memory/tests -m "not slow"`, login node) gave 1172 passed, 3
+skipped, 1 xfailed, and `test_protocol.py -m slow` 8 passed. With the store
+change applied to a copy of the tree, `test_store.py`, `test_score.py` and
+`test_b14_store.py` pass (after the commit that makes
+`b14_store_proposal.install` a no-op on a store that holds the change).
+No B14 test calls `monkeypatch.undo()`. The fast suite above ran before the
+coordinator's rule of 12-04 (export PM_ROOT and CLS_RUNS to scratch in the
+shell) with neither exported; the final run of the B14, launcher and
+protocol tests exported both.
 
 **B14: proposed runbook §0.4 rows.**
 
@@ -465,11 +538,14 @@ checkpoint.
 | 12-04 | a store-allowed episode is allowed only in an arena that has arrived (index at most the current block) | catches a driver that plays an arena early; k10pass's pass over earlier arenas needs the earlier ones | none |
 | 12-04 | evaluation copies the state and drops the copy, and per-update and block-end evaluation run batched from copies | plan §2.6: "every episode starts from a copy of its state at the end of the block, and the copy is discarded afterwards" | none |
 | 12-04 | k10pass is a schedule in the B6 driver (`run_k10pass`), not a separate script: trial t keyed (store, t, arena, 0), block-end update = the 1-based index of the block's last trial, no per-update evaluation, per_update.npz one row per trial with eval entries at their fill values | the contract and the run id already treat it as a schedule; one driver keeps keys, caps, fingerprints and the store in one place | a store change for B4/B5 (`tests/b14_store_proposal.py`); until then k10pass runs fail validation |
-| 12-04 | TF32 stays off at test for the in-context agent, although B13's training ran with cuDNN TF32 on (torch's default) | one numerics setting for every model (`set_numerics`); the difference is float-level | none |
+| 12-04 | TF32 stays off at test for the in-context agent, although B13's training ran with cuDNN TF32 on (torch's default) | one numerics setting for every model (`set_numerics`); on an A100 the batch-1 lifetimes replay bit for bit either way (job 31606790) | none |
 | 12-04 | `DEFAULT_DRIVER` gets `"ictx": "ictx"` (proposed, not applied) | the brief asked only for the DRIVERS line; without the default, a tranche row names `driver: ictx` | one line in `launcher.py` |
 | 12-04 | the noxi arm's equivalence is tested on CPU only | no noxi in-context checkpoint exists yet; the CPU test covers both arms at every family | rerun the GPU job on the first noxi checkpoint |
 | 12-04 | the arena-identity probe as pre-registered above: its own 24 lifetimes per test set in random orders, keys with episode 1000 + lifetime, 16 to train and 8 to score, ridge with λ = number of features, 100 within-lifetime permutations, decodable above the null's 99th percentile, recognition at blocks 9 and 29 after 1 and 5 passes | identity must be decoupled from block index, the regularisation fixed before any test-set state is seen, and the probe's episodes must not reuse protocol keys | none until a probe runs |
 | 12-04 | the probe uses the test sets (it is a readout, not a selection) and runs on the default schedule only | plan §2.7 asks it of the in-context agent's test behaviour; nothing is tuned on it | none |
+| 12-04 | K = 1: one in-context protocol run per GPU | two or four runs on one A100 lower its total throughput to 0.80 to 0.92 of one run (job 31605447) | none; MPS might change it |
+| 12-04 | G2 timed B13's smoke checkpoints on test set 0 of stream 42 outside the store, and the probe smoke used the tuning sets; no paper checkpoint touched a test set | G2 needs 30 arenas, which only test sets have; a smoke model's numbers mean nothing, so nothing can be selected on them | none |
+| 12-04 | the GPU equivalence job also replayed the pilot's 2M checkpoint (read only, tuning set 9001) | the only checkpoint with the paper's own training config so far | none |
 
 ## Run ids, parents and the store (B4, B5)
 
