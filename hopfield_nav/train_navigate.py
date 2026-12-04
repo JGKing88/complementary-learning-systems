@@ -1090,13 +1090,15 @@ def run_navigate(
                   flush=True)
         if is_lifetime and not is_sup:
             # B16 (runbook 7.4, D7): KL, clip fraction, entropy, value loss,
-            # success and the share of steps pinned against a wall, every
-            # update, on one line and in <save_dir>/lifetime_ppo.jsonl.
+            # success, the share of steps pinned against a wall and the
+            # pool's padding, every update, on one line and in
+            # <save_dir>/lifetime_ppo.jsonl.
             _rec = lifetime_ppo.record(
                 update=update, cum_env_steps=cum_env_steps,
                 env_steps=n_env_steps_now, arenas=n_life, losses=losses,
                 lifetime_summary=lt_now, walls=lifetime_ppo.wall_stats(rollouts),
-                replay=_replay, gate=gate)
+                replay=_replay, gate=gate,
+                pool=lifetime_ppo.pool_stats(ppo_rollouts))
             print(lifetime_ppo.format_line(_rec), flush=True)
             lifetime_ppo.append(cfg.save_dir, _rec)
 
