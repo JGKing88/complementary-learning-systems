@@ -1482,7 +1482,8 @@ def train_navigate(
         done = decode_pretrain.run(
             cfg, agent, field, rw.split, device, record_world=record_world,
             refresher=refresher, resume_ck=resume_ck,
-            beat=(None if pm is None else lambda _step: pm.beat(0, 0)))
+            beat=(None if pm is None else lambda _step: pm.beat(0, 0)),
+            world_extra=rw.extra)
         if pm is not None:
             if done["status"] == "link":
                 # A link that ended before its Slurm time limit: main's
