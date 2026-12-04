@@ -3,6 +3,7 @@
     scripts/pm watchdog [--once] [--dry-run]       # one pass, from a login node or a job
     scripts/pm watchdog --loop [--every 600]       # inside its own job, every 10 minutes
     scripts/pm watchdog --submit [--snapshot DIR]  # submit that job (pi_fiete, 1 CPU, 2 GB)
+        [--partition pi_fiete,ou_bcs_normal --time-min 1440]  # while pi_fiete drains
     scripts/pm status                              # summary of status/status.json
     scripts/pm ledger                              # GPU-hours by thread against allocation
     scripts/pm_watchdog.py ...                     # the same as `scripts/pm watchdog ...`
@@ -161,9 +162,13 @@ NODE_STATES = ("NODE_FAIL", "BOOT_FAIL")
 
 # Its own job (runbook §9): 1 CPU and 2 GB on pi_fiete, a limit that ends
 # before the maintenance window, and a successor it submits itself before
-# its limit (held to 21:00 when that falls in the window).
+# its limit (held to 21:00 when that falls in the window). pi_fiete has one
+# node; while it drains (node3807, "Epilog error", from 2026-12-03 15:59)
+# no watchdog job starts, so --partition adds others, with a --time-min
+# that each of them allows. The successor keeps both.
 WATCHDOG_NAME = "pm-watchdog"
 WATCHDOG_PARTITION = "pi_fiete"
+PARTITION_LIST = re.compile(r"^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$")
 WATCHDOG_CPUS = 1
 WATCHDOG_MEM_GB = 2
 WATCHDOG_TIME_MIN = 7 * 24 * 60    # pi_fiete's limit
@@ -1629,13 +1634,26 @@ def drop_watchdog_lock(me: Mapping) -> None:
 
 
 def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
-                  now: float | None = None, after: str | None = None) -> list[str]:
-    """The sbatch options of the watchdog's job: pi_fiete, 1 CPU, 2 GB, a
-    limit fitted around the maintenance window with the launcher's
-    fit_window (shortened to end before it, or held to its end)."""
+                  now: float | None = None, after: str | None = None,
+                  partition: str = WATCHDOG_PARTITION) -> list[str]:
+    """The sbatch options of the watchdog's job: pi_fiete unless
+    ``partition`` names others, 1 CPU, 2 GB, a limit fitted around the
+    maintenance window with the launcher's fit_window (shortened to end
+    before it, or held to its end). LaunchError for a partition list that
+    is not one, or a limit over a listed partition's cap
+    (launcher.PARTITION_MAX_MIN)."""
+    if not PARTITION_LIST.match(partition or ""):
+        raise launcher.LaunchError(f"--partition {partition!r} is not a comma-separated list of "
+                                   "partition names")
+    for part in partition.split(","):
+        cap = launcher.PARTITION_MAX_MIN.get(part)
+        if cap is not None and time_min > cap:
+            raise launcher.LaunchError(f"--time-min {time_min} exceeds {part}'s limit of {cap} "
+                                       "min; give a --time-min that every listed partition "
+                                       "allows")
     fit = launcher.fit_window(time_min, WATCHDOG_MIN_TIME_MIN,
                               now=_now_dt(time.time() if now is None else now))
-    args = [f"--job-name={name}", f"--partition={WATCHDOG_PARTITION}",
+    args = [f"--job-name={name}", f"--partition={partition}",
             f"--time={_hms(fit.time_min)}", f"--cpus-per-task={WATCHDOG_CPUS}",
             f"--mem={WATCHDOG_MEM_GB}G",
             f"--output={launcher.cls_paths.logs_dir() / 'pm_%j.out'}", "--open-mode=append",
@@ -1650,12 +1668,15 @@ def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
 def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float = EVERY_S,
                     after: str | None = None, dry_run: bool = False,
                     time_min: int = WATCHDOG_TIME_MIN, max_cycles: int | None = None,
+                    partition: str = WATCHDOG_PARTITION,
                     out: Callable[[str], None] = print) -> str | None:
     """Submit the watchdog's job from the snapshot ``code_dir`` (it must
     record its commit, GIT_COMMIT). Refuses while a live job has its name,
     unless that job is ``after`` (the one submitting its successor). A job
     given ``max_cycles`` stops after that many passes and submits no
-    successor (a smoke test's)."""
+    successor (a smoke test's). A ``partition`` or ``time_min`` other than
+    the default goes on the job's command line, so its successor asks for
+    the same."""
     code = launcher.tree_code(code_dir)
     if not code.get("snapshot") or not code.get("sha"):
         raise launcher.LaunchError(f"{code_dir} is not a code snapshot (scripts/snapshot_code.sh); "
@@ -1666,10 +1687,14 @@ def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float
     live = [j for j in launcher.live_named(jobs, name) if j != after]
     if live:
         raise launcher.LaunchError(f"a watchdog job {live} is live; nothing submitted")
-    args = watchdog_args(name=name, time_min=time_min, after=after)
+    args = watchdog_args(name=name, time_min=time_min, after=after, partition=partition)
     batch = {"batch": f"watchdog-{datetime.now():%Y%m%d-%H%M%S}", "code": code,
              "env": {k: os.environ[k] for k in ("PM_ROOT", "CLS_RUNS") if os.environ.get(k)}}
     command = ["scripts/pm", "watchdog", "--loop", "--every", f"{every_s:g}", "--job-name", name]
+    if partition != WATCHDOG_PARTITION:
+        command += ["--partition", partition]
+    if time_min != WATCHDOG_TIME_MIN:
+        command += ["--time-min", str(int(time_min))]
     if HEARTBEAT_STALE_S != DEFAULT_HEARTBEAT_STALE_S:
         command += ["--heartbeat-stale-min", f"{HEARTBEAT_STALE_S / 60:g}"]
     if max_cycles is not None:
@@ -1685,12 +1710,16 @@ def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float
 
 
 def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WATCHDOG_NAME,
-             max_cycles: int | None = None, out: Callable[[str], None] = print) -> int:
+             max_cycles: int | None = None, partition: str = WATCHDOG_PARTITION,
+             time_min: int = WATCHDOG_TIME_MIN, out: Callable[[str], None] = print) -> int:
     """The watchdog's job: a pass every ``every_s``, and before the job's
     limit a successor that starts when this job ends (held to the end of
-    the maintenance window when it falls in it). A SIGTERM or SIGINT (a
-    person's scancel) ends the loop with no successor, and so does
-    ``max_cycles`` (a bounded run, such as a smoke test's job)."""
+    the maintenance window when it falls in it), on ``partition`` with a
+    limit of ``time_min``. A SIGTERM or SIGINT (a person's scancel) ends
+    the loop with no successor, and so does ``max_cycles`` (a bounded run,
+    such as a smoke test's job). Only a job named ``name`` chains a
+    successor: a loop run by hand inside an interactive job (SLURM_JOB_ID
+    set, its name "bash") ends with that job and submits none."""
     stop: list[int] = []
 
     def on_signal(signum, frame):
@@ -1711,11 +1740,12 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
             if max_cycles is not None and n >= max_cycles:
                 break
             if end is not None and time.time() > end - SUCCESSOR_MARGIN_S:
-                if max_cycles is None and not dry_run and os.environ.get("SLURM_JOB_ID"):
+                if (max_cycles is None and not dry_run and os.environ.get("SLURM_JOB_ID")
+                        and os.environ.get("SLURM_JOB_NAME") == name):
                     try:
                         submit_watchdog(code_dir=launcher.REPO_ROOT, name=name,
                                         every_s=every_s, after=os.environ["SLURM_JOB_ID"],
-                                        out=out)
+                                        partition=partition, time_min=time_min, out=out)
                     except launcher.LaunchError as exc:
                         out(f"pm watchdog: NO SUCCESSOR, a person must submit one "
                             f"(scripts/pm watchdog --submit): {exc}")
@@ -1813,11 +1843,12 @@ def _cmd_watchdog(args) -> int:
                 code_dir = Path(code["snapshot"])
             submit_watchdog(code_dir=code_dir, name=args.job_name, every_s=args.every,
                             dry_run=args.dry_run, time_min=args.time_min,
-                            max_cycles=args.max_cycles)
+                            max_cycles=args.max_cycles, partition=args.partition)
             return 0
         if args.loop:
             return run_loop(every_s=args.every, dry_run=args.dry_run, name=args.job_name,
-                            max_cycles=args.max_cycles)
+                            max_cycles=args.max_cycles, partition=args.partition,
+                            time_min=args.time_min)
         lock = None if args.dry_run else take_watchdog_lock()
         try:
             Watchdog(dry_run=args.dry_run).cycle()
@@ -1845,12 +1876,16 @@ def register(subparsers) -> None:
     w.add_argument("--every", type=float, default=EVERY_S, help="seconds between passes")
     w.add_argument("--max-cycles", type=int, default=None, help="stop after this many passes")
     w.add_argument("--submit", action="store_true", help="submit the watchdog's job "
-                   "(pi_fiete, 1 CPU, 2 GB) from a code snapshot")
+                   "(1 CPU, 2 GB, on --partition) from a code snapshot")
     w.add_argument("--snapshot", help="with --submit: an existing snapshot to run from")
     w.add_argument("--job-name", default=WATCHDOG_NAME, help="the watchdog job's name")
     w.add_argument("--time-min", type=int, default=WATCHDOG_TIME_MIN,
                    help="with --submit: the job's time limit in minutes (fitted around the "
-                        "maintenance window)")
+                        "maintenance window); its successors ask for the same")
+    w.add_argument("--partition", default=WATCHDOG_PARTITION,
+                   help="with --submit: the job's partitions, comma-separated (default "
+                        f"{WATCHDOG_PARTITION}, one node; add others while it drains, with a "
+                        "--time-min each allows); its successors ask for the same")
     w.add_argument("--heartbeat-stale-min", type=float, default=None,
                    help=f"minutes after which a heartbeat is stale (the runbook's rule: "
                         f"{DEFAULT_HEARTBEAT_STALE_S / 60:g}); only a smoke test shortens it")
