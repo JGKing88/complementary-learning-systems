@@ -4866,8 +4866,8 @@ def test_a_fork_that_meets_parent_retired_at_its_finish_never_beats_complete(mon
     """Round 13 item 12: TrainingHook.finish writes the complete heartbeat
     only after the move to complete. A fork whose parent retired the file it
     forked meets ParentRetired at that move: the run ends failed and its
-    heartbeat says failed, not complete. A finish that succeeds writes the
-    complete heartbeat into the read-only directory and leaves it read-only."""
+    heartbeat says failed, not complete. The finish that succeeds is the
+    next test (round 14 item 12)."""
     monkeypatch.setenv("SLURM_JOB_ID", "111")
     monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
     f = make_dpre()
@@ -4887,6 +4887,40 @@ def test_a_fork_that_meets_parent_retired_at_its_finish_never_beats_complete(mon
     assert hb["state"] == "failed" and hook.heartbeat._thread is None
     hook.fail("ParentRetired: as raised above")                  # the trainer's except
     assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
+
+
+def test_a_fork_that_finishes_writes_its_complete_heartbeat_into_a_read_only_dir(monkeypatch):
+    """Round 13 item 12, the finish that succeeds (round 14 item 12): the
+    move to complete makes the run directory read-only while the heartbeat
+    still says running, and only then does TrainingHook.finish write the
+    complete heartbeat, into the read-only directory, which stays
+    read-only."""
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    f = make_dpre()
+    d = paths.run_dir(FORK)
+    cfg = aided_config(42, f)
+    cfg["seed"], cfg["arena_stream"], cfg["save_dir"] = 42, stream_file(42), str(d / "ckpts")
+    store.plan_run(FORK, "training", {"config": cfg, "contract_kind": "ictx-aided-train"})
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(5, 1_000_000)
+    real, seen = store.set_status, {}
+
+    def set_status(run, status, **kw):
+        out = real(run, status, **kw)
+        if status == "complete":
+            seen["state"] = json.loads((d / store.HEARTBEAT).read_text())["state"]
+            seen["writable"] = bool(os.stat(d).st_mode & stat.S_IWUSR)
+        return out
+
+    monkeypatch.setattr(store, "set_status", set_status)
+    hook.finish(env_steps=1_000_000)
+    assert seen == {"state": "running", "writable": False}       # at the move
+    assert store.read_manifest(FORK)["status"] == "complete"
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "complete"
+    assert hook.heartbeat._thread is None
+    assert not os.stat(d).st_mode & stat.S_IWUSR
 
 
 def test_a_fork_with_a_live_writer_is_left_to_it(monkeypatch):
