@@ -4378,6 +4378,25 @@ def test_runs_refuses_a_complete_row_whose_verdict_or_summary_changed(monkeypatc
     assert results.runs(run_id=later)["status"].tolist() == ["planned"]
 
 
+def test_table_refuses_a_filter_that_would_override_its_selection():
+    """Round 14 item 8: table() selects complete, validated valid protocol
+    runs with a summary itself. A caller's filter on kind, status, valid or
+    has_summary would override that (valid=False returned invalid runs), so
+    it is refused, whatever its value; runs() still filters on them."""
+    rid = contract_protocol_run()
+    score.score(rid)
+    assert store.validate(rid).valid
+    store.write_index()
+    for kw in ({"valid": False}, {"valid": True}, {"status": "failed"},
+               {"has_summary": False}, {"kind": ["protocol", "smoke"]}):
+        with pytest.raises(ValueError, match=re.escape(
+                f"table() takes no filter on {sorted(kw)}: it selects complete, "
+                "validated valid protocol runs with a summary itself")):
+            results.table(model="iw", **kw)
+    assert results.table(model="iw")["run_id"].unique().tolist() == [rid]
+    assert results.runs(valid=True, status="complete")["run_id"].tolist() == [rid]
+
+
 def test_a_superseded_run_with_a_subdirectory_is_planned_again(tmp_path):
     """Round 12 item 3a: make_readonly took the write bit off a complete
     run's subdirectory, and moving a directory rewrites its "..". The

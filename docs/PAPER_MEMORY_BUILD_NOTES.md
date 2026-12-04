@@ -509,7 +509,11 @@ decision for Jack):
   `runs()` also raises it for an index without the column. Each matching
   manifest costs about 4.6 ms on the pool (the coordinator's measure, round
   13), so `table()` drops tuning runs before the re-check (round 13 item
-  7), and an unfiltered `runs()` over 3,000 runs takes about 14 s. `score.score` refuses a superseded run
+  7), and an unfiltered `runs()` over 3,000 runs takes about 14 s.
+  `table()` refuses a caller's filter on the columns it selects on itself
+  (round 14 item 8, `results.TABLE_SELECTS`: kind, status, valid,
+  has_summary), since one would override its selection (`valid=False`
+  returned invalid runs). `score.score` refuses a superseded run
   (`store.Superseded`), and `pm score --all` lists it as left out. The validator gives a warning
   (`superseded: ...`), not a problem, and checks the kept file the run read.
 - Each superseded run, complete, failed or killed, may be planned again on
