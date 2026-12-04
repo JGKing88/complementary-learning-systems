@@ -1728,6 +1728,139 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 17 (branch `pm-B7-launcher-r17`, from 40387f7). Each change has a test
+in `tests/test_launcher.py` (the store call in `tests/test_store.py`) that
+fails when the change is reverted; `smoke/pm_build/B7/tools/mutants_r17.py`
+reverts each one in turn (its output is `mutants_r17.out` next to it).
+Where round 16's notes below say otherwise (a stop's cause, a resumed
+protocol stop counting toward KILL_LIMIT, pm launch resuming a chain whose
+pending link was cancelled), these hold.
+
+- A stopped protocol run ends with cause `stopped` (item 10, option b). B6's
+  driver catches the SIGTERM a worker sends for a stop and records killed,
+  cause signal, before the worker reads the stop. The worker's `_finish`
+  now relabels that end through a new store call,
+  `store.relabel_stopped(run, reason, job)`. The manifest's `end_cause`
+  becomes `stopped` and its reason the stop's, and the history gains an
+  entry at killed with `stop_relabeled` (the cause and reason it replaced).
+  `stop_relabeled` is in `store.NOTE_ENTRIES`, so `resume_mark_answers` and
+  `_pending_in_store` pass over the entry. The store's own `_uncounted_end`
+  then keeps the re-plan out of both caps, and no launcher path passes
+  `beyond_limit`. protocol.py is unchanged, and the store gains one
+  function. The launcher relabels only an end the stop caused
+  (`stop_ended`): the worker sent the SIGTERM for the stop
+  (`_Child.stop_sent`, which holds even when the driver's node clock is
+  behind the login node's), or the end came at or after the stop's time. A
+  run preempted and then stopped keeps cause signal. The same
+  `end_stopped` runs wherever a stop meets a run: a worker's claim (the
+  worker that sent the SIGTERM died before its `_finish`), a link's end (a
+  trainer that catches SIGTERM; train_navigate does not, the fake trainer's
+  `--catch_sigterm 1` does), pm stop and pm launch --resume. The test runs
+  KILL_LIMIT + 1 stop and resume cycles, and the store never refuses.
+- pm stop abandons a run (item 1). The module docstring, `pm stop --help`
+  and pm stop's output for a training say that a stopped training is
+  killed and that the store tests none of its checkpoints until it is
+  resumed, and name `pm finish` for ending a training on purpose.
+  `parent_wait` names a stop on the parent in every branch ("its parent
+  training T is killed: stopped by a person (...). Nothing continues the
+  parent but a person (`pm launch TRANCHE --resume T`)"); the dead-parent
+  reason then names no watchdog resubmit.
+- Old-code chains (item 2). After its wait, `_stop_training` reads squeue
+  again and cancels any link of the run that was not in its first
+  snapshot, until none appears, and only then marks the run killed. When
+  the run's recorded commit does not contain 3c56451 (B7 round 16's first
+  commit, `STOP_SINCE`; `code_has` asks `git merge-base --is-ancestor`), pm
+  stop says the code predates round 16 and asks for one more look at
+  squeue. When git cannot place the commit, it says that instead.
+- The six behaviours the round 16 mutants left untested (item 3) now have
+  tests:
+  - r01: a worker that meets a stop on a run a live hand job holds sends
+    the file back to todo/ and leaves the run running; once the job is gone
+    it marks the run killed, cause stopped. The code was correct.
+  - r03: `_finish` marks a run its driver left running killed with the
+    stop's reason and cause. The code was correct.
+  - r13: `_resume_stopped_protocol` requeues only a done/ file with outcome
+    stopped. The code was correct; it now prints a `left` line for a file
+    it keeps.
+  - r02 and r14: one path was wrong. `_finish` and `run_link` already
+    recorded complete for a run that completed despite a stop, but a worker
+    that claimed a complete run with a stop record sent it to done/ as
+    stopped. All of them now record complete and lift the stop as moot
+    (item 7).
+  - r04: `_pending_in_store` no longer accepts the same end for another
+    attempt.
+- Wait lines (item 4). pm launch prints one wait line per class with its
+  count and an example, in the order of `WAIT_CLASSES`: parent_dead,
+  parent_stopped, stopped, held, parent_retired, parent_writing,
+  parent_final, parent_status. The classes come from `cannot_start_class`
+  and `parent_wait_class`; `_cannot_start` and `parent_wait` keep their
+  text.
+- Hints name the tranche (item 5). `resume_cmd(run)` gives `pm launch
+  TRANCHE --resume RUN` with the tranche from the run's training record or
+  queue file, else the word TRANCHE. `_stopped_note`, the wait_for note,
+  the dead-parent reason, the unstarted-link refusal and pm finish use it.
+- `--resume` of a stopped training whose end the stop did not cause (item
+  6). A failed training, or one killed before the stop, has its stop lifted
+  and gets no resume mark: pm launch prints that `pm resume RUN --reason
+  TEXT` answers that end (runbook §9.3), and submits nothing. A training
+  the stop killed (cause stopped, or a signal end at or after the stop,
+  relabelled first) gets the mark as before.
+- Stop records on runs that completed anyway (item 7). The run reads
+  complete, and its stop record moves to `stops/lifted/` with `"moot":
+  true` and the why "the run completed anyway (...), so the stop is moot"
+  (`moot_stop`). `_finish`, a worker's claim, a link's end (training_done,
+  with a note) and start, and pm launch all do this; a training's chain
+  gets a `stop_lifted` event with `moot`. When the record cannot be moved
+  (an OSError), the run still reads complete, stderr says so, and the next
+  reader lifts it.
+- The re-plan after a resumed stop (item 8). `_plan_again`'s reason reads
+  "pm worker J plans it again after a person's stop: it was killed by pm
+  stop (REASON), and WHO lifted the stop at TIME (pm launch --resume lifted
+  its pm stop)". It is chosen when the run's cause is stopped or the queue
+  file's last `requeued` entry carries `lifted_stop`, which
+  `_resume_stopped_protocol` now writes.
+- pm finish (item 9). `pm finish RUN --reason TEXT` (`finish_run`) refuses,
+  with nothing recorded, each of these:
+  - a protocol run, or a planned or complete training;
+  - the kinds `store.finish_refusal` names, with its message;
+  - a trainer outside `FINISH_ENTRIES` (train_navigate only);
+  - a run whose recorded commit does not contain b024b0b (B4/B5 round 15's
+    finish commit, `FINISH_SINCE`), or that git cannot place. The message
+    names a plain scancel of the live link as the way to end the run with
+    testable step targets, and says pm stop would leave them untestable.
+    9ff3b74, the code of the 4 live trainings, does not contain b024b0b
+    (tested against this repository);
+  - a training with no running link and no resume point: its next link
+    starts from update 0, which removes the request.
+  Otherwise it calls `store.request_finish`, writes a `finish_requested`
+  chain event, and prints what it recorded and when the run ends: at the
+  running link's next update boundary; at once when a pending link starts;
+  after `pm resume` for a failed or killed run; after `--resume` lifts a
+  stop. The link that ends the run records outcome `training_done` with
+  `finish` and a note; pm launch prints a pending request as a note and a
+  finished run as "complete (ended on a person's finish, ...)". A finish
+  writes nothing to `queue/stops/`. The fake trainer reads requests as
+  train_navigate does.
+- Unstarted links (item 11). `submit_link` refuses, unless `resume`, a
+  chain whose last `submitted` link has no `link_start` or `link_end` of its
+  job and that sacct reports CANCELLED, NODE_FAIL or BOOT_FAIL
+  (`unstarted_link`, `UNSTARTED_ENDS`). pm launch passes `resume` only for
+  runs named in `--resume`, and a dry run shows the refusal. The watchdog's
+  call refuses too, so it cannot retry a node failure forever. A link's own
+  successor (`after`) is not checked. When sacct cannot answer, or reports
+  any other state, the link is submitted as before.
+- For B8: a `finish_requested` chain event and a link_end with `finish`
+  are a person's finish, never a stop. A `stop_lifted` chain event with
+  `moot` means the run completed despite a stop. `submit_link` raises
+  `LaunchError` for an unstarted last link (`launcher.unstarted_link(run)`
+  says which job and state).
+- For B5: the store changes are `relabel_stopped` (with
+  `test_a_signal_end_a_persons_stop_sent_is_relabelled_stopped`) and
+  `stop_relabeled` in NOTE_ENTRIES. `relabel_stopped` refuses an empty
+  reason, a run that is not killed, and a killed run whose cause is not
+  signal; a run already stopped comes back unchanged. It checks only the
+  end, and the caller decides that the stop sent the signal.
+
 Round 16 (branch `pm-B7-launcher-r16`, from 9ff3b74). Each item has a test
 in `tests/test_launcher.py` that fails when the change is reverted; the
 mutant script `smoke/pm_build/B7/tools/mutants_r16.py` reverts each one in

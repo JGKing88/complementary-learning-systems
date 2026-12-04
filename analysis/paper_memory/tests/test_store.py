@@ -5225,6 +5225,56 @@ def test_a_persons_stop_and_its_resume_count_toward_no_cap(monkeypatch, tmp_path
     assert store._resubmissions(m, ("killed",)) == []
 
 
+def test_a_signal_end_a_persons_stop_sent_is_relabelled_stopped():
+    """B7 round 17 item 10 (the round 15 review's S1): a protocol driver
+    records the SIGTERM a worker sends for a pm stop as killed, cause
+    signal, before the worker reads the stop. relabel_stopped makes it
+    cause stopped with a note entry that keeps the old cause and reason, so
+    planning it again past KILL_LIMIT counts toward no cap, a resume mark
+    still answers the end itself, and --beyond-limit is refused. Anything
+    but a killed run with cause signal (or stopped, unchanged) is refused."""
+    prot = "smoke--T0-toy-noxi-s7@final--2x2--p0"
+    store.plan_run(prot, "smoke", {"config": {"a": 1}})
+    with pytest.raises(store.StoreError, match="only a killed run whose cause is signal"):
+        store.relabel_stopped(prot, "pm stop (test)")            # planned
+    for i in range(store.KILL_LIMIT + 1):
+        store.set_status(prot, "running", job=str(400 + i))
+        store.set_status(prot, "killed", reason="signal 15 (Slurm time limit or scancel)",
+                         cause="signal")                         # the driver's own record
+        before = store.read_manifest(prot)
+        end = store.resume_mark_answers(before)
+        problems = store.validate(prot, write=False).problems
+        with pytest.raises(store.StoreError, match="needs the stop's reason"):
+            store.relabel_stopped(prot, "  ")
+        m = store.relabel_stopped(prot, f"pm stop {i}", job="7001")
+        assert store.end_cause(m) == "stopped" and m["reason"] == f"pm stop {i}"
+        note = m["history"][-1]
+        assert note["status"] == "killed" and note["job"] == "7001"
+        assert note["stop_relabeled"] == {"cause": "signal",
+                                          "reason": "signal 15 (Slurm time limit or scancel)"}
+        assert store.resume_mark_answers(m) == end               # the note leaves the end
+        assert store.read_manifest(prot) == m
+        assert store.relabel_stopped(prot, "again") == m         # already stopped: unchanged
+        assert store.validate(prot, write=False).problems == problems
+        with pytest.raises(store.StoreError, match="ended with cause stopped"):
+            store.plan_run(prot, "smoke", {"config": {"a": 1}}, reason="x", beyond_limit=True)
+        m = store.plan_run(prot, "smoke", {"config": {"a": 1}}, reason=f"lifted {i}")
+        assert m["history"][-1]["stopped"]["time"] == end["time"]
+    assert store._resubmissions(m, ("killed",)) == []
+    # Other ends are not a stop's.
+    store.set_status(prot, "running", job="500")
+    with pytest.raises(store.StoreError, match="is running; only a killed run"):
+        store.relabel_stopped(prot, "pm stop (test)")
+    store.set_status(prot, "killed", reason="found running; its job is gone", cause="lost")
+    with pytest.raises(store.StoreError, match="is killed with cause lost; only"):
+        store.relabel_stopped(prot, "pm stop (test)")
+    store.plan_run(prot, "smoke", {"config": {"a": 1}}, reason="after lost")
+    store.set_status(prot, "running", job="501")
+    store.set_status(prot, "failed", reason="RuntimeError (test)", cause="raised")
+    with pytest.raises(store.StoreError, match="is failed with cause raised; only"):
+        store.relabel_stopped(prot, "pm stop (test)")
+
+
 # ---------------------------------------------------------------------------
 # Round 15 item 2: a person's finish
 # ---------------------------------------------------------------------------

@@ -2957,11 +2957,13 @@ def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) ->
 
 
 # History entries that record something at the run's current status
-# without moving it: a refused start's rename (``retired_rename_refused``)
-# and a contract re-stamp (``contract_restamped``, ``reinstall_contract``).
-# resume_mark_answers passes over them, and so do the refusal counts
-# (``_streak``: start_refusals and the retired-rename count).
-NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped")
+# without moving it: a refused start's rename (``retired_rename_refused``),
+# a contract re-stamp (``contract_restamped``, ``reinstall_contract``) and a
+# signal end relabelled as a person's stop (``stop_relabeled``,
+# ``relabel_stopped``, B7 round 17). resume_mark_answers passes over them,
+# and so do the refusal counts (``_streak``: start_refusals and the
+# retired-rename count).
+NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped", "stop_relabeled")
 
 
 def resume_mark_answers(m: Mapping) -> dict:
@@ -3036,6 +3038,46 @@ def _read_mark(d: Path) -> dict | None:
     except ValueError as exc:
         raise StoreError(f"{d / RESUME_MARK} is not JSON ({exc})") from None
     return rec if isinstance(rec, dict) else None
+
+
+def relabel_stopped(run: str | os.PathLike, reason: str, job: str | None = None) -> dict:
+    """Relabel killed run ``run``'s end from cause ``signal`` to cause
+    ``stopped``, because a person's stop sent that signal (`pm stop`,
+    launcher.person_stop), and return the manifest (B7 round 17 item 10, the
+    round 15 review's S1). A protocol driver catches the SIGTERM that a
+    worker sends for a stop and records killed with cause ``signal`` before
+    the worker reads why. That end would count toward KILL_LIMIT, and a
+    stopped end counts toward no cap (UNCOUNTED_CAUSES). The manifest's
+    ``end_cause`` becomes ``stopped`` and its ``reason`` becomes ``reason``.
+    The history gains an entry at killed with ``stop_relabeled`` (one of
+    NOTE_ENTRIES), which holds the cause and reason it replaced, so
+    resume_mark_answers still answers the end itself. The caller decides
+    that the stop sent the signal; the store checks only the end. A run
+    already killed with cause stopped comes back unchanged. StoreError for
+    an empty reason, a run that is not killed, and a killed run whose cause
+    is not signal."""
+    if not (isinstance(reason, str) and reason.strip()):
+        raise StoreError(f"{run}: relabelling an end as a person's stop needs the stop's "
+                         "reason")
+    d = run_path(run)
+    m = read_manifest(d)
+    rid, cause = m["run_id"], end_cause(m)
+    if m["status"] == "killed" and cause == "stopped":
+        return m
+    if m["status"] != "killed" or cause != "signal":
+        raise StoreError(f"{rid} is {m['status']}" + (f" with cause {cause}" if cause else "")
+                         + "; only a killed run whose cause is signal is relabelled as a "
+                         "person's stop")
+    old = m.get("reason")
+    m["end_cause"], m["reason"] = "stopped", reason.strip()[:2000]
+    m["history"].append({
+        "status": "killed", "time": now_iso(), "job": str(job) if job else None,
+        "env_steps": None, "cause": "stopped",
+        "reason": (f"the signal that ended it came from a person's stop, so its cause is "
+                   f"stopped, not signal: {reason.strip()[:2000]}"),
+        "stop_relabeled": {"cause": cause, "reason": old}})
+    atomic_write_json(d / MANIFEST, m)
+    return m
 
 
 # ---------------------------------------------------------------------------
