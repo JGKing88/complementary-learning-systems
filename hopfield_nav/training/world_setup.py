@@ -73,6 +73,36 @@ def setup_world(cfg: TrainConfig, encoder, embed_dim, rng, role: str = "train",
     return build_world(field, envs, placement="spread", size=cfg.env.size)
 
 
+# B15: the key under which ``world.json``'s diagnostics name the synthetic
+# domain a decode pretraining trained the weights on. ``split.used`` names only
+# arenas an update trained on, and the pretraining trains on none.
+SYNTHETIC_DOMAIN_KEY = "decode_pretrain"
+
+
+def inherited_synthetic_domain(parent_ckpt: str | None) -> dict | None:
+    """The synthetic domain a decode pretraining in the parent's lineage
+    trained on, read from the parent's ``world.json``; ``None`` if it names
+    none.
+
+    Carried down the chain as ``split.used`` is: a fork or continuation of
+    the pretraining writes it into its own ``world.json``, so an in-region
+    held-out evaluation built from any descendant's record sees that the
+    weights read xi across the training rectangle."""
+    import json
+    import os
+
+    if not parent_ckpt:
+        return None
+    src_dir = (parent_ckpt if os.path.isdir(parent_ckpt)
+               else os.path.dirname(parent_ckpt))
+    src = os.path.join(src_dir, "world.json")
+    if not os.path.exists(src):
+        return None
+    with open(src) as f:
+        diag = json.load(f).get("split", {}).get("diagnostics", {})
+    return diag.get(SYNTHETIC_DOMAIN_KEY)
+
+
 def inherited_used(parent_ckpt: str | None) -> dict | None:
     """The ancestor's trait union, read from its ``world.json``.
 
@@ -381,10 +411,17 @@ def setup_run_world(
             raise SystemExit(f"  ERROR [{where}]: {format_preflight(pre)}")
         print(format_preflight(pre), flush=True)
 
+    extra = {}
+    synthetic = inherited_synthetic_domain(parent_ckpt)
+    if synthetic is not None:
+        extra[SYNTHETIC_DOMAIN_KEY] = synthetic
+        print(f"  inheriting the synthetic domain of the decode pretraining "
+              f"{synthetic.get('run')}: xi cells {synthetic.get('xi_cells')}",
+              flush=True)
     return RunWorld(worlds=worlds, eval_world=eval_world, split=split,
                     field=field, kind=kind, refresher=refresher, preflight=pre,
                     cfg=cfg, encoder_ident=encoder_ident,
-                    parent_ckpt=parent_ckpt)
+                    parent_ckpt=parent_ckpt, extra=extra)
 
 
 def stream_fork_absorb(split: GeneratedSplit, inherited: dict,
