@@ -336,7 +336,10 @@ block in `config.py` with a comment naming the build, and keep edits to
   and the run stays planned for the next start. The refusal after
   `store.START_REFUSALS` (3) in a row moves it to failed with cause
   `refused`, and only a person plans it again. `store.start_refusals(m)`
-  reads the count (0 after any other entry). A start that a signal
+  reads the count (0 after any other entry; since round 14 item 6 it
+  passes over `store.NOTE_ENTRIES`, so a contract re-stamp between two
+  refusals does not reset it, and nor does it reset the retired-rename
+  count). A start that a signal
   interrupted, a RunBusy, or any other error leaves the run planned with
   nothing logged. B7 reads `start_refusals(m)` to report a run that keeps
   being refused, and `end_cause(m) == "refused"` for the failed end, which

@@ -5454,3 +5454,51 @@ def test_resume_mark_answers_skips_the_entries_that_do_not_move_the_run(monkeypa
     store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
     m = store.read_manifest(rid)
     assert m["status"] == "running" and m["history"][-1]["resume"]["by"] == mark["by"]
+
+
+def _restamp_note(run):
+    """A contract re-stamp's history entry, written as reinstall_contract
+    writes one, at the run's current status."""
+    d = store.run_path(run)
+    m = store.read_manifest(d)
+    m["history"].append({"status": m["status"], "time": store.now_iso(), "job": None,
+                         "env_steps": None, "reason": "contract reinstalled",
+                         "contract_restamped": {"from": "a", "to": "b"}})
+    store.atomic_write_json(d / store.MANIFEST, m)
+
+
+def test_a_contract_re_stamp_does_not_end_a_refusal_streak(monkeypatch):
+    """Round 14 item 6: start_refusals and the retired-rename count pass over
+    NOTE_ENTRIES, so a contract re-stamp between two refusals does not reset
+    the count: a planned protocol run refused twice, re-stamped, then
+    refused again is at 3, and the next refusal fails it; a training's
+    start refused twice for a rename, re-stamped, then refused again is
+    refused for the third time, and the next start fails. Any other entry
+    still ends a streak."""
+    rid = contract_protocol_run(complete=False)
+    for _ in range(2):
+        store.refuse_start(rid, "the parent file is not the one its training recorded")
+    _restamp_note(rid)
+    assert store.start_refusals(store.read_manifest(rid)) == 2
+    m = store.refuse_start(rid, "the parent file is not the one its training recorded")
+    assert store.start_refusals(m) == 3 and m["status"] == "planned"
+    m = store.refuse_start(rid, "the parent file is not the one its training recorded")
+    assert (m["status"], store.end_cause(m)) == ("failed", "refused")
+    assert "refused 4 times in a row" in m["reason"]
+
+    toy = "smoke--T0-toy-noxi-s7"
+    store.plan_run(toy, "smoke", {"config": {"anything": 1}})
+    d = store.run_path(toy)
+    busy = OSError(16, "Device or resource busy")
+    for n in (1, 2):
+        with pytest.raises(store.RetiredFileBusy, match=f"refusal {n} of 3 in a row"):
+            store._retired_rename_refused(d, store.read_manifest(d), busy, None)
+    _restamp_note(toy)
+    with pytest.raises(store.RetiredFileBusy, match="refusal 3 of 3 in a row"):
+        store._retired_rename_refused(d, store.read_manifest(d), busy, None)
+    with pytest.raises(store.RetiredRenameFailed, match="after 3 starts in a row"):
+        store._retired_rename_refused(d, store.read_manifest(d), busy, None)
+    m = store.read_manifest(d)
+    m["history"].append({"status": "planned", "time": store.now_iso(), "job": None,
+                         "env_steps": None, "reason": "something that moves nothing else"})
+    assert store._streak(m, "retired_rename_refused") == 0
