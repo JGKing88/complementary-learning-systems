@@ -2276,6 +2276,29 @@ def test_the_table_reads_test_set_runs_unless_asked_for_tuning_runs():
         results.table(model="iw", final=False)
 
 
+def test_the_table_filters_out_tuning_runs_before_it_reads_a_manifest(monkeypatch):
+    """Round 13 item 7: table() applies its test-set filter before the
+    re-check, so table(model="iw") never reads a tuning run's manifest."""
+    test = contract_protocol_run()
+    tune = contract_protocol_run("T2-iw-ewc-pre-noxi-s42@final--10x10--p9001--g07")
+    for rid in (test, tune):
+        score.score(rid)
+        assert store.validate(rid).valid, rid
+    store.write_index()
+    real, read = store.read_manifest, []
+
+    def recording(run):
+        read.append(Path(run).name)
+        return real(run)
+
+    monkeypatch.setattr(store, "read_manifest", recording)
+    assert results.table(model="iw")["run_id"].unique().tolist() == [test]
+    assert test in read and tune not in read
+    read.clear()
+    assert set(results.table(model="iw", tuning=True)["run_id"]) == {test, tune}
+    assert tune in read
+
+
 def test_with_nonpaper_the_table_keeps_smoke_and_regression_runs_whatever_final():
     """B6 plans the Fig 3 regression as a regression run; table's test-set
     filter is for paper runs."""
