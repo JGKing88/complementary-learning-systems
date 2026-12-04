@@ -3954,7 +3954,8 @@ def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch
     m = store.read_manifest(NATIVE)
     assert m["status"] == "planned" and "retired_path" not in m["retired_checkpoints"][-1]
     assert f.exists()
-    with pytest.raises(OSError, match="Input/output error"):
+    # Round 12 item 3d: the start is RetiredFileBusy, a RunBusy, not an OSError.
+    with pytest.raises(store.RetiredFileBusy, match="Input/output error"):
         store.set_status(NATIVE, "running", job="13")
     assert store.read_manifest(NATIVE)["status"] == "planned"
     monkeypatch.setattr(os, "rename", real)
@@ -4165,3 +4166,78 @@ def test_the_move_to_complete_reads_the_parent_again_after_a_hiccup(monkeypatch,
     fails["left"] = 3
     assert store.set_status(rid16, "complete")["status"] == "complete"
     assert fails["left"] == 0
+
+
+def _resumes_before_a_target(monkeypatch, tmp_path):
+    """A smoke training that recorded navigate_s16M.pt at u10, has a resume
+    point at u3 and failed; renames to a .retired. name fail."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    target = save / "navigate_s16M.pt"
+    save.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"16M at u10")
+    hook.record_checkpoint(target, update=10)
+    resume = _resume_point(save, b"resume point at u3")
+    hook.fail("RuntimeError: node lost")
+    real = os.rename
+
+    def failing(src, dst):
+        if store.RETIRED_SUFFIX in str(dst):
+            raise OSError(13, "Permission denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", failing)
+    return rid, d, cfg, target, resume, real
+
+
+def test_a_start_that_cannot_rename_a_retired_file_is_retried_then_fails(monkeypatch,
+                                                                         tmp_path):
+    """Round 12 item 3d: a start that cannot rename a retired file aside is
+    RetiredFileBusy (a RunBusy: train_navigate's main leaves the run alone,
+    and the next link tries again with no counted failure), logged in a
+    history entry at the current status. After RETIRED_RENAME_REFUSALS (3)
+    refusals in a row the next start is a plain StoreError, which fails the
+    run as before."""
+    rid, d, cfg, target, resume, _ = _resumes_before_a_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="node lost")
+    for k in (1, 2, 3):
+        with pytest.raises(store.RetiredFileBusy, match=re.escape(
+                f"could not rename the retired checkpoints ['navigate_s16M.pt'] aside "
+                f"([Errno 13] Permission denied); the run is left planned for the next "
+                f"link to try again (refusal {k} of 3 in a row")):
+            store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+        m = store.read_manifest(rid)
+        assert m["status"] == "planned" and m["history"][-1]["retired_rename_refused"] == k
+        assert m["history"][-1]["job"] == "111" and not (d / store.CLAIM).exists()
+        assert target.exists() and store.validate(rid, write=False).valid
+    assert store._resubmissions(m) == store._resubmissions(
+        {"history": m["history"][:-3]})                    # no refusal counts
+    before = store.read_manifest(rid)
+    hook = store.TrainingHook(d)
+    with pytest.raises(store.StoreError, match=re.escape(
+            "after 3 starts in a row were refused for the same reason "
+            "(RETIRED_RENAME_REFUSALS = 3); the run fails")) as exc:
+        hook.start(cfg, resume_from=resume, update=3)
+    assert not isinstance(exc.value, store.RunBusy)
+    assert store.read_manifest(rid) == before
+    hook.fail(f"StoreError: {exc.value}")                  # as train_navigate's main does
+    assert store.read_manifest(rid)["status"] == "failed" and target.exists()
+
+
+def test_a_refused_start_keeps_the_resume_mark_and_the_count_resets(monkeypatch, tmp_path):
+    """Round 12 item 3d: a refusal entry is not the failure a resume mark
+    answers, so the next link still continues on the same mark; a start
+    resets the count of refusals in a row; the continuation is one
+    resubmission."""
+    rid, d, cfg, target, resume, real = _resumes_before_a_target(monkeypatch, tmp_path)
+    store.mark_resume(rid, "node lost")
+    with pytest.raises(store.RetiredFileBusy, match=r"left failed .* \(refusal 1 of 3"):
+        store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    assert store.validate(rid, write=False).warnings == []      # the mark still answers
+    monkeypatch.setattr(os, "rename", real)
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    m = store.read_manifest(rid)
+    assert m["status"] == "running" and m["history"][-1]["resume"]["reason"] == "node lost"
+    assert len(store._resubmissions(m)) == 1 and not target.exists()
+    assert Path(m["retired_checkpoints"][-1]["retired_path"]).read_bytes() == b"16M at u10"
