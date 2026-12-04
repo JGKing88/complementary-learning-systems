@@ -3,11 +3,17 @@
     scripts/pm contract check                # verify contract_v1.json, the store's copy, the registry
     scripts/pm contract install              # copy them into the store's contract/ directory
     scripts/pm contract register --stream 42 # add a stream's minted test and tuning sets
+    scripts/pm contract reinstall --reason TEXT [--apply]
+                                             # install a changed contract over the store's
 
 The frozen values live in ``contract/contract_v1.json``, beside this file and in
 git. ``CONTRACT_V1_SHA256`` below is the sha256 of that file's bytes, so an edit
 to the file without a matching edit here fails every check. Changing either is
-Jack's decision and makes a new version.
+Jack's decision and makes a new version. ``install`` never overwrites a
+different installed copy; ``reinstall`` (``store.reinstall_contract``, a dry
+run unless ``--apply``) moves it into ``contract/retired/<old sha>_<UTC>/``,
+installs the tree's, re-stamps each run whose config still passes, lists the
+runs that need a rerun under the new contract, and rebuilds the index.
 
 Every training and protocol entry point calls
 ``check(kind, arm, config, run_model)`` at start and refuses to run on a
@@ -1013,6 +1019,42 @@ def _cmd_register(args) -> int:
     return 0
 
 
+def _cmd_reinstall(args) -> int:
+    from . import store
+
+    try:
+        rep = store.reinstall_contract(args.reason, apply=args.apply)
+    except (store.StoreError, ContractError) as exc:
+        print(f"pm contract reinstall: {exc}", file=sys.stderr)
+        return 1
+    print("pm contract reinstall: " + ("applied" if rep["apply"] else
+                                       "dry run, nothing written (--apply writes)"))
+    print(f"installed contract {rep['installed_sha256']}, the tree's {rep['new_sha256']}")
+    for src, dst in rep["moves"]:
+        print(f"move     {src} -> {dst}")
+    if rep["install"]:
+        print(f"install  {CONTRACT_PATH} -> {installed_path()}")
+    for r in rep["restamped"]:
+        print(f"re-stamp {r['run_id']} ({r['status']}, kind {r['kind']}): "
+              f"{r['from']} -> {rep['new_sha256']}")
+    for r in rep["reruns"]:
+        more = f" (and {len(r['problems']) - 1} more)" if len(r["problems"]) > 1 else ""
+        print(f"rerun    {r['run_id']} ({r['status']}, kind {r['kind']}, under "
+              f"{r['from']}): {r['problems'][0]}{more}")
+    for r in rep["running"]:
+        print(f"running  {r['run_id']}: left alone; --apply refuses while a run is running")
+    for r in rep["skipped"]:
+        print(f"skipped  {r['run_id']}: {r['why']}")
+    for r in rep["unreadable"]:
+        print(f"unreadable {r['run_id']}: {r['why']}")
+    print(f"{rep['current']} run(s) already under {rep['new_sha256']}; "
+          f"{len(rep['restamped'])} re-stamped, {len(rep['reruns'])} need a rerun under "
+          "the new contract")
+    print(f"index    rebuilt {rep['index']}" if rep["index"] else
+          "index    rebuilt by --apply")
+    return 0
+
+
 def register(subparsers) -> None:
     p = subparsers.add_parser("contract", help="verify or install the frozen contract")
     sub = p.add_subparsers(dest="contract_cmd", metavar="<cmd>", required=True)
@@ -1024,3 +1066,10 @@ def register(subparsers) -> None:
                        "sets to the registry")
     r.add_argument("--stream", type=int, required=True)
     r.set_defaults(func=_cmd_register)
+    ri = sub.add_parser("reinstall", help="install the tree's contract over another one: "
+                        "move the old copy aside, re-stamp the runs it still covers, "
+                        "rebuild the index (a dry run unless --apply)")
+    ri.add_argument("--reason", required=True)
+    ri.add_argument("--apply", action="store_true", help="write; without it, only print "
+                    "the moves, the re-stamps and the reruns")
+    ri.set_defaults(func=_cmd_reinstall)

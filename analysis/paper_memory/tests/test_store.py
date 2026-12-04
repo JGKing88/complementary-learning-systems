@@ -5030,3 +5030,122 @@ def test_a_fresh_start_renames_aside_the_files_the_store_never_recorded(monkeypa
     m = store.read_manifest(rid)
     assert again.exists() and len(m["unrecorded_set_aside"]) == 2
     assert "unrecorded_set_aside" not in m["history"][-1]
+
+
+# ---------------------------------------------------------------------------
+# Round 13 item 15: pm contract reinstall
+# ---------------------------------------------------------------------------
+
+def test_a_contract_reinstall_re_stamps_the_runs_it_still_covers(tmp_path, monkeypatch,
+                                                                  capsys):
+    """Round 13 item 15 on a temporary store: the old contract installed, a
+    registered T1, a complete T1 protocol run, a smoke protocol run and a
+    running smoke training under it. The contract then changes one value the
+    protocol run used (eval_cap) and one it did not (k10pass). The dry run
+    prints the moves, re-stamps and reruns and writes nothing; --apply is
+    refused while a run is running; then it moves the old contract into
+    contract/retired/<old sha>_<UTC>/, installs the new one, re-stamps the
+    T1 training (registered and its hashes kept, read-only again) and the
+    smoke runs, leaves the protocol run as it was and lists it for a rerun,
+    and rebuilds the index with the smoke runs as before. A second run
+    changes nothing; a registry that differs from git's is refused."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    src = _finished_agenthash_run(tmp_path / "agent_ckpts")
+    t1 = store.register_finished_training(src)["run_id"]
+    sha = registered_testset()
+    prot = "T1-agenthash-noxi-s42@u50--10x100--p0"
+    rj = json.loads((src / "run.json").read_text())
+    store.plan_run(prot, "protocol", {
+        "config": protocol_config("agenthash", rj["config"], sha), "testset_hash": sha,
+        "final": True, "contract_kind": "agenthash-protocol",
+        "parent_checkpoint": str(src / "navigate_u50.pt")})
+    store.write_record(prot, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(prot, store.PER_UPDATE, synthetic_per_update(10, 100))
+    store.set_status(prot, "running", job="5")
+    store.set_status(prot, "complete")
+    score.score(prot)
+    assert store.validate(prot).valid and store.validate(t1).valid
+    smoke = complete_protocol_run()
+    toy = "smoke--T0-toy-noxi-s7"
+    store.plan_run(toy, "smoke", {"config": {"anything": 1}})
+    store.set_status(toy, "running", job="6")
+    store.write_index(nonpaper=True)
+
+    c = json.loads(contract.CONTRACT_PATH.read_text())
+    c["evaluation"]["protocol"]["eval_cap"] = 101             # the protocol run used it
+    c["evaluation"]["k10pass"]["trials_per_new_arena"] = 11   # it did not
+    contract.CONTRACT_PATH.write_text(json.dumps(c, indent=1) + "\n")
+    new = contract.file_sha256(contract.CONTRACT_PATH)
+    monkeypatch.setattr(contract, "CONTRACT_V1_SHA256", new)
+    inst = contract.installed_path()
+    retired = paths.contract_dir() / "retired"
+    before = {rid: store.read_manifest(rid) for rid in (t1, prot, smoke, toy)}
+
+    assert cli.main(["contract", "reinstall", "--reason", "eval cap 101"]) == 0
+    out = capsys.readouterr().out
+    assert "dry run, nothing written" in out
+    assert f"move     {inst} -> {retired}/{old}_" in out
+    assert f"re-stamp {t1} (complete, kind None): {old} -> {new}" in out
+    assert f"re-stamp {smoke} (complete, kind None)" in out
+    assert (f"rerun    {prot} (complete, kind agenthash-protocol, under {old}): "
+            "evaluation: eval_cap = 100, contract says 101") in out
+    assert f"running  {toy}: left alone" in out
+    assert contract.file_sha256(inst) == old and not retired.exists()
+    assert {rid: store.read_manifest(rid) for rid in before} == before
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"1 run(s) are running (['{toy}']); their trainers write their manifests, so "
+            "reinstall --apply waits until none is. Nothing was written")):
+        store.reinstall_contract("eval cap 101", apply=True)
+    assert contract.file_sha256(inst) == old and not retired.exists()
+    store.set_status(toy, "failed", reason="test: stopped", cause="raised")
+    before[toy] = store.read_manifest(toy)
+
+    assert cli.main(["contract", "reinstall", "--reason", "eval cap 101", "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("pm contract reinstall: applied")
+    [aside] = list(retired.iterdir())
+    assert aside.name.startswith(f"{old}_")
+    assert contract.file_sha256(aside / contract.CONTRACT_NAME) == old
+    assert (aside / contract.HASH_NAME).read_text().split()[0] == old
+    assert contract.file_sha256(inst) == new and contract.verify() == []
+    for rid in (t1, smoke, toy):
+        m = store.read_manifest(rid)
+        assert m["contract"]["sha256"] == new and m["status"] == before[rid]["status"]
+        e = m["history"][-1]
+        assert e["status"] == m["status"] and e["contract_restamped"]["from"] == old
+        assert e["contract_restamped"]["to"] == new
+        assert e["contract_restamped"]["reason"] == "eval cap 101"
+        assert e["contract_restamped"]["retired_to"] == str(aside)
+        assert m["history"][:-1] == before[rid]["history"]
+        assert {k: v for k, v in m.items() if k not in ("contract", "history")} == \
+            {k: v for k, v in before[rid].items() if k not in ("contract", "history")}
+    assert store.read_manifest(t1)["registered"] == before[t1]["registered"]
+    assert store.writable_paths(store.run_path(t1)) == []
+    assert store.writable_paths(store.run_path(smoke)) == []
+    assert store.validate(t1, write=False).valid
+    assert store.read_manifest(prot) == before[prot]
+    problems = store.validate(prot, write=False).problems
+    assert f"planned under contract {old}, the frozen one is {new}" in problems
+    assert any("eval_cap = 100, contract says 101" in x for x in problems)
+    rows = results.runs(nonpaper=True, include_superseded=True)
+    sha_of = dict(zip(rows["run_id"], rows["contract_sha256"]))
+    assert (sha_of[t1], sha_of[prot], sha_of[smoke]) == (new, old, new)
+
+    t1_history = store.read_manifest(t1)["history"]
+    again = store.reinstall_contract("once more", apply=True)
+    assert again["moves"] == [] and again["restamped"] == [] and not again["install"]
+    assert [r["run_id"] for r in again["reruns"]] == [prot]
+    assert again["current"] == len(rows) - 1
+    assert store.read_manifest(t1)["history"] == t1_history
+    reg = json.loads(contract.registry_path().read_text())
+    reg["entries"] = reg["entries"][1:]
+    contract.registry_path().write_text(json.dumps(reg))
+    with pytest.raises(store.StoreError, match="differs from git's .* only in git"):
+        store.reinstall_contract("once more")
+
+
+def test_a_contract_reinstall_needs_a_reason():
+    contract.install()
+    with pytest.raises(store.StoreError, match="needs a reason"):
+        store.reinstall_contract("  ")

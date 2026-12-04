@@ -266,6 +266,27 @@ block in `config.py` with a comment naming the build, and keep edits to
   lifetimes `T4-ictx-gru512r2-xi-aided-s43`, and their protocol runs take
   the new training ids. The refusal to plan the old id again names the new
   one. The old lineage stays in the store, superseded.
+- A changed contract goes into a store that holds another one with `pm
+  contract reinstall --reason TEXT [--apply]` (round 13 item 15,
+  `store.reinstall_contract`). It is a dry run unless `--apply`, and prints
+  the moves, the re-stamps and the reruns. With `--apply` it is refused
+  while any run is running, and otherwise: (a) moves the installed
+  contract_v1.json and its hash file into
+  `contract/retired/<old sha256>_<UTC>/` (never deleted) and installs the
+  tree's copy; it refuses before anything moves if the store's test-set
+  registry differs from git's, naming the entries; (b) checks every run
+  whose manifest names another sha256 against the new contract under its
+  recorded kind (`store.contract_recheck`; a registered T1 training against
+  its model's groups; a run with no kind has nothing to check). One that
+  passes is re-stamped: `manifest.contract.sha256` becomes the new one and a
+  history entry at its current status records `contract_restamped` (from,
+  to, reason, who, when, where the old contract went); a T1 training keeps
+  `registered` and its hashes; a read-only directory gets its write bit for
+  the write only. A run that fails is left as it is and listed for a rerun
+  under the new contract (runbook §0.4, 12-02). The contract compares every
+  pinned value a config holds, so passing means each value the run used is
+  still allowed. (c) It rebuilds the index, with the smoke runs if the old
+  index had them. Running it again after a part-way apply finishes the job.
 - A refused protocol start is logged and counted (round 13 item 8). When a
   check refuses a planned protocol run's move to running (a StoreError
   other than RunBusy, or a ContractError, from set_status: the parent file
