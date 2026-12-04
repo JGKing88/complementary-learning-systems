@@ -449,3 +449,80 @@ def test_a_link_killed_inside_finish_is_finished_by_the_next_link(env, tmp_path)
     assert {m["checkpoints"][n]["update"] for n in ("navigate_s1.pt", "navigate_s2.pt")} \
         <= {1, 2, 3}
     assert store.validate(rid).valid
+
+
+# ---------------------------------------------------------------------------
+# Round 12 item 5b: a resume point after each step-target checkpoint
+# ---------------------------------------------------------------------------
+
+_KILL_AFTER_TARGET = """
+import os
+import signal
+
+import hopfield_nav.training.resume as resume_io
+from analysis.paper_memory import store
+
+real_record, real_save = store.TrainingHook.record_checkpoint, resume_io.save
+targets = []
+
+
+def record_checkpoint(self, path, update=None, if_named=False):
+    out = real_record(self, path, update=update, if_named=if_named)
+    if os.path.basename(str(path)).startswith("navigate_s"):
+        targets.append(update)
+    return out
+
+
+def save(*args, **kwargs):
+    out = real_save(*args, **kwargs)
+    if targets:                    # killed right after the target's resume point
+        os.kill(os.getpid(), signal.SIGKILL)
+    return out
+
+
+store.TrainingHook.record_checkpoint = record_checkpoint
+resume_io.save = save
+import hopfield_nav.train_navigate as tn  # noqa: E402
+
+tn.main()
+"""
+
+
+def test_a_run_killed_right_after_a_step_target_resumes_there_and_retires_nothing(
+        env, tmp_path):
+    """Round 12 item 5b: train_navigate writes a resume point in the update
+    that writes a step-target file. With no other resume point due
+    (--ckpt_every 0, --resume_every 100), the first link is SIGKILLed right
+    after the target's resume point; before the change it had none and ran
+    to the end. The next link resumes at the target's update, never writes
+    the target again, and retires nothing."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s16"
+    env = _fake_squeue(tmp_path, env)
+    extra = ("--ckpt_every", "0", "--resume_every", "100", "--ckpt_step_targets", "1")
+    d = _plan(rid, env, None, *extra)
+    script = tmp_path / "kill_after_target.py"
+    script.write_text(_KILL_AFTER_TARGET)
+    proc = subprocess.run([sys.executable, str(script), *_argv(env, d, d / "ckpts", *extra)],
+                          cwd=REPO_ROOT, capture_output=True, text=True, timeout=600,
+                          env={k: v for k, v in env.items() if not k.startswith("_")})
+    assert proc.returncode == -signal.SIGKILL, (proc.stdout[-2000:], proc.stderr[-3000:])
+    ckpts = d / "ckpts"
+    first = store.read_manifest(rid)
+    target = first["checkpoints"]["navigate_s1.pt"]
+    resume = torch.load(ckpts / "resume" / "latest.pt", map_location="cpu",
+                        weights_only=False)
+    assert first["status"] == "running" and sorted(first["checkpoints"]) == ["navigate_s1.pt"]
+    assert resume["update"] == target["update"] and resume["step_targets_saved"] == [1]
+    _continue(env, d, SLURM_JOB_ID="778")
+    m = store.read_manifest(rid)
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    entry = m["history"][2]
+    assert entry["resumed_from"]["update"] == target["update"]
+    assert "retired" not in entry["reason"] and not m.get("retired_checkpoints")
+    assert m["checkpoints"]["navigate_s1.pt"] == target          # never written again
+    assert contract.file_sha256(ckpts / "navigate_s1.pt") == target["sha256"]
+    assert sorted(m["checkpoints"]) == ["navigate_final.pt", "navigate_s1.pt"]
+    assert store.validate(rid).valid
