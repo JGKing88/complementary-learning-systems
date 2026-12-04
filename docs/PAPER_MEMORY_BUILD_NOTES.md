@@ -1367,7 +1367,7 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   `store.mark_resume` where a failed or killed training needs it.
 
 **Proposed §0.4 rows.** Each row is how the code stands on
-`pm-B8-watchdog-r4` (on B7 round 16, 313cbf4); the coordinator decides.
+`pm-B8-watchdog-r5` (on B4/B5 round 15, 40387f7); the coordinator decides.
 
 1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
    status.json and cancels nothing. It cancels a training only when 4 or
@@ -1416,23 +1416,39 @@ then squeue once, then sacct for the jobs that left squeue. It writes
    running job (a stall shows in events.log as "not cancelled in a first
    pass"), and reports each run its baseline leaves running or planned with
    no live link. A new baseline over an existing state file is reported
-   too. A first pass cut short by an error saves no state, so the next pass
-   is a first pass again. The state file records the store's root and the
-   last pass's time.
+   too. The state file records the store's root and the last pass's time.
+   A first pass takes no baseline when it cannot finish: sacct did not
+   answer, the ended-jobs or done-runs step raised as a whole, or the pass
+   stopped on an error. Then the state file holds only what the pass
+   reported and a count, the next pass is a first pass again, and 3 such
+   passes in a row go to a person once. An error on one job, one run or
+   one done/ file does not stop the baseline. It is reported once (a done/
+   file that holds no record is marked seen by its bytes before it raises,
+   and read again when it changes).
 6. **A link that died before the trainer started marks nothing.** The
    watchdog marks a training failed (cause raised) only when the chain log
    has a `trainer_start` for that job and the log ends in a code error;
    otherwise a person hears of it.
 7. **Races with the launcher.** A pass reads the launcher's records before
-   squeue, so a link the launcher submits during the pass is in both or in
-   neither. A job whose sacct state is live, though squeue did not list it,
-   is not taken for ended. A resubmission reads squeue again under the
-   launch lock.
+   squeue, so every job the records list was submitted before squeue
+   answered. A link the launcher submits after the records are read is in
+   squeue only. That pass lists it among the `pm-` jobs it leaves alone,
+   and the next pass reads it in both. A job the records list that squeue
+   does not, but sacct calls live, is not taken for ended; one sacct still
+   calls live 30 minutes after it left squeue (a runaway accounting
+   record) goes to a person once, and its end is never decided while sacct
+   calls it live. A resubmission reads squeue again under the launch lock.
 8. **Errors stop only their own job.** An exception on one job, one ended
-   job or one done/ file is reported to a person once per distinct error,
-   listed in status.json's `errors_this_pass`, and the pass goes on. The
-   state is saved after every Slurm action; a cancel's record goes into the
-   state before the scancel.
+   job or one done/ file goes to a person once for each step, job and
+   error message (an error whose message changes from pass to pass, such
+   as one naming a temporary file, is reported again), is listed in
+   status.json's `errors_this_pass` every pass, and the pass goes on. A
+   first pass keeps the rule too. What it reported is carried in the state
+   file even when it takes no baseline. The state is saved after every
+   Slurm action and after each end is handled; a cancel's record goes into
+   the state before the scancel. A resubmission that submit_link keeps
+   refusing is tried at every pass and goes to a person once after 3
+   passes or an hour.
 9. **Node exclusion.** A node goes on `status/exclude_nodes.json` when
    heartbeat or progress stalls of 2 different runs happened on it within
    24 h (a GPU or throughput stall counts no node). The watchdog lifts its
@@ -1444,7 +1460,16 @@ then squeue once, then sacct for the jobs that left squeue. It writes
     6 h limit by default, so backfill can place it.
     `launcher.PARTITION_MAX_MIN` gains `ou_bcs_normal: 1440` (sinfo,
     12-04). A successor that finds the lock held (its predecessor still
-    COMPLETING) tries again every 30 s for up to 30 minutes.
+    COMPLETING) tries again every 30 s for up to 30 minutes, then files a
+    person report and exits with no successor. The lock records the job's
+    id and name (SLURM_JOB_NAME). Slurm's word on the job is trusted only
+    when the name is `pm-watchdog`; a lock from any other job (a `--once`
+    or `--loop` run by hand inside an interactive job) is stale when its
+    pid is gone on this host, or, on another host, when neither the lock
+    nor status.json has been written for 30 minutes. `--once` turns a
+    SIGTERM into an exit that drops the lock. A link the watchdog
+    resubmits gets the exclude list's nodes with scontrol in the same pass
+    (submit_link takes no exclude list).
 11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
     `--widen-pi-evelina9`, off by default; a job started with it hands it to
     its successors.
@@ -1521,7 +1546,6 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   a test undo), and every teardown that gives write bits back walks the
   `pm_root` fixture, never `paths.root()`. Use `monkeypatch.context()` for
   a patch that must end inside a test, never `monkeypatch.undo()`.
-
 - Never call `monkeypatch.undo()` in a test. It also undoes conftest's
   `PM_ROOT` and `SLURM_*` changes, and the rest of the test, its fixtures'
   teardowns included, runs against the real store and the real Slurm. On
@@ -1535,15 +1559,18 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   the store had made them read-only. The orchestrator restored them with
   `store.make_readonly`, and they validate. Use
   `pytest.MonkeyPatch.context()` for a change that must end inside the test.
-- `conftest.py` has two guards for every test module, each with its own
+- `conftest.py` has three guards for every test module, each with its own
   MonkeyPatch that a test's `monkeypatch.undo()` does not undo.
   `_store_stays_temporary` fails a test the moment `paths.root()` resolves
-  outside its temporary directory, before any file there is touched.
-  `_slurm_stays_fake` puts a stub in place of `launcher.slurm_run` that runs
-  nothing and fails the test at teardown if any command reached it; a test's
-  fake Slurm goes on top of the stub, so an undo lands on the stub. store.py
-  calls squeue directly in one place, outside `launcher.slurm_run`, which the
-  stub does not cover.
+  outside its temporary directory, before any file there is touched; it
+  also points CLS_RUNS (the variable, `cls_paths.RUNS_ROOT` and
+  `runs_root()`) at `tmp_path/cls_runs` and fails a test whose runs root
+  leaves it. `_slurm_stays_fake` puts a stub in place of
+  `launcher.slurm_run` that runs nothing and fails the test at teardown if
+  any command reached it; a test's fake Slurm goes on top of the stub, so
+  an undo lands on the stub. `_store_runs_no_slurm` does the same for
+  `store.slurm_run`, the store's one Slurm call since round 15: it raises
+  `SlurmCalledInTest` and fails the test at teardown.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,

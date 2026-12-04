@@ -5457,8 +5457,20 @@ def test_the_store_root_refuses_the_real_store_under_pytest(monkeypatch, pm_root
         paths.root()
     with pytest.raises(paths.RealStoreUnderTest):
         store.run_path("smoke--T0-toy-noxi-s7")
-    monkeypatch.delenv("PYTEST_CURRENT_TEST")
-    assert paths.root() == paths.runs_root() / "paper_memory"
+    # Outside pytest: a child with neither PM_ROOT nor PYTEST_CURRENT_TEST
+    # prints the root it resolves and writes nothing (conftest's guard fails
+    # this process the moment its own root leaves the test's directory).
+    import subprocess
+    import sys
+
+    import cls_paths
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PM_ROOT", "PYTEST_CURRENT_TEST", "CLS_RUNS")}
+    env["PYTHONPATH"] = str(cls_paths.REPO_ROOT)
+    code = "from analysis.paper_memory import paths; print(paths.root())"
+    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=str(cls_paths.REPO_ROOT),
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == str(cls_paths.DEFAULT_RUNS_ROOT / "paper_memory")
 
 
 def test_the_teardown_walks_the_temporary_store_whatever_a_test_undoes(pm_root):

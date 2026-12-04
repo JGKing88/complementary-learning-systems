@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+import cls_paths
 from analysis.paper_memory import cli, launcher, paths, store, watchdog
 from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401
 from analysis.paper_memory.tests.test_launcher import (  # noqa: F401
@@ -1141,6 +1142,94 @@ def test_a_chain_whose_last_link_never_started_is_a_persons(tmp_path, wslurm, mo
     assert store.read_manifest(RID)["status"] == "planned"
 
 
+@pytest.mark.parametrize("state", ["BOOT_FAIL", "NODE_FAIL"])
+def test_a_node_failure_before_link_start_waits_for_a_person(tmp_path, wslurm, state):
+    """The reviewer's n1, kept as the coordinator decided (behaviour change
+    (a)): link 2, chained by link 1, starts on a node that fails before
+    run_link records its link_start. sacct names the infrastructure, yet the
+    chain waits for a person, as pm launch refuses it without --resume."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="link_done", rc=0)
+    launcher.submit_link(RID, launcher.read_batch(batch), 2, reason="LINK_DONE",
+                         after="5001", out=_quiet)
+    wslurm.finish("5001")
+    _pass()
+    wslurm.run("5002", start=time.time() - 30)
+    wslurm.finish("5002", state, elapsed=5)
+    _pass()
+    _pass()
+    assert not _wd_submissions()
+    (p,) = _events("person")
+    assert p["job"] == "5002" and "never started" in p["reason"]
+
+
+def test_a_runaway_accounting_record_is_reported_once(tmp_path, wslurm):
+    """The reviewer's n4: sacct calls job 5001 RUNNING after it left squeue.
+    Nothing is decided while it does; ACCT_WAIT_S after it left squeue a
+    person hears of it once."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "RUNNING")
+    t0 = time.time()
+    for k in range(5):
+        _pass(clock=lambda k=k: t0 + 3600 * k)
+    assert not _wd_submissions()
+    (p,) = _events("person")
+    assert p["job"] == "5001" and "sacct calls job 5001 RUNNING" in p["reason"]
+    assert "60 min after it left squeue" in p["reason"]
+
+
+def test_a_resubmitted_link_gets_the_exclude_list_in_the_same_pass(tmp_path, wslurm):
+    """The reviewer's n5: submit_link takes no exclude list, so the watchdog
+    gives the new link's job the listed nodes with scontrol in the pass that
+    submits it, and lifts them with the rest when the list drops them."""
+    batch = _chain(tmp_path)
+    _pass()
+    store.atomic_write_json(watchdog.status_path(watchdog.EXCLUDE_JSON),
+                            {"nodes": {"node7": {"by": "a person"}}})
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+    _pass()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    assert ["scontrol", "update", "JobId=5002", "ExcNodeList=node7"] in wslurm.actions()
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert state["exc_applied"]["5002"] == ["node7"]
+    _pass()
+    assert len([a for a in wslurm.actions() if a[0] == "scontrol"]) == 1
+    store.atomic_write_json(watchdog.status_path(watchdog.EXCLUDE_JSON), {"nodes": {}})
+    _pass()
+    assert ["scontrol", "update", "JobId=5002", "ExcNodeList="] in wslurm.actions()
+
+
+def test_a_submit_that_keeps_failing_goes_to_a_person_once(tmp_path, wslurm, monkeypatch):
+    """submit_link refuses the resubmission at every pass: the watchdog keeps
+    trying, and after SUBMIT_FAIL_PASSES passes a person hears of it once."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+
+    def refuses(*a, **k):
+        raise launcher.LaunchError("the batch's snapshot is gone (test)")
+
+    monkeypatch.setattr(launcher, "submit_link", refuses)
+    for _ in range(2):
+        _pass()
+    assert not _events("person") and len(_events("note")) == 2
+    for _ in range(3):
+        _pass()
+    (p,) = _events("person")
+    assert p["job"] == "5001" and "failed 3 times" in p["reason"]
+    assert "snapshot is gone" in p["reason"] and len(_events("note")) == 5
+
+
 def test_a_node_failure_is_resubmitted_at_most_twice_without_progress(tmp_path, wslurm):
     batch = _chain(tmp_path)
     _pass()
@@ -1464,6 +1553,9 @@ def test_a_link_squeue_did_not_list_yet_is_not_an_end(tmp_path, wslurm, monkeypa
     _pass()
     monkeypatch.setattr(watchdog, "squeue_jobs", real_squeue)
     state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert "5002" not in state["handled"] and "5002" in state["gone_since"]
+    _pass()                                            # squeue lists it again
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
     assert "5002" not in state["handled"] and "5002" not in state["gone_since"]
     launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="link_done", rc=0)
     wslurm.finish("5001")
@@ -1582,10 +1674,12 @@ def test_a_bad_record_stops_only_its_own_job(tmp_path, wslurm, monkeypatch):
     # A done/ file that is no queue record, beside it.
     launcher.done_dir().mkdir(parents=True, exist_ok=True)
     (launcher.done_dir() / "junk.json").write_text("[1, 2]")
-    for _ in range(2):
-        _pass()
+    _pass()
     st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
     assert {e["what"] for e in st["errors_this_pass"]} == {"ended job", "done run"}
+    _pass()                       # the junk file is marked seen; the bad record raises again
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert {e["what"] for e in st["errors_this_pass"]} == {"ended job"}
     assert len([e for e in _events("person") if "ended job raised" in e["reason"]]) == 1
     assert len([e for e in _events("person") if "done run raised" in e["reason"]]) == 1
     assert not _wd_submissions() and st["pass_complete"]
@@ -1914,18 +2008,175 @@ def test_nothing_is_decided_when_squeue_or_sacct_cannot_answer(tmp_path, wslurm)
     assert [e["job"] for e in _wd_submissions()] == ["5002"]
 
 
-def test_a_first_pass_cut_short_stays_a_first_pass(tmp_path, wslurm, monkeypatch):
+def test_an_error_on_one_run_in_a_first_pass_still_takes_the_baseline(tmp_path, wslurm,
+                                                                     monkeypatch):
+    """The orphan report of one run raises: the error, which names the run,
+    goes to a person once, and the first pass takes its baseline, so the next
+    pass is no first pass and acts on nothing from before it."""
     batch = _chain(tmp_path)
     _start_link(wslurm, "5001", batch)
     wslurm.finish("5001", "NODE_FAIL")
-    real = watchdog.Watchdog._report_orphan
     monkeypatch.setattr(watchdog.Watchdog, "_report_orphan",
                         lambda *a: (_ for _ in ()).throw(OSError("Input/output error")))
     _pass()
-    assert not watchdog.status_path(watchdog.STATE_JSON).exists()
-    monkeypatch.setattr(watchdog.Watchdog, "_report_orphan", real)
-    assert "first pass" in "\n".join(_pass().lines)
-    assert not _wd_submissions()
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert state["handled"]["5001"] == "baseline" and watchdog.UNFINISHED not in state
+    (p,) = _events("person")
+    assert p["run_id"] == RID and "baseline raised OSError" in p["reason"]
+    w = _pass()
+    assert not w.first and "first pass" not in "\n".join(w.lines)
+    assert not _wd_submissions() and len(_events("person")) == 1
+
+
+def test_one_bad_done_file_does_not_keep_every_pass_a_first_pass(tmp_path, wslurm):
+    """The reviewer's n2: a done/ file holding ``[]`` raised in every pass, no
+    first pass ever saved its baseline, a stalled link was never cancelled
+    and the error went to a person every 10 minutes. The file is marked seen
+    before it raises: one report, a baseline, then the stall is cancelled."""
+    batch = _chain(tmp_path)
+    launcher.done_dir().mkdir(parents=True, exist_ok=True)
+    (launcher.done_dir() / "junk.json").write_text("[]")
+    _start_link(wslurm, "5001", batch, started_ago=60 * 60)
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    w = _pass()
+    assert "first pass" in "\n".join(w.lines) and not w.first      # it took its baseline
+    assert not [a for a in wslurm.actions() if a[0] == "scancel"]
+    assert watchdog.status_path(watchdog.STATE_JSON).exists()
+    for _ in range(3):
+        _pass()
+    assert ["scancel", "5001"] in wslurm.actions()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    (p,) = [e for e in _events("person") if "raised" in e["reason"]]
+    assert "junk.json holds no queue record" in p["reason"]
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["errors_this_pass"] == []
+    # A changed file is read again; the same error is not reported again.
+    (launcher.done_dir() / "junk.json").write_text("[1]")
+    _pass()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert [e["what"] for e in st["errors_this_pass"]] == ["done run"]
+    assert len([e for e in _events("person") if "raised" in e["reason"]]) == 1
+
+
+def test_a_first_pass_that_cannot_read_sacct_takes_no_baseline(tmp_path, wslurm, monkeypatch):
+    """The reviewer's n3: a first pass with no sacct answer saved an empty
+    baseline, and the second pass resumed a training a person had left
+    failed. Now it is unfinished: the next pass is a first pass again, which
+    takes that end into its baseline. Three unfinished first passes in a row
+    go to a person once."""
+    batch = _chain(tmp_path)
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    store.set_status(RID, "failed", reason="RuntimeError: uncorrectable ECC error encountered",
+                     cause="raised")
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="code_error", rc=1)
+    wslurm.finish("5001", "FAILED", exit_code="1:0")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(watchdog, "sacct_records", lambda ids: None)
+        for n in (1, 2, 3, 4):
+            w = _pass()
+            assert w.first
+            carry = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+            assert carry[watchdog.UNFINISHED] == n and "handled" not in carry
+            assert carry["unfinished_why"] == "sacct did not answer"
+    (p,) = _events("person")
+    assert "3 first passes in a row could not finish" in p["reason"]
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["watchdog"]["first_pass_unfinished"] == "sacct did not answer"
+    w = _pass()                                         # sacct answers: the baseline
+    assert "first pass" in "\n".join(w.lines) and not w.first
+    assert "a new baseline" not in json.dumps(_events())
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert state["handled"]["5001"] == "baseline" and watchdog.UNFINISHED not in state
+    _pass()
+    assert not _wd_submissions() and not (paths.run_dir(RID) / store.RESUME_MARK).exists()
+    assert len(_events("person")) == 1
+
+
+def test_a_whole_step_that_raises_in_a_first_pass_is_reported_once(tmp_path, wslurm,
+                                                                   monkeypatch):
+    """The ended-jobs step raises as a whole in every first pass: no
+    baseline, and the error is reported once across passes (the state file
+    carries what was reported)."""
+    _chain(tmp_path)
+    monkeypatch.setattr(watchdog.Watchdog, "_ended",
+                        lambda self, now: (_ for _ in ()).throw(OSError("Stale file handle")))
+    for _ in range(2):
+        assert _pass().first
+    raised = [e for e in _events("person") if "ended jobs raised" in e["reason"]]
+    assert len(raised) == 1
+    carry = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert carry["unfinished_why"] == "the ended jobs step raised"
+
+
+def test_a_first_pass_writes_no_state_before_it_ends(tmp_path, wslurm, monkeypatch):
+    """A first pass widens a pending link (scontrol, then a state save in a
+    later pass), yet writes no state file before its end: one cut short
+    halfway leaves none."""
+    batch = _chain(tmp_path)
+    _set_overflow(batch, "smoke-train", ["pi_fiete", "mit_normal_gpu"])
+    t = time.time()
+    wslurm.set("5001", reason="Priority", submit=t - 3700, eligible=t - 3700)
+    seen = []
+    real = watchdog.Watchdog._done_runs
+
+    def done_runs(self):
+        seen.append(watchdog.status_path(watchdog.STATE_JSON).exists())
+        return real(self)
+
+    monkeypatch.setattr(watchdog.Watchdog, "_done_runs", done_runs)
+    _pass()
+    assert [a for a in wslurm.actions() if a[0] == "scontrol"]       # it acted mid-pass
+    assert seen == [False] and watchdog.status_path(watchdog.STATE_JSON).exists()
+
+
+def test_the_state_is_on_disk_after_each_action(tmp_path, wslurm, monkeypatch):
+    """The cancel's record is saved before the scancel, and an end's record
+    as soon as it is handled, so a pass that dies after either loses
+    neither."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    at_cancel = []
+    wslurm.on_cancel["5001"] = lambda: at_cancel.append(json.loads(
+        watchdog.status_path(watchdog.STATE_JSON).read_text())["cancelled"].get("5001"))
+    after_ends = []
+    real = watchdog.Watchdog._done_runs
+
+    def done_runs(self):
+        after_ends.append(json.loads(
+            watchdog.status_path(watchdog.STATE_JSON).read_text())["handled"].get("5001"))
+        return real(self)
+
+    monkeypatch.setattr(watchdog.Watchdog, "_done_runs", done_runs)
+    _pass()
+    assert at_cancel and at_cancel[0]["for"] == "stall"
+    assert after_ends and after_ends[0] is not None
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+
+
+def test_a_first_pass_returns_no_dead_claims_and_reads_the_book_first(tmp_path, ckpt, wslurm,
+                                                                       monkeypatch):
+    """A dead worker's claim waits for the pass after the baseline; and each
+    pass reads the launcher's records before squeue."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B8-fc")
+    assert _launch(tmp_path / "B8-fc.yaml", k=1)[0] == 0
+    (wjob,) = [j for j, (n, _s) in wslurm.jobs.items() if n == "pm-worker-B8-fc-1"]
+    d = launcher.claimed_dir(wjob)
+    d.mkdir(parents=True)
+    os.rename(launcher.todo_dir() / f"{ids[0]}.json", d / f"{ids[0]}.json")
+    wslurm.finish(wjob, "NODE_FAIL")
+    order = []
+    real_book, real_squeue = watchdog.read_book, watchdog.squeue_jobs
+    monkeypatch.setattr(watchdog, "read_book", lambda: order.append("book") or real_book())
+    monkeypatch.setattr(watchdog, "squeue_jobs",
+                        lambda user=None: order.append("squeue") or real_squeue(user))
+    _pass()
+    assert order == ["book", "squeue"]
+    assert (d / f"{ids[0]}.json").exists() and not _events("claims")
+    _pass()
+    assert (launcher.todo_dir() / f"{ids[0]}.json").exists() and _events("claims")
 
 
 def test_every_pass_writes_status_json(tmp_path, wslurm):
@@ -2020,12 +2271,65 @@ def test_one_watchdog_at_a_time(wslurm):
     p = watchdog.status_path(watchdog.LOCK)
     p.write_text(json.dumps({"job": None, "host": socket.gethostname(), "pid": 4194303 + 7}))
     assert watchdog.take_watchdog_lock()["pid"] == os.getpid()      # a dead pid: stale
-    p.write_text(json.dumps({"job": "4242", "host": "elsewhere", "pid": 1}))
+    p.write_text(json.dumps({"job": "4242", "job_name": "pm-watchdog", "host": "elsewhere",
+                            "pid": 1}))
     wslurm.add("4242", "pm-watchdog", "RUNNING")
     with pytest.raises(launcher.LaunchError, match="job 4242"):
         watchdog.take_watchdog_lock()
     wslurm.finish("4242")
     assert watchdog.take_watchdog_lock()["pid"] == os.getpid()
+
+
+def test_a_lock_left_in_a_live_interactive_job_is_judged_by_its_process(wslurm,
+                                                                        monkeypatch):
+    """The reviewer's n6: a --once killed inside a live 7-day interactive job
+    left a lock naming that job. Only the watchdog's own job is judged by
+    Slurm; this one is judged by its pid on this host, and on another host
+    by the age of the newest write of the lock or status.json."""
+    wslurm.add("31352433", "bash", "RUNNING")
+    p = watchdog.status_path(watchdog.LOCK)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    held = {"job": "31352433", "job_name": "bash", "host": socket.gethostname(),
+            "pid": 4194303 + 7, "time": "2026-12-04T15:00:00+00:00"}
+    p.write_text(json.dumps(held))
+    monkeypatch.setenv("SLURM_JOB_ID", "31700000")
+    monkeypatch.setenv("SLURM_JOB_NAME", "pm-watchdog")
+    me = watchdog.take_watchdog_lock()                     # a dead pid: stale
+    assert (me["job"], me["job_name"]) == ("31700000", "pm-watchdog")
+    # On another host: fresh writes hold it, 31 minutes without one do not.
+    p.write_text(json.dumps(dict(held, host="elsewhere", pid=1)))
+    with pytest.raises(launcher.LaunchError, match="named bash"):
+        watchdog.take_watchdog_lock()
+    old = time.time() - 31 * 60
+    os.utime(p, (old, old))
+    assert watchdog.take_watchdog_lock()["pid"] == os.getpid()
+    # The watchdog's own job, live, holds it whatever its pid and writes.
+    p.write_text(json.dumps(dict(held, job_name="pm-watchdog", host="elsewhere", pid=1)))
+    os.utime(p, (old, old))
+    with pytest.raises(launcher.LaunchError, match="job 31352433 named pm-watchdog"):
+        watchdog.take_watchdog_lock()
+
+
+def test_a_sigtermed_once_writes_status_and_drops_its_lock(tmp_path, wslurm, monkeypatch):
+    """pm watchdog --once gets SIGTERM mid-pass (a scancel of the job it runs
+    in): SystemExit, status.json written, the lock gone, handlers back. The
+    first pass it cut short takes no baseline."""
+    _chain(tmp_path)
+
+    def term(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(watchdog.Watchdog, "_done_runs", term)
+    handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    with pytest.raises(SystemExit) as got:
+        watchdog.run_once(out=_quiet)
+    assert got.value.code == 128 + signal.SIGTERM
+    assert not watchdog.status_path(watchdog.LOCK).exists()
+    assert watchdog.status_path(watchdog.STATUS_JSON).exists()
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert "last_pass" not in state and state[watchdog.UNFINISHED] == 1
+    assert state["unfinished_why"] == "the pass stopped on an error"
 
 
 def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, monkeypatch):
@@ -2035,7 +2339,8 @@ def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, mon
     monkeypatch.setattr(watchdog, "LOCK_WAIT_S", 30.0)
     p = watchdog.status_path(watchdog.LOCK)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"job": "4242", "host": "elsewhere", "pid": 1}))
+    p.write_text(json.dumps({"job": "4242", "job_name": "pm-watchdog", "host": "elsewhere",
+                            "pid": 1}))
     wslurm.add("4242", "pm-watchdog", "COMPLETING")
     real_take = watchdog.take_watchdog_lock
     tries = []
@@ -2055,10 +2360,14 @@ def test_the_loop_waits_for_the_lock_its_predecessor_holds(tmp_path, wslurm, mon
     assert watchdog.status_path(watchdog.STATUS_JSON).exists() and not p.exists()
     # A lock held past LOCK_WAIT_S: the loop gives up with the holder's name.
     monkeypatch.setattr(watchdog, "LOCK_WAIT_S", 0.5)
-    p.write_text(json.dumps({"job": "4243", "host": "elsewhere", "pid": 1}))
+    p.write_text(json.dumps({"job": "4243", "job_name": "pm-watchdog", "host": "elsewhere",
+                            "pid": 1}))
     wslurm.add("4243", "pm-watchdog", "RUNNING")
     with pytest.raises(launcher.LaunchError, match="job 4243"):
         watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet)
+    (rep,) = _events("person")
+    assert "gave up waiting" in rep["reason"] and "job 4243" in rep["reason"]
+    assert "no successor" in rep["action"]
 
 
 def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslurm, pm_root,
@@ -2068,8 +2377,9 @@ def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslu
     """The 2026-12-04 incident's shape, pointed at another temporary directory
     and never at the real store: a write of watchdog_state.json alone, a
     whole pass (status.json and watchdog_state.json), and _writable_tmp's
-    teardown walk fail before anything is touched; and both of conftest's
-    guards outlive a test's ``monkeypatch.undo()``."""
+    teardown walk fail before anything is touched; and conftest's guards
+    are no patches of the test's own ``monkeypatch``, so an undo of it would
+    leave them."""
     names = request.fixturenames
     # _writable_tmp (test_launcher's) walks paths.root() at teardown: the
     # guards must be set up before it and before monkeypatch, so they are
@@ -2100,21 +2410,37 @@ def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslu
     assert oct(os.stat(ro).st_mode & 0o777) == "0o555"
     os.chmod(ro, 0o755)
     assert len(_store_stays_temporary) == 4
-    # What the draft did: monkeypatch.undo() drops conftest's PM_ROOT and the
-    # fake Slurm. The guards have their own MonkeyPatch, so they stay: the
-    # store still resolves through the guard, and Slurm is the refusing stub.
-    monkeypatch.undo()
-    assert launcher.slurm_run is _slurm_stays_fake
-    monkeypatch.setenv("PM_ROOT", str(elsewhere))
+    # What the draft did was monkeypatch.undo(), which tests never call now.
+    # An undo puts back the old values the test's monkeypatch recorded: for
+    # launcher.slurm_run that is conftest's refusing stub, under wslurm. The
+    # guards' own patches (paths.root, store.slurm_run, CLS_RUNS) are no
+    # record of it, so they would stay.
+    olds = {(id(o), n): v for o, n, v in monkeypatch._setattr}
+    assert olds[(id(launcher), "slurm_run")] is _slurm_stays_fake
+    for obj, name in ((paths, "root"), (paths, "runs_root"), (store, "slurm_run"),
+                      (cls_paths, "runs_root")):
+        assert (id(obj), name) not in olds
+    # test_launcher's _runs_root sets CLS_RUNS over the guard's; an undo
+    # would put back the guard's, inside this test's directory.
+    tmp = pm_root.parent
+    assert olds.get((id(cls_paths), "RUNS_ROOT"), tmp / "cls_runs") == tmp / "cls_runs"
+    assert {v for d, k, v in monkeypatch._setitem if k == "CLS_RUNS"} <= {str(tmp / "cls_runs")}
     assert paths.root is not _REAL_ROOT
-    with pytest.raises(pytest.fail.Exception, match="outside this test's"):
-        paths.root()
-    monkeypatch.setenv("PM_ROOT", str(pm_root))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PM_ROOT", str(elsewhere))
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            paths.root()
+        mp.setenv("CLS_RUNS", str(elsewhere))
+        with pytest.raises(pytest.fail.Exception, match="runs root"):
+            cls_paths.runs_root()
+    # The refusing stub: submit_watchdog never reaches sbatch.
     snap = elsewhere / "snap"
     snap.mkdir()
     (snap / "GIT_COMMIT").write_text(json.dumps({"sha": SHA, "branch": "x"}))
-    with pytest.raises(launcher.LaunchError, match="squeue did not answer"):
-        watchdog.submit_watchdog(code_dir=snap, out=_quiet)      # never reaches sbatch
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(launcher, "slurm_run", _slurm_stays_fake)
+        with pytest.raises(launcher.LaunchError, match="squeue did not answer"):
+            watchdog.submit_watchdog(code_dir=snap, out=_quiet)
     assert [c[0] for c in _slurm_stays_fake.calls] == ["squeue"]
     _slurm_stays_fake.calls.clear()
     _store_stays_temporary.clear()

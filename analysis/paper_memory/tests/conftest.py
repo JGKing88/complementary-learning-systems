@@ -1,27 +1,36 @@
 """Every test in this package writes to a temporary store, never the pool, and
 sees no Slurm job of the shell running it.
 
-Two guards hold whatever a test does with its own ``monkeypatch``. On
+The guards below hold whatever a test does with its own ``monkeypatch``. On
 2026-12-04 a draft of a watchdog test called ``monkeypatch.undo()``, which
 also undid ``pm_root``'s PM_ROOT, and the rest of the test ran against the
 real store: a pass wrote status/status.json and status/watchdog_state.json
 there (the coordinator moved both to status/retired_b8_test_20261204T110319Z/),
 and test_launcher's ``_writable_tmp`` teardown walked the real store and made
 three complete T1 run directories user-writable (the coordinator made them
-read-only again with store.make_readonly; they validate).
+read-only again with store.make_readonly; they validate). At 14:44 a B4/B5
+test's undo did the same to the store's 6 complete run directories through
+test_store's teardown.
 
 - ``_store_stays_temporary`` fails a test whose store root resolves outside
-  its temporary directory, before any file there is touched.
+  its temporary directory, before any file there is touched. It also points
+  CLS_RUNS (the environment variable, ``cls_paths.RUNS_ROOT`` and
+  ``runs_root()``) at the temporary directory, so logs and the default
+  store root stay there too, and fails a test whose runs root leaves it.
 - ``_slurm_stays_fake`` puts a stub in place of ``launcher.slurm_run`` that
   runs nothing and records the call, which fails the test at teardown. A
   test's fake Slurm goes on top of it, so ``monkeypatch.undo()`` lands on the
-  stub, not on the real Slurm. (store.py calls squeue directly in one place,
-  outside launcher.slurm_run; the stub does not cover that call.)
+  stub, not on the real Slurm.
+- ``_store_runs_no_slurm`` does the same for ``store.slurm_run``, the store's
+  one Slurm call (B4/B5 round 15 item 4): it raises and records.
 
 Each guard has its own MonkeyPatch, which a test's ``monkeypatch.undo()``
-does not undo. Neither depends on ``monkeypatch``, and both sort before
-``pm_root``, so both are set up before it and torn down after it and after
-every fixture of a test module (``_writable_tmp`` included).
+does not undo. None depends on ``monkeypatch``, and all sort before
+``pm_root``, so all are set up before it and torn down after it and after
+every fixture of a test module (``_writable_tmp`` included). paths.root()
+also refuses the real store under pytest (``paths.RealStoreUnderTest``).
+Tests still never call ``monkeypatch.undo()``; ``pytest.MonkeyPatch.context()``
+ends a change inside a test.
 """
 from __future__ import annotations
 
@@ -30,37 +39,55 @@ from pathlib import Path
 
 import pytest
 
-from analysis.paper_memory import launcher, paths
+import cls_paths
+from analysis.paper_memory import launcher, paths, store
 
 _REAL_ROOT = paths.root
+_REAL_RUNS_ROOT = cls_paths.runs_root
+
+
+def _inside(p: Path, tmp_path: Path) -> bool:
+    return p == tmp_path or tmp_path in p.parents
 
 
 @pytest.fixture(autouse=True)
 def _store_stays_temporary(tmp_path):
-    """Wrap ``paths.root`` so a root outside ``tmp_path`` fails the test
-    (``pytest.fail``, a BaseException that an ``except Exception`` cannot
-    swallow). Every store path this process computes comes from
-    ``paths.root()``, read at call time, and a subprocess a test starts
-    inherits PM_ROOT after the launcher has read the run's records through
-    it. The path is computed, never touched, so the failure comes before any
-    write. Yields the list of roots it refused."""
+    """Wrap ``paths.root`` and ``runs_root`` so a root outside ``tmp_path``
+    fails the test (``pytest.fail``, a BaseException that an ``except
+    Exception`` cannot swallow), and point CLS_RUNS at ``tmp_path/cls_runs``.
+    Every store path this process computes comes from ``paths.root()``, read
+    at call time, and a subprocess a test starts inherits PM_ROOT and
+    CLS_RUNS. The path is computed, never touched, so the failure comes
+    before any write. Yields the list of roots it refused."""
     left: list[Path] = []
 
-    def root() -> Path:
-        r = _REAL_ROOT()
-        if r != tmp_path and tmp_path not in r.parents:
-            left.append(r)
-            pytest.fail(f"the store resolved to {r}, outside this test's {tmp_path} (did the "
-                        "test undo conftest's PM_ROOT?)", pytrace=True)
+    def check(r: Path, what: str) -> Path:
+        if not _inside(Path(r), tmp_path):
+            left.append(Path(r))
+            pytest.fail(f"the {what} resolved to {r}, outside this test's {tmp_path} (did "
+                        "the test undo conftest's PM_ROOT or CLS_RUNS?)", pytrace=True)
         return r
 
+    def root() -> Path:
+        return check(_REAL_ROOT(), "store")
+
+    def runs_root() -> Path:
+        return check(_REAL_RUNS_ROOT(), "runs root (CLS_RUNS)")
+
+    runs = tmp_path / "cls_runs"
     guard = pytest.MonkeyPatch()
+    guard.setenv("CLS_RUNS", str(runs))
+    guard.setattr(cls_paths, "RUNS_ROOT", runs)
+    guard.setattr(cls_paths, "runs_root", runs_root)
+    guard.setattr(paths, "runs_root", runs_root)
     guard.setattr(paths, "root", root)
     try:
         yield left
+        if not _inside(Path(cls_paths.RUNS_ROOT), tmp_path):
+            left.append(Path(cls_paths.RUNS_ROOT))
     finally:
         guard.undo()
-    assert not left, f"the store resolved outside the test's directory: {left}"
+    assert not left, f"a root resolved outside the test's directory: {left}"
 
 
 class RefusedSlurm:
@@ -108,17 +135,26 @@ class SlurmCalledInTest(RuntimeError):
 
 
 @pytest.fixture(autouse=True)
-def _store_runs_no_slurm(monkeypatch):
+def _store_runs_no_slurm():
     """The store's Slurm calls (squeue) all go through store.slurm_run (B4/B5
     round 15 item 4); a test that needs an answer stubs it or
     store._squeue_states. Anything else raises here, loudly: not an OSError,
-    which _squeue_states would read as "squeue failed". Child processes (a
-    real train_navigate) are not covered; their tests put a fake squeue on
-    PATH."""
-    from analysis.paper_memory import store
+    which _squeue_states would read as "squeue failed". The stub has its own
+    MonkeyPatch, so a test's undo lands on it, and a call that something
+    caught still fails the test at teardown. Child processes (a real
+    train_navigate) are not covered; their tests put a fake squeue on PATH.
+    Yields the list of commands refused."""
+    refused: list[list[str]] = []
 
     def refuse(cmd, *args, **kwargs):
+        refused.append([str(c) for c in cmd])
         raise SlurmCalledInTest(f"a test ran {list(cmd)} through store.slurm_run; stub "
                                 "store.slurm_run or store._squeue_states")
 
-    monkeypatch.setattr(store, "slurm_run", refuse)
+    guard = pytest.MonkeyPatch()
+    guard.setattr(store, "slurm_run", refuse)
+    try:
+        yield refused
+    finally:
+        guard.undo()
+    assert not refused, f"commands reached store.slurm_run with no stub: {refused}"
