@@ -788,6 +788,54 @@ def test_agenthash_run_end_to_end_from_the_launchers_plan(tmp_path, model, monke
     assert {"P", "ACC", "forgetting", "spl_own", "spl_final"} <= set(s)
 
 
+def _paper_stand_in(tmp_path, model, monkeypatch):
+    """The end-to-end test's setup: seed 42's training registered, PAPER
+    planned by the launcher, a clean commit, and the fake model standing in
+    for navigate_final.pt."""
+    contract.install()
+    src = finished_agenthash_run(tmp_path / "agent_ckpts")
+    store.register_finished_training(src)
+    _registered_fake_set()
+    final = str(src / "navigate_final.pt")
+    args = dict(pretraining=f"{S42}@final", checkpoint=final, stream=42, protocol_seed=0,
+                n_arenas=10, episodes=10)
+    store.plan_run(PAPER, "protocol", P.plan_fields(PAPER, **args))
+    stand_in = copy.copy(model)
+    stand_in.checkpoint = final
+    stand_in.raw_config = json.loads((src / "run.json").read_text())["config"]
+    clean = {"sha": "0123456789abcdef", "snapshot": "/snapshots/x", "dirty": False}
+    monkeypatch.setattr(P, "_git_code", lambda: dict(clean))
+    return args, final, stand_in
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monkeypatch):
+    """Round 12 item 4a: when execute's own move to running raises (here the
+    store refuses the parent's file, whose sha256 is no longer the one its
+    training recorded), the run stays planned: nothing ran, nothing is
+    counted against it, and B7's PARENT_WAITS keeps it in todo/."""
+    args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
+    before = store.read_manifest(PAPER)
+    real = store.set_status
+    moves = []
+
+    def set_status(run, status, **kw):
+        moves.append(status)
+        if status == "running":
+            os.chmod(final, 0o644)
+            with open(final, "ab") as f:              # written again after the plan
+                f.write(b"more")
+        return real(run, status, **kw)
+
+    monkeypatch.setattr(store, "set_status", set_status)
+    with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    assert moves == ["running"]                         # no move to failed
+    m = store.read_manifest(PAPER)
+    assert m["status"] == "planned" and m["history"] == before["history"]
+    assert store._resubmissions(m) == []
+
+
 def test_execute_takes_only_protocol_shaped_ids(model, tmp_path):
     ck = tmp_path / "ck.pt"
     ck.write_bytes(b"x")
