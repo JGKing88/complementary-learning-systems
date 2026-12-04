@@ -5305,6 +5305,127 @@ def test_a_run_with_no_kind_is_checked_against_its_model_or_reported_unchecked(
     assert store.read_manifest(bad)["contract"]["sha256"] == old
 
 
+def _k10_11(c):
+    c["evaluation"]["k10pass"]["trials_per_new_arena"] = 11
+
+
+def test_a_second_apply_finishes_a_re_stamp_that_stopped_part_way(monkeypatch):
+    """Round 14 item 5: two complete smoke runs, validated under the old
+    contract; the second re-stamp's write fails (a full disk). A second
+    apply re-stamps the run left behind with ``retired_to`` the directory
+    the first pass moved the old contract into (not None), and validates
+    the run the first pass re-stamped, whose verdict still named the old
+    contract."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    ids = []
+    for i in (1, 2):
+        rid = f"smoke--T0-toy-noxi-s{i}"
+        store.plan_run(rid, "smoke", {"config": {"anything": i}})
+        store.set_status(rid, "running", job="6")
+        store.set_status(rid, "complete", env_steps=100)
+        assert store.validate(rid).valid
+        ids.append(rid)
+    new = _changed_contract(monkeypatch, _k10_11)
+    real = store.write_into_run
+    calls = []
+
+    def full_disk_at_the_second(run, name, write):
+        if name == store.MANIFEST:
+            calls.append(run)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+        return real(run, name, write)
+
+    monkeypatch.setattr(store, "write_into_run", full_disk_at_the_second)
+    with pytest.raises(OSError, match="No space left"):
+        store.reinstall_contract("k10 11", apply=True)
+    monkeypatch.setattr(store, "write_into_run", real)
+    [aside] = list((paths.contract_dir() / "retired").iterdir())
+    first, second = (store.read_manifest(r) for r in ids)
+    assert first["contract"]["sha256"] == new and second["contract"]["sha256"] == old
+    assert first["validation"]["contract_sha256"] == old
+    rep = store.reinstall_contract("k10 11, again", apply=True)
+    assert rep["moves"] == [] and [r["run_id"] for r in rep["unchecked"]] == [ids[1]]
+    assert sorted(v["run_id"] for v in rep["validated"]) == sorted(ids)
+    for rid in ids:
+        m = store.read_manifest(rid)
+        assert m["contract"]["sha256"] == new
+        assert m["validation"]["contract_sha256"] == new
+        assert m["history"][-1]["contract_restamped"]["retired_to"] == str(aside)
+
+
+def test_a_hash_file_left_by_a_stopped_apply_is_retired_not_overwritten(monkeypatch):
+    """Round 14 item 5: the apply stops between its two renames, the
+    contract moved and its hash file left in place. A second apply moves
+    the hash file into the directory the contract went to, rather than let
+    install overwrite it, and installs the new contract."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    _changed_contract(monkeypatch, _k10_11)
+    real = os.rename
+
+    def the_second_rename_fails(src, dst):
+        if str(src).endswith(contract.HASH_NAME):
+            raise OSError(5, "Input/output error")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", the_second_rename_fails)
+    with pytest.raises(OSError, match="Input/output error"):
+        store.reinstall_contract("k10 11", apply=True)
+    monkeypatch.setattr(os, "rename", real)
+    hfile = paths.contract_dir() / contract.HASH_NAME
+    assert not contract.installed_path().exists() and hfile.read_text().split()[0] == old
+    dry = store.reinstall_contract("k10 11, again")
+    [aside] = list((paths.contract_dir() / "retired").iterdir())
+    assert (dry["installed_sha256"], dry["hash_file_sha256"]) == (None, old)
+    assert dry["moves"] == [(str(hfile), str(aside / contract.HASH_NAME))]
+    store.reinstall_contract("k10 11, again", apply=True)
+    assert sorted(p.name for p in aside.iterdir()) == sorted(
+        [contract.CONTRACT_NAME, contract.HASH_NAME])
+    assert contract.file_sha256(aside / contract.CONTRACT_NAME) == old
+    assert (aside / contract.HASH_NAME).read_text().split()[0] == old
+    assert contract.verify() == []
+    assert len(list((paths.contract_dir() / "retired").iterdir())) == 1
+
+
+def test_a_run_that_changed_since_the_check_is_skipped(monkeypatch):
+    """Round 14 item 5: between the check and the write, one run is planned
+    again (its status), one gets another config and one another contract
+    entry. Each is skipped, naming what changed, and none is re-stamped."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    runs = {f: f"smoke--T0-toy-noxi-s{i}" for i, f in enumerate(
+        ("status", "config_hash", "contract"), start=1)}
+    for i, rid in enumerate(runs.values(), start=1):
+        store.plan_run(rid, "smoke", {"config": {"anything": i}})
+    store.set_status(runs["status"], "running", job="6")
+    store.set_status(runs["status"], "failed", reason="test: lost", cause="lost")
+    _changed_contract(monkeypatch, _k10_11)
+    real = contract.install
+
+    def others_write_meanwhile():
+        store.plan_run(runs["status"], "smoke", {"config": {"anything": 1}}, reason="rerun")
+        for field in ("config_hash", "contract"):
+            d = store.run_path(runs[field])
+            m = store.read_manifest(d)
+            if field == "config_hash":
+                m["config"] = {"anything": "else"}
+                m["config_hash"] = store.config_hash(m["config"])
+            else:
+                m["contract"] = dict(m["contract"], kind="written by someone else")
+            store.atomic_write_json(d / store.MANIFEST, m)
+        return real()
+
+    monkeypatch.setattr(contract, "install", others_write_meanwhile)
+    rep = store.reinstall_contract("k10 11", apply=True)
+    assert rep["unchecked"] == [] and rep["restamped"] == []
+    why = {r["run_id"]: r["why"] for r in rep["skipped"]}
+    for field, rid in runs.items():
+        assert why[rid] == f"its {field} changed since the check; run the reinstall again"
+        assert store.read_manifest(rid)["contract"]["sha256"] == old
+
+
 def test_a_contract_reinstall_needs_a_reason():
     contract.install()
     with pytest.raises(store.StoreError, match="needs a reason"):

@@ -314,7 +314,11 @@ block in `config.py` with a comment naming the build, and keep edits to
   earlier pass whose verdict names another contract. The CLI prints each
   verdict. (d) It rebuilds the index after the verdicts, with the smoke
   runs if the old index had them. Running it again after a part-way apply
-  finishes the job. Stop every worker first (round 14 item 3): `--apply`
+  finishes the job (round 14 item 5): each re-stamp's `retired_to` is the
+  directory the contract it was planned under went to, whichever pass
+  moved it, and a hash file an apply left behind when it stopped between
+  its two renames is moved into that directory, not overwritten by
+  install. Stop every worker first (round 14 item 3): `--apply`
   also refuses while the launcher's queue under the store holds a claimed
   run (`queue/claimed/<job>/<run_id>.json`, a path check, no launcher
   import). A run that is not complete may start, so its re-stamp holds its
