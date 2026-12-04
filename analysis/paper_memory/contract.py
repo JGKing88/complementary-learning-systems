@@ -14,7 +14,9 @@ different installed copy; ``reinstall`` (``store.reinstall_contract``, a dry
 run unless ``--apply``) moves it into ``contract/retired/<old sha>_<UTC>/``,
 installs the tree's, re-stamps each run whose config still passes, lists the
 runs that need a rerun under the new contract, validates every ended run it
-checked again (writing the verdict), and then rebuilds the index.
+checked again (writing the verdict), and then rebuilds the index. Stop every
+worker first: ``--apply`` refuses while a run is running or the launcher's
+queue holds a claimed run.
 
 Every training and protocol entry point calls
 ``check(kind, arm, config, run_model)`` at start and refuses to run on a
@@ -1044,6 +1046,9 @@ def _cmd_reinstall(args) -> int:
               f"{r['from']}): {r['problems'][0]}{more}")
     for r in rep["running"]:
         print(f"running  {r['run_id']}: left alone; --apply refuses while a run is running")
+    for q in rep.get("queue_claimed", []):
+        print(f"claimed  {q}: a worker's claim in the launcher's queue; --apply refuses "
+              "until every worker has stopped")
     for r in rep["skipped"]:
         print(f"skipped  {r['run_id']}: {r['why']}")
     for r in rep["unreadable"]:
@@ -1080,8 +1085,12 @@ def register(subparsers) -> None:
     r.set_defaults(func=_cmd_register)
     ri = sub.add_parser("reinstall", help="install the tree's contract over another one: "
                         "move the old copy aside, re-stamp the runs it still covers, "
-                        "rebuild the index (a dry run unless --apply)")
+                        "validate them again, rebuild the index (a dry run unless "
+                        "--apply). Stop every worker first")
     ri.add_argument("--reason", required=True)
     ri.add_argument("--apply", action="store_true", help="write; without it, only print "
-                    "the moves, the re-stamps and the reruns")
+                    "the moves, the re-stamps and the reruns. Stop every worker first: "
+                    "--apply refuses while a run is running or the launcher's queue "
+                    "holds a claimed run, and a protocol driver's start takes no claim "
+                    "it would see")
     ri.set_defaults(func=_cmd_reinstall)
