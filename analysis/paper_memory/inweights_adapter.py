@@ -1,0 +1,1298 @@
+"""The in-weights agent at test: its adapter and test-time learners (B11).
+
+Runbook §3.3 and §4.2, plan §2.3 and §2.5. The in-weights agent is B9's
+``NavAgent`` with memory off and the polar head, loaded from a checkpoint its
+parent training recorded (``T2-iw-pre-<arm>-s42``, B9's native pretraining,
+or ``T2-iw-ahc-<arm>-s42``, B12's transplant). At test its recurrent state
+resets to zeros at every episode, as in pretraining, and after each
+store-allowed episode it takes one learning update:
+
+- cloning (``CloneLearner``): one ``CloneRunner.learn`` of B10 with the
+  method's hooks, the method and its optimizer knobs being one configuration
+  of B10's grid (``method_grid.runner_for``). An episode with no labelled step
+  takes no update (``CloneRunner.learn`` would still take an Adam step on an
+  empty loss plus the method's penalty).
+- PPO (``PPOLearner``), naive or EWC: ``updates.ppo.ppo_update`` on the
+  episode as one trajectory, the update Agent-HaSH's trainer runs, with
+  ``OnlineEWC.penalty`` added at every gradient step through ``ppo_update``'s
+  ``prior`` hook and the method's block hooks at the boundaries. The reward is
+  the contract's shaped reward (``ppo_returns``), computed here as
+  ``rollout/collector.py`` computes it, from the parent's config.
+
+At each block boundary the method's block hooks run (``CloneRunner.block_end``
+or ``ContinualMethod.on_block_end``). Evaluation episodes never learn.
+
+**The labelled-step rule** (cloning; ``LABEL_RULE``). The labels are the
+teacher's of B9's goal mode (``rollout/collector.py``, ``teacher_mode
+goal``): at every step of a store-allowed episode the label is the unit
+vector from the agent's float position to the goal cell, times
+``lo + label_speed_frac (hi - lo)`` (0.95 cells at Agent-HaSH's 0.5 to 1).
+A step is labelled when the agent stands outside the goal radius; the
+arrival step, whose action the driver does not take, is unlabelled. A
+store-allowed episode therefore has every step it moved on labelled. Labels
+enter only the loss: the policy input of a store-allowed step is the input
+of an evaluation step (view, current and previous reward, previous action
+and displacement, and xi in the xi arm), and the goal is read from
+``Obs.arena.goal`` only to make the label. PPO uses no labels.
+
+**Inputs.** The adapter builds the channels ``channel_specs`` gives for the
+checkpoint's config from the driver's ``Obs``; xi comes from B18's per-arena
+tables (``xi_tables``) at the env's float64 position, which is the cell the
+collector reads (``xi_tables.xi_at``). Configurations with any other channel
+are refused (``check_supported``).
+
+**Randomness.** Actions are drawn from ``Obs.rng`` alone
+(``agenthash_adapter.sample_actions``; epsilon, if a PPO run asks for it,
+draws from the same stream). Every learning update and block hook runs under
+torch generators seeded from ``blake2b(LEARNER_SEED_TAG, stream, protocol
+seed, what, n)`` and restored afterwards, with cuDNN's deterministic mode on,
+so a seeded run repeats exactly in one process and across processes, and the
+methods' own generators are seeded with the protocol seed (B10's grid,
+``fixed.method_seed``).
+
+**The fingerprint** hashes the policy's tensors, gradients and requires-grad
+flags, its train/eval mode, the optimizer's state and hyperparameters, the
+method's whole state (buffers, Fisher and anchors, SI's accumulators, LwF's
+snapshot, numpy and torch generator states, counters; ``_state_items``), the
+learner's counters and the run's spec. ``StateDigest`` keeps a copy of each
+tensor and rehashes only the tensors whose bytes changed, so a large replay
+buffer costs one comparison per call, and a copy, not a rehash.
+
+    python -m analysis.paper_memory.inweights_adapter \\
+        --run-id T2-iw-ewc-pre-noxi-s42@final--10x200--p3 \\
+        --pretraining T2-iw-pre-noxi-s42@final --stream 42 --protocol-seed 3 \\
+        --n-arenas 10 --episodes 200 --grid-config C_ewc_lam100
+
+Run ids (§6). The model part is ``iw-<method>-<parent name>``, the method
+token being the grid configuration's (``clone_token``: naive, er, clear,
+derpp, ewc, si, lwf, multihead, xdg, xdgsi) or ``ppo-naive`` / ``ppo-ewc``.
+A tuning id's grid point ``--gNN`` is the configuration's 0-based index in
+the grid file's ``configs``, two digits; a final run names its configuration
+with ``--grid-config``.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import dataclasses
+import hashlib
+import inspect
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from . import method_grid, paths, store, testsets
+from . import protocol as P
+from .agenthash_adapter import sample_actions
+from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
+
+ADAPTER_VERSION = 1
+LEARNER_SEED_TAG = "pm.iw.learner.v1"
+MODEL = "iw"
+
+#: The run-id token of each B10 method on the plain agent.
+CLONE_TOKENS = {"none": "naive", "er": "er", "clear": "clear", "derpp": "derpp",
+                "online_ewc": "ewc", "si": "si", "lwf": "lwf"}
+#: The PPO learners' run-id tokens and the method each runs.
+PPO_TOKENS = {"ppo-naive": "none", "ppo-ewc": "online_ewc"}
+#: The policy inputs this adapter builds (contract ``inputs``, both arms).
+INPUT_CHANNELS = frozenset({"current_reward", "prev_reward", "prev_action",
+                            "prev_displacement", "sensory", "encoded_state"})
+#: The grid configuration's fields a run's config records.
+CONFIG_FIELDS = ("id", "family", "method", "method_args", "arch", "xdg_gating",
+                 "lr", "epochs", "n_minibatches", "reset_optimizer_each_block",
+                 "given_arena_id")
+#: The PPO knobs a run may set (runbook §7.4), as driver flags.
+PPO_FLAGS = {"lr": "--ppo-lr", "ppo_epochs": "--ppo-epochs", "clip_coef": "--ppo-clip",
+             "ent_coef": "--ppo-ent", "vf_coef": "--ppo-vf",
+             "n_minibatches": "--ppo-minibatches", "max_grad_norm": "--ppo-max-grad-norm",
+             "target_kl": "--ppo-target-kl"}
+
+LABEL_RULE = (
+    "store-allowed episodes only: at a step taken from outside the goal radius the "
+    "label is the unit vector from the agent's float position to the goal cell times "
+    "lo + label_speed_frac (hi - lo); the arrival step (its action is not taken) is "
+    "unlabelled; evaluation episodes are never labelled; labels enter only the loss "
+    "(rollout/collector.py, teacher_mode goal)")
+
+
+# ---------------------------------------------------------------------------
+# What a configuration must be
+# ---------------------------------------------------------------------------
+
+def _train_cfg(train_config):
+    """A TrainConfig from a config mapping (a copy; defaults filled)."""
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+    if dataclasses.is_dataclass(train_config):
+        return copy.deepcopy(train_config)
+    return cfg_from_checkpoint(copy.deepcopy(dict(train_config)))
+
+
+def check_supported(cfg) -> None:
+    """Refuse a checkpoint config this adapter does not run exactly: anything
+    but an in-weights agent (``check_inweights_cfg``), movement other than
+    continuous, a recurrent state of more than one tensor, an input channel
+    outside ``INPUT_CHANNELS``, or a training-only input dropout."""
+    from hopfield_nav.policy import channels
+    from hopfield_nav.training.clone_methods import check_inweights_cfg
+
+    check_inweights_cfg(cfg)
+    problems = []
+    a = cfg.agent
+    if a.movement_mode != "continuous":
+        problems.append(f"movement_mode {a.movement_mode!r}")
+    if getattr(a, "rnn_cell", "gru") not in ("rnn", "gru"):
+        problems.append(f"rnn_cell {a.rnn_cell!r} (the state is one tensor)")
+    try:
+        names = {s.name for s in channels.channel_specs(a, 1, cfg.env.observation_size)}
+    except ValueError as exc:
+        names = set()
+        problems.append(f"input channels: {exc}")
+    extra = sorted(names - INPUT_CHANNELS)
+    if extra:
+        problems.append(f"input channels {extra}")
+    drops = {"obs_dropout": getattr(cfg, "obs_dropout", 0.0),
+             "hopfield.place_dropout": getattr(cfg.hopfield, "place_dropout", 0.0),
+             "hopfield.heading_dropout": getattr(cfg.hopfield, "heading_dropout", 0.0)}
+    for k, v in drops.items():
+        if float(v or 0.0) > 0:
+            problems.append(f"{k} {v} (a training-only input dropout)")
+    if problems:
+        raise ValueError("the in-weights adapter does not implement: " + "; ".join(problems))
+
+
+def _arm_of(cfg) -> str:
+    return "xi" if cfg.agent.input_encoded_state else "noxi"
+
+
+def clone_token(config: dict) -> str:
+    """The run-id token of a grid configuration."""
+    arch, method = config["arch"], config["method"]
+    if arch == "multihead":
+        if method != "none":
+            raise P.ProtocolError(f"{config['id']}: multihead with method {method!r}")
+        return "multihead"
+    if arch == "xdg":
+        return "xdg" if method == "none" else "xdg" + CLONE_TOKENS[method]
+    if arch != "rnn" or method not in CLONE_TOKENS:
+        raise P.ProtocolError(f"{config['id']}: no token for arch {arch!r}, method "
+                              f"{method!r}")
+    return CLONE_TOKENS[method]
+
+
+def _labels(tc) -> dict:
+    lo = float(tc.env.min_action_norm or 0.0)
+    hi = float(tc.env.max_action_norm or 1.0)
+    frac = float(getattr(tc, "label_speed_frac", 0.9))
+    return {"rule": LABEL_RULE, "teacher_mode": "goal", "speed_frac": frac,
+            "lo": lo, "hi": hi, "speed": lo + frac * (hi - lo)}
+
+
+def _shaping(tc) -> dict:
+    """The shaped reward's terms, from the parent's config (contract
+    ``ppo_returns``). Settings the collector has and this adapter does not
+    reproduce are refused."""
+    h = tc.hopfield
+    bad = []
+    if getattr(h, "persistence_realized", False):
+        bad.append("hopfield.persistence_realized")
+    if int(getattr(h, "revisit_anneal_updates", 0) or 0):
+        bad.append("hopfield.revisit_anneal_updates")
+    if float(h.store_cost or 0) or float(h.store_bonus or 0):
+        bad.append("hopfield.store_cost / store_bonus")
+    if getattr(tc, "novelty_anneal", False):
+        bad.append("novelty_anneal")
+    if getattr(tc, "explore_steps", None) is not None:
+        bad.append("explore_steps")
+    if bad:
+        raise P.ProtocolError(f"the PPO learner does not reproduce {bad}")
+    return {"novelty_reward": float(h.novelty_reward),
+            "novelty_scale_remaining": bool(h.novelty_scale_remaining),
+            "novelty_scale_cap": float(h.novelty_scale_cap),
+            "revisit_penalty": float(h.revisit_penalty),
+            "wall_penalty": float(h.wall_penalty),
+            "persistence_bonus": float(h.persistence_bonus),
+            "persistence_one_sided": bool(getattr(h, "persistence_one_sided", False)),
+            "base": "the env's reward at the step (goal reward at the goal, minus the "
+                    "time penalty elsewhere); no shaping on the arrival step",
+            "gamma": float(tc.ppo.gamma), "gae_lambda": float(tc.ppo.gae_lambda)}
+
+
+# ---------------------------------------------------------------------------
+# The learner a run uses (a static spec, the run's config records it)
+# ---------------------------------------------------------------------------
+
+def _grid_index(token: str, n: int) -> int:
+    if not (token.isdigit() and len(token) == 2):
+        raise P.ProtocolError(f"grid point --g{token}: two digits, the configuration's "
+                              "0-based index in the grid file")
+    idx = int(token)
+    if idx >= n:
+        raise P.ProtocolError(f"grid point --g{token}: the grid holds {n} configurations")
+    return idx
+
+
+def _clone_spec(token: str, opts, rid, protocol_seed: int, n_arenas: int) -> dict:
+    from hopfield_nav.continual.policy_io import SPEED_WEIGHT
+
+    grid = method_grid.load(Path(opts.grid) if opts.grid else method_grid.GRID_PATH)
+    configs = grid["configs"]
+    if rid.grid is not None:
+        idx = _grid_index(rid.grid, len(configs))
+        if opts.grid_config is not None and opts.grid_config != configs[idx]["id"]:
+            raise P.ProtocolError(f"--grid-config {opts.grid_config}, but --g{rid.grid} "
+                                  f"is {configs[idx]['id']}")
+    else:
+        if opts.grid_config is None:
+            raise P.ProtocolError("a cloning run names its grid configuration: "
+                                  "--grid-config ID (or a tuning id's --gNN)")
+        hits = [i for i, c in enumerate(configs) if c["id"] == opts.grid_config]
+        if len(hits) != 1:
+            raise P.ProtocolError(f"--grid-config {opts.grid_config}: {len(hits)} "
+                                  f"configurations of {grid['name']} have that id")
+        idx = hits[0]
+    config = configs[idx]
+    if not config["ported"]:
+        raise P.ProtocolError(f"{config['id']} is not ported: {config.get('why')}")
+    want = clone_token(config)
+    if token != want:
+        raise P.ProtocolError(f"the run id's method {token!r}, but {config['id']} is "
+                              f"{want!r}")
+    for flag, v in vars(opts).items():
+        if flag.startswith("ppo_") and v is not None:
+            raise P.ProtocolError(f"--{flag.replace('_', '-')} is a PPO knob; this is a "
+                                  "cloning run")
+    if opts.method_args or opts.epsilon or opts.epsilon_anneal or opts.freeze_spread \
+            is not None or opts.init_log_kappa is not None:
+        raise P.ProtocolError("--method-args, --epsilon, --epsilon-anneal, "
+                              "--freeze-spread and --init-log-kappa are PPO knobs; a "
+                              "cloning run takes its method from the grid")
+    return {"learner": "cloning", "method_token": token,
+            "grid": method_grid.grid_record(grid, config["id"]), "grid_point": idx,
+            "config": {k: config.get(k) for k in CONFIG_FIELDS},
+            "max_grad_norm": float(grid["fixed"]["max_grad_norm"]),
+            "speed_weight": float(SPEED_WEIGHT), "method_seed": int(protocol_seed),
+            "n_tasks": int(n_arenas),
+            "update": "training.clone_methods.CloneRunner.learn after each store-allowed "
+                      "episode with a labelled step; none after an episode without one"}
+
+
+def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
+    from hopfield_nav.continual.base import build_method, parse_method_args
+
+    if rid.grid is not None:
+        raise P.ProtocolError(f"--g{rid.grid}: no PPO grid is registered")
+    if opts.grid is not None or opts.grid_config is not None:
+        raise P.ProtocolError("--grid and --grid-config are the cloning grid's; this is "
+                              "a PPO run")
+    if not tc.freeze_store:
+        raise P.ProtocolError("freeze_store is off in the parent's config; Agent-HaSH's "
+                              "PPO update ran with the store head frozen")
+    ppo = dataclasses.asdict(tc.ppo)
+    for field, flag in PPO_FLAGS.items():
+        v = getattr(opts, flag[2:].replace("-", "_"))
+        if v is not None:
+            ppo[field] = v
+    if ppo.get("adaptive_kl") is not None:
+        raise P.ProtocolError("ppo.adaptive_kl is a trainer schedule this learner does "
+                              "not run")
+    method = PPO_TOKENS[token]
+    args = parse_method_args(opts.method_args)
+    if method == "none" and args:
+        raise P.ProtocolError("--method-args for ppo-naive")
+    typed = {}
+    if method != "none":
+        m = build_method(method, seed=int(protocol_seed), speed_weight=1.0, **args)
+        names = [n for n in inspect.signature(type(m).__init__).parameters
+                 if n not in ("self", "seed", "speed_weight")]
+        typed = {n: getattr(m, n) for n in names}
+    eps = float(opts.epsilon or 0.0)
+    if not 0.0 <= eps <= 1.0:
+        raise P.ProtocolError(f"--epsilon {eps}")
+    return {"learner": "ppo", "method_token": token, "method": method,
+            "method_args": typed, "method_seed": int(protocol_seed), "speed_weight": 1.0,
+            "ppo": ppo, "freeze_store": True,
+            "freeze_spread": (bool(tc.agent.freeze_log_std) if opts.freeze_spread is None
+                              else bool(opts.freeze_spread)),
+            "init_log_kappa": (None if opts.init_log_kappa is None
+                               else float(opts.init_log_kappa)),
+            "epsilon": eps, "epsilon_anneal_episodes": int(opts.epsilon_anneal or 0),
+            "shaping": _shaping(tc), "grid": None, "grid_point": None,
+            "update": "updates.ppo.ppo_update on the store-allowed episode as one "
+                      "trajectory, Adam over the trainable parameters with fresh moments "
+                      "and a constant lr; EWC's penalty at every gradient step"}
+
+
+def learner_spec(run_id: str, train_config, *, protocol_seed: int, n_arenas: int,
+                 driver_args=(), parent_name: tuple[str, ...] | None = None) -> dict:
+    """The learner ``run_id`` asks for, as the run's config records it.
+
+    The method token is the run id's model part between ``iw-`` and the
+    parent's name (``parent_name``, the parent training's model part after
+    its family, as ``iw-pre`` gives ``("pre",)``)."""
+    rid = store.parse_run_id(run_id)
+    opts = _driver_opts(driver_args)
+    parts = rid.model.split("-")
+    if parts[0] != MODEL:
+        raise P.ProtocolError(f"{run_id}: this driver runs the in-weights agent, not "
+                              f"{parts[0]!r}")
+    name = list(parent_name) if parent_name is not None else []
+    if name and parts[-len(name):] != name:
+        raise P.ProtocolError(f"{run_id}: the model part {rid.model!r} must end in the "
+                              f"parent's name -{'-'.join(name)}")
+    token = "-".join(parts[1:len(parts) - len(name)])
+    if not token:
+        raise P.ProtocolError(f"{run_id}: the model part {rid.model!r} names no method")
+    tc = _train_cfg(train_config)
+    check_supported(tc)
+    if _arm_of(tc) != rid.arm:
+        raise P.ProtocolError(f"{run_id}: the arm is {rid.arm}, but the parent's "
+                              f"config is the {_arm_of(tc)} arm")
+    if token in PPO_TOKENS:
+        spec = _ppo_spec(token, opts, rid, tc, protocol_seed)
+        spec["labels"] = None
+    else:
+        spec = _clone_spec(token, opts, rid, protocol_seed, n_arenas)
+        spec["labels"] = _labels(tc)
+    spec["arm"] = rid.arm
+    return spec
+
+
+def describe_model(train_config, checkpoint, spec: dict) -> dict:
+    """What ``InWeightsAdapter.describe()`` gives for a checkpoint whose config
+    is ``train_config``, run with ``spec``: built without the weights, so the
+    launcher can plan the run. ``config_keys`` go to the config's top level."""
+    from hopfield_nav.policy import channels
+
+    tc = _train_cfg(train_config)
+    check_supported(tc)
+    if _arm_of(tc) != spec["arm"]:
+        raise P.ProtocolError(f"the spec is the {spec['arm']} arm, the config the "
+                              f"{_arm_of(tc)} arm")
+    xi = spec["arm"] == "xi"
+    return {"name": InWeightsAdapter.name, "version": ADAPTER_VERSION,
+            "checkpoint": str(checkpoint),
+            "inputs": [s.name for s in channels.channel_specs(
+                tc.agent, 1, tc.env.observation_size)],
+            "xi_source": ("xi_tables (B18) at the env's float64 position" if xi
+                          else None),
+            "state": "the controller's state resets to zeros at every episode",
+            "sampling": "numpy Generator.vonmises / .beta per episode stream",
+            "learner_rng": (f"torch generators seeded per update and block hook from "
+                            f"blake2b({LEARNER_SEED_TAG!r}, stream, protocol seed, what, "
+                            "n), cuDNN deterministic; method generators seeded with the "
+                            "protocol seed"),
+            "evaluation": "never learns; the fingerprint covers weights, grads, "
+                          "optimizer, method state and learner counters",
+            "config_keys": {"learner": spec["learner"], "method": spec["method_token"],
+                            "grid_point": spec["grid_point"], "arm": spec["arm"],
+                            "learner_config": spec}}
+
+
+# ---------------------------------------------------------------------------
+# The model
+# ---------------------------------------------------------------------------
+
+class InWeightsModel:
+    """A loaded in-weights checkpoint: its config and the agent as loaded.
+
+    Learners train copies, so one model serves several runs in a process,
+    each starting from the checkpoint's weights."""
+
+    def __init__(self, *, cfg, agent, device, raw_config=None, checkpoint="",
+                 embed_dim: int | None = None):
+        check_supported(cfg)
+        self.cfg = cfg
+        self.agent = agent.eval()
+        self.device = torch.device(device)
+        self.raw_config = raw_config
+        self.checkpoint = str(checkpoint)
+        if embed_dim is None:
+            embed_dim = (int(cfg.agent.encoded_state_dim or 0)
+                         if cfg.agent.input_encoded_state else 0)
+        self.embed_dim = int(embed_dim)
+
+    @classmethod
+    def load(cls, checkpoint, device: str = "cuda") -> "InWeightsModel":
+        """The checkpoint through ``load_inweights_agent`` (its own config
+        and nothing else)."""
+        from hopfield_nav.training.clone_methods import load_inweights_agent
+
+        dev = torch.device(device if str(device) == "cpu" or torch.cuda.is_available()
+                           else "cpu")
+        cfg, agent, ck = load_inweights_agent(str(checkpoint), dev)
+        return cls(cfg=cfg, agent=agent, device=dev, raw_config=ck["config"],
+                   checkpoint=checkpoint)
+
+
+# ---------------------------------------------------------------------------
+# Randomness and the fingerprint
+# ---------------------------------------------------------------------------
+
+def derived_seed(*parts) -> int:
+    payload = "\x1f".join(str(p) for p in (LEARNER_SEED_TAG,) + parts).encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big") >> 1
+
+
+@contextlib.contextmanager
+def seeded_torch(seed: int, device: torch.device):
+    """Torch's CPU generator and ``device``'s CUDA generator seeded with
+    ``seed``, cuDNN deterministic, all restored afterwards (every CUDA
+    device's state is forked once CUDA is up)."""
+    devices = (list(range(torch.cuda.device_count()))
+               if torch.cuda.is_available() and torch.cuda.is_initialized() else [])
+    old = torch.backends.cudnn.deterministic
+    with torch.random.fork_rng(devices=devices):
+        torch.default_generator.manual_seed(int(seed))
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                torch.cuda.manual_seed(int(seed))
+        torch.backends.cudnn.deterministic = True
+        try:
+            yield
+        finally:
+            torch.backends.cudnn.deterministic = old
+
+
+def _u8(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().contiguous().reshape(-1).view(torch.uint8)
+
+
+class StateDigest:
+    """blake2b over named tensors and a repr of scalars.
+
+    Each tensor's own digest is kept with a copy of the tensor; a call
+    compares every tensor with its copy bit for bit (on its device) and
+    rehashes only those that changed, so the result is always a function of
+    every byte now, at a comparison's cost."""
+
+    def __init__(self):
+        self._cache: dict[str, tuple[torch.Tensor, str]] = {}
+
+    def __call__(self, named, scalars) -> str:
+        h = hashlib.blake2b(digest_size=32)
+        h.update(repr(scalars).encode())
+        cache = {}
+        for name, t in named:
+            if t is None:
+                h.update(f"{name}=None;".encode())
+                continue
+            t = t.detach()
+            old = self._cache.get(name)
+            if (old is not None and old[0].dtype == t.dtype and old[0].shape == t.shape
+                    and old[0].device == t.device and torch.equal(_u8(old[0]), _u8(t))):
+                cache[name] = old
+            else:
+                d = hashlib.blake2b(_u8(t).cpu().numpy().tobytes(),
+                                    digest_size=32).hexdigest()
+                cache[name] = (t.clone(), d)
+            h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{cache[name][1]};".encode())
+        self._cache = cache
+        return h.hexdigest()
+
+
+def _state_items(obj, prefix: str, tensors: list, scalars: list, seen: dict,
+                 depth: int = 0) -> None:
+    """Every tensor and scalar ``obj`` holds, by path. Objects already seen
+    (the policy, shared references) are recorded by path only."""
+    if depth > 12:
+        raise RuntimeError(f"{prefix}: state nested deeper than 12 levels")
+    if torch.is_tensor(obj):
+        tensors.append((prefix, obj))
+        return
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, np.generic)):
+        scalars.append((prefix, repr(obj)))
+        return
+    if isinstance(obj, np.ndarray):
+        tensors.append((prefix, torch.from_numpy(np.ascontiguousarray(obj))))
+        return
+    if id(obj) in seen:
+        scalars.append((prefix, "ref", seen_name(seen, obj)))
+        return
+    seen[id(obj)] = prefix
+    if isinstance(obj, np.random.RandomState):
+        st = obj.get_state()
+        tensors.append((prefix + ".mt", torch.from_numpy(np.asarray(st[1]).copy())))
+        scalars.append((prefix, st[0], int(st[2]), int(st[3]), float(st[4])))
+    elif isinstance(obj, np.random.Generator):
+        scalars.append((prefix, repr(obj.bit_generator.state)))
+    elif isinstance(obj, torch.Generator):
+        tensors.append((prefix, obj.get_state()))
+    elif isinstance(obj, torch.nn.Module):
+        for n, t in obj.state_dict(keep_vars=True).items():
+            tensors.append((f"{prefix}.{n}", t))
+        for n, p in obj.named_parameters():
+            tensors.append((f"{prefix}.{n}.grad", p.grad))
+            scalars.append((f"{prefix}.{n}.requires_grad", bool(p.requires_grad)))
+        scalars.append((f"{prefix}.training", [m.training for m in obj.modules()]))
+        # Plain attributes beside the parameters, buffers and submodules
+        # (state_dict has those); torch's own bookkeeping is private.
+        for n, v in vars(obj).items():
+            if n.startswith("_") or callable(v):
+                continue
+            _state_items(v, f"{prefix}.{n}", tensors, scalars, seen, depth + 1)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _state_items(v, f"{prefix}[{k!r}]", tensors, scalars, seen, depth + 1)
+    elif isinstance(obj, (list, tuple)) or type(obj).__name__ == "deque":
+        scalars.append((prefix, type(obj).__name__, len(obj)))
+        for i, v in enumerate(obj):
+            _state_items(v, f"{prefix}[{i}]", tensors, scalars, seen, depth + 1)
+    elif isinstance(obj, (set, frozenset)):
+        scalars.append((prefix, sorted(repr(v) for v in obj)))
+    elif dataclasses.is_dataclass(obj):
+        for f in dataclasses.fields(obj):
+            _state_items(getattr(obj, f.name), f"{prefix}.{f.name}", tensors, scalars,
+                         seen, depth + 1)
+    elif callable(obj) and not hasattr(obj, "__dict__"):
+        scalars.append((prefix, repr(obj)))
+    elif hasattr(obj, "__dict__"):
+        scalars.append((prefix, type(obj).__name__))
+        for k, v in vars(obj).items():
+            _state_items(v, f"{prefix}.{k}", tensors, scalars, seen, depth + 1)
+    else:
+        scalars.append((prefix, repr(obj)))
+
+
+def seen_name(seen: dict, obj) -> str:
+    return seen.get(id(obj), "?")
+
+
+def _optimizer_items(opt, policy, prefix: str, tensors: list, scalars: list) -> None:
+    names = {id(p): n for n, p in policy.named_parameters()}
+    for g in opt.param_groups:
+        scalars.append((prefix + ".group", repr({k: v for k, v in g.items()
+                                                  if k != "params"}),
+                        [names.get(id(p), "?") for p in g["params"]]))
+    for p, st in opt.state.items():
+        for k, v in st.items():
+            name = f"{prefix}.state[{names.get(id(p), '?')}].{k}"
+            if torch.is_tensor(v):
+                tensors.append((name, v))
+            else:
+                scalars.append((name, repr(v)))
+
+
+# ---------------------------------------------------------------------------
+# Learners
+# ---------------------------------------------------------------------------
+
+def _load_grid(record: dict) -> dict:
+    """The grid file a spec names, checked against its recorded sha256."""
+    f = Path(record["file"])
+    path = f if f.is_absolute() else method_grid.REPO / f
+    grid = method_grid.load(path)
+    rec = method_grid.grid_record(grid, record["config_id"], record.get("lr_override"))
+    if rec != record:
+        raise P.ProtocolError(f"the grid file {path} is now {rec}, the run planned "
+                              f"{record}")
+    return grid
+
+
+class CloneLearner:
+    """B10's cloning update with one grid configuration's method and knobs."""
+
+    kind = "cloning"
+
+    def __init__(self, agent, spec: dict, device: torch.device):
+        grid = _load_grid(spec["grid"])
+        config = grid["configs"][spec["grid_point"]]
+        if config["id"] != spec["grid"]["config_id"] or \
+                {k: config.get(k) for k in CONFIG_FIELDS} != spec["config"]:
+            raise P.ProtocolError(f"grid point {spec['grid_point']} is {config['id']}, "
+                                  f"the run planned {spec['config']['id']}")
+        self.policy, self.runner = method_grid.runner_for(
+            config, agent, seed=spec["method_seed"], n_tasks=spec["n_tasks"], grid=grid)
+        if self.runner.describe()["grid"] != spec["grid"]:
+            raise P.ProtocolError("the runner's grid record is not the planned one")
+        self.policy.eval()
+        self.optimizer = self.runner.optimizer
+        self.method = self.runner.method
+        self.needs_task = getattr(self.policy, "set_task", None) is not None
+        self.n_updates = 0
+        self.n_skipped = 0
+        self.last_stats: dict = {}
+
+    def set_task(self, task) -> None:
+        self.runner.set_task(task)
+
+    def block_start(self, k: int) -> None:
+        self.runner.block_start(k)
+
+    def learn(self, batch, k: int) -> bool:
+        if float(batch.move_label_mask.sum()) == 0.0:
+            self.n_skipped += 1
+            return False
+        self.last_stats = self.runner.learn(batch, k)
+        self.n_updates += 1
+        return True
+
+    def block_end(self, k: int) -> None:
+        self.runner.block_end(k)
+
+    def state(self, tensors: list, scalars: list, seen: dict) -> None:
+        _optimizer_items(self.optimizer, self.policy, "optimizer", tensors, scalars)
+        _state_items(self.method, "method", tensors, scalars, seen)
+        scalars.append(("runner.block", self.runner.block))
+        scalars.append(("learner", self.n_updates, self.n_skipped))
+
+
+class _MethodPrior:
+    """A continual method's penalty in ``ppo_update``'s prior slot: added to
+    the loss at every gradient step, recomputed from the current weights."""
+
+    active = True
+
+    def __init__(self, method):
+        self.method = method
+
+    def begin_update(self, obs) -> None:
+        pass
+
+    def loss(self, agent, idx, move_dist, mb_search):
+        pen = self.method.penalty(agent)
+        if pen is None:
+            return None, {}
+        return pen, {"prior_penalty": float(pen.detach())}
+
+
+class PPOLearner:
+    """Agent-HaSH's PPO update on each store-allowed episode, with the
+    method's penalty and block hooks (naive: none)."""
+
+    kind = "ppo"
+
+    def __init__(self, agent, spec: dict, device: torch.device):
+        from hopfield_nav.config import PPOConfig
+        from hopfield_nav.continual.base import build_method
+        from hopfield_nav.training.world_setup import set_phase_freeze
+
+        self.policy = copy.deepcopy(agent)
+        polar = getattr(self.policy, "polar_head", None)
+        if spec["init_log_kappa"] is not None:
+            polar.reset_spread(spec["init_log_kappa"])
+        set_phase_freeze(self.policy, freeze_move=False, freeze_store=spec["freeze_store"],
+                         freeze_value=False, freeze_rnn=False)
+        if spec["freeze_spread"]:
+            for m in (polar.log_kappa_head, getattr(polar, "speed_nu_head", None)):
+                if m is not None:
+                    m.requires_grad_(False)
+            for p in (polar.log_kappa, getattr(polar, "speed_nu", None)):
+                if isinstance(p, torch.nn.Parameter):
+                    p.requires_grad_(False)
+        self.policy.eval()
+        self.ppo_cfg = PPOConfig(**spec["ppo"])
+        self.optimizer = torch.optim.Adam(
+            [p for p in self.policy.parameters() if p.requires_grad], lr=self.ppo_cfg.lr)
+        self.method = build_method(spec["method"], seed=spec["method_seed"],
+                                   speed_weight=1.0, **spec["method_args"]) \
+            if spec["method"] != "none" else None
+        self.prior = _MethodPrior(self.method) if self.method is not None else None
+        self.needs_task = False
+        self.n_updates = 0
+        self.last_stats: dict = {}
+
+    def set_task(self, task) -> None:
+        pass
+
+    def block_start(self, k: int) -> None:
+        if self.method is not None:
+            self.method.on_block_start(k, self.policy, None)
+
+    def learn(self, rollout, k: int) -> bool:
+        from hopfield_nav.updates.ppo import ppo_update
+
+        self.policy.train()
+        try:
+            self.last_stats = ppo_update(self.policy, [rollout], self.ppo_cfg,
+                                         self.optimizer, prior=self.prior)
+        finally:
+            self.policy.eval()
+        if self.method is not None:
+            self.method.after_update(rollout, k, self.policy)
+        self.n_updates += 1
+        return True
+
+    def block_end(self, k: int) -> None:
+        if self.method is not None:
+            self.method.on_block_end(k, self.policy, None)
+
+    def state(self, tensors: list, scalars: list, seen: dict) -> None:
+        _optimizer_items(self.optimizer, self.policy, "optimizer", tensors, scalars)
+        _state_items(self.method, "method", tensors, scalars, seen)
+        scalars.append(("learner", self.n_updates))
+
+
+# ---------------------------------------------------------------------------
+# The adapter
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class _Episode:
+    arena: Arena
+    mode: str
+    h: torch.Tensor
+    env: Any = None
+    last: Any = None
+    xs: list = dataclasses.field(default_factory=list)
+    actions: list = dataclasses.field(default_factory=list)
+    at_goal: list = dataclasses.field(default_factory=list)
+    labels: list = dataclasses.field(default_factory=list)
+    lmask: list = dataclasses.field(default_factory=list)
+    logps: list = dataclasses.field(default_factory=list)
+    values: list = dataclasses.field(default_factory=list)
+    store_lps: list = dataclasses.field(default_factory=list)
+    from_policy: list = dataclasses.field(default_factory=list)
+    rewards: list = dataclasses.field(default_factory=list)
+    visited: set = dataclasses.field(default_factory=set)
+    pending: Any = None
+
+
+class InWeightsAdapter(Adapter):
+    """One protocol run of the in-weights agent: a learner around a copy of
+    the model's agent. See the module docstring."""
+
+    name = "inweights"
+
+    def __init__(self, model: InWeightsModel, spec: dict, *, stream: int,
+                 protocol_seed: int, xi=None):
+        from hopfield_nav.policy import channels
+
+        self.model = model
+        self.cfg = model.cfg
+        self.spec = spec
+        self.stream, self.protocol_seed = int(stream), int(protocol_seed)
+        self.device = model.device
+        if _arm_of(self.cfg) != spec["arm"]:
+            raise P.ProtocolError(f"the model is the {_arm_of(self.cfg)} arm, the spec "
+                                  f"the {spec['arm']} arm")
+        if spec["arm"] == "xi" and xi is None:
+            raise P.ProtocolError("the xi arm needs its xi tables")
+        self.xi = xi if spec["arm"] == "xi" else None
+        self.specs = channels.channel_specs(self.cfg.agent, model.embed_dim,
+                                            self.cfg.env.observation_size)
+        learner_cls = CloneLearner if spec["learner"] == "cloning" else PPOLearner
+        with seeded_torch(derived_seed(self.stream, self.protocol_seed, "init", 0),
+                          self.device):
+            self.learner = learner_cls(model.agent, spec, self.device)
+        self.policy = self.learner.policy
+        if int(self.policy.rnn.input_size) != sum(s.width for s in self.specs):
+            raise P.ProtocolError(f"the policy reads {self.policy.rnn.input_size} inputs, "
+                                  f"the channels give {sum(s.width for s in self.specs)}")
+        self.n_layers = int(self.cfg.agent.num_rnn_layers)
+        self.hidden = int(self.cfg.agent.hidden_size)
+        if spec["learner"] == "cloning":
+            self.label_speed = float(spec["labels"]["speed"])
+        self.block: int | None = None
+        self.n_store = 0
+        self._ep: _Episode | None = None
+        self._batch = None
+        self._digest = StateDigest()
+
+    # -- what the run records -------------------------------------------
+
+    def describe(self) -> dict:
+        return describe_model(self.model.raw_config if self.model.raw_config is not None
+                              else self.cfg, self.model.checkpoint, self.spec)
+
+    def run_record(self) -> dict:
+        out = {"checkpoint": self.model.checkpoint, "arm": self.spec["arm"],
+               "learner": self.spec["learner"], "method": self.spec["method_token"]}
+        if self.xi is not None:
+            meta = dict(getattr(self.xi, "meta", {}) or {})
+            meta.pop("arenas", None)
+            out["xi_tables"] = meta
+        return out
+
+    def fingerprint(self) -> str:
+        tensors, scalars = [], []
+        seen = {id(self.policy): "policy"}
+        _state_items_policy(self.policy, tensors, scalars)
+        self.learner.state(tensors, scalars, seen)
+        scalars.append(("adapter", self.block, self.n_store))
+        scalars.append(("spec", json.dumps(self.spec, sort_keys=True, default=str)))
+        return self._digest(tensors, scalars)
+
+    # -- inputs -------------------------------------------------------------
+
+    def policy_input(self, obs: list) -> torch.Tensor:
+        """x, (B, 1, input_dim), from the driver's ``Obs``."""
+        from hopfield_nav.evaluation.protocols import env_xy_float
+        from hopfield_nav.policy import channels
+
+        dev, B, f32 = self.device, len(obs), torch.float32
+        prev_action = np.stack([np.asarray(o.prev_action, dtype=np.float32) for o in obs])
+        if prev_action.shape != (B, 2):
+            raise ValueError(f"prev_action has shape {prev_action.shape}, the policy reads "
+                             f"{(B, 2)}")
+        disp = np.stack([np.asarray(o.prev_displacement, dtype=np.float32) for o in obs])
+        values = {
+            "current_reward": torch.tensor([[o.reward] for o in obs], device=dev, dtype=f32),
+            "prev_reward": torch.tensor([[o.prev_reward] for o in obs], device=dev,
+                                        dtype=f32),
+            "prev_action": torch.from_numpy(prev_action).to(dev),
+            "prev_displacement": torch.from_numpy(disp).view(B, 2).to(dev),
+            "sensory": torch.from_numpy(np.stack([o.view for o in obs])).float().to(dev),
+        }
+        if self.xi is not None:
+            values["encoded_state"] = torch.from_numpy(np.stack(
+                [self.xi.at(o.arena.index, env_xy_float(o.env)) for o in obs])
+            ).float().to(dev)
+        return channels.build_policy_input(self.specs, values, batch_size=B).unsqueeze(1)
+
+    def _zeros(self, B: int) -> torch.Tensor:
+        return torch.zeros(self.n_layers, B, self.hidden, device=self.device)
+
+    # -- blocks ---------------------------------------------------------------
+
+    def begin_block(self, k: int, arena: Arena) -> None:
+        if self.xi is not None:
+            have = self.xi.arenas[arena.index] if arena.index < len(self.xi) else None
+            if have != arena.spec:
+                raise P.ProtocolError(f"arena {arena.index}: the xi table holds another "
+                                      "arena")
+        self.block = int(k)
+        with seeded_torch(derived_seed(self.stream, self.protocol_seed, "block_start", k),
+                          self.device):
+            self.learner.block_start(k)
+
+    def block_boundary(self, k: int) -> None:
+        with seeded_torch(derived_seed(self.stream, self.protocol_seed, "block_end", k),
+                          self.device):
+            self.learner.block_end(k)
+
+    # -- one episode at a time ----------------------------------------------
+
+    def begin_episode(self, arena: Arena, start, mode: str) -> None:
+        if mode == STORE and (self.block is None or arena.index != self.block):
+            raise P.ProtocolError(f"a store-allowed episode in arena {arena.index} "
+                                  f"during block {self.block}")
+        if self.learner.needs_task:
+            self.learner.set_task(int(arena.index))
+        self._ep = _Episode(arena=arena, mode=mode, h=self._zeros(1))
+
+    def _epsilon(self) -> float:
+        eps = float(self.spec.get("epsilon") or 0.0)
+        n = int(self.spec.get("epsilon_anneal_episodes") or 0)
+        if eps > 0 and n > 0:
+            eps *= max(0.0, 1.0 - self.n_store / n)
+        return eps
+
+    @torch.no_grad()
+    def act(self, obs: Obs) -> np.ndarray:
+        ep = self._ep
+        if ep.mode != obs.mode:
+            raise P.ProtocolError(f"an {obs.mode} step in a {ep.mode} episode")
+        if ep.pending is not None:
+            self._finish_reward(ep, obs.env)
+        x = self.policy_input([obs])
+        move, store_dist, value, h_next = self.policy(x, ep.h)
+        a = sample_actions(move, [obs.rng])[0]
+        ep.h = h_next
+        if ep.mode != STORE:
+            return a
+        chosen = not obs.at_goal
+        if self.spec["learner"] == "ppo":
+            eps = self._epsilon()
+            if eps > 0 and obs.rng.random() < eps:
+                th = obs.rng.uniform(0.0, 2.0 * np.pi)
+                a = np.array([np.cos(th), np.sin(th)], dtype=np.float32)
+                chosen = False
+            at = torch.from_numpy(a).to(self.device).view(1, 1, 2)
+            ep.logps.append(move.log_prob(at).sum(-1).reshape(()))
+            ep.values.append(value.reshape(()))
+            ep.store_lps.append(store_dist.log_prob(
+                torch.zeros_like(store_dist.logits)).reshape(()))
+        ep.env, ep.last = obs.env, obs
+        ep.xs.append(x)
+        ep.actions.append(a)
+        ep.at_goal.append(bool(obs.at_goal))
+        ep.from_policy.append(1.0 if chosen else 0.0)
+        if self.spec["learner"] == "cloning":
+            ep.labels.append(self.label(obs))
+            ep.lmask.append(0.0 if obs.at_goal else 1.0)
+        else:
+            if not ep.visited:
+                ep.visited.add(tuple(int(v) for v in obs.env.current_location))
+            ep.rewards.append(np.array([obs.reward], dtype=np.float32))
+            if not obs.at_goal:
+                ep.pending = (len(ep.actions) - 1, a, np.asarray(obs.prev_action,
+                                                                 dtype=np.float32))
+        return a
+
+    def label(self, obs: Obs) -> np.ndarray:
+        """The teacher's label at this step (``rollout/collector.py``,
+        ``teacher_mode goal``): the unit vector from the agent's float
+        position to the goal cell, times the label speed. float32 (2,)."""
+        from hopfield_nav.evaluation.protocols import env_xy_float
+
+        pos_c = env_xy_float(obs.env)[None, :]
+        to_goal = np.asarray(obs.arena.goal, dtype=np.float32)[None, :] - pos_c
+        g_unit = to_goal / np.maximum(np.linalg.norm(to_goal, axis=1, keepdims=True), 1e-6)
+        return (g_unit.astype(np.float32) * self.label_speed)[0]
+
+    def _finish_reward(self, ep: _Episode, env) -> None:
+        """The shaped reward of the step ``ep.pending`` names, now that the
+        env has taken it (``rollout/collector.py``'s shaping, one row)."""
+        from hopfield_nav.rollout.diagnostics import on_perimeter
+
+        i, a, prev = ep.pending
+        ep.pending = None
+        sh = self.spec["shaping"]
+        r = ep.rewards[i]
+        cell = tuple(int(v) for v in env.current_location)
+        size = int(env.size)
+        if sh["novelty_reward"] > 0 or sh["revisit_penalty"] > 0:
+            nv = np.array([cell not in ep.visited], dtype=np.float32)
+            if sh["novelty_reward"] > 0:
+                if sh["novelty_scale_remaining"]:
+                    total = float(size * size)
+                    n_pre = np.array([len(ep.visited)], dtype=np.float32)
+                    n_rem = np.maximum(1.0, total - n_pre)
+                    scale = np.minimum(sh["novelty_scale_cap"], total / n_rem).astype(
+                        np.float32)
+                    r += sh["novelty_reward"] * nv * scale
+                else:
+                    r += sh["novelty_reward"] * nv
+            if sh["revisit_penalty"] > 0:
+                r -= sh["revisit_penalty"] * (1.0 - nv).astype(np.float32)
+            ep.visited.add(cell)
+        if sh["wall_penalty"] > 0:
+            edge = on_perimeter(np.array([cell]), size).astype(np.float32)
+            r -= sh["wall_penalty"] * edge
+        if sh["persistence_bonus"] > 0:
+            a_t = torch.from_numpy(np.asarray(a, dtype=np.float32)).to(self.device).view(1, 2)
+            p_t = torch.from_numpy(prev).to(self.device).view(1, 2)
+            a_n = a_t.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            p_n = p_t.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            cos = ((a_t / a_n) * (p_t / p_n)).sum(-1).cpu().numpy().astype(np.float32)
+            if sh["persistence_one_sided"]:
+                cos = np.maximum(cos, 0.0)
+            r += sh["persistence_bonus"] * cos
+
+    def end_episode(self, mode: str, result: EpisodeResult) -> bool:
+        """Store-allowed: one learning update on the episode (none for a
+        cloning episode without a labelled step). Returns whether the
+        weights took an update."""
+        ep, self._ep = self._ep, None
+        if ep is None or ep.mode != mode:
+            raise P.ProtocolError("end_episode without its episode")
+        if mode != STORE:
+            return False
+        n = int(result.steps) + (1 if result.reached else 0)
+        if len(ep.actions) != n or (n and ep.at_goal[-1] != bool(result.reached)):
+            raise P.ProtocolError(f"the adapter saw {len(ep.actions)} steps, the driver "
+                                  f"reports {result.steps} (reached {result.reached})")
+        if ep.pending is not None:
+            self._finish_reward(ep, ep.env)
+        batch = self._clone_batch(ep) if self.spec["learner"] == "cloning" \
+            else self._rollout(ep, result)
+        k = self.block
+        with seeded_torch(derived_seed(self.stream, self.protocol_seed, "update",
+                                       self.n_store), self.device):
+            learned = self.learner.learn(batch, k)
+        self.n_store += 1
+        return bool(learned)
+
+    def _clone_batch(self, ep: _Episode):
+        from hopfield_nav.continual.policy_io import CloneBatch
+
+        dev = self.device
+        return CloneBatch(
+            obs=torch.cat(ep.xs, dim=1),
+            teacher_move_action=torch.from_numpy(np.stack(ep.labels)).to(dev).unsqueeze(0),
+            move_label_mask=torch.tensor([ep.lmask], dtype=torch.float32, device=dev),
+            initial_h=None)
+
+    @torch.no_grad()
+    def _bootstrap(self, ep: _Episode) -> torch.Tensor:
+        """V at the state after the last move of an episode that ran out of
+        steps, as the collector bootstraps a truncated row."""
+        env, last = ep.env, ep.last
+        disp = getattr(env, "_last_displacement", None)
+        fin = Obs(env=env, arena=ep.arena, t=last.t + 1, at_goal=False,
+                  reward=float(env.reward()), view=env.obs(), heading=float(env.heading),
+                  prev_action=np.asarray(ep.actions[-1], dtype=np.float32),
+                  prev_reward=float(last.reward),
+                  prev_displacement=(np.zeros(2) if disp is None
+                                     else np.asarray(disp, dtype=np.float64)),
+                  rng=last.rng, mode=STORE, key=last.key)
+        _m, _s, value, _h = self.policy(self.policy_input([fin]), ep.h)
+        return value.reshape(1)
+
+    def _rollout(self, ep: _Episode, result: EpisodeResult):
+        from hopfield_nav.rollout.types import RolloutBatch
+
+        dev, T = self.device, len(ep.actions)
+        boot = (torch.zeros(1, device=dev) if result.reached else self._bootstrap(ep))
+        ones = torch.ones(1, T, device=dev)
+        return RolloutBatch(
+            obs=torch.cat(ep.xs, dim=1),
+            move_actions=torch.from_numpy(np.stack(ep.actions)).to(dev).unsqueeze(0),
+            store_actions=torch.zeros(1, T, device=dev),
+            move_log_probs=torch.stack(ep.logps).view(1, T),
+            store_log_probs=torch.stack(ep.store_lps).view(1, T),
+            values=torch.stack(ep.values).view(1, T),
+            rewards=torch.from_numpy(np.concatenate(ep.rewards)).to(dev).view(1, T),
+            bootstrap_value=boot,
+            goal_reached=torch.tensor([ep.at_goal], dtype=torch.float32, device=dev),
+            explore_mask=ones.clone(),
+            alive_mask=ones.clone(),
+            policy_action_mask=torch.tensor([ep.from_policy], dtype=torch.float32,
+                                            device=dev))
+
+    # -- batched evaluation -----------------------------------------------
+
+    def begin_eval_batch(self, arenas, starts) -> None:
+        self._batch = {"h": self._zeros(len(arenas)),
+                       "tasks": [int(a.index) for a in arenas]}
+
+    @torch.no_grad()
+    def act_batch(self, obs: list, rows: np.ndarray) -> np.ndarray:
+        if any(o.mode != EVAL for o in obs):
+            raise P.ProtocolError("batched steps are evaluation steps")
+        idx = torch.as_tensor(rows, dtype=torch.long, device=self.device)
+        if self.learner.needs_task:
+            self.learner.set_task([self._batch["tasks"][int(r)] for r in rows])
+        h = self._batch["h"][:, idx].contiguous()
+        move, _s, _v, h_next = self.policy(self.policy_input(obs), h)
+        acts = sample_actions(move, [o.rng for o in obs])
+        self._batch["h"][:, idx] = h_next
+        return acts
+
+    def end_eval_batch(self, results) -> None:
+        self._batch = None
+
+
+def _state_items_policy(policy, tensors: list, scalars: list) -> None:
+    for n, t in policy.state_dict(keep_vars=True).items():
+        tensors.append((f"policy.{n}", t))
+    params = list(policy.named_parameters())
+    for n, p in params:
+        tensors.append((f"policy.{n}.grad", p.grad))
+    scalars.append(("policy.requires_grad", [bool(p.requires_grad) for _, p in params]))
+    scalars.append(("policy.training", [m.training for m in policy.modules()]))
+
+
+# ---------------------------------------------------------------------------
+# Planning and running one run
+# ---------------------------------------------------------------------------
+
+def _driver_parser(**kw) -> argparse.ArgumentParser:
+    """The flags beside the launcher's fixed ones: what a tranche's
+    ``driver_args`` may hold for an in-weights run."""
+    p = argparse.ArgumentParser(add_help=False, **kw)
+    p.add_argument("--unbatched", action="store_true",
+                   help="evaluation episodes one at a time (same actions, slower)")
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--grid", default=None,
+                   help="cloning: the grid file (default: B10's v2)")
+    p.add_argument("--grid-config", default=None,
+                   help="cloning: the configuration id (a tuning id's --gNN names it)")
+    p.add_argument("--method-args", default=None,
+                   help="ppo-ewc: the method's arguments, key=value,...")
+    for flag in PPO_FLAGS.values():
+        p.add_argument(flag, type=(int if flag in ("--ppo-epochs", "--ppo-minibatches")
+                                   else float), default=None)
+    p.add_argument("--init-log-kappa", type=float, default=None,
+                   help="ppo: reset the heading spread to this before the run")
+    p.add_argument("--freeze-spread", action=argparse.BooleanOptionalAction,
+                   default=None, help="ppo: whether the spread learns (default: the "
+                                      "parent's freeze_log_std)")
+    p.add_argument("--epsilon", type=float, default=None,
+                   help="ppo: chance per store-allowed step of a random heading at speed 1")
+    p.add_argument("--epsilon-anneal", type=int, default=None,
+                   help="ppo: anneal epsilon linearly to 0 over this many episodes")
+    return p
+
+
+def _driver_opts(driver_args) -> argparse.Namespace:
+    args = [str(a) for a in driver_args]
+    try:
+        opts, rest = _driver_parser(exit_on_error=False).parse_known_args(args)
+    except argparse.ArgumentError as exc:
+        raise P.ProtocolError(f"driver args {args}: {exc}") from None
+    if rest:
+        raise P.ProtocolError(f"driver args {args}: {rest} are not this driver's flags")
+    return opts
+
+
+def _parent_name(parent: P.Parent) -> tuple[str, ...]:
+    return tuple(store.parse_run_id(parent.training).model.split("-")[1:])
+
+
+def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, stream: int,
+          protocol_seed: int, n_arenas: int, episodes: int, driver_args=()):
+    opts = _driver_opts(driver_args)
+    rid = store.parse_run_id(run_id)
+    if rid.shape != "protocol":
+        raise P.ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
+    if store.model_family(rid.model) != MODEL:
+        raise P.ProtocolError(f"{run_id}: this driver runs the in-weights agent, not "
+                              f"{store.model_family(rid.model)!r}")
+    if isinstance(episodes, bool) or not isinstance(episodes, int):
+        raise P.ProtocolError(f"{run_id}: episodes {episodes!r}; this driver runs a "
+                              "number of store-allowed episodes per arena")
+    said = {"stream": (int(stream), rid.seed), "protocol seed": (protocol_seed,
+                                                                 rid.protocol_seed),
+            "arena count": (n_arenas, rid.n_arenas), "schedule": (episodes, rid.schedule)}
+    wrong = [f"{k} {a!r} (the run id says {b!r})" for k, (a, b) in said.items() if a != b]
+    if wrong:
+        raise P.ProtocolError(f"{run_id}: " + "; ".join(wrong))
+    if pretraining is None:
+        raise P.ProtocolError(f"{run_id}: an in-weights test names its parent: "
+                              "--pretraining <training id>@<label>")
+    parent = P.resolve_parent(run_id, pretraining=pretraining, checkpoint=checkpoint)
+    train_config = parent.manifest.get("config")
+    if not isinstance(train_config, dict):
+        raise P.ProtocolError(f"{run_id}: the parent training {parent.training}'s "
+                              "manifest holds no config")
+    spec = learner_spec(run_id, train_config, protocol_seed=protocol_seed,
+                        n_arenas=n_arenas, driver_args=driver_args,
+                        parent_name=_parent_name(parent))
+    cfg = P.protocol_config(
+        stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas, schedule=episodes,
+        train_config=train_config, checkpoint=parent.path,
+        adapter=describe_model(train_config, parent.path, spec), batched=not opts.unbatched,
+        checkpoint_sha256=parent.sha256,
+        train_kind=(parent.manifest.get("contract") or {}).get("kind"),
+        pretraining=parent.pretraining)
+    paper = rid.kind not in store.NONPAPER_KINDS
+    fields = P.protocol_fields(
+        cfg, contract_kind="iw-protocol" if paper else None, model=MODEL,
+        method=spec["method_token"], parent_checkpoint=parent.path,
+        note=None if paper else "smoke run: no contract check")
+    return fields, parent
+
+
+def plan_fields(run_id: str, *, checkpoint: str | None = None,
+                pretraining: str | None = None, stream: int, protocol_seed: int,
+                n_arenas: int, episodes: int, driver_args=()) -> dict:
+    """The manifest fields this driver plans for an in-weights run, built
+    from the store and the files alone (no weights, no GPU), so the launcher
+    plans the config the driver plans again. ``driver_args`` may hold the
+    flags of ``_driver_parser``; all but ``--device`` change the config."""
+    return _plan(run_id, checkpoint=checkpoint, pretraining=pretraining, stream=stream,
+                 protocol_seed=protocol_seed, n_arenas=n_arenas, episodes=episodes,
+                 driver_args=driver_args)[0]
+
+
+def check_iw_model_is_planned(model: InWeightsModel, config: dict, parent: P.Parent,
+                              adapter: InWeightsAdapter) -> None:
+    """The loaded model and the adapter are the ones the config planned: the
+    file is the parent checkpoint, its config is the parent's recorded config
+    (up to its derived fields), and the adapter describes itself as planned."""
+    if os.path.realpath(model.checkpoint) != os.path.realpath(parent.path):
+        raise P.ProtocolError(f"the loaded model is {model.checkpoint}, not {parent.path}, "
+                              f"the file {parent.training} recorded")
+    changed = store.config_changes(config["train_config"], model.raw_config,
+                                   parent.manifest.get("derived"))
+    if changed:
+        raise P.ProtocolError(f"the checkpoint {parent.path}'s config differs from "
+                              f"{parent.training}'s recorded config in {changed[:6]}")
+    live = adapter.describe()
+    keys = live.pop("config_keys")
+    planned = dict(config["adapter"])
+    live.pop("checkpoint")
+    planned.pop("checkpoint", None)
+    bad = [k for k, v in keys.items() if config.get(k) != v]
+    if live != planned or bad:
+        raise P.ProtocolError(f"the adapter describes itself as {live} (differing keys "
+                              f"{bad}), but the config planned {planned}")
+
+
+def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | None = None,
+           stream: int, protocol_seed: int, n_arenas: int, episodes: int,
+           driver_args=(), model: InWeightsModel | None = None, xi=None,
+           log: str | None = None) -> dict:
+    """Plan and run one in-weights protocol run into the store; see
+    ``plan_fields`` and ``protocol.execute``. ``model`` reuses a loaded model
+    across runs in one process (each run trains its own copy); ``xi`` the xi
+    tables (default: ``xi_tables.load`` for the run's set)."""
+    P.set_numerics()
+    fields, parent = _plan(run_id, checkpoint=checkpoint, pretraining=pretraining,
+                           stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
+                           episodes=episodes, driver_args=driver_args)
+    cfg = fields["config"]
+    opts = _driver_opts(driver_args)
+    if model is None:
+        model = InWeightsModel.load(parent.path, device=opts.device)
+    kind = testsets.kind_of(protocol_seed)
+    if cfg["arm"] == "xi" and xi is None:
+        from . import xi_tables
+        xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
+    adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
+                               protocol_seed=protocol_seed, xi=xi)
+    check_iw_model_is_planned(model, cfg, parent, adapter)
+    specs = testsets.load(stream, protocol_seed, kind, n_arenas)
+    arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
+                            cfg["goal_radius"])
+    return P.execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
+                     model=fields["model"], method=fields["method"], note=fields["note"],
+                     parent_checkpoint=fields["parent_checkpoint"],
+                     batched=not opts.unbatched, log=log)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m analysis.paper_memory.inweights_adapter",
+        parents=[_driver_parser()],
+        description="Run one in-weights protocol run into the results store "
+                    "(PM_ROOT overrides the store's root).")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--checkpoint", default=None)
+    p.add_argument("--pretraining", required=True,
+                   help="the parent as <training id>@<label>")
+    p.add_argument("--stream", type=int, required=True)
+    p.add_argument("--protocol-seed", type=int, required=True)
+    p.add_argument("--n-arenas", type=int, required=True)
+    p.add_argument("--episodes", type=int, required=True)
+    p.add_argument("--log", default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args, _ = build_parser().parse_known_args(argv)
+    fixed = {"--run-id", "--checkpoint", "--pretraining", "--stream", "--protocol-seed",
+             "--n-arenas", "--episodes", "--log"}
+    driver_args, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        key = a.split("=", 1)[0]
+        if key in fixed:
+            i += 1 if "=" in a else 2
+            continue
+        driver_args.append(a)
+        i += 1
+    t0 = time.time()
+    m = iw_run(args.run_id, checkpoint=args.checkpoint, pretraining=args.pretraining,
+               stream=args.stream, protocol_seed=args.protocol_seed,
+               n_arenas=args.n_arenas, episodes=args.episodes, driver_args=driver_args,
+               log=args.log)
+    gpu = ""
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        gpu = (f"  gpu={torch.cuda.get_device_name()}  max_allocated="
+               f"{torch.cuda.max_memory_allocated() / 2 ** 30:.3f}GB  max_reserved="
+               f"{torch.cuda.max_memory_reserved() / 2 ** 30:.3f}GB")
+    print(f"[inweights] {m['run_id']}  {m['status']}  env_steps={m['env_steps']}  "
+          f"wall={time.time() - t0:.1f}s{gpu}  dir={paths.run_dir(m['run_id'])}",
+          flush=True)
+    return 0
+
+
+__all__ = ["ADAPTER_VERSION", "CLONE_TOKENS", "CloneLearner", "INPUT_CHANNELS",
+           "InWeightsAdapter", "InWeightsModel", "LABEL_RULE", "LEARNER_SEED_TAG",
+           "PPOLearner", "PPO_TOKENS", "StateDigest", "check_iw_model_is_planned",
+           "check_supported", "clone_token", "derived_seed", "describe_model", "iw_run",
+           "learner_spec", "main", "plan_fields", "seeded_torch"]
+
+if __name__ == "__main__":
+    sys.exit(main())
