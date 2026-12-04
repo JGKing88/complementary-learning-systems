@@ -141,12 +141,20 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
     (``_check_superseded``): StaleIndex if the index missed a supersession,
     marks a run that is no longer superseded, or says a run is complete
     whose status, validation verdict or summary has changed since.
+
+    That check reads the manifest of every row that matches the filters
+    (and, for a protocol run, its parent's, once per parent). The
+    coordinator measured 4.6 ms per manifest on the pool (round 13), so an
+    unfiltered ``runs()`` over 3,000 runs takes about 14 s: filter on what
+    you need.
     """
     return _runs(nonpaper, include_superseded, filters)[0]
 
 
-def _runs(nonpaper: bool, include_superseded: bool, filters: dict):
-    """``runs`` and the manifests it read, by run id."""
+def _runs(nonpaper: bool, include_superseded: bool, filters: dict, keep=None):
+    """``runs`` and the manifests it read, by run id. ``keep``, if given,
+    takes the filtered index and returns the rows to keep, before any
+    manifest is read (``table``'s test-set filter)."""
     import pandas as pd
 
     path = store.index_path()
@@ -174,6 +182,8 @@ def _runs(nonpaper: bool, include_superseded: bool, filters: dict):
         else:
             values = [str(v) for v in values]
         df = df[df[col].isin(values).fillna(False).astype(bool)]
+    if keep is not None:
+        df = keep(df)
     manifests = _check_superseded(df)
     if not include_superseded:
         df = df[df["superseded"].isna()]
@@ -205,6 +215,14 @@ def per_update(run_id: str, include_superseded: bool = False) -> dict[str, np.nd
 def summary(run_id: str, include_superseded: bool = False) -> dict:
     _not_superseded(run_id, include_superseded)
     return json.loads((store.run_path(run_id) / store.SUMMARY).read_text())
+
+
+def _test_set_rows(df):
+    """``table``'s test-set filter: a paper run is kept only if it is final
+    with no grid point; a smoke or regression run whatever its flags."""
+    nonpaper_run = df["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)
+    test_set = df["final"].fillna(False).astype(bool) & df["grid"].isna()
+    return df[nonpaper_run | test_set]
 
 
 def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
@@ -249,13 +267,10 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
                    ("n_arenas", n)):
         if v is not None:
             sel[col] = v
-    idx, manifests = _runs(nonpaper, False, sel)
+    # The test-set filter goes before _runs reads any manifest, so
+    # table(model="iw") does not read the iw tuning runs it would drop.
+    idx = _runs(nonpaper, False, sel, keep=None if tuning else _test_set_rows)[0]
     index_sha = idx.attrs.get("index_sha256")
-    if not tuning:
-        nonpaper_run = idx["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)
-        test_set = (idx["final"].fillna(False).astype(bool)
-                    & idx["grid"].isna())
-        idx = idx[nonpaper_run | test_set].reset_index(drop=True)
     # _runs has checked that each run is still complete, validated valid and
     # with a summary (every row it returns is complete in the index).
     rows = []
