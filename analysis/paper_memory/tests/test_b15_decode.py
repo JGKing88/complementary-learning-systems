@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -641,7 +642,7 @@ def test_the_synthetic_domain_names_the_rectangle_the_decode_read(tmp_path):
     d = dp.synthetic_domain(cfg, ex)
     assert d["xi_cells"] == {"x": [0, 858], "y": [0, 1716]}
     assert d["place_bounds"] == [0, 0, 838, 1696] and d["arena_size"] == 20
-    assert d["avoid"] == [[[100, 200], 20]] and d["margin"] == 80
+    assert d["avoid"] == [[100, 200, 20]] and d["margin"] == 80
     assert d["goal_cells_excluded"] == [[0, 0]] and d["goal_cells"] == 399
     assert (d["code"], d["run"]) == ("xi", os.path.realpath(tmp_path / "pre"))
     assert (d["steps"], d["batch"], d["seq"], d["visit"]) == (10, 256, 400, 200)
@@ -745,7 +746,7 @@ def b15_runs(tmp_path_factory):
     the stream; a decode pretraining, the same cut by a link exit and
     continued, and two lifetimes forks of it (one at lr 0)."""
     from analysis.paper_memory.stream import export, stream_path
-    from analysis.paper_memory.tests.test_b13_lifetimes import _stream_args
+    from analysis.paper_memory.tests.test_b13_lifetimes import _set, _stream_args
     root = tmp_path_factory.mktemp("b15")
     env = dict(os.environ, CLS_RUNS=str(root), WANDB_MODE="disabled",
                OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
@@ -763,8 +764,13 @@ def b15_runs(tmp_path_factory):
     _run(args(root / "drawn", 3), env)
     export(7, root / "streams", run_dir=root / "drawn", n_updates=3)
     path = str(stream_path(7, root / "streams"))
+    # Seed 8's stream: the other seed the pretraining serves, whose validation
+    # set it keeps clear of besides its own split's.
+    _run(_set(args(root / "drawn8", 3), "--seed", "8"), env)
+    export(8, root / "streams", run_dir=root / "drawn8", n_updates=3)
+    other = str(stream_path(8, root / "streams"))
     stream = ["--arena_stream", path]
-    out = {"root": root, "stream": path, "env": env, "args": args}
+    out = {"root": root, "stream": path, "other": other, "env": env, "args": args}
     out["fresh"] = _run(args(root / "fresh") + stream, env)
     out["fork"] = _run(args(root / "fork") + stream
                        + ["--load_checkpoint", str(root / "fresh" / "navigate_final.pt")],
@@ -773,7 +779,7 @@ def b15_runs(tmp_path_factory):
            "--decode_pretrain_batch", "4", "--decode_pretrain_seq", "30",
            "--decode_pretrain_visit", "10", "--decode_pretrain_eval_every", "3",
            "--decode_pretrain_resume_every", "2",
-           "--decode_pretrain_exclude_streams", path]
+           "--decode_pretrain_exclude_streams", other]
 
     def pre_args(save):
         return _drop(args(save), "--ckpt_step_targets") + stream + dec
@@ -844,13 +850,21 @@ def test_e2e_decode_pretraining_writes_a_zero_update_checkpoint(b15_runs):
     assert rec["input_dim"] == w.shape[1] and c1 > c0
     assert float(w[:, c0:c1].abs().sum()) == 0.0 and float(w[:, :c0].abs().sum()) > 0
     assert "encoded_state_scale" in sd and "goal_disp_head.weight" in sd
-    # It trained on no arena, and its arenas kept clear of the validation set.
+    # It trained on no arena, and its arenas kept clear of both validation
+    # sets: its own split's and seed 8's stream's, which differ.
+    from hopfield_nav.world.arena_stream import meta_path
     split = _world(root / "pre").split
     assert not any(split.used.values())
     val = {(tuple(v.offset), int(v.size)) for v in split.base_val}
-    assert val <= {((a[0], a[1]), a[2]) for a in rec["avoid"]}
-    assert {tuple(c) for c in rec["goal_cells_excluded"]} == set(split.goal_cells_val)
-    assert rec["sources"] == ["this run's split", os.path.abspath(r["stream"])]
+    meta = json.loads(Path(meta_path(r["other"])).read_text())
+    val8 = {(tuple(b["offset"]), int(b["size"])) for b in meta["base_val"]}
+    assert val8 - val, "seed 8's validation arenas are seed 7's"
+    assert {((a[0], a[1]), a[2]) for a in rec["avoid"]} == val | val8
+    own = {tuple(c) for c in split.goal_cells_val}
+    goal8 = {tuple(c) for c in meta["goal_cells_val"]}
+    excluded = {tuple(c) for c in rec["goal_cells_excluded"]}
+    assert own <= excluded and excluded <= own | goal8 and excluded - own
+    assert rec["sources"] == ["this run's split", os.path.abspath(r["other"])]
     assert json.loads((root / "pre" / dp.SUMMARY_NAME).read_text())["steps"] == 6
     # world.json names the synthetic domain in place of the empty union, and
     # every descendant (the forks, the continued link) carries it.
@@ -858,7 +872,7 @@ def test_e2e_decode_pretraining_writes_a_zero_update_checkpoint(b15_runs):
     (x0, y0), (nx, ny) = rec["xi"]["origin"], rec["xi"]["shape"][:2]
     assert dom["xi_cells"] == {"x": [x0, x0 + nx], "y": [y0, y0 + ny]}
     assert dom["place_bounds"] == list(rec["place_bounds"])
-    assert dom["avoid"] == [[list(o), s] for o, s in rec["avoid"]]
+    assert dom["avoid"] == rec["avoid"]
     assert dom["run"] == os.path.realpath(root / "pre") and dom["steps"] == 6
     for d in ("pre_link", "aided0", "aided"):
         assert _world(root / d).split.diagnostics[SYNTHETIC_DOMAIN_KEY]["xi_cells"] \
@@ -965,8 +979,10 @@ def test_e2e_refusals(b15_runs):
 
 # train_navigate in a child whose store counts 0 environment steps as a
 # complete training's. A smoke run names no contract kind, and the store
-# allows 0 only for a kind with no learner (store._trains_nothing), which is
-# what B4/B5's decode pretraining kind will say.
+# allows 0 only for a kind that trains nothing (store._trains_nothing), such
+# as ictx-decode-pretrain. That kind pins the paper recipe (20000 steps of 256
+# sequences x 400 on the 1716 scaffold), which a CPU test cannot train; the
+# test after this one plans B15's paper command under it.
 _ZERO_STEPS_CHILD = (
     "import runpy, sys\n"
     "import analysis.paper_memory.store as s\n"
@@ -1102,3 +1118,86 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     for pm in (True, False):
         assert tn.build_run(fork_argv(outside, pm=pm))[0].decode_pretrain_parent \
             == os.path.realpath(outside)
+
+
+# B15's paper pretraining command: the aided lifetimes' flags of the B15
+# smokes (cls_runs/smoke/pm_build/B15/common_flags.sh) at width 512, the
+# contract's recipe, seed 43's stream held out. The encoder and the stream
+# are the real store's; the test copies the streams into its own store.
+REAL_STREAMS = Path("/orcd/pool/003/jackking/cls_runs/paper_memory/streams")
+PAPER_FLAGS = [
+    "--device", "cuda", "--encoder_gain", "100", "--fwhm_ratio", "0.25",
+    "--lambdas", "11", "12", "13", "--Np", "400", "--static-vectorhash",
+    "--size", "20", "--observation_size", "60", "--distal_amp", "1.0",
+    "--wall_resolution", "4", "--movement_mode", "continuous",
+    "--hopfield_mode", "continuous", "--goal_reward", "2.0", "--goal_radius", "1.0",
+    "--time_penalty", "0.05", "--no-continuous_normalize", "--max_action_norm", "1.0",
+    "--min_action_norm", "0.5", "--no-reset_state_on_teleport",
+    "--init_log_std", "-1.8", "--no-freeze_log_std", "--no-action_squash",
+    "--state_dependent_std", "--action_polar", "--init_log_kappa", "1.85",
+    "--log_kappa_max", "2.5", "--init_speed_mu", "0.5", "--init_speed_nu", "3.0",
+    "--novelty_reward", "0.3", "--no-novelty_anneal", "--novelty_scale_remaining",
+    "--novelty_scale_cap", "10", "--revisit_penalty", "0", "--wall_penalty", "0.1",
+    "--persistence_bonus", "0.20", "--no-persistence_realized", "--env_generator",
+    "--place_region", "rect:0,0,858,1716", "--wall_seeds", "0,10000000",
+    "--place_margin", "80", "--goal_val_frac", "0.2", "--refresh_place", "1",
+    "--refresh_wall", "1", "--refresh_goal", "1",
+    "--memory_backend", "none", "--no-input_hopfield_signal",
+    "--no-input_goal_in_memory", "--input_sensory", "--input_prev_reward",
+    "--input_prev_action", "--input_prev_displacement", "--input_encoded_state",
+    "--encoded_state_unit_var", "--num_rnn_layers", "3", "--rnn_cell", "gru",
+    "--aux_disp_weight", "2.0", "--batch_envs", "8", "--n_minibatches", "1",
+    "--sup_epochs", "2", "--steps_per_rollout", "200", "--lr", "3e-4",
+    "--num_worlds", "1", "--envs_per_world", "20", "--env_repeats", "1",
+    "--schedule", "lifetime:5000,envs=10,k=10,sup=1,beta=0",
+    "--lifetime_order", "stream", "--lifetime_gate", "0.9",
+    "--lifetime_gate_window", "200", "--lifetime_gate_start", "2", "--ckpt_every", "0",
+    "--resume_every", "2", "--exit_before_slurm_end_min", "15",
+    "--stop_at_gate_n", "10", "--eval_every", "25", "--eval_scope", "navexpl",
+    "--eval_max_steps", "200", "--num_val_envs", "6", "--n_val_trials", "16",
+    "--val_distractors", "0", "--seed", "42", "--print_every", "1",
+    "--hidden_size", "512", "--sup_accum_chunks", "1",
+    "--decode_pretrain_steps", "20000", "--decode_pretrain_batch", "256",
+    "--decode_pretrain_seq", "400", "--decode_pretrain_visit", "200",
+    "--decode_pretrain_lr", "1e-3", "--decode_pretrain_eval_every", "500",
+    "--decode_pretrain_resume_every", "1000"]
+
+
+def test_b15s_paper_pretraining_plans_under_the_real_kind(pm_root, repo_contract):
+    """The config train_navigate builds from B15's paper command plans under
+    ictx-decode-pretrain itself, with nothing patched. The kind refuses the
+    command that held out seed 44's stream as well (as the pre512 smoke did),
+    and the tiny recipe a CPU test could train, so no CPU test can run a
+    pretraining the kind accepts to completion and validate it."""
+    from dataclasses import asdict
+    import hopfield_nav.train_navigate as tn
+    from analysis.paper_memory import contract, paths, store
+    from analysis.paper_memory.tests.fixtures_b4b5 import agenthash_config
+    enc = agenthash_config()["encoder_checkpoint"]
+    names = [f"stream_{s}{x}" for s in (42, 43, 44) for x in (".jsonl.gz", ".meta.json")]
+    if not os.path.isfile(enc) or not all((REAL_STREAMS / n).is_file() for n in names):
+        pytest.skip("needs the real encoder and the real store's streams 42 to 44")
+    paths.streams_dir().mkdir(parents=True, exist_ok=True)
+    for n in names:
+        shutil.copyfile(REAL_STREAMS / n, paths.streams_dir() / n)
+    contract.install()
+    rid = "T4-ictx-gru512-dpre-xi-aided-s42"
+    d = paths.run_dir(rid)
+
+    def fields(*extra, held=(43,)):
+        argv = (["--encoder_checkpoint", enc, "--arena_stream",
+                 str(contract.stream_path(42))] + PAPER_FLAGS
+                + ["--decode_pretrain_exclude_streams",
+                   *[str(contract.stream_path(s)) for s in held]]
+                + ["--save_dir", str(d / "ckpts"), "--pm_run_dir", str(d), *extra])
+        return {"config": asdict(tn.build_run(argv)[0]),
+                "contract_kind": "ictx-decode-pretrain"}
+
+    with pytest.raises(contract.ContractError, match="decode_pretrain_exclude_streams"):
+        store.plan_run(rid, "training", fields(held=(43, 44)))
+    with pytest.raises(contract.ContractError, match="decode_pretrain_steps"):
+        store.plan_run(rid, "training", fields("--decode_pretrain_steps", "6"))
+    store.plan_run(rid, "training", fields())
+    m = store.read_manifest(rid)
+    assert m["status"] == "planned" and m["contract"]["kind"] == "ictx-decode-pretrain"
+    assert m["config"]["decode_pretrain_parent"] is None
