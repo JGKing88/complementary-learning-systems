@@ -3150,7 +3150,7 @@ def test_a_run_is_resubmitted_at_most_twice_after_it_stopped(monkeypatch, tmp_pa
         "running", "planned"]
     before = store.read_manifest(rid)
     with pytest.raises(store.StoreError, match=r"was resubmitted 2 times after it stopped "
-                       r".*runbook §9 allows at most 2, so this failed is reported"):
+                       r".*RESUBMIT_LIMIT allows at most 2, so this failed is reported"):
         store.plan_run(rid, "smoke", {"config": cfg}, reason="a third time")
     with pytest.raises(store.StoreError, match="was resubmitted 2 times"):
         store.mark_resume(rid, "a third time")
@@ -3445,7 +3445,8 @@ def test_a_person_may_resubmit_beyond_the_limit_logged(monkeypatch, tmp_path):
     assert cli.main(["resume", rid, "--reason", "read the report: NFS EIO, fixed",
                      "--beyond-limit"]) == 0
     mark = json.loads((d / store.RESUME_MARK).read_text())
-    assert mark["beyond_limit"] == {"by": me, "job": "111", "resubmission": 3, "limit": 2}
+    assert mark["beyond_limit"] == {"by": me, "job": "111", "resubmission": 3, "limit": 2,
+                                    "cap": "RESUBMIT_LIMIT"}
     hook = store.TrainingHook(d)
     hook.start(cfg, resume_from=resume, update=3)
     h = store.read_manifest(rid)["history"][-1]
@@ -3455,10 +3456,11 @@ def test_a_person_may_resubmit_beyond_the_limit_logged(monkeypatch, tmp_path):
     m = store.plan_run(rid, "smoke", {"config": cfg}, reason="read it again",
                        beyond_limit=True)
     h = m["history"][-1]
-    assert h["beyond_limit"] == {"by": me, "job": "111", "resubmission": 4, "limit": 2}
+    assert h["beyond_limit"] == {"by": me, "job": "111", "resubmission": 4, "limit": 2,
+                                 "cap": "RESUBMIT_LIMIT"}
     assert h["reason"].endswith(
-        f"read it again; beyond the runbook §9 limit of 2 resubmissions (this is number "
-        f"4), by {me}")
+        f"read it again; beyond the limit of 2 resubmissions (RESUBMIT_LIMIT; this is "
+        f"number 4), by {me}")
     with pytest.raises(store.StoreError, match="is planned; --beyond-limit resubmits"):
         store.plan_run(rid, "smoke", {"config": cfg}, reason="x", beyond_limit=True)
     with pytest.raises(store.StoreError, match="beyond_limit applies to failed or killed"):
@@ -4550,3 +4552,72 @@ def test_the_hook_records_the_cause_of_the_error_in_hand():
         m = store.read_manifest(rid)
         assert (m["status"], store.end_cause(m), m["history"][-1]["cause"]) == (
             status, want, want), (exc, status, kw)
+
+
+# ---------------------------------------------------------------------------
+# Round 13 item 2: a killed protocol run has a cap of its own
+# ---------------------------------------------------------------------------
+
+def _stop_and_replan(rid, status, n, **kw):
+    for i in range(n):
+        store.set_status(rid, "running", job=str(100 + i))
+        store.set_status(rid, status, reason=f"test: {status} {i}",
+                         cause="signal" if status == "killed" else "lost")
+        store.plan_run(rid, "smoke", {"config": {"a": 1}}, reason=f"test: again {i}", **kw)
+
+
+def test_a_killed_protocol_run_is_planned_again_up_to_kill_limit():
+    """A protocol run's moves from killed count toward KILL_LIMIT (6), its
+    moves from failed toward RESUBMIT_LIMIT (2), each apart from the other;
+    a training's moves from either count toward RESUBMIT_LIMIT together.
+    Each refusal names its cap and --beyond-limit, which a person may pass
+    at the limit (logged with the cap) and not below it."""
+    assert (store.KILL_LIMIT, store.RESUBMIT_LIMIT) == (6, 2)
+    rid = "smoke--T0-toy-noxi-s7@final--2x2--p0"
+    store.plan_run(rid, "smoke", {"config": {"a": 1}})
+    _stop_and_replan(rid, "killed", 6)
+    _stop_and_replan(rid, "failed", 2)                     # kills do not count here
+    store.set_status(rid, "running", job="200")
+    store.set_status(rid, "killed", reason="test: preempted", cause="signal")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{rid} was resubmitted 6 times after it was killed")) as exc:
+        store.plan_run(rid, "smoke", {"config": {"a": 1}}, reason="test: a seventh")
+    assert "KILL_LIMIT allows at most 6" in str(exc.value)
+    assert "--beyond-limit" in str(exc.value) and "pm resume" not in str(exc.value)
+    m = store.plan_run(rid, "smoke", {"config": {"a": 1}}, reason="test: read it",
+                       beyond_limit=True)
+    over = m["history"][-1]["beyond_limit"]
+    assert (over["cap"], over["limit"], over["resubmission"]) == ("KILL_LIMIT", 6, 7)
+    store.set_status(rid, "running", job="201")
+    store.set_status(rid, "failed", reason="test: node lost", cause="lost")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{rid} was resubmitted 2 times after it failed")) as exc:
+        store.plan_run(rid, "smoke", {"config": {"a": 1}}, reason="test: a third")
+    assert "RESUBMIT_LIMIT allows at most 2" in str(exc.value)
+    assert "--beyond-limit" in str(exc.value)
+    # Below its cap, --beyond-limit is refused: a killed protocol run counts
+    # only its kills.
+    other = "smoke--T0-toy-noxi-s7@final--2x2--p1"
+    store.plan_run(other, "smoke", {"config": {"a": 1}})
+    _stop_and_replan(other, "failed", 2)
+    store.set_status(other, "running", job="300")
+    store.set_status(other, "killed", reason="test: preempted", cause="signal")
+    with pytest.raises(store.StoreError, match="under its KILL_LIMIT of 6"):
+        store.plan_run(other, "smoke", {"config": {"a": 1}}, reason="test: x",
+                       beyond_limit=True)
+    m = store.plan_run(other, "smoke", {"config": {"a": 1}}, reason="test: preempted")
+    assert m["status"] == "planned" and "beyond_limit" not in m["history"][-1]
+    # A training: failed and killed together, RESUBMIT_LIMIT.
+    tid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(tid, "smoke", {"config": {"a": 1}})
+    _stop_and_replan(tid, "killed", 1)
+    _stop_and_replan(tid, "failed", 1)
+    store.set_status(tid, "running", job="400")
+    store.set_status(tid, "killed", reason="test: preempted", cause="signal")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{tid} was resubmitted 2 times after it stopped")) as exc:
+        store.plan_run(tid, "smoke", {"config": {"a": 1}}, reason="test: a third")
+    assert "RESUBMIT_LIMIT allows at most 2" in str(exc.value)
+    assert f"pm resume {tid} --reason TEXT --beyond-limit" in str(exc.value)
+    with pytest.raises(store.StoreError, match="RESUBMIT_LIMIT allows at most 2"):
+        store.mark_resume(tid, "test: resume")

@@ -202,6 +202,18 @@ block in `config.py` with a comment naming the build, and keep edits to
   free text. A dead link's takeover (SIGKILL, node failure, preemption, a
   link's timeout) continues a running run and is not counted here; the
   watchdog's own count covers it.
+- Separate caps (round 13 item 2, revising the 12-03 runbook row). A
+  protocol run's moves from killed count toward `store.KILL_LIMIT` (6),
+  which only guards against a crash loop: preemption on ou_bcs_low is
+  routine and §8.2 sends a preempted run back to the queue. Its moves from
+  failed count toward `RESUBMIT_LIMIT` (2), apart from the kills. A
+  training's (or probe's) moves from failed and killed count toward
+  `RESUBMIT_LIMIT` together, as before. Which cap applies follows the
+  run's status now (`_cap`), so a killed protocol run is refused only after
+  6 re-plans from killed, whatever its failures. Superseded re-plans count
+  toward neither. Both refusals name the cap and `--beyond-limit`; the
+  override record in the history entry (and a resume mark) carries `cap`
+  and `limit`.
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
