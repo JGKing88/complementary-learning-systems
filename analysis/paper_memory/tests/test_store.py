@@ -3462,8 +3462,9 @@ def test_a_person_may_resubmit_beyond_the_limit_logged(monkeypatch, tmp_path):
 
 def test_a_dead_start_claim_does_not_block_a_fresh_rerun(monkeypatch, tmp_path):
     """Item 4: plan --fresh and set_aside_resume judge the start claim with
-    writer_may_be_live: a dead writer's claim is left for the next start to
-    take over, a live one's refuses."""
+    writer_may_be_live: a live writer's claim refuses. Round 12 item 1: the
+    set-aside takes the start claim itself, so it takes a dead writer's
+    claim over, says whose in its entry, and releases it after."""
     rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
     hook = store.TrainingHook(d)
     hook.start(cfg)
@@ -3482,7 +3483,10 @@ def test_a_dead_start_claim_does_not_block_a_fresh_rerun(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "_squeue_states", lambda job: [])         # 111 ended
     m = store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
     assert not resume.exists() and len(m["history"][-1]["set_aside"]) == 1
-    assert (d / store.CLAIM).exists()                      # the next start takes it over
+    assert not (d / store.CLAIM).exists()
+    assert m["history"][-1]["start_claim_taken_over"].startswith(
+        "Slurm job 111 (host node1, pid 7) held the start claim and stopped before its "
+        "first heartbeat (Slurm job 111 has ended)")
     store.TrainingHook(d).start(cfg)
     assert store.read_manifest(rid)["status"] == "running"
 
@@ -3961,3 +3965,105 @@ def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch
     assert not f.exists() and Path(first["retired_path"]).exists()
     assert old["retired_path"] is None and legacy.exists()
     assert old["retired_path_note"].startswith(f"{legacy} had sha256 ")
+
+
+# ---------------------------------------------------------------------------
+# Round 12: the set-aside holds the start claim, results re-checks, nits
+
+
+def _failed_with_target(monkeypatch, tmp_path):
+    """A smoke training that recorded navigate_s16M.pt at u2, wrote a resume
+    point at u3 and failed; ``pm plan`` then runs outside Slurm, on this
+    host, as on a login node."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    target = save / "navigate_s16M.pt"
+    save.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"16M at u2")
+    hook.record_checkpoint(target, update=2)
+    resume = _resume_point(save, b"resume point at u3")
+    hook.fail("RuntimeError: a code error")
+    monkeypatch.delenv("SLURM_JOB_ID")
+    return rid, d, cfg, save, resume
+
+
+@pytest.mark.parametrize("status", ["planned", "failed"])
+def test_a_link_that_starts_during_a_set_aside_is_run_busy(monkeypatch, tmp_path, status):
+    """Round 12 item 1: a fresh plan holds the start claim for the whole
+    set-aside (from the move to planned, for a failed run), so a queued link
+    whose start falls inside the scan for readers is RunBusy and changes
+    nothing, and the set-aside finishes and releases the claim."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    if status == "planned":
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    real, refused = store.readers_of, []
+
+    def a_link_starts(*a, **k):
+        if (d / store.CLAIM).exists() and not refused:     # inside the set-aside
+            monkeypatch.setenv("SLURM_JOB_ID", "777")
+            try:
+                store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+            except store.RunBusy as exc:
+                refused.append(str(exc))
+            finally:
+                monkeypatch.delenv("SLURM_JOB_ID")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "readers_of", a_link_starts)
+    m = store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
+    (why,) = refused
+    assert re.search(r"a process outside Slurm \(host .*, pid \d+\) holds the start "
+                     r"claim .*, and pid \d+ still runs on ", why)
+    assert m["status"] == "planned" and "777" not in m["slurm_jobs"]
+    assert all(e["job"] != "777" for e in m["history"])
+    assert m["history"][-1]["retired_checkpoints"] == ["navigate_s16M.pt"]
+    assert [x["from"] for x in m["history"][-1]["set_aside"]] == [str(resume.parent)]
+    assert not resume.exists() and not (d / store.CLAIM).exists()
+    assert store.read_manifest(rid) == m
+
+
+def test_a_set_aside_refuses_when_the_run_moved_during_the_scan(monkeypatch, tmp_path):
+    """Round 12 item 1, the backstop: a writer that moves the run to running
+    during the scan for readers without the claim owns it; the set-aside
+    re-reads the manifest before its first write, refuses (RunBusy), and the
+    running entry, its Slurm job and the resume point survive."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    n = len(store.read_manifest(rid)["history"])
+    real = store.readers_of
+
+    def moves_to_running(*a, **k):
+        store.set_status(rid, "running", job="777", resume_from=resume, resume_update=3)
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "readers_of", moves_to_running)
+    with pytest.raises(store.RunBusy, match=re.escape(
+            "its status went from planned to running; its history went from "
+            f"{n} to {n + 1} entries. Nothing changed")):
+        store.set_aside_resume(rid, "start over")
+    m = store.read_manifest(rid)
+    assert m["status"] == "running" and m["slurm_jobs"][-1] == "777"
+    assert m["history"][-1]["job"] == "777" and len(m["history"]) == n + 1
+    assert resume.exists() and set(m["checkpoints"]) == {"navigate_s16M.pt"}
+    assert not (d / store.CLAIM).exists()
+
+
+def test_a_set_aside_refuses_when_its_claim_was_taken(monkeypatch, tmp_path):
+    """Round 12 item 1, the backstop: if the claim is no longer this call's
+    after the scan, the set-aside refuses and leaves the other claim."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    before = store.read_manifest(rid)
+    real = store.readers_of
+
+    def claim_taken(*a, **k):
+        (d / store.CLAIM).unlink()
+        _dead_claim(d / store.CLAIM, token="another")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "readers_of", claim_taken)
+    with pytest.raises(store.RunBusy, match="is no longer this process's. Nothing changed"):
+        store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
+    assert store.read_manifest(rid) == before and resume.exists()
+    assert json.loads((d / store.CLAIM).read_text())["token"] == "another"
