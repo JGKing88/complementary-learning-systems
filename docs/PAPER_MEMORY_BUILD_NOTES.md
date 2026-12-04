@@ -2052,11 +2052,43 @@ then squeue once, then sacct for the jobs that left squeue. It writes
 3d26ade). test_watchdog.py has 126 tests. On 6a44e09, the 99 mutants
 (`smoke/pm_build/B8/r6/tools/mutate6.py`: rounds 4 to 6, some on conftest.py
 and the tests' fake sacct) left 2 alive in job 31663374 (97 killed). 284f8d0
-adds a test for each, and both die locally. When this was written, the
-fast suite on 6a44e09 (job 31663373) and test_watchdog.py plus all 99
-mutants on 284f8d0 (job 31664779) had not finished; their output is in
-`smoke/pm_build/B8/r6/`. Each test ran with PM_ROOT and CLS_RUNS on
-scratch. No watchdog ran against the real store, dry runs included.
+adds a test for each. The fast suite on 6a44e09 (job 31663373) gave
+1,400 passed, 2 failed and 5 skipped. Both failures are B7 round 17's
+git-dependent launcher tests (`test_code_has_reads_the_commit_graph`,
+`test_pm_finish_refuses_what_never_reads_a_request`): `launcher.code_has`
+reads the commit graph from the code root, and a snapshot has no .git.
+Both pass from a git checkout, and B7 round 18 builds a repository in
+tmp_path for them. On 284f8d0 (job 31664779) test_watchdog.py gave 126
+passed, and all 99 mutants died. Output is in `smoke/pm_build/B8/r6/`.
+Each test ran with PM_ROOT and CLS_RUNS on scratch. B8 ran no watchdog
+against the real store. The reviewer's dry run from ee9046e, under an
+audit hook, wrote nothing and decided "none, another link is live" for
+all four links.
+
+**Round 6, review fixes** (same branch, ebdd874). The review approved part
+A with three should-fix items.
+1. `stop_end` anchored only on pm stop's `stopped` chain event. When that
+   write failed (the review's f3: a full disk, then a second pm stop, which
+   keeps the record and writes no event), every killed, stopped link read
+   as the stop's, a resumed one included, and the watchdog logged it as
+   info. It now anchors on the last `stopped` or `stop_lifted` event, and a
+   chain with neither goes to a person (row 12). It takes the last of the
+   two rather than a lift only when no stop exists: a lift always follows
+   its stop, so the two agree on every chain whose writes all landed, and
+   the later anchor also covers a second stop whose event was lost.
+2. The `reads_real_store` opt-out refused only the writes it wrapped. An
+   audit hook now refuses every write under the real roots (the Tests
+   section), and the parity test writes its report first.
+3. Tests for the reviewer's surviving mutants: a child process reads a
+   later start than this one (procstart-no-ticks, procstart-field-21), the
+   review's c1 with two stops (stopend-first-stop, as `marks[0]` on the new
+   code), and link 1's end read after link 2's submit (stopend-any-job).
+   The reviewer's stopend-any-status and done-killed-stopped-any-status
+   are equivalent: `store.end_cause` is None unless a run is failed or
+   killed, and only `end_stopped` and `store.relabel_stopped` write cause
+   `stopped`, both with status killed.
+Row 14 now says that a link dying before its `link_start` after a finish
+request is part B's case. test_watchdog.py has 130 tests. The 27 new mutants (`tools/mutate6b.py`: stop_end's anchor, the reviewer's procstart and stopend ones, and the audit hook, one per write kind) all died in a local run; the Slurm runs of the fast suite and all mutants are on `pm-B8-watchdog-r6b`.
 
 **Proposed §0.4 rows.** Each row is how the code stands on
 `pm-B8-watchdog-r6` (on B7 round 17, 3d26ade); the coordinator decides.
@@ -2183,10 +2215,16 @@ Rows 10, 12 and 13 change in round 6, and row 14 is new.
     training that reads killed with cause `stopped` (pm stop's end, or a
     signal end the launcher relabelled with `store.relabel_stopped`, B7
     round 17) is still a person's decision (`stop_end`), unless the ended
-    link was submitted after pm stop's `stopped` chain event: that link
+    link was submitted after the chain's last `stopped` or `stop_lifted`
+    event (pm stop writes the first with a new record, `launcher.lift_stop`
+    the second, and pm launch `--resume` lifts before it submits): that link
     came from a person's `--resume`, which leaves the run killed until its
     trainer starts, and is judged as any other. The chain's order decides,
-    not the clocks. A protocol run in done/ that reads killed, cause
+    not the clocks. When the chain has neither event (both chain writes
+    failed, the review's f3), the watchdog cannot tell the stop's link from
+    a resumed one: unless another link of the run is live, a person hears
+    of it once. Until the review fix it read every such link as the stop's
+    and logged it as info. A protocol run in done/ that reads killed, cause
     stopped, is left alone whatever outcome its record names. A stop
     lifted as moot (`stops/lifted/` with `"moot": true`: the run completed
     anyway) is no stop. `submit_link`'s refusal of a stopped run is the
@@ -2213,9 +2251,13 @@ Rows 10, 12 and 13 change in round 6, and row 14 is new.
 14. **A person's finish (B7 round 17).** `pm finish` writes a
     `finish_requested` chain event and a request in the run, and no stop.
     The watchdog reads neither an end nor a stop in it: the run's links are
-    watched and their ends decided as before, and a link that dies before
-    its trainer reads the request is resubmitted (the next link reads it
-    and ends the run complete). A training that ended through the finish
+    watched and their ends decided as before. A link that dies after its
+    `link_start`, before its trainer reads the request, is resubmitted (the
+    next link reads it and ends the run complete). Until part B, one that
+    dies before its `link_start`, with the `finish_requested` after its
+    `submitted`, is decided resubmit, `submit_link` refuses it as an
+    unstarted chain at every pass, and a person hears of it after 3 failed
+    submits (the review's f1). A training that ended through the finish
     (outcome `training_done` with the finish, the manifest complete) needs
     nothing.
 
@@ -2294,10 +2336,22 @@ Rows 10, 12 and 13 change in round 6, and row 14 is new.
   parity test takes: it checks tables built in a real store, and reads the
   scaffold's source run and its encoder under the real runs root. Its
   store root may lie in the store VAR names and its runs root is
-  `cls_paths.DEFAULT_RUNS_ROOT`; the store's writes, xi_tables'
-  `write_atomic` and `os.chmod` fail it for any path under either. A copy
-  into tmp_path would have to hold every minted set's tables, the source
-  run and the encoder checkpoint.
+  `cls_paths.DEFAULT_RUNS_ROOT`. A Python audit hook, on only during such
+  a test, fails it at any write under either before the write happens: an
+  open for writing (open, os.open, an append), a rename or replace, an
+  unlink, an rmdir, a mkdir that would create a directory, a symlink, a
+  hard link, a chmod, a chown, a utime, a truncate and an rmtree, also
+  through a symlink and against a directory's descriptor. Writes in its
+  own tmp_path and Python's bytecode cache go through, and the hook does
+  not see its child processes.
+  The parity test writes its `PM_XI_PARITY_REPORT` first, so a report
+  under the real roots fails before the GPU work. Python cannot remove an
+  audit hook, so conftest adds one at the first marked test and gates it
+  on a flag the fixture sets and clears. Until the review fix the opt-out
+  wrapped only the store's writes, xi_tables' `write_atomic` and
+  `os.chmod`, and the review's f5 wrote a chain log through
+  `launcher.chain_event`'s append. A copy into tmp_path would have to hold
+  every minted set's tables, the source run and the encoder checkpoint.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
