@@ -159,6 +159,17 @@ def test_the_lifetime_test_sees_both_trial_ends_and_teacher_driven_steps():
     assert ends == {True, False}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_comparison_reads_tensors_on_the_host_and_the_device():
+    """On a GPU the collector keeps h_final on the host and the adapter keeps
+    its state on the device; the comparison reads both (B14's first GPU job,
+    31605440, stopped here with a device mismatch)."""
+    a = torch.arange(6, dtype=torch.float32).view(2, 3)
+    assert EQ._same_bits(a.cuda(), a)
+    assert not EQ._same_bits(a.cuda(), a + 1)
+    assert EQ._maxdiff(a.cuda(), a + 0.5) == 0.5
+
+
 def test_a_reverted_trial_boundary_rule_fails_the_comparison(monkeypatch):
     """The test fails when the adapter breaks training's rules: resetting the
     state at a trial start, or carrying the previous action into it."""
