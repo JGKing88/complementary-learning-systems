@@ -1105,3 +1105,139 @@ def test_the_loaded_model_must_be_the_planned_one(tmp_path, model):
     bad["adapter"]["storage_rule"] = "something else"
     with pytest.raises(P.ProtocolError, match="adapter describes itself"):
         P.check_model_is_planned(ok, bad, parent)
+
+
+# ---------------------------------------------------------------------------
+# Round 13 item 4: a second SIGTERM cannot interrupt the write of the end
+# ---------------------------------------------------------------------------
+
+_TWO_SIGNALS_DRIVER = '''
+import os, sys, time
+from pathlib import Path
+
+root, contract_dir, mode = sys.argv[1:4]
+os.environ["PM_ROOT"] = root
+from analysis.paper_memory import contract, protocol as P, store
+from analysis.paper_memory.tests.fake_agenthash import (RandomWalkAdapter, fake_model,
+                                                        fake_specs)
+
+contract.HERE = Path(contract_dir)
+contract.CONTRACT_PATH = contract.HERE / contract.CONTRACT_NAME
+marks = Path(root) / "marks"
+
+
+class Waits(RandomWalkAdapter):
+    """Waits at its first step for the signal."""
+
+    def act(self, obs):
+        (marks / "acting").touch()
+        while True:
+            time.sleep(0.01)
+
+
+real = store.set_status
+
+
+def set_status(run, status, **kw):
+    if status == "killed" and mode == "slow":
+        (marks / "ending").touch()
+        time.sleep(1.0)              # the second signal lands here (PEP 475 resumes it)
+    return real(run, status, **kw)
+
+
+store.set_status = set_status
+model = fake_model()
+ck = Path(root) / "ck.pt"
+ck.write_bytes(b"x")
+cfg = {"stream": 42, "protocol_seed": 0, "n_arenas": 1, "schedule": 1, "store_cap": 200,
+       "eval_cap": 100, "blockend_episodes": 3, "goal_radius": 2.5, "checkpoint": str(ck),
+       "batched_eval": True, **P.set_numerics()}
+arenas = P.build_arenas(fake_specs(1), model.cfg.env, "continuous", 2.5)
+P.execute("smoke--T1-agenthash-fake-noxi-s42@final--1x1--p0", Waits(), arenas, cfg,
+          contract_kind=None, model="agenthash")
+'''
+
+
+def _two_signals(tmp_path, repo_contract, mode, gap_s=None):
+    """Run the real driver (protocol.execute) in a process, send SIGTERM once
+    it is acting, and a second SIGTERM: in mode "slow" while it writes
+    "killed" (set_status sleeps a second first), else ``gap_s`` after the
+    first. Returns (exit code, output, manifest)."""
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    root = paths.root()
+    (root / "marks").mkdir()
+    script = tmp_path / "two_signals_driver.py"
+    script.write_text(_TWO_SIGNALS_DRIVER)
+    repo = Path(P.__file__).resolve().parents[2]
+    env = dict(os.environ, PM_ROOT=str(root), PYTHONUNBUFFERED="1",
+               PYTHONPATH=os.pathsep.join([str(repo), os.environ.get("PYTHONPATH", "")]))
+    proc = subprocess.Popen([sys.executable, str(script), str(root), str(repo_contract), mode],
+                            cwd=str(repo), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+
+    def wait_for(name):
+        t0 = time.time()
+        while not (root / "marks" / name).exists():
+            if proc.poll() is not None or time.time() - t0 > 300:
+                proc.kill()
+                pytest.fail(f"no {name} mark: {proc.communicate()[0]}")
+            time.sleep(0.01)
+
+    wait_for("acting")
+    proc.send_signal(signal.SIGTERM)
+    if mode == "slow":
+        wait_for("ending")
+    else:
+        time.sleep(gap_s)
+    proc.send_signal(signal.SIGTERM)
+    out = proc.communicate(timeout=300)[0]
+    return proc.returncode, out, store.read_manifest(
+        "smoke--T1-agenthash-fake-noxi-s42@final--1x1--p0")
+
+
+def test_a_second_sigterm_while_the_driver_writes_killed_is_ignored(tmp_path,
+                                                                    repo_contract):
+    """Round 13 item 4, on the real driver: the first SIGTERM ends the run
+    killed; a second one that lands while the driver writes "killed" is
+    ignored, so the write finishes and the driver exits 143 with the
+    manifest killed (cause signal). Before the fix the second signal raised
+    in the write: exit 1 and the manifest still running."""
+    contract.install()
+    rc, out, m = _two_signals(tmp_path, repo_contract, "slow")
+    assert rc == 143, out
+    assert (m["status"], store.end_cause(m)) == ("killed", "signal"), out
+    assert m["reason"] == "signal 15 (Slurm time limit or scancel)"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("trial", range(8))
+def test_two_sigterms_0_to_50_ms_apart_always_leave_the_run_killed(tmp_path, repo_contract,
+                                                                  trial):
+    """Round 13 item 4, B7's reviewer's case on the real driver: two SIGTERMs
+    0 to 50 ms apart. The manifest always ends killed; the exit is 143, or
+    death by the second signal after the driver restored the old handler
+    (the record is written by then)."""
+    import random
+    contract.install()
+    rc, out, m = _two_signals(tmp_path, repo_contract, "fast",
+                              gap_s=random.Random(trial).uniform(0.0, 0.05))
+    assert rc in (143, -15), out
+    assert (m["status"], store.end_cause(m)) == ("killed", "signal"), out
+
+
+def test_the_sigterm_handler_ignores_every_signal_after_the_first():
+    """The handler raises _Killed once; after that, and once the end is
+    being written, it counts and ignores."""
+    stopping = {}
+    h = P._sigterm_handler(stopping)
+    with pytest.raises(P._Killed, match="signal 15"):
+        h(15, None)
+    assert h(15, None) is None and h(15, None) is None
+    assert stopping == {"signal": 15, "ignored": 2}
+    ending = {"ending": True}
+    assert P._sigterm_handler(ending)(15, None) is None and ending["ignored"] == 1

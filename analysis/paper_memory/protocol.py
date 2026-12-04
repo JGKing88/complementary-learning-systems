@@ -974,8 +974,21 @@ class _Killed(BaseException):
     pass
 
 
-def _on_sigterm(signum, frame):
-    raise _Killed(f"signal {signum} (Slurm time limit or scancel)")
+def _sigterm_handler(stopping: dict):
+    """SIGTERM's handler for one run (``execute``). The first signal raises
+    _Killed, which ends the run killed. Every later one is ignored (counted
+    in ``stopping["ignored"]``), and so is any signal once the run's end is
+    being written (``stopping["ending"]``): a second SIGTERM while the
+    driver writes "killed" (a worker's stop, then Slurm's, 0 to 50 ms apart),
+    "failed" or "complete" cannot interrupt the write and leave the process
+    exiting 1 with the manifest still running (round 13 item 4)."""
+    def on_sigterm(signum, frame):
+        if stopping.get("signal") is not None or stopping.get("ending"):
+            stopping["ignored"] = stopping.get("ignored", 0) + 1
+            return
+        stopping["signal"] = signum
+        raise _Killed(f"signal {signum} (Slurm time limit or scancel)")
+    return on_sigterm
 
 
 def check_arenas(arenas: list[Arena], config: dict) -> None:
@@ -1125,7 +1138,8 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     if log:
         store.link_log(d, log)
     hb = store.Heartbeat(d)
-    old_handler = signal.signal(signal.SIGTERM, _on_sigterm)
+    stopping: dict = {}
+    old_handler = signal.signal(signal.SIGTERM, _sigterm_handler(stopping))
     t0 = time.time()
     state = {"env_steps": 0}
     try:
@@ -1163,14 +1177,18 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
         hb.beat(update=len(arenas) * config["schedule"], env_steps=rec["env_steps"],
                 force=True, phase="done", n_stored=rec["n_stored"],
                 elapsed_s=round(time.time() - t0, 1))
+        stopping["ending"] = True          # a SIGTERM from here on waits for the record
         return store.set_status(d, "complete", env_steps=rec["env_steps"])
     except _Killed as exc:
+        stopping["ending"] = True
         _stop(d, "killed", str(exc), state["env_steps"], "signal")
         raise SystemExit(143)
     except KeyboardInterrupt:
+        stopping["ending"] = True
         _stop(d, "killed", "SIGINT (KeyboardInterrupt)", state["env_steps"], "signal")
         raise
     except BaseException as exc:
+        stopping["ending"] = True
         reason = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc()[-1500:]
         _stop(d, "failed", reason, state["env_steps"], end_cause_of(exc))
         raise
