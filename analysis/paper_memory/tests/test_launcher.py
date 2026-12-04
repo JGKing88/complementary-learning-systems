@@ -1144,7 +1144,7 @@ def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, mon
     shutil.rmtree(launcher.resume_path(RID).parent)
     for job in [j for j, (n, _s) in slurm.jobs.items() if n == f"pm-{RID}"]:
         del slurm.jobs[job]
-    store.set_status(RID, "failed", reason="node lost (test)")
+    store.set_status(RID, "failed", reason="node lost (test)", cause="lost")
     launcher.rerun(RID, "node lost (test)", out=_quiet)
     m = store.read_manifest(RID)
     assert m["status"] == "planned" and not m["checkpoints"]
@@ -1163,6 +1163,13 @@ def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, mon
     start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
     assert start["mode"] == "fresh" and "retired" in start["fresh_start"]["reason"]
     assert kept.read_bytes() == b"step target (test)"        # kept aside, not removed
+    # The stray file was set aside at the fresh start's move to running, as
+    # <name>.retired.<UTC>, and listed in unrecorded_set_aside.
+    aside = store.read_manifest(RID).get("unrecorded_set_aside") or []
+    assert [Path(r["from"]).name for r in aside] == ["navigate_s1M.pt"], aside
+    moved = Path(aside[0]["to"])
+    assert moved.name.startswith("navigate_s1M.pt.retired.") and moved.parent == stray.parent
+    assert moved.read_bytes() == b"unrecorded step target (test)"
 
 
 def test_pm_plan_rerun_fresh_on_the_command_line(tmp_path, ckpt, slurm, monkeypatch, capsys):
@@ -1207,6 +1214,12 @@ def test_a_mark_for_an_earlier_failure_answers_nothing(tmp_path, slurm, monkeypa
     store.mark_resume(RID, "test")
     m = store.read_manifest(RID)
     assert launcher.resume_mark(RID, m) is not None
+    # B4/B5 round 13: a note entry (a contract re-stamp, a refused rename)
+    # records something without moving the run, so the mark still answers.
+    for note in store.NOTE_ENTRIES:
+        m["history"].append({"status": "failed", "time": store.now_iso(),
+                             "reason": f"{note} (test)", note: {"test": True}})
+        assert launcher.resume_mark(RID, m) is not None, note
     m["history"].append({"status": "failed", "time": store.now_iso(), "reason": "later"})
     assert launcher.resume_mark(RID, m) is None
 
@@ -1532,26 +1545,33 @@ def test_a_crashed_run_is_rerun_at_most_twice(tmp_path, ckpt, slurm):
 
 def test_the_store_refuses_a_third_resubmission_of_a_killed_run(tmp_path, ckpt, slurm,
                                                                monkeypatch):
-    """B4/B5 round 9: the store counts every resubmission after a stop and
-    refuses a third (RESUBMIT_LIMIT 2), whatever the launcher's own count.
-    The worker that meets the refusal moves the run to done as refused."""
-    monkeypatch.setattr(launcher, "MAX_CRASHES", 5)
+    """B4/B5 round 9: the store counts every resubmission after a stop,
+    whatever the launcher's own count. Since B4/B5 round 13 a killed protocol
+    run's moves from killed count toward KILL_LIMIT (6), not RESUBMIT_LIMIT,
+    so the seventh is refused. The worker that meets the refusal moves the
+    run to done as refused."""
+    limit = store.KILL_LIMIT
+    assert limit == 6
+    monkeypatch.setattr(launcher, "MAX_CRASHES", limit + 5)
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
                          driver_args=["--fake-mode", "crash"], name="B7-limit")
     outcomes = []
-    for i in range(3):
+    for i in range(limit + 1):
         w = _worker("B7-limit", job=f"82{i}")
         assert w.run() == 0
         outcomes.append(w.records[0]["outcome"])
-    assert outcomes == ["crashed", "crashed", "crashed"]
-    assert (launcher.todo_dir() / f"{ids[0]}.json").exists()   # 3 <= MAX_CRASHES 5
+    assert outcomes == ["crashed"] * (limit + 1)
+    assert (launcher.todo_dir() / f"{ids[0]}.json").exists()   # within MAX_CRASHES
+    m = store.read_manifest(ids[0])
+    assert m["status"] == "killed" and store.end_cause(m) == "signal"
+    assert len(store._resubmissions(m, ("killed",))) == limit
     before = store.manifest_path(ids[0]).read_bytes()
-    w = _worker("B7-limit", job="823")
+    w = _worker("B7-limit", job="829")
     assert w.run() == 0 and w.records == []                    # no driver started
     assert store.manifest_path(ids[0]).read_bytes() == before
     rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
     assert rec["outcome"] == "refused" and rec["history"][-1]["event"] == "refused"
-    assert f"allows at most {store.RESUBMIT_LIMIT}" in rec["history"][-1]["why"]
+    assert f"KILL_LIMIT allows at most {limit}" in rec["history"][-1]["why"]
     assert "--beyond-limit" in rec["history"][-1]["why"]
     assert store.read_manifest(ids[0])["status"] == "killed"
     # B4/B5 round 10: a person may go past it, logged, through pm plan --rerun.
@@ -1560,8 +1580,10 @@ def test_the_store_refuses_a_third_resubmission_of_a_killed_run(tmp_path, ckpt, 
     assert store.manifest_path(ids[0]).read_bytes() == before
     launcher.rerun(ids[0], "read the crash report (test)", beyond_limit=True, out=_quiet)
     m = store.read_manifest(ids[0])
-    assert m["status"] == "planned" and m["history"][-1]["beyond_limit"]["resubmission"] == 3
-    assert "beyond the runbook §9 limit" in m["history"][-1]["reason"]
+    assert m["status"] == "planned"
+    assert m["history"][-1]["beyond_limit"]["resubmission"] == limit + 1
+    assert (f"beyond the limit of {limit} resubmissions (KILL_LIMIT; this is number "
+            f"{limit + 1})") in m["history"][-1]["reason"]
     rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
     assert rec["history"][-1] == dict(rec["history"][-1], event="rerun", beyond_limit=True)
 
@@ -1602,7 +1624,8 @@ def test_a_run_whose_parent_cannot_be_read_waits_in_todo(tmp_path, ckpt, slurm,
     assert len(slurm.sbatches()) == n, out                  # no worker for a waiting run
     assert any("cannot start yet" in ln and "is planned" in ln for ln in out), out
     for st in ("running", "failed"):
-        store.set_status(tid, st, job="1", reason="test" if st == "failed" else None)
+        store.set_status(tid, st, job="1", reason="test" if st == "failed" else None,
+                         cause="raised" if st == "failed" else None)
         want = None if st == "running" else f"its parent training {tid} is failed"
         assert launcher._cannot_start(rid) == want
     # @final reads a complete parent only.
@@ -1672,7 +1695,7 @@ def test_a_driver_that_refuses_a_killed_run_does_not_cycle(tmp_path, ckpt, slurm
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-cycle")
     rid = ids[0]
     store.set_status(rid, "running", job="1")
-    store.set_status(rid, "killed", reason="preempted (test)")
+    store.set_status(rid, "killed", reason="preempted (test)", cause="signal")
     w = _worker("B7-cycle", job="830")
     w._plan_again = lambda rid, mine, rec: True        # as if planned again elsewhere
     assert w.run() == 0
@@ -1920,7 +1943,8 @@ def test_a_fresh_rerun_lists_the_runs_it_would_supersede(tmp_path, slurm, capsys
     `pm plan --rerun RUN --fresh --supersede-dependents` goes ahead."""
     f = _paper_reader()
     _complete_paper16()
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                     cause="raised")
     pm = _pm_plan()
     assert pm("--supersede-dependents", "--reason", "x") == 1
     assert "--supersede-dependents goes with --rerun" in capsys.readouterr().err
@@ -1947,7 +1971,7 @@ def test_a_fresh_rerun_lists_the_runs_it_would_supersede(tmp_path, slurm, capsys
     assert ev["event"] == "rerun" and ev["superseded"] == [PAPER16]
     # Nothing retired is read now: the acknowledgment is refused, nothing changes.
     store.set_status(NATIVE, "running", job="7")
-    store.set_status(NATIVE, "failed", reason="node lost (test)")
+    store.set_status(NATIVE, "failed", reason="node lost (test)", cause="lost")
     before = _store_bytes()
     assert pm("--rerun", NATIVE, "--supersede-dependents", "--reason", "x (test)") == 1
     assert "--supersede-dependents" in capsys.readouterr().err
@@ -1965,7 +1989,8 @@ def test_a_superseded_run_is_planned_again_only_by_a_person(tmp_path, slurm):
     the resubmit limit, and returns its queue file to todo/."""
     f = _paper_reader()
     _complete_paper16()
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                     cause="raised")
     launcher.rerun(NATIVE, "start over (test)", fresh=True, supersede_dependents=True,
                    out=_quiet)
     m = store.read_manifest(PAPER16)
@@ -2011,14 +2036,15 @@ def test_a_run_whose_parent_retired_its_file_during_the_run_waits_then_reruns(
     it again (with the reason, not counted as a resubmission) once the
     parent has written the file again."""
     f = _paper_reader()
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                     cause="raised")
     launcher.rerun(NATIVE, "start over (test)", fresh=True, supersede_dependents=True,
                    out=_quiet)
     with pytest.raises(store.ParentRetired):
         store.set_status(PAPER16, "complete")
     m = store.read_manifest(PAPER16)
-    assert m["status"] == "failed" and launcher.parent_retired_end(m)
-    assert m["reason"].startswith(launcher.PARENT_RETIRED + ": ")
+    assert m["status"] == "failed" and launcher.parent_end(m) == "parent_retired"
+    assert m["reason"].startswith("parent checkpoint retired during the run: ")
     assert store.superseded(m) is not None and launcher.queue_hold(PAPER16, m) is None
     rec = launcher._queued_record(PAPER16)
     assert launcher.parent_wait(PAPER16, m, rec) == f"its parent training {NATIVE} is planned"
@@ -2044,9 +2070,10 @@ def test_a_run_whose_parent_retired_its_file_during_the_run_waits_then_reruns(
     assert m["status"] == "planned" and m["history"][-1]["superseded"]
     assert store._resubmissions(m) == []
     assert m["history"][-1]["reason"].startswith(
-        f"planned again after failed ({launcher.PARENT_RETIRED}: ")
-    assert "pm worker 862 reruns it on its parent's new attempt" in m["history"][-1]["reason"]
-    assert (f"infrastructure end (B4/B5 round 11); its parent {NATIVE} records "
+        "planned again after failed (parent checkpoint retired during the run: ")
+    assert ("pm worker 862 reruns it on its parent's file: it ended failed with cause "
+            "parent_retired (") in m["history"][-1]["reason"]
+    assert (f"a parent-side end, not its own failure; its parent {NATIVE} records "
             "navigate_s16M.pt again") in m["history"][-1]["reason"]
     assert rec["history"][-1]["event"] == "planned_again"
 
@@ -2058,7 +2085,8 @@ def test_a_queued_run_waits_while_its_parent_has_not_written_its_file_again(tmp_
     driver would plan it again as a no-op and its move to running would be
     refused."""
     f = _paper_reader(started=False)
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                     cause="raised")
     launcher.rerun(NATIVE, "start over (test)", fresh=True, out=_quiet)
     assert not f.exists()
     store.set_status(NATIVE, "running", job="6")
@@ -2086,12 +2114,13 @@ def test_a_parent_retired_end_goes_back_to_todo_and_its_reruns_are_bounded(
         assert w.run() == 0
         assert [(r["outcome"], r["to"]) for r in w.records] == [("parent_retired", "todo")]
         m = store.read_manifest(rid)
-        assert launcher.parent_retired_end(m)
+        assert launcher.parent_end(m) == "parent_retired"
     assert len(store._resubmissions(m)) == 2
     replans = [h["reason"] for h in m["history"] if h["status"] == "planned"][1:]
     assert [r.split(": ", 1)[0] for r in replans] == ["planned again after failed (parent "
                                                       "checkpoint retired during the run"] * 2
-    assert all("reruns it on its parent's new attempt" in r for r in replans)
+    assert all("reruns it on its parent's file: it ended failed with cause "
+               "parent_retired (" in r for r in replans)
     w = _worker("B7-pret", job="874")
     assert w.run() == 0
     assert [(r["outcome"], r["to"]) for r in w.records] == []
@@ -2160,9 +2189,12 @@ def test_a_driver_signalled_twice_while_it_records_its_stop_goes_back_to_todo(
         tmp_path, ckpt, slurm):
     """Item 1: Slurm signals every process of a worker job, and the worker then
     signals its drivers again. The second SIGTERM lands while the driver writes
-    its killed record (--fake-kill-delay), so it exits 1 with the run still
-    running. That is a stop, not a code error: the run is marked killed, goes
-    back to todo/ and does not count as a crash."""
+    its killed record (--fake-kill-delay). Since store round 13 the driver's
+    handler (a copy of protocol._sigterm_handler) ignores it, so the driver
+    records killed with cause signal and exits 143; the run goes back to
+    todo/ and does not count as a crash. A driver without that handler exits
+    1 with the run still running, which the worker marks killed
+    (test_classify_run_end's rows with exit 1, running and a stop)."""
     (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-term",
                             driver_args=["--fake-seconds", "120", "--fake-kill-delay", "3"])
     w = _worker("B7-term", k=1)
@@ -2184,13 +2216,15 @@ def test_a_driver_signalled_twice_while_it_records_its_stop_goes_back_to_todo(
     assert w.run() == 143
     th.join(10)
     assert errors == []
-    assert [(r["rc"], r["outcome"], r["to"]) for r in w.records] == [(1, "killed", "todo")]
+    assert [(r["rc"], r["outcome"], r["to"]) for r in w.records] == [(143, "killed", "todo")]
     m = store.read_manifest(rid)
-    assert m["status"] == "killed" and "the driver died with exit 1" in m["reason"]
+    assert m["status"] == "killed" and store.end_cause(m) == "signal"
+    assert m["reason"].startswith("signal 15")    # the driver's own record
+    assert len([h for h in m["history"] if h["status"] == "killed"]) == 1
     rec = json.loads((launcher.todo_dir() / f"{rid}.json").read_text())
     assert rec["crashes"] == 0 and rec["history"][-1]["outcome"] == "killed"
     log = (launcher.worker_log_dir("7001") / f"{rid}.log").read_text()
-    assert "_Killed" in log                       # the second SIGTERM's traceback
+    assert "Traceback" not in log                 # the second SIGTERM was ignored
 
 
 def test_claim_file_refuses_an_existing_destination(tmp_path):
@@ -2220,7 +2254,7 @@ def test_a_rerun_racing_a_workers_claim(tmp_path, ckpt, slurm, monkeypatch):
     (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-rr")
     tp = tmp_path / "B7-rr.yaml"
     store.set_status(rid, "running", job="1")
-    store.set_status(rid, "killed", reason="preempted (test)")
+    store.set_status(rid, "killed", reason="preempted (test)", cause="signal")
     q = launcher.todo_dir() / f"{rid}.json"
     assert q.exists()
     mine = launcher.claimed_dir("891")
@@ -2438,7 +2472,7 @@ def test_a_queue_file_between_two_names_is_still_found(tmp_path, ckpt, slurm):
     assert not list(launcher.todo_dir().iterdir())
     assert any(ln.startswith(f"left       {rid}: its queue file is at {mid}") for ln in lines)
     store.set_status(rid, "running", job="897")
-    store.set_status(rid, "killed", reason="preempted (test)")
+    store.set_status(rid, "killed", reason="preempted (test)", cause="signal")
     with pytest.raises(launcher.LaunchError, match="worker job 897 holds its queue file"):
         launcher.rerun(rid, "test", out=_quiet)
 
@@ -2533,11 +2567,13 @@ def test_a_superseded_run_with_no_result_reruns_by_itself(tmp_path, slurm, end, 
     resubmission. One that failed for its own reasons waits for a person, as
     a complete one does."""
     f = _paper_reader()                                       # PAPER16 running
-    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                     cause="raised")
     launcher.rerun(NATIVE, "start over (test)", fresh=True, supersede_dependents=True,
                    out=_quiet)
     why = "signal 15 (preempted, test)" if end == "killed" else "RuntimeError: its own (test)"
-    store.set_status(PAPER16, end, reason=why)
+    store.set_status(PAPER16, end, reason=why,
+                     cause="signal" if end == "killed" else "raised")
     m = store.read_manifest(PAPER16)
     assert store.superseded(m) is not None
     hold = launcher.queue_hold(PAPER16, m)
@@ -2593,7 +2629,8 @@ def test_a_parent_retired_end_through_a_worker(tmp_path, slurm):
         try:
             if _wait_for(lambda: store.read_manifest(PAPER16)["status"] == "running",
                          "PAPER16 to run", errors):
-                store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+                store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)",
+                                 cause="raised")
                 launcher.rerun(NATIVE, "start over (test)", fresh=True,
                                supersede_dependents=True, out=_quiet)
         except Exception as exc:                                    # noqa: BLE001
@@ -2608,7 +2645,7 @@ def test_a_parent_retired_end_through_a_worker(tmp_path, slurm):
     assert [(r["rc"], r["outcome"], r["to"]) for r in w.records] == [
         (1, "parent_retired", "todo")]
     m = store.read_manifest(PAPER16)
-    assert m["status"] == "failed" and launcher.parent_retired_end(m)
+    assert m["status"] == "failed" and launcher.parent_end(m) == "parent_retired"
     assert store.superseded(m) is not None and not f.exists()
     rec = json.loads((launcher.todo_dir() / f"{PAPER16}.json").read_text())
     assert rec["history"][-1]["outcome"] == "parent_retired" and rec["crashes"] == 0
@@ -2619,7 +2656,8 @@ def test_a_parent_retired_end_through_a_worker(tmp_path, slurm):
     m = store.read_manifest(PAPER16)
     assert m["status"] == "complete" and store._resubmissions(m) == []
     replan = [h for h in m["history"] if h["status"] == "planned"][-1]
-    assert "pm worker 881 reruns it on its parent's new attempt" in replan["reason"]
+    assert ("pm worker 881 reruns it on its parent's file: it ended failed with "
+            "cause parent_retired (") in replan["reason"]
 
 
 def test_set_aside_and_retired_files_are_not_checkpoints(tmp_path, slurm, monkeypatch):
@@ -2948,12 +2986,12 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
 
     original = signal.signal(signal.SIGTERM, lambda s, f: None)   # never pytest's end
     try:
-        end_in(60)                                                # link 1, job 5001
+        end_in(10)                                                # link 1, job 5001
         th = _sigterm_link_when(advanced_since(None), errors)
         assert _link(slurm, monkeypatch, batch) == -signal.SIGTERM
         th.join(10)
         job1 = slurm.last
-        end_in(60)                                                # link 2, job 5002
+        end_in(10)                                                # link 2, job 5002
         th = _sigterm_link_when(lambda: True, errors)             # before its first update
         assert _link(slurm, monkeypatch, batch) == -signal.SIGTERM
         th.join(10)
@@ -2961,7 +2999,10 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
         assert len(slurm.sbatches()) == 2
         assert any("ended without LINK_DONE" in ln and f"--resume {RID}" in ln
                    for ln in lines), lines
-        end_in(3600)                                              # link 3: scancel
+        # Link 3: a scancel 70 s before the limit, less a few seconds to the
+        # SIGTERM; past TIME_LIMIT_SLACK_S (30 s), so the 120 s of round 13
+        # would read it as the time limit.
+        end_in(70)
         slurm.jobs["5100"] = (f"pm-{RID}", "PENDING")             # submitted by hand
         th = _sigterm_link_when(advanced_since(launcher.resume_identity(RID),
                                                then=slurm.scancel), errors)
@@ -2969,7 +3010,9 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
         th.join(10)
         assert abs(time.mktime(time.strptime(slurm.end, "%Y-%m-%dT%H:%M:%S"))
                    - time.time()) < 60                            # EndTime: the cancel
-        end_in(3600)                                              # link 4: limit shortened
+        # Link 4: a 60 min limit from a start 50 s ago, shortened during the
+        # link to 1 min, so it then ends 10 s after this line.
+        end_in(3550)
         slurm.jobs["5101"] = (f"pm-{RID}", "PENDING")
         th = _sigterm_link_when(advanced_since(launcher.resume_identity(RID),
                                                then=lambda: slurm.update_limit(1)), errors)
@@ -2985,7 +3028,12 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
     assert all(e["sigterm"] and e["rc"] == -signal.SIGTERM for e in ends)
     assert "the resume point advanced" in ends[0]["note"] and "not a failure" in ends[0]["note"]
     assert "did not advance" in ends[1]["note"] and "note" not in ends[2]
-    assert ends[2]["job_end"] - time.time() > 3000 > ends[3]["job_end"] - time.time()
+    def left_at_end(e):                   # seconds from the link's end to its job end
+        return e["job_end"] - datetime.fromisoformat(e["time"]).timestamp()
+
+    assert launcher.TIME_LIMIT_SLACK_S == 30.0
+    assert left_at_end(ends[2]) > launcher.TIME_LIMIT_SLACK_S + 20
+    assert left_at_end(ends[3]) < launcher.TIME_LIMIT_SLACK_S
     starts = [e for e in ev if e["event"] == "trainer_start"]
     assert starts[0]["resume_at_start"] is None and starts[1]["resume_at_start"]
     assert [e["mode"] for e in starts] == ["fresh", "continue", "continue", "continue"]
@@ -3004,3 +3052,197 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
     assert len(slurm.sbatches()) == 4, lines
     sub = [e for e in launcher.chain_events(RID) if e["event"] == "submitted"][-1]
     assert (sub["link"], sub["reason"]) == (5, "chain resumed after a time limit")
+
+
+# ---------------------------------------------------------------------------
+# B7 round 14: B4/B5 round 13's end causes, parent_changed, refused starts,
+# and no silent refusal of an end the launcher records
+# ---------------------------------------------------------------------------
+
+def _status_calls(source: str):
+    """(name, call) for every set_status and set_stopped call in ``source``."""
+    import ast
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = (fn.attr if isinstance(fn, ast.Attribute)
+                    else fn.id if isinstance(fn, ast.Name) else None)
+            if name in ("set_status", "set_stopped"):
+                yield name, node
+
+
+def _missing_causes(source: str, where: str) -> tuple[int, list[str]]:
+    """How many ending calls ``source`` makes, and the ones with no cause. An
+    ending call is a set_status whose status is failed or killed or not a
+    literal, and every set_stopped. Its cause must be given, and a literal
+    cause must be one of store.END_CAUSES."""
+    import ast
+
+    def arg(call, i, key):
+        kw = [k.value for k in call.keywords if k.arg == key]
+        return kw[0] if kw else (call.args[i] if len(call.args) > i else None)
+
+    n, bad = 0, []
+    for name, call in _status_calls(source):
+        status = arg(call, 1, "status")
+        literal = isinstance(status, ast.Constant) and isinstance(status.value, str)
+        if name == "set_status" and literal and status.value not in ("failed", "killed"):
+            continue
+        n += 1
+        cause = arg(call, 3 if name == "set_stopped" else 11, "cause")
+        if cause is None or (isinstance(cause, ast.Constant)
+                             and cause.value not in store.END_CAUSES):
+            bad.append(f"{where}:{call.lineno} {name}({ast.unparse(status)}, ...)")
+    return n, bad
+
+
+def test_every_ending_status_change_names_its_cause():
+    """B7 round 14: every move to failed or killed that the launcher and the
+    fakes make passes a cause from store.END_CAUSES; a call that omits one
+    fails this test. (The fake trainer ends a run through TrainingHook.fail,
+    which derives the cause from the error in hand.)"""
+    here = Path(__file__).parent
+    n, bad = 0, []
+    for p in (Path(launcher.__file__), here / "fake_driver.py", here / "fake_trainer.py"):
+        k, b = _missing_causes(p.read_text(), p.name)
+        n, bad = n + k, bad + b
+    assert bad == []
+    assert n >= 10                      # 6 in the launcher, 4 in the fake driver
+    # The check itself catches a missing cause, a cause outside END_CAUSES and
+    # a status that is not a literal.
+    src = ("store.set_status(r, 'killed', reason='x')\n"
+           "store.set_status(r, 'failed', reason='x', cause='oops')\n"
+           "store.set_status(r, st, reason='x')\n"
+           "set_stopped(r, 'killed', 'x', cause=None)\n"
+           "store.set_status(r, 'complete')\n"
+           "store.set_status(r, 'killed', reason='x', cause='signal')\n")
+    k, b = _missing_causes(src, "t")
+    assert k == 5 and [s.split()[0] for s in b] == ["t:1", "t:2", "t:3", "t:4"]
+
+
+def test_a_parent_changed_end_goes_back_to_todo_and_is_planned_again(tmp_path, ckpt,
+                                                                    slurm):
+    """B4/B5 round 13: cause parent_changed (the parent file was written
+    again after the model's load; the fake driver's parent-changed mode) is a
+    parent-side end, as parent_retired is. The queue file goes back to todo/,
+    not done/, and the next worker plans the run again on the parent's file,
+    naming the cause. Whether that counts toward RESUBMIT_LIMIT changes in
+    B4/B5 round 14, so nothing here counts resubmissions."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-pchg",
+                            driver_args=["--fake-mode", "parent-changed"])
+    w = _worker("B7-pchg", job="890")
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == [("parent_changed", "todo")]
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+    assert launcher.parent_end(m) == "parent_changed"
+    assert launcher.queue_hold(rid, m) is None
+    rec = json.loads((launcher.todo_dir() / f"{rid}.json").read_text())
+    assert rec["history"][-1]["outcome"] == "parent_changed" and rec["crashes"] == 0
+    w = _worker("B7-pchg", job="891")
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == [("parent_changed", "todo")]
+    m = store.read_manifest(rid)
+    replan = [h for h in m["history"] if h["status"] == "planned"][-1]
+    assert replan["reason"].startswith("planned again after failed (")
+    assert ("pm worker 891 reruns it on its parent's file: it ended failed with cause "
+            "parent_changed (") in replan["reason"]
+    rec = json.loads((launcher.todo_dir() / f"{rid}.json").read_text())
+    assert [e["event"] for e in rec["history"]].count("planned_again") == 1
+    # A failed run with any other cause is its own failure, not a parent end.
+    m["end_cause"] = "raised"
+    assert launcher.parent_end(m) is None
+
+
+def test_a_refused_start_goes_back_to_todo_until_the_store_fails_the_run(tmp_path, ckpt,
+                                                                        slurm, monkeypatch):
+    """B4/B5 round 13: a driver whose move to running a check refused logs it
+    (store.refuse_start) and leaves the run planned. The worker returns it to
+    todo/ as start_refused, does not try it again itself, and the next
+    worker does. After START_REFUSALS refusals in a row the next one ends the
+    run failed with cause refused: done, outcome refused, for a person, even
+    if its parent waits by then (a parent wait sends only a run still
+    planned back to todo)."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-rstart",
+                            driver_args=["--fake-mode", "refuse-start"])
+    for i in range(store.START_REFUSALS):
+        w = _worker("B7-rstart", job=f"89{i + 2}")
+        assert w.run() == 0
+        assert [(r["outcome"], r["to"]) for r in w.records] == [("start_refused", "todo")]
+        m = store.read_manifest(rid)
+        assert m["status"] == "planned" and store.start_refusals(m) == i + 1
+        rec = json.loads((launcher.todo_dir() / f"{rid}.json").read_text())
+        assert rec["history"][-1]["start_refused"] == i + 1 and rec["crashes"] == 0
+    calls = []
+
+    def waits_after_the_check(*a, **k):
+        calls.append(a[0])
+        return None if len(calls) == 1 else "its parent training is planned (test)"
+
+    monkeypatch.setattr(launcher, "parent_wait", waits_after_the_check)
+    w = _worker("B7-rstart", job="899")
+    assert w.run() == 0
+    assert len(calls) == 1                     # _runnable's check only
+    assert [(r["outcome"], r["to"]) for r in w.records] == [("refused", "done")]
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "refused"
+    assert launcher.parent_end(m) is None
+    rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+    assert rec["outcome"] == "refused" and rec["attempts"] == store.START_REFUSALS + 1
+
+
+def test_a_refused_end_is_never_silent(tmp_path, ckpt, slurm, monkeypatch, capsys):
+    """B7 round 14: when the store refuses an end the launcher records (a
+    driver that died, a run found running with its job gone, a returned
+    claim), the run is not left looking fine. The message goes on stderr and
+    with the queue file: in its history for a returned claim, and in done/
+    with outcome end_not_recorded for a person otherwise."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B7-loud",
+                         driver_args=["--fake-mode", "crash"])
+    real = store.set_status
+
+    def refuse(run, status, *a, **k):
+        if status in ("failed", "killed"):
+            raise store.StoreError(f"{run}: refused (test)")
+        return real(run, status, *a, **k)
+
+    monkeypatch.setattr(store, "set_status", refuse)
+    assert launcher.set_stopped(ids[0], "killed", "x", "lost") is None    # planned: nothing
+    # A driver that died by a signal (the fake driver's crash mode).
+    w = _worker("B7-loud", job="900", k=1)
+    w.skip.update(ids[1:])
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == [
+        (launcher.END_NOT_RECORDED, "done")]
+    assert store.read_manifest(ids[0])["status"] == "running"
+    rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
+    ended = rec["history"][-1]
+    assert ended["event"] == "ended" and rec["outcome"] == launcher.END_NOT_RECORDED
+    assert f"could not mark {ids[0]} killed (cause signal;" in ended[launcher.END_NOT_RECORDED]
+    assert "refused (test)" in ended[launcher.END_NOT_RECORDED]
+    assert f"pm queue: could not mark {ids[0]} killed" in capsys.readouterr().err
+    # A returned claim: the run stays running and the file says why.
+    real(ids[1], "running", job="111")
+    _claim("111", ids[1])
+    assert launcher.return_dead_claims("999", out=_quiet) == [ids[1]]
+    rec = json.loads((launcher.todo_dir() / f"{ids[1]}.json").read_text())
+    assert rec["history"][-1]["event"] == "returned"
+    assert f"could not mark {ids[1]} killed (cause lost;" in \
+        rec["history"][-1][launcher.END_NOT_RECORDED]
+    assert store.read_manifest(ids[1])["status"] == "running"
+    # The next worker finds it running with its job gone, is refused again,
+    # and leaves it in done/ rather than start a second driver.
+    w = _worker("B7-loud", job="901", k=1)
+    w.skip.add(ids[2])
+    assert w.run() == 0 and w.records == []
+    rec = json.loads((launcher.done_dir() / f"{ids[1]}.json").read_text())
+    assert rec["outcome"] == launcher.END_NOT_RECORDED
+    assert rec["history"][-1]["event"] == launcher.END_NOT_RECORDED
+    assert "refused (test)" in rec["history"][-1]["why"]
+    assert store.read_manifest(ids[1])["status"] == "running"
+    assert "pm queue: could not mark" in capsys.readouterr().err
+    # With the store accepting it, the end records the cause it names.
+    monkeypatch.setattr(store, "set_status", real)
+    assert launcher.set_stopped(ids[1], "killed", "found running (test)", "lost") is None
+    m = store.read_manifest(ids[1])
+    assert m["status"] == "killed" and store.end_cause(m) == "lost"

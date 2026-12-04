@@ -10,11 +10,24 @@ store's schemas, and marks the run complete. SIGTERM marks it killed and exits
 143; an error marks it failed. No model is loaded: the records hold seeded
 random outcomes, so they say nothing about any agent.
 
+Every end it records has its cause (``store.END_CAUSES``), as B6's driver
+does: killed by a signal ``signal``, its own error ``raised``. SIGTERM's
+handler is a copy of B6's ``protocol._sigterm_handler``: the first signal
+ends the run killed, and a later one, or any while the end is written, is
+ignored.
+
 Extra flags, for the tests: ``--fake-seconds`` (the run's length),
 ``--fake-mode`` (``ok``; ``fail``, an error after start; ``refuse``, exit 2
-before start; ``crash``, SIGKILL itself after start; ``parent-retired``, end
-failed as the store ends a paper run whose parent retired its file during the
-run, ``store.ParentRetired``, which a smoke run never meets), ``--fake-gpu`` (a small
+before start; ``refuse-start``, a check refuses the move to running, which
+it logs as B6's driver does (``store.refuse_start``: the run stays planned
+until START_REFUSALS refusals in a row, then ends failed, cause
+``refused``) and exits 1; ``crash``, SIGKILL itself after start;
+``parent-retired``, end failed as the store ends a paper run whose parent
+retired its file during the run, ``store.ParentRetired``, cause
+``parent_retired``; ``parent-changed``, end failed as B6's driver ends a run
+whose parent file was written again after the load,
+``protocol.ParentChanged``, cause ``parent_changed``; a smoke run meets
+neither), ``--fake-gpu`` (a small
 matrix product on the GPU every update, so a smoke shows the GPU is reached),
 ``--fake-blockend`` (block-end episodes per arena, 4 by default),
 ``--fake-kill-delay`` (seconds it waits after SIGTERM before it writes its
@@ -56,7 +69,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--scaffold-cache", default=None)
     p.add_argument("--log", default=None)
     p.add_argument("--fake-seconds", type=float, default=0.5)
-    p.add_argument("--fake-mode", choices=("ok", "fail", "refuse", "crash", "parent-retired"), default="ok")
+    p.add_argument("--fake-mode", choices=("ok", "fail", "refuse", "refuse-start", "crash",
+                                           "parent-retired", "parent-changed"), default="ok")
     p.add_argument("--fake-gpu", action="store_true")
     p.add_argument("--fake-blockend", type=int, default=4)
     p.add_argument("--fake-kill-delay", type=float, default=0.0)
@@ -99,6 +113,21 @@ def plan_fields(run_id: str, *, checkpoint: str, pretraining: str | None, stream
 
 class _Killed(BaseException):
     pass
+
+
+def _sigterm_handler(stopping: dict):
+    """A copy of B6's ``protocol._sigterm_handler`` (store round 13 item 4):
+    the first signal raises _Killed, which ends the run killed; every later
+    one is ignored (counted in ``stopping["ignored"]``), and so is any signal
+    once the run's end is being written (``stopping["ending"]``), so a second
+    SIGTERM cannot interrupt the write and leave the run running."""
+    def on_sigterm(signum, frame):
+        if stopping.get("signal") is not None or stopping.get("ending"):
+            stopping["ignored"] = stopping.get("ignored", 0) + 1
+            return
+        stopping["signal"] = signum
+        raise _Killed(f"signal {signum} (Slurm time limit or scancel)")
+    return on_sigterm
 
 
 def _records(K: int, E: int, schedule: int, seed: int) -> tuple[dict, dict]:
@@ -161,13 +190,19 @@ def main(argv=None) -> int:
         dev = torch.device("cuda")
         gpu_name = torch.cuda.get_device_name(dev)
         x = torch.randn(256, 256, device=dev)
+    if a.fake_mode == "refuse-start":
+        # As B6's _stop: a check refused the move to running (a StoreError
+        # other than RunBusy); the refusal is logged and counted, and the
+        # driver exits 1 with the error.
+        after = store.refuse_start(d, "fake driver: a check refused the start (test)",
+                                   job=os.environ.get("SLURM_JOB_ID"))
+        print(f"fake driver: the start was refused; the run is {after['status']}",
+              file=sys.stderr)
+        return 1
     store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
                      host=socket.gethostname(), gpu=gpu_name)
-
-    def on_term(signum, frame):
-        raise _Killed(f"signal {signum} (Slurm time limit or scancel)")
-
-    signal.signal(signal.SIGTERM, on_term)
+    stopping: dict = {}
+    signal.signal(signal.SIGTERM, _sigterm_handler(stopping))
     hb = store.Heartbeat(d, every_s=5)
     K, E, S = a.n_arenas, a.fake_blockend, a.episodes
     T = K * S
@@ -188,21 +223,29 @@ def main(argv=None) -> int:
         store.write_record(d, store.PER_UPDATE, pu)
         store.write_record(d, store.BLOCKEND, be)
         hb.beat(update=T, env_steps=steps, force=True, phase="done")
+        stopping["ending"] = True
         if a.fake_mode == "parent-retired":
             why = ("parent checkpoint retired during the run: (fake driver) the run read "
                    f"{os.path.basename(a.checkpoint)}, and its parent no longer records it")
-            store.set_status(d, "failed", reason=why, env_steps=steps)
+            store.set_status(d, "failed", reason=why, env_steps=steps, cause="parent_retired")
             raise store.ParentRetired(f"{a.run_id} did not end complete: {why}")
+        if a.fake_mode == "parent-changed":
+            why = (f"(fake driver) the parent file {os.path.basename(a.checkpoint)} was "
+                   "written again after the model's load")
+            store.set_status(d, "failed", reason=why, env_steps=steps, cause="parent_changed")
+            raise RuntimeError(f"{a.run_id}: {why}")
         m = store.set_status(d, "complete", env_steps=steps)
     except _Killed as exc:
+        stopping["ending"] = True
         if a.fake_kill_delay:
             time.sleep(a.fake_kill_delay)
-        store.set_status(d, "killed", reason=str(exc), env_steps=steps)
+        store.set_status(d, "killed", reason=str(exc), env_steps=steps, cause="signal")
         return 143
     except BaseException as exc:
+        stopping["ending"] = True
         if store.read_manifest(d)["status"] in ("planned", "running"):
             store.set_status(d, "failed", reason=f"{type(exc).__name__}: {exc}",
-                             env_steps=steps)
+                             env_steps=steps, cause=store.end_cause_of(exc))
         raise
     print(f"[fake protocol] {a.run_id}  {m['status']}  env_steps={steps}  gpu={gpu_name}",
           flush=True)

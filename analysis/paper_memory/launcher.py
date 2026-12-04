@@ -81,11 +81,14 @@ file it read (``store.superseded``) is left alone by the queue, in
 ``todo/`` or ``done/``, until a person plans it again on the new attempt
 with ``pm plan --rerun RUN --reason TEXT`` (a complete one too; not counted
 toward the resubmit limit), which returns its queue file to ``todo/``. The
-one automatic case: a run whose parent retired its file while it ran ends
-failed (``store.ParentRetired``), which the worker treats as an
-infrastructure end. Its queue file goes back to ``todo/``, it waits while
-the parent records no such file, and a worker plans it again, with the
-reason, once the parent has written the file again. Any queued protocol run
+automatic cases are the parent-side ends (``parent_end``, by the store's
+end cause): a run whose parent retired its file while it ran
+(``parent_retired``, ``store.ParentRetired``) or wrote it again after the
+model's load (``parent_changed``, B6's ``ParentChanged``) ends failed,
+which the worker treats as an infrastructure end. Its queue file goes back
+to ``todo/``, it waits while the parent records no such file, and a worker
+plans it again, with the reason, once the parent records the file. Any
+queued protocol run
 whose parent retired its file and has not written it again waits the same
 way (``parent_wait``).
 
@@ -1534,18 +1537,23 @@ def parent_wait(run_id: str, m: Mapping | None = None,
     return None
 
 
-# The reason the store gives a protocol run whose parent retired the file it
-# read while it ran (store.set_status's move to complete, ParentRetired).
-PARENT_RETIRED = "parent checkpoint retired during the run"
+# The end causes (store.END_CAUSES) of a parent-side race: the parent retired
+# the file the run read (ParentRetired), or wrote it again after the run
+# loaded it (protocol.ParentChanged). Neither is the run's own failure.
+PARENT_CAUSES = ("parent_retired", "parent_changed")
 
 
-def parent_retired_end(m: Mapping | None) -> bool:
-    """Whether protocol run ``m`` ended failed because its parent retired the
-    file it read while it ran (``store.ParentRetired``): an infrastructure
-    end, which a worker plans again once the parent records the file again,
-    not a code error."""
-    return (m is not None and m.get("status") == "failed"
-            and str(m.get("reason") or "").startswith(PARENT_RETIRED))
+def parent_end(m: Mapping | None) -> str | None:
+    """The cause (``store.end_cause``), when protocol run ``m`` ended failed
+    because of its parent: it retired the file the run read
+    (``parent_retired``) or wrote it again after the load
+    (``parent_changed``). Both are infrastructure ends, which a worker plans
+    again once the parent records the file again, not code errors. None
+    otherwise, a manifest from before store round 13 included."""
+    if m is None or m.get("status") != "failed":
+        return None
+    cause = store.end_cause(m)
+    return cause if cause in PARENT_CAUSES else None
 
 
 def queue_hold(run_id: str, m: Mapping | None = None) -> str | None:
@@ -1553,9 +1561,9 @@ def queue_hold(run_id: str, m: Mapping | None = None) -> str | None:
     by a worker), or None: a manifest status the launcher does not know, or
     a superseded run (``store.superseded``: its parent retired the file it
     read) that has a result or failed for its own reasons: a complete run, or
-    a failed one that is not a ``parent_retired_end``. Only a person plans
+    a failed one that is not a ``parent_end``. Only a person plans
     those again (`pm plan --rerun RUN --reason TEXT`). A superseded run with
-    no result, killed or ended by ParentRetired, goes on by itself: it waits
+    no result, killed or ended by its parent (``parent_end``), goes on by itself: it waits
     while its parent records no such file (``parent_wait``), then a worker
     plans it again (the acknowledgment was given at the retirement,
     ``--supersede-dependents``; coordinator, B7 round 12)."""
@@ -1563,7 +1571,7 @@ def queue_hold(run_id: str, m: Mapping | None = None) -> str | None:
         return None
     if m.get("status") not in RUN_STATES:
         return f"its manifest is {m.get('status')!r}, which the launcher leaves alone"
-    if store.shape_of(m) != "protocol" or parent_retired_end(m):
+    if store.shape_of(m) != "protocol" or parent_end(m):
         return None
     if m.get("status") not in ("complete", "failed"):
         return None
@@ -2048,10 +2056,10 @@ def resume_mark(run_id: str, m: Mapping | None = None) -> dict | None:
     failed or killed training without one; the trainer's TrainingHook.start
     checks the mark again and consumes it. Read here only to decide whether
     to submit or start a link: a mark for an earlier failure answers nothing.
-    Which failure a mark answers is the store's judgement, not the last
-    history entry: a start refused with RetiredFileBusy logs an entry
-    (``retired_rename_refused``) and leaves the failure the mark answers in
-    place (store round 12)."""
+    Which failure a mark answers is the store's judgement
+    (``store.resume_mark_answers``), not the last history entry: the note
+    entries (``store.NOTE_ENTRIES``: a start refused with RetiredFileBusy, a
+    contract re-stamp) leave the failure the mark answers in place."""
     m = store.read_manifest(run_id) if m is None else m
     if m["status"] not in ("failed", "killed"):
         return None
@@ -2059,9 +2067,7 @@ def resume_mark(run_id: str, m: Mapping | None = None) -> dict | None:
         mark = _read_json(paths.run_dir(run_id) / store.RESUME_MARK)
     except (OSError, ValueError):
         return None
-    # TODO(B4/B5 round 13): switch to the public helper for _failure_of that
-    # round adds; until then the store's private rule, so the two never differ.
-    answers = store._failure_of(m)
+    answers = store.resume_mark_answers(m)
     return mark if isinstance(mark, dict) and mark.get("answers") == answers else None
 
 
@@ -2128,8 +2134,11 @@ class _TrainerEnd:
 BUSY_LINE = "pm: not starting, and the run's manifest is left as it is"
 BUSY = "busy"
 # A SIGTERM this close to the end of the job's time limit (``job_end_time``)
-# is Slurm's time limit; a scancel's SIGTERM comes before it.
-TIME_LIMIT_SLACK_S = 120.0
+# is Slurm's time limit; a scancel's SIGTERM comes before it. Slurm ends a job
+# at or after its limit, never before: B7's smokes saw its SIGTERM 1 s (job
+# 31549430) and 16 s (job 31555738) after StartTime + TimeLimit. 30 s covers
+# clock skew and %S's 1 s steps (coordinator, B7 round 14).
+TIME_LIMIT_SLACK_S = 30.0
 
 
 def _run_trainer(cmd: list[str], cwd: Path) -> _TrainerEnd:
@@ -2984,12 +2993,31 @@ def claim_file(src: Path, dest: Path) -> bool:
     return False
 
 
-def _set_killed(run_id: str, reason: str) -> bool:
-    with contextlib.suppress(store.StoreError, OSError, ValueError):
-        if store.read_manifest(run_id)["status"] == "running":
-            store.set_status(run_id, "killed", reason=reason)
-            return True
-    return False
+# A queue file's outcome when the worker could not record the run's end in
+# the store: the run waits in done/ for a person (``set_stopped``).
+END_NOT_RECORDED = "end_not_recorded"
+
+
+def set_stopped(run_id: str, status: str, reason: str, cause: str, *,
+                when: Sequence[str] = ("running",)) -> str | None:
+    """Move run ``run_id`` to ``status`` (failed or killed) with ``cause``
+    (store.END_CAUSES) if its manifest is in one of ``when``; nothing if it
+    is not (its process recorded an end already). None when the end is
+    recorded or there is nothing to record. A store that refuses the move,
+    or a manifest that cannot be read, is never dropped: the message is
+    printed on stderr and returned, and the caller keeps it with the run's
+    queue file (B7 round 14; before, a refused move was silent and left the
+    run running)."""
+    try:
+        if store.read_manifest(run_id)["status"] not in when:
+            return None
+        store.set_status(run_id, status, reason=reason, cause=cause)
+        return None
+    except (store.StoreError, OSError, ValueError) as exc:
+        msg = (f"could not mark {run_id} {status} (cause {cause}; {reason[:200]}): "
+               f"{type(exc).__name__}: {exc}")
+        print(f"pm queue: {msg}", file=sys.stderr, flush=True)
+        return msg
 
 
 MOVING = ".moving"            # a claim file's private name while its owner rewrites it
@@ -3050,14 +3078,18 @@ def move_claim(path: Path, rec: Mapping, dest: Path) -> bool:
 def return_claim(f: Path, why: str, me_dir: Path) -> bool:
     """Return one claimed run to ``todo/``. The file moves into ``me_dir``
     first, so only one process returns it; a run still marked running is
-    marked killed (its worker died before its driver could)."""
+    marked killed with cause ``lost`` (its worker ended before its driver
+    recorded an end, and no signal can be named). If the store refuses
+    that, the message goes in the returned file's history; the next
+    worker's ``_runnable`` tries again and leaves the run in done/ for a
+    person if it is refused again."""
     rid = _claim_run_id(f)
     mine = f if f.parent == me_dir else me_dir / f"{rid}.json"
     if f.parent != me_dir:
         me_dir.mkdir(parents=True, exist_ok=True)
         if not claim_file(f, mine):
             return False
-    _set_killed(rid, f"returned to the queue: {why}")
+    err = set_stopped(rid, "killed", f"returned to the queue: {why}", "lost")
     try:
         rec = _read_json(mine)
     except (OSError, ValueError) as exc:
@@ -3066,7 +3098,8 @@ def return_claim(f: Path, why: str, me_dir: Path) -> bool:
     if rec is None:
         return _place(mine, todo_dir() / f"{rid}.json")
     rec.setdefault("history", []).append({"event": "returned", "time": store.now_iso(),
-                                          "why": why})
+                                          "why": why,
+                                          **({END_NOT_RECORDED: err} if err else {})})
     return move_claim(mine, rec, todo_dir() / f"{rid}.json")
 
 
@@ -3157,7 +3190,12 @@ def return_dead_claims_staged(who: str, *, out: Callable[[str], None] = print) -
 # The worker
 # ---------------------------------------------------------------------------
 
-MAX_CRASHES = 2               # reruns after a driver dies by a signal (runbook §9: at most twice)
+# Reruns after a driver dies by a signal with no stop (an OOM kill, a bad
+# GPU), and stops at a worker's time limit (runbook §9: at most twice). The
+# worker's own count, kept in the queue file. The store's KILL_LIMIT (6) caps
+# every move of a protocol run from killed to planned, preemptions included,
+# which the worker does not count (store round 13 item 2).
+MAX_CRASHES = 2
 TOO_LONG = "longer than a worker's time limit"
 
 
@@ -3169,8 +3207,9 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
 
     complete: done. failed (the driver's code error, or marked TOO_LONG by
     the worker): done, never rerun by a worker; ``Worker._finish`` returns
-    a ``parent_retired_end`` (its parent retired the file it read while it
-    ran) to todo instead. Stopped at the worker's time
+    a ``parent_end`` (its parent retired or wrote again the file it read)
+    to todo instead, and a run still planned whose start the store refused
+    (``store.refuse_start``) too. Stopped at the worker's time
     limit: outcome timed_out, which counts with the crashes, back to todo
     until MAX_CRASHES and then done (the worker marked the run failed before
     stopping it, ``Worker._stop_children``). Stopped for a signal (Slurm
@@ -3222,6 +3261,7 @@ class _Child:
     path: Path
     rec: dict
     started: float
+    n_history: int = 0          # the manifest's history entries before the driver ran
 
 
 class Worker:
@@ -3321,7 +3361,7 @@ class Worker:
             self.skip.add(rid)
             self._to(mine, rec, "todo")
             return False
-        if st == "complete" or (st == "failed" and not parent_retired_end(m)):
+        if st == "complete" or (st == "failed" and not parent_end(m)):
             rec["outcome"] = st
             rec.setdefault("history", []).append(
                 {"event": "skipped", "time": store.now_iso(), "why": f"manifest is {st}"})
@@ -3335,7 +3375,17 @@ class Worker:
                 self.skip.add(rid)
                 self._to(mine, rec, "todo")
                 return False
-            _set_killed(rid, f"found running in the queue; its job {hb_job or '?'} is gone")
+            err = set_stopped(rid, "killed", f"found running in the queue; its job "
+                              f"{hb_job or '?'} is gone", "lost")
+            if err:
+                # Still running as far as the store knows: a person decides.
+                rec["outcome"] = END_NOT_RECORDED
+                rec.setdefault("history", []).append(
+                    {"event": END_NOT_RECORDED, "time": store.now_iso(), "job": self.job,
+                     "why": err})
+                self.out(f"refused    {rid}: {err}")
+                self._to(mine, rec, "done")
+                return False
         sha = (m.get("code") or {}).get("sha")
         mine_sha = (self.code or {}).get("sha")
         if sha and mine_sha and sha != mine_sha:
@@ -3345,7 +3395,7 @@ class Worker:
             return False
         wait = parent_wait(rid, m, rec)
         if wait:
-            # Before planning a killed or ParentRetired run again: a wait
+            # Before planning a killed or parent_end run again: a wait
             # costs no resubmission.
             self.out(f"wait       {rid}: {wait}; it stays in todo")
             self.skip.add(rid)
@@ -3358,13 +3408,12 @@ class Worker:
         plans a stopped run again, and the store wants the reason. A killed
         run is an infrastructure stop (preemption, a time limit, a dead node
         or worker), which a worker reruns (runbook §8.3, §9). So is a run
-        that ended failed because its parent retired the file it read while
-        it ran (``parent_retired_end``); ``_runnable`` gets here only once
-        the parent records the file again, and the store, which finds it
-        superseded, does not count it as a resubmission. Any other failed
-        run never reaches here. The store refuses a third resubmission
-        (B4/B5 round 9, every cause counts): the run then goes to done as
-        refused."""
+        that ended failed because of its parent (``parent_end``: it retired
+        or wrote again the file the run read); ``_runnable`` gets here only
+        once the parent records the file. Any other failed run never reaches
+        here. The store refuses a resubmission past its cap (KILL_LIMIT for
+        a killed protocol run, RESUBMIT_LIMIT for a failed one; a superseded
+        run is not counted): the run then goes to done as refused."""
         try:
             m = store.read_manifest(rid)
         except (store.StoreError, ValueError):
@@ -3373,15 +3422,15 @@ class Worker:
             reason = (f"pm worker {self.job} reruns it: it was killed "
                       f"({str(m.get('reason'))[:200]}), an infrastructure stop that a "
                       "worker reruns (runbook §8.3, §9)")
-        elif parent_retired_end(m):
+        elif parent_end(m):
             tid, name, again = parent_training(rid, m, rec), _read_name(m, rec), ""
             with contextlib.suppress(store.StoreError, OSError, ValueError, KeyError,
                                      TypeError):
                 if name and store.recorded_checkpoint(store.read_manifest(tid), name):
                     again = f"; its parent {tid} records {name} again"
-            reason = (f"pm worker {self.job} reruns it on its parent's new attempt: it "
-                      f"ended failed because {str(m.get('reason'))[:300]}, an "
-                      f"infrastructure end (B4/B5 round 11){again}")
+            reason = (f"pm worker {self.job} reruns it on its parent's file: it ended "
+                      f"failed with cause {parent_end(m)} ({str(m.get('reason'))[:300]}), "
+                      f"a parent-side end, not its own failure{again}")
         else:
             return True
         try:
@@ -3405,7 +3454,8 @@ class Worker:
     def _start(self, mine: Path, rec: dict) -> None:
         rid = rec["run_id"]
         pinned = False
-        previous = store.read_manifest(rid).get("code")
+        before = store.read_manifest(rid)
+        previous = before.get("code")
         if (self.code or {}).get("sha") and not (previous or {}).get("sha"):
             store.record_code(rid, self.code)
             pinned = True
@@ -3428,7 +3478,8 @@ class Worker:
             if pinned:
                 unrecord_code(rid, self.code, previous)
             raise
-        self.running[rid] = _Child(rid, proc, fh, mine, rec, time.time())
+        self.running[rid] = _Child(rid, proc, fh, mine, rec, time.time(),
+                                   len(before.get("history") or []))
         self.out(f"started    {rid} (pid {proc.pid}, log {log})")
 
     def _finish(self, c: _Child, rc: int) -> None:
@@ -3441,26 +3492,48 @@ class Worker:
         crashes = int(c.rec.get("crashes", 0))
         where, outcome, mark = classify_run_end(rc, status, stop=self.stop_reason,
                                                 crashes=crashes)
-        if outcome == "failed" and parent_retired_end(m):
-            # Not a code error: its parent retired the file it read while it
-            # ran. It waits in todo until the parent records the file again
+        extra = {}
+        if outcome == "failed" and parent_end(m):
+            # Not a code error: its parent retired or wrote again the file it
+            # read. It waits in todo until the parent records the file
             # (parent_wait), then a worker plans it again (_plan_again).
-            where, outcome = "todo", "parent_retired"
+            where, outcome = "todo", parent_end(m)
             self.skip.add(c.run_id)
-        if where == "done" and outcome == "refused":
+        elif outcome == "failed" and store.end_cause(m) == "refused":
+            # A check refused the run (its start START_REFUSALS times and
+            # once more, or later): only a person plans it again.
+            outcome = "refused"
+        refused_starts = [e for e in ((m or {}).get("history") or [])[c.n_history:]
+                          if "start_refused" in e]
+        if where == "done" and outcome == "refused" and status == "planned" and \
+                refused_starts:
+            # The driver's move to running was refused and logged
+            # (store.refuse_start); the run stays planned for the next start
+            # to try again, in another worker.
+            where, outcome = "todo", "start_refused"
+            extra["start_refused"] = refused_starts[-1]["start_refused"]
+            self.skip.add(c.run_id)
+        if where == "done" and outcome == "refused" and status != "failed":
             wait = parent_wait(c.run_id, m, c.rec)
             if wait:
                 # The driver refused because the parent stopped or was planned
                 # again after this worker checked it: the run waits in todo.
+                # Not a run the store failed (cause refused): a person
+                # plans that one again.
                 where, outcome = "todo", "parent_waits"
                 self.skip.add(c.run_id)
+        err = None
         if mark == "killed":
-            _set_killed(c.run_id, f"the driver died with exit {rc} (signal or kill) under "
-                                  f"worker job {self.job}")
+            err = set_stopped(c.run_id, "killed", f"the driver died with exit {rc} (signal or "
+                              f"kill) under worker job {self.job}", "signal")
         elif mark == "failed":
-            with contextlib.suppress(store.StoreError):
-                store.set_status(c.run_id, "failed", reason=f"the driver exited {rc} without "
-                                 f"recording an end; see {paths.run_dir(c.run_id) / 'log'}")
+            err = set_stopped(c.run_id, "failed", f"the driver exited {rc} without recording "
+                              f"an end; see {paths.run_dir(c.run_id) / 'log'}", "lost")
+        if err:
+            # The store still has the run running: a person decides.
+            where, outcome = "done", END_NOT_RECORDED
+            extra[END_NOT_RECORDED] = err
+            self.out(f"refused    {c.run_id}: {err}")
         if outcome in ("crashed", "timed_out"):
             c.rec["crashes"] = crashes + 1
         if outcome == "crashed":
@@ -3473,7 +3546,7 @@ class Worker:
         c.rec.setdefault("history", []).append(
             {"event": "ended", "time": store.now_iso(), "job": self.job, "rc": rc,
              "outcome": outcome, "seconds": round(time.time() - c.started, 1),
-             "log": str(worker_log_dir(self.job) / f"{c.run_id}.log")})
+             "log": str(worker_log_dir(self.job) / f"{c.run_id}.log"), **extra})
         del self.running[c.run_id]
         self.records.append({"run_id": c.run_id, "rc": rc, "outcome": outcome, "to": where,
                              "seconds": round(time.time() - c.started, 1)})
@@ -3490,14 +3563,18 @@ class Worker:
     def _mark_too_long(self, c: _Child) -> None:
         """Before the time-limit stop that is a run's last allowed one, mark
         it failed: the store has no killed-to-failed step, and the driver's
-        own SIGTERM record would be killed."""
+        own SIGTERM record would be killed. The cause is ``signal``, the
+        worker's stop at its time limit (coordinator, B7 round 14). A refused
+        move is reported (``set_stopped``); the run then ends as the stop
+        leaves it, and ``_finish`` sends it to done after its last allowed
+        stop either way."""
         n = int(c.rec.get("crashes", 0)) + 1
-        with contextlib.suppress(store.StoreError, OSError, ValueError):
-            if store.read_manifest(c.run_id)["status"] in ("planned", "running"):
-                store.set_status(c.run_id, "failed",
-                                 reason=f"{TOO_LONG}: stopped at the time limit of worker "
-                                        f"jobs {n} times (the last {self.job}), and a run "
-                                        f"is rerun at most {MAX_CRASHES} times")
+        err = set_stopped(c.run_id, "failed",
+                          f"{TOO_LONG}: stopped at the time limit of worker jobs {n} times "
+                          f"(the last {self.job}), and a run is rerun at most {MAX_CRASHES} "
+                          "times", "signal", when=("planned", "running"))
+        if err:
+            self.out(f"note       {c.run_id}: {err}")
 
     def _stop_children(self) -> None:
         """Stop every driver: SIGTERM, up to term_wait_s for their own
