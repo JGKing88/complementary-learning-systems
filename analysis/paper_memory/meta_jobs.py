@@ -68,6 +68,10 @@ def g1(checkpoint: str, *, arm: str, fresh: bool, stream: int, protocol_seed: in
 
     from . import testsets, xi_tables
 
+    kind = testsets.kind_of(protocol_seed)
+    if kind == "test":
+        raise ValueError(f"protocol seed {protocol_seed} names a test set; G1 reads tuning "
+                         "sets only")
     P.set_numerics()
     dev = torch.device(device)
     cfg, agent, embed = _load(checkpoint, arm, dev)
@@ -84,9 +88,6 @@ def g1(checkpoint: str, *, arm: str, fresh: bool, stream: int, protocol_seed: in
     cfg.batch_envs = rows
     cfg.steps_per_rollout = P.STORE_CAP
     cfg.teacher_mode = "goal"
-    kind = testsets.kind_of(protocol_seed)
-    if kind == "test":
-        raise ValueError("G1 reads tuning sets only")
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, cfg.env, cfg.agent.movement_mode, P.GOAL_RADIUS)
     xi = xi_tables.load(stream, kind, protocol_seed, n_arenas) if embed else None
@@ -151,8 +152,12 @@ def g2_args(tranche: str, training: str, *, save_dir: str, stream_copy: str,
     setv("--lifetime_gate_start", str(gate_start))
     setv("--arena_stream", stream_copy)
     setv("--eval_every", "1000000")
+    if "--ckpt_every" in args:
+        setv("--ckpt_every", "0")
+    else:
+        args += ["--ckpt_every", "0"]
     return ["hopfield_nav.train_navigate", *args, "--device", "cuda",
-            "--save_dir", save_dir, "--ckpt_every", "0", "--resume_every", "1000000"]
+            "--save_dir", save_dir, "--resume_every", "1000000"]
 
 
 # ---------------------------------------------------------------------------

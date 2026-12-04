@@ -1,0 +1,1125 @@
+"""B17: the meta-learned in-weights agents (analysis/paper_memory/meta.py).
+
+The fast tests run on CPU at width 16 with a stub field. The slow tests train
+a tiny meta-training end to end through train_navigate (CPU, about a minute
+in all). Gate G1 on real arenas at the paper's width runs in a GPU job
+(``meta_jobs g1``); here it runs at width 16, through B11's learner and
+through B11's whole adapter.
+"""
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from analysis.paper_memory import contract, launcher, store
+from analysis.paper_memory import inweights_adapter as IW
+from analysis.paper_memory import meta as M
+from analysis.paper_memory import protocol as P
+from analysis.paper_memory.tests.fake_agenthash import OBS, SIZE, fake_specs
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    iw_config, make_parent, repo_contract, train_config)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+HIDDEN = 16
+EMBED = 8
+NPOS = 60
+T_TRIAL = 30
+LR = 1.25e-4                       # R_none's lr
+
+
+# ---------------------------------------------------------------------------
+# A small in-weights agent and its lifetimes
+# ---------------------------------------------------------------------------
+
+def small_cfg(arm: str = "noxi", rows: int = 4):
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    cfg = cfg_from_checkpoint(iw_config(arm))
+    cfg.env = dataclasses.replace(cfg.env, size=SIZE, observation_size=OBS, goal_radius=1.0)
+    cfg.agent = dataclasses.replace(cfg.agent, hidden_size=HIDDEN)
+    if arm == "xi":
+        cfg.agent = dataclasses.replace(cfg.agent, encoded_state_dim=EMBED,
+                                        encoded_state_last=True)
+    cfg.steps_per_rollout = T_TRIAL
+    cfg.batch_envs = rows
+    cfg.device = "cpu"
+    cfg.teacher_mode = "goal"
+    cfg.label_speed_frac = 0.9
+    cfg.lifetime_order = "stream"
+    cfg.meta_inner_config = M.DEFAULT_INNER_CONFIG
+    return cfg
+
+
+def small_agent(cfg, seed: int = 0):
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    embed = EMBED if cfg.agent.input_encoded_state else 0
+    torch.manual_seed(seed)
+    agent = load_agent(cfg, None, embed, torch.device("cpu"))
+    if embed:
+        with torch.no_grad():
+            agent.encoded_state_scale.copy_(torch.linspace(0.5, 2.0, EMBED))
+    # train_navigate freezes the store head (--freeze_store)
+    agent.store_head.weight.requires_grad_(False)
+    agent.store_head.bias.requires_grad_(False)
+    return agent
+
+
+def stub_vh():
+    from hopfield_nav.tests.fixtures import StubVectorHash
+    return StubVectorHash(Npos=NPOS, embed_dim=EMBED)
+
+
+def collector_for(cfg):
+    from hopfield_nav.rollout.collector import RolloutCollector
+    embed = EMBED if cfg.agent.input_encoded_state else 0
+    return RolloutCollector(stub_vh(), cfg, embed, torch.device("cpu"))
+
+
+def arenas_for(cfg, n: int = 2, seed: int = 0):
+    return P.build_arenas(fake_specs(n, seed), cfg.env, "continuous", 1.0)
+
+
+def with_row(agent, theta: dict, r: int, dtype=None):
+    """A copy of ``agent`` holding row ``r`` of ``theta``."""
+    a = copy.deepcopy(agent)
+    if dtype is not None:
+        a = a.to(dtype)
+    with torch.no_grad():
+        named = dict(a.named_parameters())
+        for n, v in theta.items():
+            named[n].copy_(v[r])
+    return a
+
+
+def perturbed(policy, rows: int, scale: float = 0.05, dtype=None, seed: int = 3):
+    g = torch.Generator().manual_seed(seed)
+    theta = policy.stack(rows, dtype)
+    for n in theta:
+        theta[n] = theta[n] + scale * torch.randn(theta[n].shape, generator=g,
+                                                  dtype=theta[n].dtype)
+    return theta
+
+
+def run_lifetime(trainer, cfg, *, n: int = 2, k: int = 2, seed: int = 0, starts=None):
+    """One lifetime of the trainer's rows over ``n`` small arenas in block
+    order; ``starts``, a list, gets each trial's start cells (R, 2)."""
+    from hopfield_nav.rollout import collector as collector_mod
+
+    arenas = arenas_for(cfg, n, seed)
+    envs = [copy.deepcopy(a.env) for a in arenas]
+    for i, e in enumerate(envs):
+        e.rng = np.random.RandomState(100 * seed + i)
+    collector = collector_for(cfg)
+    base = collector_mod.ContinuousVecEnv
+    if starts is not None:
+        class Recording(base):
+            def reset_all(self):
+                super().reset_all()
+                starts.append(self._pos_f.copy())
+        collector_mod.ContinuousVecEnv = Recording
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    try:
+        rollouts, order = trainer.run_lifetime(
+            collector, trainer.policy.agent, envs, [a.offset for a in arenas], n_envs=n,
+            iters=None, epsilon=0.0, teacher_beta=0.0, k=k)
+    finally:
+        collector_mod.ContinuousVecEnv = base
+    return arenas, rollouts, order
+
+
+def lifetime_trainer(arm="noxi", rows=4, inner=None, per_weight=False, seed=0):
+    cfg = small_cfg(arm, rows)
+    cfg.meta_per_weight_lr = per_weight
+    agent = small_agent(cfg, seed)
+    t = M.MetaTrainer(cfg, agent, inner=inner)
+    t.records = []
+    return cfg, agent, t
+
+
+# ---------------------------------------------------------------------------
+# The stacked forward
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_the_stacked_forward_is_navagents_forward_row_by_row(arm):
+    """Each row's movement distribution, values and final state equal a
+    NavAgent holding that row's weights (the xi arm scales xi as the agent
+    does), and RowsAgent's one-step forward from a given state equals the
+    agent's."""
+    cfg = small_cfg(arm)
+    agent = small_agent(cfg)
+    pol = M.StackedPolicy(agent)
+    theta = perturbed(pol, 3)
+    D = agent.rnn.input_size
+    x = torch.randn(3, 2, 7, D, generator=torch.Generator().manual_seed(1))
+    torch.set_grad_enabled(False)
+    feats, h = pol.trunk(theta, x)
+    mv = pol.move(theta, feats)
+    _, val = pol.store_value(feats)
+    h1 = torch.randn(1, 3, HIDDEN)
+    rows = M.RowsAgent(pol, theta)
+    mv1, _, val1, hn1 = rows(x[:, 0, :1], h1)
+    worst = 0.0
+    for r in range(3):
+        a = with_row(agent, theta, r)
+        for n in range(2):
+            md, _, v, hn = a(x[r, n:n + 1])
+            for f in ("theta", "kappa", "speed_mu", "speed_nu"):
+                worst = max(worst, float((getattr(md, f)[0] - getattr(mv, f)[r, n]).abs().max()))
+            worst = max(worst, float((v[0] - val[r, n]).abs().max()),
+                        float((hn[0, 0] - h[r, n]).abs().max()))
+        md, _, v, hn = a(x[r, :1, :1], h1[:, r:r + 1])
+        worst = max(worst, float((md.kappa[0] - mv1.kappa[r]).abs().max()),
+                    float((md.theta[0] - mv1.theta[r]).abs().max()),
+                    float((v[0] - val1[r]).abs().max()),
+                    float((hn[0, 0] - hn1[0, r]).abs().max()))
+    torch.set_grad_enabled(True)
+    assert worst < 1e-5, worst
+
+
+def test_the_stacked_forward_refuses_another_network():
+    cfg = small_cfg()
+    cfg.agent = dataclasses.replace(cfg.agent, rnn_nonlinearity="tanh")
+    with pytest.raises(ValueError, match="ReLU RNN"):
+        M.StackedPolicy(small_agent(cfg))
+    agent = small_agent(small_cfg())
+    agent.store_head.weight.requires_grad_(True)
+    M.StackedPolicy(agent)                      # B11's learner leaves it trainable
+    agent.movement_mean.weight.requires_grad_(False)
+    with pytest.raises(ValueError, match="trainable parameters"):
+        M.StackedPolicy(agent)
+
+
+# ---------------------------------------------------------------------------
+# The inner step: B11's clip and Adam, per row
+# ---------------------------------------------------------------------------
+
+def test_row_adam_is_clip_grad_norm_then_torchs_adam_for_each_row():
+    """Three rows, four steps, some rows inactive on some steps, gradients
+    that the clip cuts on odd steps: each row's weights and step count are
+    those of clip_grad_norm_(1.0) and torch.optim.Adam on that row alone."""
+    g = torch.Generator().manual_seed(0)
+    shapes = {"a": (4, 3), "b": (5,)}
+    R = 3
+    theta = {n: torch.randn(R, *s, generator=g, dtype=torch.float64) for n, s in shapes.items()}
+    opt = M.RowAdam(theta, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, max_grad_norm=1.0)
+    refs = []
+    for r in range(R):
+        ps = [theta[n][r].clone().requires_grad_(True) for n in shapes]
+        refs.append((ps, torch.optim.Adam(ps, lr=1e-3)))
+    pattern = [[1, 1, 1], [1, 0, 1], [0, 0, 1], [1, 1, 1]]
+    for t, act in enumerate(pattern):
+        scale = 5.0 if t % 2 else 0.1
+        grads = {n: scale * torch.randn(R, *s, generator=g, dtype=torch.float64)
+                 for n, s in shapes.items()}
+        theta, norms = opt.step(theta, grads, torch.tensor(act, dtype=torch.bool))
+        for r in range(R):
+            want = math.sqrt(sum(float((grads[n][r] ** 2).sum()) for n in shapes))
+            assert float(norms[r]) == pytest.approx(want, rel=1e-12)
+            if not act[r]:
+                continue
+            ps, o = refs[r]
+            for p, n in zip(ps, shapes):
+                p.grad = grads[n][r].clone()
+            torch.nn.utils.clip_grad_norm_(ps, 1.0)
+            o.step()
+    assert opt.steps.tolist() == [3, 2, 4]
+    for r in range(R):
+        for p, n in zip(refs[r][0], shapes):
+            assert torch.allclose(theta[n][r], p.detach(), rtol=0, atol=1e-15), (r, n)
+
+
+def _trial_tensors(D, R=2, L=6, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    obs = torch.randn(R, L, D, generator=g)
+    th = torch.rand(R, L, generator=g) * 2 * math.pi
+    labels = torch.stack([th.cos(), th.sin()], -1) * 0.95
+    return obs, labels
+
+
+def test_a_row_whose_trial_has_no_labelled_step_takes_no_step():
+    """CloneLearner skips an episode without a labelled step: the row keeps
+    its weights, moments and step count; the other rows step."""
+    cfg, agent, t = lifetime_trainer(rows=2)
+    theta = t.policy.stack(2)
+    opt = t.new_optimizer(theta)
+    obs, labels = _trial_tensors(agent.rnn.input_size)
+    mask = torch.tensor([[1.0] * 6, [0.0] * 6])
+    new, st = t.inner_step(theta, opt, (obs, labels, mask))
+    assert st["active"].tolist() == [True, False] and opt.steps.tolist() == [1, 0]
+    for n in M.ADAPTED:
+        assert torch.equal(new[n][1], theta[n][1]), n
+        assert torch.equal(opt.m[n][1], torch.zeros_like(opt.m[n][1])), n
+    assert any(not torch.equal(new[n][0], theta[n][0]) for n in M.ADAPTED)
+    same, st = t.inner_step(new, opt, (obs, labels, torch.zeros(2, 6)))
+    assert same is new and opt.steps.tolist() == [1, 0] and not st["active"].any()
+
+
+def test_pass_trials_take_no_step_and_each_trial_runs_on_the_weights_so_far():
+    """Inner steps follow the FIRST and FOLLOW_UP trials only, and each
+    trial is collected with the row's weights after the steps before it:
+    the collector's log-probabilities of the actions it took equal the
+    stacked policy's at those weights (a large inner lr makes the weights
+    move enough to tell)."""
+    from hopfield_nav.rollout.lifetime import RETURN, trial_kinds
+
+    inner = {**M.inner_learner(M.DEFAULT_INNER_CONFIG), "lr": 3e-2}
+    cfg, agent, t = lifetime_trainer(inner=inner)
+    called = []
+    real = t.inner_step
+
+    def spy(theta, opt, trial):
+        called.append(len(t._collected))
+        return real(theta, opt, trial)
+
+    t._collected = []
+    orig_trial = M._trial
+
+    def counting_trial(r):
+        t._collected.append(r)
+        return orig_trial(r)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(M, "_trial", counting_trial)
+        mp.setattr(t, "inner_step", spy)
+        _, rollouts, order = run_lifetime(t, cfg, n=2, k=2)
+    kinds = trial_kinds(order)
+    assert order == [0, 0, 1, 1, 0]
+    assert called == [i + 1 for i, kd in enumerate(kinds) if int(kd) != RETURN] == [1, 2, 3, 4]
+    rec = t.records[0]
+    theta = {n: v.clone() for n, v in rec["theta0"].items()}
+    opt = t.new_optimizer(theta)
+    gap_from_start = 0.0
+    for i, (r, kd) in enumerate(zip(rollouts, kinds)):
+        L = rec["trials"][i][0].shape[1]
+        alive = r.alive_mask[:, :L] > 0
+        feats, _ = t.policy.trunk(theta, r.obs[:, :L].unsqueeze(1))
+        lp = t.policy.move(theta, feats).log_prob(r.move_actions[:, :L].unsqueeze(1)).sum(-1)[:, 0]
+        assert float((lp - r.move_log_probs[:, :L]).abs()[alive].max()) < 1e-4, i
+        f0, _ = t.policy.trunk(rec["theta0"], r.obs[:, :L].unsqueeze(1))
+        lp0 = t.policy.move(rec["theta0"], f0).log_prob(
+            r.move_actions[:, :L].unsqueeze(1)).sum(-1)[:, 0]
+        gap_from_start = max(gap_from_start, float((lp0 - lp).abs()[alive].max()))
+        if int(kd) != RETURN:
+            theta, _ = t.inner_step(theta, opt, rec["trials"][i])
+    assert gap_from_start > 1e-2
+    for n in M.ADAPTED:
+        assert torch.equal(theta[n], rec["theta"][n]), n
+
+
+# ---------------------------------------------------------------------------
+# Gate G1 at width 16 (the GPU job runs it at the paper's width)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_g1_the_inner_loop_ends_where_b11s_learner_does(arm):
+    """A 2-arena lifetime (k = 3: 6 inner steps per row, 4 rows): the inner
+    loop replayed in float64 ends within 1e-6 of a step of B11's learner
+    (method_grid.runner_for, R_none) in float64 on the same batches; the live
+    float32 run is within 5% of a step of B11's learner in float32; and
+    every row moved by more than a step, so the comparison is not empty."""
+    cfg, agent, t = lifetime_trainer(arm)
+    run_lifetime(t, cfg, n=2, k=3)
+    rows = M.g1_rows(t, t.records[0])
+    assert len(rows) == 4
+    for r in rows:
+        assert r["steps"] >= 3
+        assert r["replay_vs_b11"]["max_over_lr"] < 1e-6, r
+        assert r["live_vs_b11"]["max_over_lr"] < 5e-2, r
+        assert r["moved"]["max_over_lr"] > 1.0, r
+
+
+def _replay_through_the_adapter(monkeypatch, arm, cfg, agent, t, arenas, order, starts,
+                                row):
+    """Drive B11's InWeightsAdapter (naive, R_none) through the lifetime's
+    new-arena trials for one row: each a store-allowed episode through the
+    protocol driver from the trial's start cell, its sampler replaced by the
+    actions the collector took. Returns the adapter's adapted weights."""
+    from analysis.paper_memory.tests.test_b11_inweights_adapter import _ReplayRng
+    from analysis.paper_memory.xi_tables import XiTables, _scaffold_of, arena_table
+    from hopfield_nav.rollout.lifetime import RETURN, trial_kinds
+
+    rec = t.records[0]
+    start_agent = with_row(agent, rec["theta0"], row)
+    embed = EMBED if arm == "xi" else 0
+    model = IW.InWeightsModel(cfg=cfg, agent=start_agent, device="cpu",
+                              raw_config=dataclasses.asdict(cfg), checkpoint="stub",
+                              embed_dim=embed)
+    spec = IW.learner_spec(f"smoke--T2-iw-naive-pre-{arm}-s42@final--2x2--p0",
+                           dataclasses.asdict(cfg), protocol_seed=0, n_arenas=2,
+                           driver_args=["--grid-config", M.DEFAULT_INNER_CONFIG],
+                           parent_name=("pre",))
+    xi = None
+    if embed:
+        specs = [a.spec for a in arenas]
+        xi = XiTables(xi=np.stack([arena_table(stub_vh(), s) for s in specs]),
+                      arenas=tuple(specs), meta={"stub": True, "scaffold": _scaffold_of(cfg)})
+    ad = IW.InWeightsAdapter(model, spec, stream=42, protocol_seed=0, xi=xi)
+    polar = start_agent.polar_head
+    current = {}
+    monkeypatch.setattr(P, "episode_rng", lambda *k: current["rng"])
+    begun = -1
+    for i, (j, kd) in enumerate(zip(order, trial_kinds(order))):
+        if int(kd) == RETURN:
+            continue
+        if j != begun:
+            ad.begin_block(j, arenas[j])
+            begun = j
+        n = int(rec["trials"][i][3][row])
+        acts = t._rollouts[i].move_actions[row, :n].numpy()
+        current["rng"] = _ReplayRng(list(acts), float(polar.lo), float(polar.hi - polar.lo))
+        start = tuple(int(v) for v in np.rint(starts[i][row]))
+        prow = P.Row(arena=arenas[j], phase=P.PHASE_STORE, update=i + 1, episode=0,
+                     start=start, key=(42, 0, P.PHASE_STORE, i + 1, arenas[j].index, 0))
+        res = P._play(ad, [prow], T_TRIAL, P.STORE, batch=False)[0]
+        assert res.steps + int(res.reached) == n, i
+    named = dict(ad.policy.named_parameters())
+    return {nm: named[nm].detach().clone() for nm in M.ADAPTED}
+
+
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_g1_through_b11s_adapter_a_lifetime_ends_at_the_adapters_weights(arm, monkeypatch):
+    """The whole of B11's path: the adapter, driven through the protocol
+    driver along each row's new-arena trials, builds its own batches from
+    its own inputs and labels and takes R_none's steps. Its weights at the
+    end equal the row's adapted weights to float32 tolerance (1% of a step;
+    the inputs agree to rounding, test_b11's collector test)."""
+    cfg, agent, t = lifetime_trainer(arm, rows=3)
+    starts = []
+    real = t.run_lifetime
+
+    def keep(*a, **kw):
+        rs, order = real(*a, **kw)
+        t._rollouts = rs
+        return rs, order
+
+    t.run_lifetime = keep
+    arenas, _, order = run_lifetime(t, cfg, n=2, k=3, starts=starts)
+    assert len(starts) == len(order) == 7
+    rec = t.records[0]
+    for row in range(3):
+        got = _replay_through_the_adapter(monkeypatch, arm, cfg, agent, t, arenas, order,
+                                          starts, row)
+        live = {n: v[row] for n, v in rec["theta"].items()}
+        cmp = M.compare_weights(got, live, LR)
+        moved = M.compare_weights(live, {n: v[row] for n, v in rec["theta0"].items()}, LR)
+        assert cmp["max_over_lr"] < 1e-2, (row, cmp)
+        assert moved["max_over_lr"] > 1.0, (row, moved)
+
+
+# ---------------------------------------------------------------------------
+# The outer loss and its first-order gradient
+# ---------------------------------------------------------------------------
+
+def test_arena_weights_weigh_each_arena_equally_and_drop_an_unlabelled_one():
+    order = [0, 0, 1, 1, 0]
+    msum = [[2, 3, 4, 0, 5], [0, 0, 3, 1, 0]]
+    trials = [(None, None, torch.tensor([[1.0] * msum[0][i] + [0.0] * (6 - msum[0][i]),
+                                         [1.0] * msum[1][i] + [0.0] * (6 - msum[1][i])]))
+              for i in range(5)]
+    w = M.MetaTrainer.arena_weights(trials, order)
+    a0, a1 = 1 / (10 * 2), 1 / (4 * 2)
+    assert torch.allclose(w[0], torch.tensor([a0, a0, a1, a1, a0], dtype=torch.float64))
+    assert torch.allclose(w[1], torch.tensor([0, 0, 0.25, 0.25, 0], dtype=torch.float64))
+
+
+def _outer_loss_by_hand(agent, theta, trials, order, r, speed_weight=0.2):
+    """Row r's outer loss at ``theta`` through a float64 NavAgent copy: per
+    arena the masked mean NLL over its trials' labelled steps, then the mean
+    over arenas. Returns (loss, grads)."""
+    from hopfield_nav.continual.policy_io import step_logp
+
+    a = with_row(agent, theta, r, dtype=torch.float64)
+    params = [dict(a.named_parameters())[n] for n in M.ADAPTED]
+    per = {}
+    for (obs, lab, mask, _), j in zip(trials, order):
+        md, _, _, _ = a(obs[r:r + 1].double())
+        nll = -(step_logp(md, lab[r:r + 1].double(), speed_weight) * mask[r:r + 1].double())
+        s, c = per.get(int(j), (0.0, 0.0))
+        per[int(j)] = (s + nll.sum(), c + float(mask[r].sum()))
+    terms = [s / c for s, c in per.values() if c > 0]
+    loss = sum(terms) / len(terms)
+    return loss, torch.autograd.grad(loss, params)
+
+
+@pytest.mark.parametrize("chunk", [M.OUTER_CHUNK, 2])
+def test_the_outer_gradient_is_the_mean_arena_loss_gradient_at_the_adapted_weights(chunk):
+    """The update's gradient is the sum over rows of each row's outer loss
+    gradient at its adapted weights (first order), whatever the chunking;
+    outer_step takes the mean over rows, steps only the adapted weights and
+    resets for the next update."""
+    cfg, agent, t = lifetime_trainer()
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    t._reset()
+    theta = {n: v.double() for n, v in rec["theta"].items()}
+    agent64 = copy.deepcopy(agent).double()
+    t64 = M.MetaTrainer(cfg, agent64)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(M, "OUTER_CHUNK", chunk)
+        out = t64.outer_gradient(theta, rec["trials"], rec["order"],
+                                 t64.new_optimizer(theta))
+    want = {n: torch.zeros_like(theta[n][0]) for n in M.ADAPTED}
+    for r in range(4):
+        loss, grads = _outer_loss_by_hand(agent, theta, rec["trials"], rec["order"], r)
+        assert float(out["loss"][r]) == pytest.approx(float(loss), rel=1e-10)
+        for n, g in zip(M.ADAPTED, grads):
+            want[n] += g
+    for n in M.ADAPTED:
+        assert torch.allclose(t64.acc[n], want[n], rtol=1e-9, atol=1e-12), n
+    assert t64.rows == 4
+    t64.max_grad_norm = 1e12
+    named = dict(agent64.named_parameters())
+    before = {n: p.detach().clone() for n, p in named.items()}
+    opt = torch.optim.SGD([p for p in agent64.parameters() if p.requires_grad], lr=1.0)
+    stats = t64.outer_step(opt)
+    for n, p in named.items():
+        if n in M.ADAPTED:
+            assert torch.allclose(before[n] - p.detach(), want[n] / 4, rtol=1e-9,
+                                  atol=1e-12), n
+        else:
+            assert torch.equal(before[n], p.detach()), n
+    assert stats["rows"] == 4.0
+    assert t64.rows == 0 and t64.acc is None
+    with pytest.raises(RuntimeError, match="before any lifetime"):
+        t64.outer_step(opt)
+
+
+def test_outer_step_clips_at_the_trainers_max_grad_norm_and_reports_the_losses():
+    """The lifetime's outer gradient is taken at its adapted weights (not
+    its starting ones); outer_step clips the mean at max_grad_norm and
+    reports the update's losses."""
+    cfg, agent, t = lifetime_trainer()
+    run_lifetime(t, cfg)
+    rec = t.records[0]
+    at = M.MetaTrainer(cfg, agent)
+    at.outer_gradient(rec["theta"], rec["trials"], rec["order"], at.new_optimizer(rec["theta"]))
+    for n in M.ADAPTED:
+        assert torch.equal(t.acc[n], at.acc[n]), n
+    loss = list(t.stats["outer"])
+    t.max_grad_norm = 1e-3
+    named = dict(agent.named_parameters())
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    stats = t.outer_step(torch.optim.SGD([named[n] for n in M.ADAPTED], lr=1.0))
+    step = math.sqrt(sum(float(((before[n] - named[n].detach()) ** 2).sum())
+                         for n in M.ADAPTED))
+    assert stats["grad_norm"] > 1e-3 and step == pytest.approx(1e-3, rel=1e-3)
+    # 4 rows, 4 inner steps each (block order [0, 0, 1, 1, 0])
+    assert stats["outer_loss"] == pytest.approx(float(np.mean(loss)), rel=1e-12)
+    assert stats["inner_steps"] + stats["inner_skipped"] / 4 == 4.0
+    for k in ("outer_last_arena", "outer_earlier_arenas", "inner_loss_first",
+              "inner_loss_last", "inner_grad_norm"):
+        assert math.isfinite(stats[k]) and stats[k] > 0, k
+    # the mean arena loss is the mean of the last arena's and the earlier one's
+    assert stats["outer_loss"] == pytest.approx(
+        (stats["outer_last_arena"] + stats["outer_earlier_arenas"]) / 2, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Per-weight inner learning rates
+# ---------------------------------------------------------------------------
+
+def test_per_weight_lrs_at_the_inner_lr_take_the_plain_steps():
+    cfg, agent, t = lifetime_trainer()
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    from hopfield_nav.rollout.lifetime import trial_kinds
+    kinds = trial_kinds(rec["order"])
+    theta0 = {n: v.double() for n, v in rec["theta0"].items()}
+    agent64 = copy.deepcopy(agent).double()
+    cfg_a = copy.deepcopy(cfg)
+    cfg_a.meta_per_weight_lr = True
+    plain = M.MetaTrainer(cfg, agent64).run_inner(theta0, rec["trials"], kinds)[0]
+    ta = M.MetaTrainer(cfg_a, agent64)
+    assert float(ta.alpha()[M.ADAPTED[0]].max()) == pytest.approx(LR, rel=1e-12)
+    withalpha = ta.run_inner(theta0, rec["trials"], kinds)[0]
+    for n in M.ADAPTED:
+        assert torch.allclose(plain[n], withalpha[n], rtol=0, atol=1e-12 * LR), n
+
+
+def test_the_log_alpha_gradient_is_first_order_through_the_summed_directions():
+    """With the Adam directions held fixed, the adapted weights are theta0 -
+    alpha * (their sum), so d(outer loss)/d(log alpha) is -alpha * g * sum:
+    autograd through that expression gives the trainer's gradient. Then
+    outer_step moves log alpha, and the trainer's state round-trips."""
+    from hopfield_nav.rollout.lifetime import trial_kinds
+
+    cfg, agent, t = lifetime_trainer()
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    kinds = trial_kinds(rec["order"])
+    cfg_a = copy.deepcopy(cfg)
+    cfg_a.meta_per_weight_lr = True
+    agent64 = copy.deepcopy(agent).double()
+    ta = M.MetaTrainer(cfg_a, agent64)
+    with torch.no_grad():
+        for n, la in ta.log_alpha.items():
+            la.add_(0.3 * torch.randn(la.shape, generator=torch.Generator().manual_seed(7),
+                                      dtype=la.dtype))
+    theta0 = {n: v.double() for n, v in rec["theta0"].items()}
+    theta_f, _, opt = ta.run_inner(theta0, rec["trials"], kinds)
+    la = {n: ta.log_alpha[n].detach().clone().requires_grad_(True) for n in M.ADAPTED}
+    th = {n: theta0[n] - la[n].exp() * opt.dir_sum[n] for n in M.ADAPTED}
+    for n in M.ADAPTED:
+        assert torch.allclose(th[n].detach(), theta_f[n], rtol=0, atol=1e-15), n
+    w = M.MetaTrainer.arena_weights(rec["trials"], rec["order"])
+    total = 0.0
+    for i, (obs, lab, mask, _) in enumerate(rec["trials"]):
+        s = ta.policy.nll_sums(th, obs.unsqueeze(1), lab.unsqueeze(1), mask.unsqueeze(1), 0.2)
+        total = total + (s[:, 0] * w[:, i]).sum()
+    grads = torch.autograd.grad(total, [la[n] for n in M.ADAPTED])
+    ta.outer_gradient(theta_f, rec["trials"], rec["order"], opt)
+    for n, g in zip(M.ADAPTED, grads):
+        assert torch.allclose(ta.alpha_acc[n].reshape(g.shape), g, rtol=1e-9,
+                              atol=1e-14), n
+    before = {n: v.detach().clone() for n, v in ta.log_alpha.items()}
+    stats = ta.outer_step(torch.optim.Adam(
+        [p for p in agent64.parameters() if p.requires_grad], lr=1e-3))
+    assert stats["alpha_grad_norm"] > 0 and math.isfinite(stats["log_alpha_mean"])
+    assert any(not torch.equal(before[n], ta.log_alpha[n]) for n in M.ADAPTED)
+    other = M.MetaTrainer(cfg_a, copy.deepcopy(agent).double())
+    other.load_state_dict(ta.state_dict())
+    for n in M.ADAPTED:
+        assert torch.equal(other.log_alpha[n], ta.log_alpha[n]), n
+    assert other.alpha_opt.state_dict()["state"].keys() == ta.alpha_opt.state_dict()["state"].keys()
+    with pytest.raises(ValueError, match="per_weight_lr"):
+        M.MetaTrainer(cfg, copy.deepcopy(agent)).load_state_dict(ta.state_dict())
+    st = ta.state_dict()
+    st["inner"] = {**st["inner"], "lr": 1.0}
+    with pytest.raises(ValueError, match="inner learner"):
+        other.load_state_dict(st)
+
+
+# ---------------------------------------------------------------------------
+# What a meta-training must be
+# ---------------------------------------------------------------------------
+
+def _stages(text="lifetime:20000,envs=10,k=10,sup=1,beta=0"):
+    from hopfield_nav.training.stages import parse_schedule
+    return parse_schedule(text)
+
+
+def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
+    inner = M.inner_learner("R_none")
+    assert inner["lr"] == LR and inner["max_grad_norm"] == 1.0
+    assert inner["speed_weight"] == 0.2 and inner["betas"] == [0.9, 0.999]
+    assert inner["eps"] == 1e-8 and inner["grid"]["config_id"] == "R_none"
+    # grid v2's naive reference: A_lr1e-3_rst0_ep1 under its v1 name, same lr
+    assert M.inner_learner("A_lr1e-3_rst0_ep1")["lr"] == LR
+    for bad, match in (("A_lr1e-3_rst1_ep4", "reset_optimizer_each_block"),
+                       ("B_er_bufinf_rb4", "method"), ("C_ewc_lam100", "method"),
+                       ("no_such_id", "0 configurations")):
+        with pytest.raises(ValueError, match=match):
+            M.inner_learner(bad)
+
+
+@pytest.mark.parametrize("change,match", [
+    (lambda c: setattr(c, "agent", dataclasses.replace(c.agent, rnn_cell="gru")), "rnn_cell"),
+    (lambda c: setattr(c, "agent", dataclasses.replace(c.agent, num_rnn_layers=2)),
+     "num_rnn_layers"),
+    (lambda c: setattr(c, "agent", dataclasses.replace(c.agent, action_polar=False)),
+     "action_polar"),
+    (lambda c: setattr(c, "agent", dataclasses.replace(c.agent, memory_backend="hopfield")),
+     "memory_backend"),
+    (lambda c: setattr(c, "teacher_mode", "search_then_goal"), "teacher_mode"),
+    (lambda c: setattr(c, "lifetime_order", "random"), "lifetime_order"),
+    (lambda c: setattr(c, "obs_dropout", 0.1), "obs_dropout"),
+    (lambda c: setattr(c, "meta_inner_config", "C_ewc_lam100"), "method"),
+])
+def test_a_config_the_inner_loop_cannot_run_is_refused(change, match):
+    cfg = small_cfg()
+    assert M.problems(cfg, _stages()) == []
+    change(cfg)
+    bad = M.problems(cfg, _stages())
+    assert any(match in b for b in bad), bad
+
+
+@pytest.mark.parametrize("schedule,match", [
+    ("lifetime:5,envs=10,k=10,sup=1,beta=0.5", "beta"),
+    ("lifetime:5,envs=10,k=10", "sup=1"),
+    ("lifetime:5,envs=10,sup=1,beta=0", "without k"),
+    ("lifetime:5,envs=10,k=10,sup=1,beta=0;lifetime:5,envs=10,k=10,sup=1,beta=0", "2 stages"),
+])
+def test_a_schedule_the_inner_loop_cannot_run_is_refused(schedule, match):
+    bad = M.problems(small_cfg(), _stages(schedule))
+    assert any(match in b for b in bad), bad
+
+
+def test_train_navigate_refuses_per_weight_lrs_without_an_inner_learner():
+    import hopfield_nav.train_navigate as tn
+
+    class Refused(Exception):
+        pass
+
+    def fail(msg):
+        raise Refused(msg)
+
+    cfg = small_cfg()
+    cfg.meta_inner_config = ""
+    tn._check_b17(cfg, _stages(), fail)                 # off: nothing to check
+    cfg.meta_per_weight_lr = True
+    with pytest.raises(Refused, match="needs --meta_inner_config"):
+        tn._check_b17(cfg, _stages(), fail)
+    cfg.meta_inner_config = "R_none"
+    tn._check_b17(cfg, _stages(), fail)
+    cfg.teacher_mode = "search_then_goal"
+    with pytest.raises(Refused, match="cannot be meta-trained"):
+        tn._check_b17(cfg, _stages(), fail)
+    assert tn.CFG_FIELDS["meta_inner_config"] == ("meta_inner_config",)
+    assert tn.CFG_FIELDS["meta_per_weight_lr"] == ("meta_per_weight_lr",)
+    args = tn.build_parser().parse_args([])
+    assert args.meta_inner_config is None and args.meta_per_weight_lr is None
+
+
+# ---------------------------------------------------------------------------
+# The meta-protocol driver and the launcher
+# ---------------------------------------------------------------------------
+
+META = "T3-meta-naive-pre-noxi-s42@final--10x10--p0"
+PARENT = "T3-meta-pre-noxi-s42"
+CLEAN = {"sha": "0123456789abcdef", "snapshot": "/snapshots/x", "dirty": False}
+
+
+def meta_parent_config(**over) -> dict:
+    cfg = train_config("meta", "noxi")
+    cfg.update({"meta_inner_config": "R_none", "meta_per_weight_lr": False, **over})
+    return cfg
+
+
+def _registered_fake_set(n: int = 10):
+    from analysis.paper_memory.tests.fixtures_b4b5 import mint_fake_testset
+    specs = fake_specs(n)
+    body = json.dumps({"stream": 42, "kind": "test", "protocol_seed": 0, "n": n,
+                       "arenas": [s.to_json() for s in specs]})
+    contract.install()
+    mint_fake_testset(42, "test", 0, 30, body=body)
+    contract.register_testsets(42)
+    return specs
+
+
+def _args(ckpt, **over):
+    return {**dict(pretraining=f"{PARENT}@final", checkpoint=ckpt, stream=42,
+                   protocol_seed=0, n_arenas=10, episodes=10, driver_args=["--device", "cpu"]),
+            **over}
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_meta_protocol_run_end_to_end_with_the_parents_inner_learner(monkeypatch):
+    """A naive test of a meta-trained start plans under meta-protocol with
+    the parent's inner learner filled in, runs through B11's driver with a
+    stand-in for the parent's weights, and validates."""
+    _registered_fake_set()
+    ckpt = make_parent(PARENT, "final", kind="meta-train", cfg=meta_parent_config())
+    fields = M.plan_fields(META, **_args(ckpt))
+    assert fields["contract_kind"] == "meta-protocol" and fields["method"] == "naive"
+    cfg = fields["config"]
+    assert cfg["train_kind"] == "meta-train" and cfg["learner"] == "cloning"
+    assert cfg["learner_config"]["grid"]["config_id"] == "R_none"
+    assert cfg["pretraining"] == f"{PARENT}@final"
+    store.plan_run(META, "protocol", fields)
+    raw = store.read_manifest(PARENT)["config"]
+    from analysis.paper_memory.tests.test_b11_inweights_adapter import small_model
+    stand_in = small_model(raw_config=raw, checkpoint=ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    args = _args(ckpt)
+    args["driver_args"] = M.driver_args_for(META, checkpoint=ckpt,
+                                            pretraining=args["pretraining"],
+                                            driver_args=args["driver_args"])
+    m = IW.iw_run(META, model=stand_in, **args)
+    assert m["status"] == "complete" and m["parent"] == PARENT
+    v = store.validate(META)
+    assert v.valid, v.problems
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_the_driver_refuses_what_b11s_learner_cannot_test(monkeypatch):
+    _registered_fake_set()
+    ckpt = make_parent(PARENT, "final", kind="meta-train", cfg=meta_parent_config())
+    a = _args(ckpt)
+    kw = dict(checkpoint=ckpt, pretraining=a["pretraining"])
+    assert M.driver_args_for(META, **kw) == ["--grid-config", "R_none"]
+    assert M.driver_args_for(META, driver_args=["--grid-config", "R_none"], **kw) == [
+        "--grid-config", "R_none"]
+    with pytest.raises(P.ProtocolError, match="plain steps at test"):
+        M.driver_args_for(META, driver_args=["--grid-config", "A_lr1e-3_rst0_ep1"], **kw)
+    ewc = "T3-meta-ewc-pre-noxi-s42@final--10x10--p0"
+    assert M.driver_args_for(ewc, driver_args=["--grid-config", "C_ewc_lam100"], **kw) == [
+        "--grid-config", "C_ewc_lam100"]
+    with pytest.raises(P.ProtocolError, match="names its parent"):
+        M.driver_args_for(META, checkpoint=ckpt, pretraining=None)
+    with pytest.raises(P.ProtocolError, match="not 'iw'"):
+        M.driver_args_for("T2-iw-naive-pre-noxi-s42@final--10x10--p0", **kw)
+    tune = "T3-meta-naive-pre-noxi-s42@final--10x100--p9001--g05"
+    with pytest.raises(P.ProtocolError, match="not a grid point"):
+        M.driver_args_for(tune, **kw)
+
+
+@pytest.mark.usefixtures("repo_contract")
+@pytest.mark.parametrize("over,match", [({"meta_inner_config": ""}, "was not meta-trained"),
+                                        ({"meta_per_weight_lr": True}, "per-weight")])
+def test_the_driver_refuses_a_parent_it_cannot_test(over, match):
+    contract.install()
+    # meta-train does not pin either field, so the contract passes both
+    # parents and the driver is what refuses them
+    ckpt = make_parent(PARENT, "final", kind="meta-train", cfg=meta_parent_config(**over))
+    with pytest.raises(P.ProtocolError, match=match):
+        M.driver_args_for(META, checkpoint=ckpt, pretraining=f"{PARENT}@final")
+
+
+def test_the_launcher_runs_meta_protocol_runs_with_this_driver():
+    d = launcher.DRIVERS["meta"]
+    assert d.module == "analysis.paper_memory.meta" and d.models == ("meta",)
+    assert launcher.DEFAULT_DRIVER["meta"] == "meta"
+    assert callable(M.plan_fields) and callable(M.main)
+    assert store.model_family(store.parse_run_id(META).model) == "meta"
+    assert IW.FAMILIES == ("iw", "meta")
+
+
+# ---------------------------------------------------------------------------
+# The tranche
+# ---------------------------------------------------------------------------
+
+TRANCHE = REPO_ROOT / "analysis/paper_memory/tranches/T3-meta-train.yaml"
+E4 = Path("/orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/"
+          "E4_r7.5_t0.64_n1024/encoder_final.pt")
+
+
+def test_the_tranche_names_t3s_four_trainings():
+    t, _ = launcher.load_tranche(TRANCHE)
+    specs = launcher.expand(t)
+    assert sorted(s.run_id for s in specs) == sorted(
+        f"T3-meta-pre-{a}-s{s}" for a in ("noxi", "xi") for s in (42, 43))
+    assert {s.contract_kind for s in specs} == {"meta-train"}
+    assert {s.profile for s in specs} == {"train-ictx"}
+    for s in specs:
+        args = list(s.args)
+        assert args[args.index("--meta_inner_config") + 1] == "R_none"
+        assert args[args.index("--schedule") + 1] == "lifetime:20000,envs=10,k=10,sup=1,beta=0"
+        assert "--meta_per_weight_lr" not in args
+        assert args[args.index("--seed") + 1] == str(store.parse_run_id(s.run_id).seed)
+
+
+@pytest.mark.skipif(not E4.exists(), reason="E4 is not here")
+def test_every_tranche_run_passes_the_meta_train_check():
+    """Each run's flags, its arena_stream pointed at this store's stream file
+    for its seed (the launcher's store is the real one), build a config
+    that passes meta.check and the contract's meta-train check."""
+    from hopfield_nav import train_navigate as tn
+
+    t, _ = launcher.load_tranche(TRANCHE)
+    for s in launcher.expand(t):
+        args = list(s.args)
+        seed = store.parse_run_id(s.run_id).seed
+        args[args.index("--arena_stream") + 1] = str(contract.stream_path(seed))
+        link = launcher.link_flags(launcher.PROFILES[s.profile], 1)
+        cfg, stages = tn.build_run([*args, "--device", "cpu", "--save_dir", "/nonexistent",
+                                    *link])[:2]
+        assert M.problems(cfg, stages) == [], s.run_id
+        assert cfg.batch_envs == 8 and cfg.steps_per_rollout == 200
+        assert (cfg.lifetime_gate, cfg.lifetime_gate_window, cfg.lifetime_gate_start) == (
+            0.9, 200, 2)
+        rid = store.parse_run_id(s.run_id)
+        assert contract.check("meta-train", rid.arm, dataclasses.asdict(cfg), "meta") == \
+            contract.sha256()
+
+
+# ---------------------------------------------------------------------------
+# The measurement jobs (meta_jobs.py)
+# ---------------------------------------------------------------------------
+
+def test_g1_and_g3_refuse_a_test_set_before_reading_anything():
+    from analysis.paper_memory import meta_jobs as J
+
+    with pytest.raises(ValueError, match="G1 reads tuning sets only"):
+        J.g1("/nonexistent.pt", arm="noxi", fresh=False, stream=42, protocol_seed=0,
+             n_arenas=2, k=10, rows=8, device="cpu", inner="R_none")
+    with pytest.raises(ValueError, match="G3 reads tuning sets only"):
+        J.g3_run("/nonexistent.pt", stream=42, protocol_seed=3, n_arenas=10, episodes=10,
+                 inner="R_none", device="cpu")
+    with pytest.raises(ValueError, match="G3 reads tuning sets only"):
+        J.g3("/a.pt", "/b.pt", stream=42, protocol_seeds=[0], n_arenas=10, episodes=10,
+             inner="R_none", device="cpu")
+
+
+def test_the_timing_run_is_the_tranches_own_flags_from_ten_arenas(tmp_path):
+    from analysis.paper_memory import meta_jobs as J
+
+    argv = J.g2_args(str(TRANCHE), "T3-meta-pre-xi-s43", save_dir="/scratch/g2",
+                     stream_copy="/scratch/stream_43.jsonl.gz", updates=3)
+    t, _ = launcher.load_tranche(TRANCHE)
+    orig = next(s for s in launcher.expand(t) if s.run_id == "T3-meta-pre-xi-s43").args
+
+    def val(a, flag):
+        return a[len(a) - 1 - a[::-1].index(flag) + 1]
+
+    assert argv[0] == "hopfield_nav.train_navigate"
+    a = argv[1:]
+    assert val(a, "--schedule") == "lifetime:3,envs=10,k=10,sup=1,beta=0"
+    assert val(a, "--lifetime_gate_start") == "10"
+    assert val(a, "--arena_stream") == "/scratch/stream_43.jsonl.gz"
+    assert val(a, "--save_dir") == "/scratch/g2" and val(a, "--device") == "cuda"
+    assert a.count("--ckpt_every") == 1 and val(a, "--ckpt_every") == "0"
+    changed = {"--schedule", "--lifetime_gate_start", "--arena_stream", "--eval_every",
+               "--ckpt_every"}
+    for i, tok in enumerate(orig):
+        if tok.startswith("--") and tok not in changed:
+            j = a.index(tok)
+            k = i + 1
+            while k < len(orig) and not orig[k].startswith("--"):
+                assert a[j + k - i] == orig[k], tok
+                k += 1
+    bad = tmp_path / "t.yaml"
+    bad.write_text(TRANCHE.read_text().replace("--meta_inner_config R_none",
+                                               "--meta_inner_config R_none --device cpu"))
+    with pytest.raises(ValueError, match="sets --device"):
+        J.g2_args(str(bad), "T3-meta-pre-xi-s43", save_dir="x", stream_copy="y")
+    with pytest.raises(ValueError, match="0 trainings"):
+        J.g2_args(str(TRANCHE), "T3-meta-pre-xi-s44", save_dir="x", stream_copy="y")
+
+
+def test_paired_differences_skip_the_first_arenas_empty_earlier_score():
+    from analysis.paper_memory import meta_jobs as J
+
+    out = J.paired([0.5, 0.75, float("nan")], [0.25, 0.25, float("nan")])
+    assert out["n_pairs"] == 2 and out["mean_diff"] == pytest.approx(0.375)
+    assert out["se"] == pytest.approx(np.std([0.25, 0.5], ddof=1) / math.sqrt(2))
+
+
+# ---------------------------------------------------------------------------
+# End to end through train_navigate (slow, CPU)
+# ---------------------------------------------------------------------------
+
+def _run(args, env, timeout=900, check=True):
+    proc = subprocess.run([sys.executable, "-m", *args], cwd=REPO_ROOT,
+                          env={k: v for k, v in env.items() if not k.startswith("_")},
+                          capture_output=True, text=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        pytest.fail(f"`{' '.join(args[:1])}` exited {proc.returncode}\n"
+                    f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}")
+    return proc
+
+
+def _train_args(enc, save, schedule="lifetime:5,envs=2,k=2,sup=1,beta=0", *extra):
+    return ["hopfield_nav.train_navigate", "--encoder_checkpoint", str(enc),
+            "--lambdas", "3", "4", "--Np", "40", "--size", "4", "--observation_size", "16",
+            "--batch_envs", "2", "--steps_per_rollout", "10", "--schedule", schedule,
+            "--env_repeats", "1", "--envs_per_world", "4", "--num_worlds", "1",
+            "--num_val_envs", "2", "--eval_every", "4", "--eval_scope", "task",
+            "--n_train_distractors_min", "0", "--n_train_distractors_max", "0",
+            "--val_distractors", "0", "--input_sensory", "--input_prev_displacement",
+            "--input_prev_reward", "--input_prev_action", "--action_polar",
+            "--state_dependent_std", "--log_kappa_max", "2.5",
+            "--movement_mode", "continuous", "--max_action_norm", "1.0",
+            "--min_action_norm", "0.5", "--goal_radius", "1.0", "--hidden_size", "16",
+            "--rnn_cell", "rnn", "--rnn_nonlinearity", "relu", "--num_rnn_layers", "1",
+            "--device", "cpu", "--static-vectorhash", "--seed", "7", "--distal_amp", "1.0",
+            "--memory_backend", "none", "--no-input_hopfield_signal", "--ckpt_every", "0",
+            "--resume_every", "2", "--input_encoded_state", "--encoded_state_unit_var",
+            "--encoded_state_last", "--lifetime_order", "stream", "--lifetime_gate", "0.0",
+            "--lifetime_gate_window", "2", "--lifetime_gate_start", "1",
+            "--ckpt_step_targets", "40", "80", "--place_region", "rect:0,0,20,40",
+            "--print_every", "1", "--teacher_mode", "goal", "--label_speed_frac", "0.9",
+            "--meta_inner_config", "R_none", "--save_dir", str(save), *extra]
+
+
+def _base_env(root):
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_")},
+            "CLS_RUNS": str(root), "WANDB_MODE": "disabled", "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+
+
+def _encoder(root, env):
+    enc = root / "enc.pt"
+    _run(["encoder_training.save_untrained_encoder", "--encoder-type", "mlp",
+          "--out-dim", "8", "--hidden-dim", "32", "--num-hidden-layers", "2",
+          "--gain", "5.0", "--lambdas", "3", "4", "--seed", "0", "--out", str(enc)], env)
+    return enc
+
+
+def _ck(path):
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+@pytest.fixture(scope="module")
+def meta_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("b17")
+    env = _base_env(root)
+    enc = _encoder(root, env)
+    out = {"root": root}
+
+    def near():
+        # A link whose job ends in a minute, inside the 5 minute margin: it
+        # stops after u1. Read the clock when the link starts.
+        return dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+
+    out["ref"] = _run(_train_args(enc, root / "ref"), env)
+    out["link1"] = _run(_train_args(enc, root / "link", "lifetime:5,envs=2,k=2,sup=1,beta=0",
+                                    "--exit_before_slurm_end_min", "5"), near())
+    far = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    out["link2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                         str(root / "link" / "resume" / "latest.pt")], far)
+    sched = "lifetime:3,envs=2,k=2,sup=1,beta=0"
+    out["alpha"] = _run(_train_args(enc, root / "alpha", sched, "--meta_per_weight_lr"), env)
+    out["alpha1"] = _run(_train_args(enc, root / "alpha_link", sched, "--meta_per_weight_lr",
+                                     "--exit_before_slurm_end_min", "5"), near())
+    out["alpha2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                          str(root / "alpha_link" / "resume" / "latest.pt")], far)
+    out["bad"] = _run(_train_args(enc, root / "bad", sched, "--teacher_mode",
+                                  "search_then_goal"), env, check=False)
+    out["bad_alpha"] = _run(
+        [a for a in _train_args(enc, root / "bad_alpha", sched, "--meta_per_weight_lr")
+         if a not in ("--meta_inner_config", "R_none")], env, check=False)
+    return out
+
+
+def _same_weights(a, b, what):
+    assert a.keys() == b.keys(), what
+    for k in a:
+        assert torch.equal(a[k], b[k]), (what, k)
+
+
+@pytest.mark.slow
+def test_e2e_a_meta_training_trains_the_start_and_writes_its_checkpoints(meta_runs):
+    root, out = meta_runs["root"], meta_runs["ref"].stdout
+    assert "meta-training: inner R_none (lr 0.000125" in out
+    assert "per-weight lr off" in out
+    assert "MOVED 1 -> 2" in out
+    assert "TRAINING_DONE reason=schedule_end u=5" in out
+    assert "[navigate_u4]" in out                        # the eval at --eval_every 4
+    for lab in ("40", "80"):
+        assert out.count(f"step target {lab} reached") == 1, lab
+        ck = _ck(root / "ref" / f"navigate_s{lab}.pt")
+        assert ck["meta"]["inner"]["config_id"] == "R_none"
+        assert ck["meta"]["per_weight_lr"] is False
+    final = _ck(root / "ref" / "navigate_final.pt")
+    assert final["meta"]["inner"] == M.inner_learner("R_none")
+    assert final["config"]["meta_inner_config"] == "R_none"
+    resume = _ck(root / "ref" / "resume" / "latest.pt")
+    assert resume["update"] == 4 and resume["meta"]["inner"]["config_id"] == "R_none"
+    s40 = _ck(root / "ref" / "navigate_s40.pt")["agent_state_dict"]
+    moved = [k for k in M.ADAPTED if not torch.equal(s40[k], final["agent_state_dict"][k])]
+    assert moved == list(M.ADAPTED)
+    for k in ("store_head.weight", "value_head.weight"):
+        assert torch.equal(s40[k], final["agent_state_dict"][k]), k
+    # B11's driver loads a meta-trained checkpoint as it loads a pretraining
+    m = IW.InWeightsModel.load(str(root / "ref" / "navigate_s80.pt"), device="cpu")
+    assert m.raw_config["meta_inner_config"] == "R_none"
+    s80 = _ck(root / "ref" / "navigate_s80.pt")["agent_state_dict"]
+    for k, v in m.agent.state_dict().items():
+        assert torch.equal(v, s80[k]), k
+
+
+@pytest.mark.slow
+def test_e2e_a_link_continuation_is_the_uninterrupted_run_bit_for_bit(meta_runs):
+    root = meta_runs["root"]
+    assert "LINK_DONE u=1 " in meta_runs["link1"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=5" in meta_runs["link2"].stdout
+    a, b = _ck(root / "ref" / "resume" / "latest.pt"), _ck(root / "link" / "resume" / "latest.pt")
+    assert a["update"] == b["update"] == 4
+    _same_weights(a["agent_state_dict"], b["agent_state_dict"], "resume")
+    sa, sb = a["optimizer_state_dict"]["state"], b["optimizer_state_dict"]["state"]
+    assert sa.keys() == sb.keys()
+    for i in sa:
+        for k in sa[i]:
+            assert torch.equal(sa[i][k], sb[i][k]), (i, k)
+    assert a["meta"] == b["meta"]
+    for key in ("lifetime_gate", "step_targets_saved", "cum_env_steps"):
+        assert a[key] == b[key], key
+    _same_weights(_ck(root / "ref" / "navigate_final.pt")["agent_state_dict"],
+                  _ck(root / "link" / "navigate_final.pt")["agent_state_dict"], "final")
+    for p in sorted((root / "ref").glob("navigate_s*.pt")):
+        _same_weights(_ck(p)["agent_state_dict"],
+                      _ck(root / "link" / p.name)["agent_state_dict"], p.name)
+
+
+@pytest.mark.slow
+def test_e2e_per_weight_lrs_train_and_continue_bit_for_bit(meta_runs):
+    root = meta_runs["root"]
+    assert "per-weight lr on" in meta_runs["alpha"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=3" in meta_runs["alpha2"].stdout
+    a = _ck(root / "alpha" / "navigate_final.pt")["meta"]
+    b = _ck(root / "alpha_link" / "navigate_final.pt")["meta"]
+    assert a["per_weight_lr"] and b["per_weight_lr"]
+    lr0 = math.log(LR)
+    assert any(float((v - lr0).abs().max()) > 0 for v in a["log_alpha"].values())
+    for n in M.ADAPTED:
+        assert torch.equal(a["log_alpha"][n], b["log_alpha"][n]), n
+    sa, sb = a["alpha_opt"]["state"], b["alpha_opt"]["state"]
+    assert sa.keys() == sb.keys()
+    for i in sa:
+        for k in sa[i]:
+            assert torch.equal(torch.as_tensor(sa[i][k]), torch.as_tensor(sb[i][k])), (i, k)
+    _same_weights(_ck(root / "alpha" / "navigate_final.pt")["agent_state_dict"],
+                  _ck(root / "alpha_link" / "navigate_final.pt")["agent_state_dict"], "final")
+
+
+@pytest.mark.slow
+def test_e2e_train_navigate_refuses_a_meta_training_it_cannot_run(meta_runs):
+    bad = meta_runs["bad"]
+    assert bad.returncode == 2 and "cannot be meta-trained" in bad.stderr
+    assert "teacher_mode 'search_then_goal'" in bad.stderr
+    bad = meta_runs["bad_alpha"]
+    assert bad.returncode == 2 and "--meta_per_weight_lr needs --meta_inner_config" in bad.stderr
+
+
+# A person's finish and the heartbeat, through the store (slow, CPU)
+
+@pytest.fixture
+def store_env(tmp_path, pm_root):
+    e = dict(_base_env(tmp_path / "cls_runs"), PM_ROOT=str(pm_root), SLURM_JOB_ID="777")
+    e["_ENC"] = str(_encoder(tmp_path, e))
+    return e
+
+
+@pytest.mark.slow
+@pytest.mark.usefixtures("repo_contract")
+def test_e2e_a_persons_finish_ends_a_meta_training_and_the_heartbeat_has_n_arenas(store_env):
+    """A planned smoke meta-training run with --pm_run_dir: its heartbeats
+    carry the lifetime's arena count, and a finish request ends it at the
+    next update boundary, complete, with the meta state in the final
+    checkpoint."""
+    import hopfield_nav.train_navigate as tn
+
+    contract.install()
+    rid = "smoke--T3-meta-pre-xi-s7"
+    d = store.run_path(rid)
+    argv = _train_args(store_env["_ENC"], d / "ckpts",
+                       "lifetime:40,envs=2,k=2,sup=1,beta=0",
+                       "--pm_run_dir", str(d), "--resume_every", "1")
+    cfg = dataclasses.asdict(tn.build_run(argv[1:])[0])
+    store.plan_run(rid, store.parse_run_id(rid).kind, {"config": cfg})
+    latest = d / "ckpts" / "resume" / "latest.pt"
+    proc = subprocess.Popen([sys.executable, "-m", *argv], cwd=REPO_ROOT,
+                            env={k: v for k, v in store_env.items() if not k.startswith("_")},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 300
+    while not latest.exists() and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.05)
+    assert proc.poll() is None, "the link ended before its first resume point"
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    out, err = proc.communicate(timeout=600)
+    assert proc.returncode == 0, err[-3000:]
+    m = store.read_manifest(rid)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert m["status"] == "complete" and m["finish"]["who"] == "jack"
+    assert hb["state"] == "complete" and hb["n_arenas"] == 2
+    assert 1 <= m["finish"]["update"] < 40
+    assert f"TRAINING_DONE reason=finish_requested u={m['finish']['update']} " in out
+    assert req["status_at_request"] == "running"
+    final = _ck(d / "ckpts" / "navigate_final.pt")
+    assert final["meta"]["inner"]["config_id"] == "R_none"
+    assert store.validate(rid).valid
