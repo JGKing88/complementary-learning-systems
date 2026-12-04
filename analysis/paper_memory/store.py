@@ -214,6 +214,21 @@ class Superseded(StoreError):
     (``superseded``): the scorer and the loader do not read its results."""
 
 
+class ParentChanged(StoreError):
+    """A protocol run's move to running found its parent file written again
+    (round 14 item 10, ``_record_parent_sha``): the file's sha256 is not the
+    one its parent training recorded for it, or not the one it had when the
+    run first started, or the parent recorded the file again since then.
+    set_status raises it before anything changes, and B6's driver ends the
+    run failed with cause ``parent_changed`` (``end_cause_of``), as it ends
+    one whose file was written again after the model's load
+    (protocol.ParentChanged): one cause for one race, with one rerun rule
+    (`pm plan --rerun`, which checks the file against the parent's record
+    again). A file the parent records no sha256 for, a missing file and a
+    superseded parent stay plain StoreErrors (cause ``refused``), so a run
+    waiting for its parent's record stays planned."""
+
+
 class ParentRetired(StoreError):
     """A run that read a parent's checkpoint (a protocol run, or a training
     that forked one) cannot go on: at its move to complete, its parent no
@@ -832,10 +847,13 @@ KILL_LIMIT = 6
 #                   times in a row and once more (refuse_start).
 #   parent_retired  its parent retired the checkpoint it read, or is itself
 #                   superseded (ParentRetired).
-#   parent_changed  its parent file was written again between the model's
-#                   load and the move to running (B6's driver,
-#                   protocol.ParentChanged): a parent-side race, as
-#                   parent_retired is.
+#   parent_changed  its parent file was written again before the protocol
+#                   run's move to running (the store's check, ParentChanged:
+#                   the file differs from its parent's record or from the
+#                   file the run first started on) or between the model's
+#                   load and that move (B6's driver, protocol.ParentChanged):
+#                   a parent-side race, as parent_retired is (round 14 item
+#                   10: one cause at both moments).
 #   retired_rename  a training's start could not rename a retired file, or
 #                   a file it never recorded, aside RETIRED_RENAME_REFUSALS
 #                   times in a row (RetiredRenameFailed).
@@ -861,7 +879,8 @@ def end_cause(m: Mapping | str | os.PathLike) -> str | None:
 def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
     """The END_CAUSES entry for an end that ``exc`` caused (None: no error,
     so ``signal`` for killed and ``raised`` for failed). KeyboardInterrupt
-    is ``signal``; ParentRetired ``parent_retired``; RetiredRenameFailed
+    is ``signal``; ParentRetired ``parent_retired``; ParentChanged
+    ``parent_changed``; RetiredRenameFailed
     ``retired_rename``; any other StoreError, a ContractError, and a
     SystemExit with a nonzero code or a message (a preflight's refusal)
     ``refused``; SystemExit 0 or None before the run finished, and any
@@ -873,6 +892,8 @@ def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
         return "signal"
     if isinstance(exc, ParentRetired):
         return "parent_retired"
+    if isinstance(exc, ParentChanged):
+        return "parent_changed"
     if isinstance(exc, RetiredRenameFailed):
         return "retired_rename"
     if isinstance(exc, (StoreError, contract.ContractError)):
@@ -2821,7 +2842,13 @@ def _record_parent_sha(m: dict) -> None:
     file the parent retires and writes again with the same bytes is told
     apart (``superseded``). A paper protocol run does not start on a
     superseded training. A paper training that forks a file (``_fork_file``)
-    records it the same way (``_record_fork``)."""
+    records it the same way (``_record_fork``).
+
+    A file written again (another sha256 than the parent's record or than
+    at the run's first start, or recorded again since then) raises
+    ParentChanged, cause ``parent_changed`` (round 14 item 10); every other
+    refusal is a StoreError, cause ``refused``. A fork's refusals all stay
+    StoreErrors."""
     if _fork_file(m) is not None:
         _record_fork(m)
         return
@@ -2831,6 +2858,9 @@ def _record_parent_sha(m: dict) -> None:
     real = os.path.realpath(ckpt) if os.path.isabs(ckpt) else None
     sha = contract._cached_sha256(real) if real else None
     old = m.get("parent_checkpoint_sha256")
+    rerun = (f"; it was written again, so the run ends failed (cause parent_changed): "
+             f"load the model again and rerun it (`pm plan --rerun {m['run_id']} "
+             "--reason TEXT`)")
     if sha is None:
         if m.get("kind") == "protocol":
             note = ""
@@ -2842,24 +2872,27 @@ def _record_parent_sha(m: dict) -> None:
                                 if note else ""))
         return
     if old is not None and old != sha:
-        raise StoreError(f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, not "
-                         f"{old}, which it had when the run first started")
+        raise ParentChanged(f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, "
+                            f"not {old}, which it had when the run first started{rerun}")
     if m.get("kind") == "protocol" and isinstance(m.get("parent"), str):
         pm = read_manifest(m["parent"])
         name = Path(real).name
         e = _record_entry(pm, name)
-        if e is None or e["sha256"] != sha:
+        if e is None:
             raise StoreError(
                 f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, but its "
-                f"training {m['parent']} recorded "
-                + ("no sha256 for it" + _retired_note(pm, name)
-                   if e is None else f"{e['sha256']}"))
+                f"training {m['parent']} recorded no sha256 for it"
+                + _retired_note(pm, name))
+        if e["sha256"] != sha:
+            raise ParentChanged(
+                f"{m['run_id']}: parent_checkpoint {ckpt} has sha256 {sha}, but its "
+                f"training {m['parent']} recorded {e['sha256']}{rerun}")
         was = m.get("parent_checkpoint_record_time")
         if old is not None and was is not None and e.get("time") != was:
-            raise StoreError(
+            raise ParentChanged(
                 f"{m['run_id']}: its training {m['parent']} recorded {name} again at "
                 f"{e.get('time')}; the run first started on the one recorded at {was}"
-                + _retired_note(pm, name))
+                + _retired_note(pm, name) + rerun)
         up = superseded(pm)
         if up is not None:
             raise StoreError(f"{m['run_id']}: its training {m['parent']} is superseded "

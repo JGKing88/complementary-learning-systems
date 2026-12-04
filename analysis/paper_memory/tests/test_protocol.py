@@ -4,6 +4,7 @@ regression, the scratch contract run) are GPU jobs; see the B6 report."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -848,33 +849,35 @@ def _paper_stand_in(tmp_path, model, monkeypatch):
 @pytest.mark.usefixtures("repo_contract")
 def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monkeypatch):
     """Round 12 item 4a: when execute's own move to running raises (here the
-    store refuses the parent's file, whose sha256 is no longer the one its
-    training recorded), the run stays planned: nothing ran, nothing is
-    counted against its caps, and B7's PARENT_WAITS keeps it in todo/.
-    Round 13 item 8: each refusal is logged in the history with its count
-    (``start_refused``), and the refusal after START_REFUSALS in a row ends
-    the run failed with cause ``refused``."""
+    store refuses the parent's file, which is not there at the move), the
+    run stays planned: nothing ran, nothing is counted against its caps, and
+    B7's PARENT_WAITS keeps it in todo/. Round 13 item 8: each refusal is
+    logged in the history with its count (``start_refused``), and the
+    refusal after START_REFUSALS in a row ends the run failed with cause
+    ``refused``. (Until round 14 item 10 the example was a file written
+    again after the plan, which now ends the run at once, cause
+    parent_changed: the next test.)"""
     args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
     before = store.read_manifest(PAPER)
     real = store.set_status
     moves = []
-    saved = Path(final).read_bytes()
-    os.chmod(final, 0o644)
+    aside = final + ".aside"
 
     def set_status(run, status, **kw):
         moves.append(status)
         if status == "running":
-            with open(final, "ab") as f:              # written again after the plan
-                f.write(b"more")
+            os.rename(final, aside)                   # gone at the move
         return real(run, status, **kw)
 
     def start():
-        Path(final).write_bytes(saved)                # the recorded bytes at the load
+        if os.path.exists(aside):
+            os.rename(aside, final)                   # there at the plan and the load
         P.agenthash_run(PAPER, model=stand_in, **args)
 
     monkeypatch.setattr(store, "set_status", set_status)
     for n in range(1, store.START_REFUSALS + 1):
-        with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+        with pytest.raises(store.StoreError, match=re.escape(
+                f"{PAPER}: parent_checkpoint {final} does not exist")):
             start()
         m = store.read_manifest(PAPER)
         assert m["status"] == "planned" and store.start_refusals(m) == n
@@ -886,7 +889,8 @@ def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monke
             f"(refusal {n} of {store.START_REFUSALS} in a row before a refusal fails the run)")
     assert moves == ["running"] * store.START_REFUSALS  # no move to failed yet
     assert store._resubmissions(m) == []
-    with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{PAPER}: parent_checkpoint {final} does not exist")):
         start()
     m = store.read_manifest(PAPER)
     assert moves[-2:] == ["running", "failed"]
@@ -896,6 +900,54 @@ def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monke
         f"(START_REFUSALS = {store.START_REFUSALS})")
     assert f"The last refusal: StoreError: {PAPER}: " in m["reason"]
     assert store.start_refusals(m) == 0
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_file_written_again_before_the_move_ends_the_run(tmp_path, model,
+                                                                  monkeypatch):
+    """Round 14 item 10: a parent file written again before the move to
+    running (its sha256 is no longer the one its training recorded) was a
+    counted refusal, cause ``refused``, and the same file written again just
+    after the move was ParentChanged, cause ``parent_changed``. Now both are
+    parent_changed: the store raises store.ParentChanged, and the run ends
+    failed at once with that cause, nothing logged as a refusal; `pm plan
+    --rerun` checks the file against the record again."""
+    args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
+    real = store.set_status
+    saved, recorded = Path(final).read_bytes(), store.file_sha256(final)
+    fields = P.plan_fields(PAPER, **args)
+    os.chmod(final, 0o644)
+
+    def set_status(run, status, **kw):
+        if status == "running":
+            with open(final, "ab") as f:              # written again after the plan
+                f.write(b"more")
+        return real(run, status, **kw)
+
+    monkeypatch.setattr(store, "set_status", set_status)
+    with pytest.raises(store.ParentChanged, match=re.escape(
+            f"{PAPER}: parent_checkpoint {final} has sha256 "
+            f"{hashlib.sha256(saved + b'more').hexdigest()}, but its training {S42} "
+            f"recorded {recorded}; it was written again")):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    monkeypatch.setattr(store, "set_status", real)
+    m = store.read_manifest(PAPER)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+    assert m["reason"].startswith(f"ParentChanged: {PAPER}: parent_checkpoint {final}")
+    assert "it was written again, so the run ends failed (cause parent_changed)" in m["reason"]
+    assert store.start_refusals(m) == 0
+    assert not any("start_refused" in e for e in m["history"])
+    assert P.end_cause_of(store.ParentChanged("x")) == "parent_changed"
+    # The rerun checks the file against its training's record again (here
+    # store.plan_run with the fields planned before; plan_fields refuses the
+    # changed file itself).
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"has sha256 {hashlib.sha256(saved + b'more').hexdigest()}, not {recorded}, "
+            f"which its training {S42} recorded")):
+        store.plan_run(PAPER, "protocol", fields, reason="the parent file changed")
+    Path(final).write_bytes(saved)
+    assert store.plan_run(PAPER, "protocol", fields,
+                          reason="the parent file changed")["status"] == "planned"
 
 
 def test_an_interrupted_or_busy_start_logs_no_refusal(tmp_path):
