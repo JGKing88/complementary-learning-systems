@@ -130,6 +130,9 @@ def main(argv=None) -> int:
         os.makedirs(cfg.save_dir, exist_ok=True)
         print(f"fake trainer: {'continuing from u' + str(start) if resume else 'fresh'}",
               flush=True)
+        # The launcher's tests read the training's env from this line.
+        print(f"fake trainer: PYTORCH_CUDA_ALLOC_CONF="
+              f"{os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}", flush=True)
         if cfg.bad_bytes:
             sys.stdout.buffer.write(b"fake trainer: bytes that are not UTF-8: \xff\xfe\x80\n")
             sys.stdout.buffer.flush()

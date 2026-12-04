@@ -25,6 +25,11 @@ its runs; each run is a training (``training:``) or a set of protocol runs
         n_arenas: 30
         protocol_seeds: 0-7
 
+A training entry may also give ``env``, variables set in its trainer's
+environment for every link (only TRAINER_ENV's, such as
+``PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True`` at width 2048). The
+committed tranches are in ``analysis/paper_memory/tranches/``.
+
 A protocol entry may also give ``model`` and ``method`` (the run id's model
 part is ``{model}-{method}``, as in ``T2-iw-ewc-noxi-s42@final--10x200--p3``),
 ``arm`` (it must be the pretraining's), ``driver`` and ``driver_args``, and
@@ -443,7 +448,15 @@ def _read_queue_file(run_id: str) -> tuple[Path | None, dict | None]:
 
 TRANCHE_KEYS = frozenset({"tranche", "profile", "runs", "note"})
 TRAINING_KEYS = frozenset({"training", "smoke", "entry", "contract_kind", "method",
-                           "note", "profile", "args"})
+                           "note", "profile", "args", "env"})
+# Variables a training's ``env`` may set in its trainer's environment, every
+# link. Only ones that change how the trainer runs, not what it computes: the
+# config the store checks does not record them (the training record and each
+# trainer_start event do). PYTORCH_CUDA_ALLOC_CONF: B15's width-2048 aided
+# lifetimes at accumulation 2 ran out of memory at u2 without
+# expandable_segments:True (job 31502149: 35 GiB reserved but unallocated) and
+# peaked at 69.9 GB with it (job 31522307), runbook §0.4 (12-03).
+TRAINER_ENV = frozenset({"PYTORCH_CUDA_ALLOC_CONF"})
 PROTOCOL_KEYS = frozenset({"pretraining", "model", "method", "arm", "checkpoint_path",
                            "schedules", "n_arenas", "protocol_seeds", "grid_points",
                            "driver", "driver_args", "smoke", "profile", "note"})
@@ -493,6 +506,7 @@ class RunSpec:
     entry: str | None = None
     args: tuple[str, ...] = ()
     contract_kind: str | None = None
+    env: tuple[tuple[str, str], ...] = ()     # the trainer's TRAINER_ENV, sorted
     # Protocol runs.
     driver: str | None = None
     module: str | None = None
@@ -523,11 +537,15 @@ class RunSpec:
 
     def training_record(self) -> dict:
         """What ``queue/trainings/<run_id>.json`` holds; a second plan must
-        match it."""
-        return {"run_id": self.run_id, "tranche": self.tranche, "profile": self.profile,
-                "entry": self.entry, "args": list(self.args),
-                "contract_kind": self.contract_kind, "method": self.method,
-                "note": self.note}
+        match it. ``env`` only when the tranche sets one, so a record written
+        before B7 round 15 still matches its tranche."""
+        rec = {"run_id": self.run_id, "tranche": self.tranche, "profile": self.profile,
+               "entry": self.entry, "args": list(self.args),
+               "contract_kind": self.contract_kind, "method": self.method,
+               "note": self.note}
+        if self.env:
+            rec["env"] = dict(self.env)
+        return rec
 
     def protocol_args(self) -> list[str]:
         """The driver's command line (B6's interface), without ``--log``,
@@ -588,6 +606,23 @@ def _args(v: Any, what: str) -> tuple[str, ...]:
     raise LaunchError(f"{what} must be a list of strings or one string")
 
 
+def _trainer_env(v: Any, what: str) -> tuple[tuple[str, str], ...]:
+    """A training's ``env``: TRAINER_ENV names mapped to one-line values."""
+    if v is None:
+        return ()
+    if not isinstance(v, Mapping):
+        raise LaunchError(f"{what} must map variable names to values")
+    bad = sorted(str(k) for k in v if k not in TRAINER_ENV)
+    if bad:
+        raise LaunchError(f"{what}: {bad} are not variables a tranche sets for its trainer "
+                          f"(only {sorted(TRAINER_ENV)}, which change how it runs and not "
+                          "what it computes)")
+    for k, x in v.items():
+        if not isinstance(x, str) or not x.strip() or "\n" in x:
+            raise LaunchError(f"{what}: {k} must be a one-line string, not {x!r}")
+    return tuple(sorted((str(k), str(x)) for k, x in v.items()))
+
+
 def _owned_flags(args: Sequence[str]) -> list[str]:
     return sorted({a.split("=", 1)[0] for a in args if a.split("=", 1)[0] in LAUNCHER_FLAGS})
 
@@ -620,12 +655,13 @@ def _expand_training(name: str, default_profile: str | None, r: Mapping,
     owned = _owned_flags(args)
     if owned:
         raise LaunchError(f"{where}: {owned} are the launcher's to set for every link")
+    env = _trainer_env(r.get("env"), f"{where}: env")
     profile = r.get("profile") or default_profile
     if not profile:
         raise LaunchError(f"{where}: no profile (give one for the tranche or the run)")
     return RunSpec(run_id=rid, kind=parsed.kind, shape="training", tranche=name,
                    profile=str(profile), note=r.get("note"), method=r.get("method"),
-                   entry=entry, args=args, contract_kind=r.get("contract_kind"))
+                   entry=entry, args=args, contract_kind=r.get("contract_kind"), env=env)
 
 
 def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
@@ -1112,7 +1148,10 @@ def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
                                   f"{spec.contract_kind!r}")
         if p.exists():
             old = _read_json(p)
-            diff = [f"{k} ({old.get(k)!r} -> {rec[k]!r})" for k in rec if old.get(k) != rec[k]]
+            # Both records' keys: a tranche that drops its env differs too.
+            keys = [*rec, *(k for k in old if k not in rec)]
+            diff = [f"{k} ({old.get(k)!r} -> {rec.get(k)!r})" for k in keys
+                    if old.get(k) != rec.get(k)]
             if diff:
                 raise LaunchError(f"{spec.run_id}: planned differently in {p}: {diff}")
         return _Prepared(spec, fields, m, rec, p if p.exists() else None)
@@ -1745,10 +1784,11 @@ def limit_seconds(txt: str) -> float | None:
     return float(days * 86400 + s)
 
 
-def job_end_time(job: str | None = None) -> float | None:
+def job_end_time(job: str | None = None, timeout: float = 120) -> float | None:
     """When Slurm's time limit ends this job, as a Unix time: its StartTime
     plus its TimeLimit as squeue gives them now (``%S|%l``), else
-    SLURM_JOB_END_TIME; None outside Slurm.
+    SLURM_JOB_END_TIME; None outside Slurm. ``timeout``: squeue's, in
+    seconds (SIGTERM_SQUEUE_TIMEOUT_S after a SIGTERM).
 
     Not squeue's EndTime (``%e``): a plain scancel sets EndTime to the cancel
     time before its SIGTERM arrives (Jack's job 29764863_0: 5 h limit,
@@ -1759,7 +1799,7 @@ def job_end_time(job: str | None = None) -> float | None:
     job = job or os.environ.get("SLURM_JOB_ID")
     if job:
         with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
-            r = slurm_run(["squeue", "-h", "-j", str(job), "-o", "%S|%l"])
+            r = slurm_run(["squeue", "-h", "-j", str(job), "-o", "%S|%l"], timeout=timeout)
             start, _, limit = r.stdout.strip().partition("|")
             secs = limit_seconds(limit)
             if r.returncode == 0 and start[:1].isdigit() and secs is not None:
@@ -2139,13 +2179,19 @@ BUSY = "busy"
 # 31549430) and 16 s (job 31555738) after StartTime + TimeLimit. 30 s covers
 # clock skew and %S's 1 s steps (coordinator, B7 round 14).
 TIME_LIMIT_SLACK_S = 30.0
+# squeue's timeout when a link reads its job's time limit after a SIGTERM:
+# Slurm sends SIGKILL KillWait (30 s here) after the SIGTERM, and the link
+# must still write its end and submit the next link (B7 round 15).
+SIGTERM_SQUEUE_TIMEOUT_S = 10.0
 
 
-def _run_trainer(cmd: list[str], cwd: Path) -> _TrainerEnd:
+def _run_trainer(cmd: list[str], cwd: Path,
+                 trainer_env: Mapping[str, str] | None = None) -> _TrainerEnd:
     """Run the trainer, copying its output to ours line by line and watching
     for LINK_DONE, TRAINING_DONE and the store's RunBusy refusal. SIGTERM is
-    passed on to it, and noted."""
+    passed on to it, and noted. ``trainer_env``: the training's ``env``."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
+    env.update(trainer_env or {})
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
     term = []
@@ -2168,6 +2214,11 @@ def _run_trainer(cmd: list[str], cwd: Path) -> _TrainerEnd:
     finally:
         signal.signal(signal.SIGTERM, old)
     return _TrainerEnd(rc, saw_link, saw_done, busy, bool(term))
+
+
+def _env_words(env: Mapping[str, str]) -> str:
+    """``NAME=value `` for each variable, as a shell line would set them."""
+    return "".join(f"{k}={shlex.quote(v)} " for k, v in sorted(env.items()))
 
 
 def resume_identity(run_id: str) -> dict | None:
@@ -2288,11 +2339,15 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
             extra["fresh_start"] = fr
         argv, mode = fresh_argv(spec_from_record(spec), prof, link), "fresh"
     cmd = [sys.executable, "-m", spec["entry"], *argv]
+    trainer_env = dict(spec.get("env") or {})
+    if trainer_env:
+        extra["env"] = trainer_env
     chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:],
                 **extra)
-    out(f"pm link {link} of {run_id} ({mode}): {' '.join(shlex.quote(c) for c in cmd[2:])}")
+    out(f"pm link {link} of {run_id} ({mode}): {_env_words(trainer_env)}"
+        f"{' '.join(shlex.quote(c) for c in cmd[2:])}")
     n_history = len(store.read_manifest(run_id)["history"])
-    t = _run_trainer(cmd, REPO_ROOT)
+    t = _run_trainer(cmd, REPO_ROOT, trainer_env)
     rc, saw_link, saw_done = t.rc, t.link_done, t.training_done
     if t.busy:
         # The store refused the start (RunBusy). This link ran nothing: its
@@ -2321,11 +2376,13 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         chain_event(run_id, "link_end", job=job, link=link, outcome=BUSY, rc=rc,
                     retired_rename_refused=refusal, note=note)
         out(f"pm link {link} of {run_id}: {note}")
-        if refusal <= store.RETIRED_RENAME_REFUSALS:
-            submit_link(run_id, batch, link,
-                        reason=f"a retired checkpoint could not be renamed aside (refusal "
-                               f"{refusal} of {store.RETIRED_RENAME_REFUSALS})",
-                        after=os.environ.get("SLURM_JOB_ID"), out=out)
+        # Always the next link: the store logs refusals 1 to
+        # RETIRED_RENAME_REFUSALS only, and the start after them fails the run
+        # (RetiredRenameFailed) with no entry, which ends the chain there.
+        submit_link(run_id, batch, link,
+                    reason=f"a retired checkpoint could not be renamed aside (refusal "
+                           f"{refusal} of {store.RETIRED_RENAME_REFUSALS})",
+                    after=os.environ.get("SLURM_JOB_ID"), out=out)
         return rc
     m = store.read_manifest(run_id)
     outcome = classify_link_end(rc, saw_link, saw_done, m["status"],
@@ -2334,8 +2391,9 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
     if outcome == "unclear" and m["status"] == "running" and t.sigterm:
         # Where the job's time limit ends now (StartTime + TimeLimit: a
         # limit changed since the link started counts, a scancel does not
-        # move it); the one read at the start if squeue cannot say.
-        end = job_end_time() or end
+        # move it); the one read at the start if squeue cannot say, within
+        # SIGTERM_SQUEUE_TIMEOUT_S, well inside Slurm's KillWait.
+        end = job_end_time(timeout=SIGTERM_SQUEUE_TIMEOUT_S) or end
     if outcome == "unclear" and m["status"] == "running" and t.sigterm \
             and end is not None and time.time() >= end - TIME_LIMIT_SLACK_S:
         now_id = resume_identity(run_id)
@@ -2398,7 +2456,8 @@ def spec_from_record(rec: Mapping) -> RunSpec:
     return RunSpec(run_id=rec["run_id"], kind=p.kind, shape="training",
                    tranche=rec["tranche"], profile=rec["profile"], entry=rec["entry"],
                    args=tuple(rec["args"]), contract_kind=rec.get("contract_kind"),
-                   method=rec.get("method"), note=rec.get("note"))
+                   method=rec.get("method"), note=rec.get("note"),
+                   env=tuple(sorted((rec.get("env") or {}).items())))
 
 
 # ---------------------------------------------------------------------------
@@ -2548,7 +2607,7 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     if dry_run:
         prof = batch_profile(batch, s.profile)
         argv = continue_argv(rid, prof, link) if has_resume else fresh_argv(s, prof, link)
-        out(f"# {rid}: link {link} would run python -m {s.entry} "
+        out(f"# {rid}: link {link} would run {_env_words(dict(s.env))}python -m {s.entry} "
             + " ".join(shlex.quote(x) for x in argv))
     job = submit_link(rid, batch, link, reason=reason, dry_run=dry_run, out=out)
     if not dry_run:
@@ -2993,9 +3052,27 @@ def claim_file(src: Path, dest: Path) -> bool:
     return False
 
 
-# A queue file's outcome when the worker could not record the run's end in
-# the store: the run waits in done/ for a person (``set_stopped``).
+# A queue file's outcome when a worker could not record the run's end in the
+# store (``set_stopped``). The first refusal sends the file back to todo/ with
+# the end it meant to record (PENDING_END in its "ended" history entry); the
+# next worker records that end once the first worker's job is gone
+# (END_RECORDED). A refusal there leaves the file in done/ for a person.
 END_NOT_RECORDED = "end_not_recorded"
+PENDING_END = "pending_end"
+END_RECORDED = "end_recorded"
+
+
+def _pending_end(rec: Mapping) -> dict | None:
+    """The end a worker reaped a driver with and could not record (the
+    PENDING_END of the queue file's last "ended" entry), or None: none, or
+    the file was claimed again or the end recorded since."""
+    for e in reversed(rec.get("history") or []):
+        if e.get("event") in ("claimed", END_RECORDED):
+            return None
+        if e.get("event") == "ended":
+            p = e.get(PENDING_END)
+            return dict(p) if isinstance(p, Mapping) else None
+    return None
 
 
 def set_stopped(run_id: str, status: str, reason: str, cause: str, *,
@@ -3375,8 +3452,17 @@ class Worker:
                 self.skip.add(rid)
                 self._to(mine, rec, "todo")
                 return False
-            err = set_stopped(rid, "killed", f"found running in the queue; its job "
-                              f"{hb_job or '?'} is gone", "lost")
+            pending = _pending_end(rec)
+            if pending is not None:
+                # A worker reaped the driver and could not record its end:
+                # record that end, not a plain "found running".
+                status, cause = pending["status"], pending["cause"]
+                reason = (f"{pending['reason']} (recorded by pm worker {self.job}: worker "
+                          f"{pending['job']} could not)")
+            else:
+                status, cause = "killed", "lost"
+                reason = f"found running in the queue; its job {hb_job or '?'} is gone"
+            err = set_stopped(rid, status, reason, cause)
             if err:
                 # Still running as far as the store knows: a person decides.
                 rec["outcome"] = END_NOT_RECORDED
@@ -3386,6 +3472,18 @@ class Worker:
                 self.out(f"refused    {rid}: {err}")
                 self._to(mine, rec, "done")
                 return False
+            if pending is not None:
+                rec.setdefault("history", []).append(
+                    {"event": END_RECORDED, "time": store.now_iso(), "job": self.job,
+                     "status": status, "cause": cause})
+                if pending["to"] == "done":
+                    # Where the queue file would have gone had the end been
+                    # recorded then: a failed driver, or its last allowed crash.
+                    rec["outcome"] = pending["outcome"]
+                    self.out(f"recorded   {rid}: {status} ({cause}), {pending['outcome']}")
+                    self._to(mine, rec, "done")
+                    return False
+                m = store.read_manifest(rid)
         sha = (m.get("code") or {}).get("sha")
         mine_sha = (self.code or {}).get("sha")
         if sha and mine_sha and sha != mine_sha:
@@ -3522,21 +3620,32 @@ class Worker:
                 # plans that one again.
                 where, outcome = "todo", "parent_waits"
                 self.skip.add(c.run_id)
-        err = None
+        err = end = None
         if mark == "killed":
-            err = set_stopped(c.run_id, "killed", f"the driver died with exit {rc} (signal or "
-                              f"kill) under worker job {self.job}", "signal")
+            end = ("killed", "signal", f"the driver died with exit {rc} (signal or kill) under "
+                   f"worker job {self.job}")
         elif mark == "failed":
-            err = set_stopped(c.run_id, "failed", f"the driver exited {rc} without recording "
-                              f"an end; see {paths.run_dir(c.run_id) / 'log'}", "lost")
+            end = ("failed", "lost", f"the driver exited {rc} without recording an end; see "
+                   f"{paths.run_dir(c.run_id) / 'log'}")
+        if end is not None:
+            err = set_stopped(c.run_id, end[0], end[2], end[1])
+        counted = outcome
         if err:
-            # The store still has the run running: a person decides.
-            where, outcome = "done", END_NOT_RECORDED
+            # The store still has the run running (a transient NFS error, say).
+            # Back to todo, as return_claim does, with the end this worker
+            # meant to record and where the file would have gone; the next
+            # worker that finds the run running with this job gone records
+            # that end (_runnable, _pending_end), and a second refusal leaves
+            # it in done/ for a person (B7 round 15).
             extra[END_NOT_RECORDED] = err
+            extra[PENDING_END] = {"status": end[0], "cause": end[1], "reason": end[2],
+                                  "job": self.job, "to": where, "outcome": outcome}
+            where, outcome = "todo", END_NOT_RECORDED
+            self.skip.add(c.run_id)
             self.out(f"refused    {c.run_id}: {err}")
-        if outcome in ("crashed", "timed_out"):
+        if counted in ("crashed", "timed_out"):
             c.rec["crashes"] = crashes + 1
-        if outcome == "crashed":
+        if counted == "crashed":
             # Another worker reruns it: a cgroup OOM kill or a bad GPU would
             # recur in this job.
             self.skip.add(c.run_id)
@@ -3563,16 +3672,25 @@ class Worker:
     def _mark_too_long(self, c: _Child) -> None:
         """Before the time-limit stop that is a run's last allowed one, mark
         it failed: the store has no killed-to-failed step, and the driver's
-        own SIGTERM record would be killed. The cause is ``signal``, the
-        worker's stop at its time limit (coordinator, B7 round 14). A refused
-        move is reported (``set_stopped``); the run then ends as the stop
-        leaves it, and ``_finish`` sends it to done after its last allowed
-        stop either way."""
-        n = int(c.rec.get("crashes", 0)) + 1
+        own SIGTERM record would be killed. The cause is ``refused``: a run
+        that does not fit a worker's time limit is the worker's refusal, not
+        a signal's end, so a watchdog resubmitting by cause leaves it alone
+        (coordinator, B7 round 15; ``signal`` would have been the only
+        failed run with that cause). A refused move is reported
+        (``set_stopped``); the run then ends as the stop leaves it, and
+        ``_finish`` sends it to done after its last allowed stop either way.
+        The reason counts the time-limit stops alone (the queue file's
+        timed_out ends, and this one); ``crashes`` counts them with the
+        crashes."""
+        crashes = int(c.rec.get("crashes", 0))
+        stops = 1 + sum(1 for e in c.rec.get("history") or []
+                        if e.get("event") == "ended" and e.get("outcome") == "timed_out")
         err = set_stopped(c.run_id, "failed",
-                          f"{TOO_LONG}: stopped at the time limit of worker jobs {n} times "
-                          f"(the last {self.job}), and a run is rerun at most {MAX_CRASHES} "
-                          "times", "signal", when=("planned", "running"))
+                          f"{TOO_LONG}: its driver reached the time limit of a worker job "
+                          f"{stops} times (the last {self.job}), and a run is rerun at most "
+                          f"{MAX_CRASHES} times after time-limit stops and crashes together "
+                          f"({crashes} before this stop)", "refused",
+                          when=("planned", "running"))
         if err:
             self.out(f"note       {c.run_id}: {err}")
 
