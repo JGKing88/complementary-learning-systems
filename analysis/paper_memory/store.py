@@ -1631,8 +1631,9 @@ def _set_results_aside(d: Path, m: dict, t: str, sup: Mapping) -> str | None:
     and earlier set-asides into ``superseded.<UTC time>/``, never deleting
     one; return that directory, or None if there was nothing to move. A
     history entry at the current status, written first, records each move
-    as it is made, so a failure part way leaves them logged. The directory
-    is made read-only after."""
+    as it is made, so a failure part way leaves them logged. A subdirectory
+    gets its owner write bit back just before its move (the rename rewrites
+    its ".."). The directory is made read-only after."""
     names = sorted(p.name for p in d.iterdir()
                    if p.name != MANIFEST and not p.name.startswith(".")
                    and not p.name.startswith(f"{SUPERSEDED_DIR}."))
@@ -1650,7 +1651,14 @@ def _set_results_aside(d: Path, m: dict, t: str, sup: Mapping) -> str | None:
     atomic_write_json(d / MANIFEST, m)
     dst.mkdir()
     for name in names:
-        os.rename(d / name, dst / name)
+        src = d / name
+        # Moving a directory rewrites its "..", which needs its write bit;
+        # a complete run's directories have none (make_readonly).
+        if src.is_dir() and not src.is_symlink():
+            mode = os.stat(src).st_mode
+            if not mode & stat.S_IWUSR:
+                os.chmod(src, mode | stat.S_IWUSR)
+        os.rename(src, dst / name)
         aside["files"].append(name)
         atomic_write_json(d / MANIFEST, m)
     make_readonly(dst)

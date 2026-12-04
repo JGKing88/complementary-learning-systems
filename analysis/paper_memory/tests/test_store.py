@@ -4110,3 +4110,24 @@ def test_the_loader_refuses_an_index_the_store_has_moved_past(tmp_path):
     assert results.table(model="iw").empty
     assert results.runs(run_id=rid16)["status"].tolist() == ["planned"]
     assert while_superseded != before_retirement
+
+
+def test_a_superseded_run_with_a_subdirectory_is_planned_again(tmp_path):
+    """Round 12 item 3a: make_readonly took the write bit off a complete
+    run's subdirectory, and moving a directory rewrites its "..". The
+    set-aside gives it back just before the move; the set-aside directory is
+    read-only after."""
+    f, rid16, fields = _complete_16m(tmp_path)
+    d = store.run_path(rid16)
+    os.chmod(d, os.stat(d).st_mode | stat.S_IWUSR)
+    (d / "traces" / "deep").mkdir(parents=True)
+    (d / "traces" / "deep" / "a.npz").write_bytes(b"trace")
+    store.make_readonly(d)
+    assert not os.stat(d / "traces").st_mode & stat.S_IWUSR
+    _retire_fresh()
+    _new_attempt_writes(f)
+    m = store.plan_run(rid16, "protocol", fields, reason="its parent ran again from u0")
+    aside = Path(m["history"][-1]["results_set_aside"])
+    assert "traces" in m["history"][-2]["results_set_aside"]["files"]
+    assert (aside / "traces" / "deep" / "a.npz").read_bytes() == b"trace"
+    assert not (d / "traces").exists() and store.writable_paths(aside) == []
