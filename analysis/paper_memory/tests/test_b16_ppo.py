@@ -589,14 +589,16 @@ def test_grid_arguments_pass_the_validator_and_set_every_knob(arm, monkeypatch, 
         assert cfg.ckpt_step_targets == [n * 10 ** 6 for n in (1, 2, 4, 8, 16, 32, 64, 128, 160)]
         assert cfg.agent.input_encoded_state == (arm == "xi")
         assert cfg.agent.encoded_state_unit_var == (arm == "xi")
+        assert cfg.ppo.adv_norm_real_steps is True
     final = ppo_grid.train_args(g, "c00", hidden=2048, arm=arm, seed=43,
                                 save_dir=str(tmp_path / "final"), tuning=False)
     cfg, _ = _validated_cfg(final, monkeypatch)
     assert cfg.stop_at_env_steps is None and cfg.agent.hidden_size == 2048 and cfg.seed == 43
-    # The advantage rule: over the whole pool unless the flag is given.
-    assert cfg.ppo.adv_norm_real_steps is False
-    cfg, _ = _validated_cfg(final + ["--adv_norm_real_steps"], monkeypatch)
+    # The arm normalises advantages over real steps, in tuning and final
+    # runs alike; without the flag train_navigate keeps the whole pool.
     assert cfg.ppo.adv_norm_real_steps is True
+    cfg, _ = _validated_cfg([a for a in final if a != "--adv_norm_real_steps"], monkeypatch)
+    assert cfg.ppo.adv_norm_real_steps is False
 
 
 def test_the_budget_must_be_a_step_target(monkeypatch, tmp_path):
@@ -693,6 +695,7 @@ def test_every_run_passes_the_ictx_ppo_train_check(hidden, arm):
     assert len(rs) == 15
     for r in rs:
         assert r["kind"] == "ictx-ppo-train"
+        assert r["argv"].count("--adv_norm_real_steps") == 1, r["run_id"]
         assert ppo_grid.check_run(r) == contract.sha256(), r["run_id"]
 
 
