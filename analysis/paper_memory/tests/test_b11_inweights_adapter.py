@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -74,10 +75,14 @@ def small_model(arm: str = "noxi", seed: int = 0, raw_config=None,
     if arm == "xi":
         with torch.no_grad():
             agent.encoded_state_scale.copy_(torch.linspace(0.5, 2.0, EMBED))
+    # A stand-in for the parent's file: its weights are this small agent's,
+    # and it claims the file's bytes (as InWeightsModel.load would record).
+    sha = store.file_sha256(Path(checkpoint)) if Path(checkpoint).is_file() else None
     return IW.InWeightsModel(cfg=cfg, agent=agent, device="cpu",
                              raw_config=(raw_config if raw_config is not None
                                          else dataclasses.asdict(cfg)),
-                             checkpoint=checkpoint, embed_dim=embed)
+                             checkpoint=checkpoint, embed_dim=embed,
+                             checkpoint_sha256=sha)
 
 
 @pytest.fixture(scope="module")
@@ -826,6 +831,85 @@ def test_iw_run_loads_the_recorded_checkpoint_file(arm):
            (paths.run_dir(rid) / IW.LEARNER_LOG).read_text().splitlines()]
     assert sum(x["phase"] == P.PHASE_STORE for x in log) == 6 and len(log) == 15
     assert store.validate(rid).valid
+
+
+def _rewrite_parent(parent: str, f: str, seed: int) -> str:
+    """A new attempt writes the parent's file again and the parent records
+    the new bytes (the reviewer's probe). Returns the new sha256."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    d = paths.run_dir(parent)
+    for p in (d, d / "ckpts", Path(f)):
+        os.chmod(p, os.stat(p).st_mode | 0o200)
+    torch.manual_seed(seed)
+    other = load_agent(small_cfg("noxi"), None, 0, torch.device("cpu"))
+    torch.save({"agent_state_dict": other.state_dict(),
+                "config": store.read_manifest(parent)["config"]}, f)
+    old, new = None, store.file_sha256(Path(f))
+    pm = store.read_manifest(parent)
+    for e in pm["checkpoints"].values():
+        if Path(e["path"]) == Path(f):
+            old, e["sha256"] = e["sha256"], new
+    assert old is not None and old != new
+    store.atomic_write_json(d / store.MANIFEST, pm)
+    return new
+
+
+def test_the_model_load_hashes_the_bytes_it_loads(tmp_path):
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    cfg = small_cfg()
+    agent = load_agent(cfg, None, 0, torch.device("cpu"))
+    f = tmp_path / "navigate_final.pt"
+    torch.save({"agent_state_dict": agent.state_dict(), "config": dataclasses.asdict(cfg)},
+               f)
+    m = IW.InWeightsModel.load(f, device="cpu")
+    assert m.checkpoint_sha256 == store.file_sha256(f)
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_written_again_after_the_load_is_refused_before_the_run():
+    """The model check compares the loaded bytes' sha256 with the parent's
+    record: a model loaded before the file was written again never runs."""
+    _registered_fake_set()
+    parent = "smoke--T2-iw-pre-noxi-s42"
+    f = smoke_parent(parent, small_cfg("noxi"))
+    model = IW.InWeightsModel.load(f, device="cpu")
+    _rewrite_parent(parent, f, 99)
+    rid = "smoke--T2-iw-naive-pre-noxi-s42@final--3x2--p0"
+    with pytest.raises(P.ParentChanged, match="written again after the load"):
+        IW.iw_run(rid, pretraining=f"{parent}@final", stream=42, protocol_seed=0,
+                  n_arenas=3, episodes=2, model=model,
+                  driver_args=["--grid-config", "R_none", "--device", "cpu"])
+    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_written_again_after_the_check_ends_the_run_parent_changed(monkeypatch):
+    """Written again between the model check and the move to running: the
+    driver's loaded_sha256 check ends the run failed, cause parent_changed,
+    before any episode."""
+    _registered_fake_set()
+    parent = "smoke--T2-iw-pre-noxi-s42"
+    f = smoke_parent(parent, small_cfg("noxi"))
+    model = IW.InWeightsModel.load(f, device="cpu")
+    real = IW.testsets.load
+    new = {}
+
+    def load_then_rewrite(*a, **k):
+        if "sha" not in new:                       # iw_run's first read of the set
+            new["sha"] = _rewrite_parent(parent, f, 99)
+        return real(*a, **k)
+    monkeypatch.setattr(IW.testsets, "load", load_then_rewrite)
+    rid = "smoke--T2-iw-naive-pre-noxi-s42@final--3x2--p0"
+    with pytest.raises(P.ParentChanged, match="written again after the load"):
+        IW.iw_run(rid, pretraining=f"{parent}@final", stream=42, protocol_seed=0,
+                  n_arenas=3, episodes=2, model=model,
+                  driver_args=["--grid-config", "R_none", "--device", "cpu"])
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+    assert m["parent_checkpoint_sha256"] == new["sha"] != model.checkpoint_sha256
+    assert not (paths.run_dir(rid) / store.BLOCKEND).exists()
 
 
 def test_the_command_line_hands_the_driver_flags_through(monkeypatch):
