@@ -364,6 +364,36 @@ decision for Jack):
   history entry lists are as of the scan, and the entry says so: a run that
   moved to running during the scan read the file too and is superseded,
   but is not listed (round 12).
+- Supersession follows forks (round 12 item 6). A paper training of a
+  contract kind with a `pretraining` entry (today only ictx-aided-train)
+  records the file it forked at each move to running, as a protocol run
+  records the one it reads: `parent` (`decode_parent_id`),
+  `parent_checkpoint` (the config's `config_key`, symlinks resolved),
+  `parent_checkpoint_sha256` (the config's `sha256_key`, the sha256 of the
+  bytes the trainer loaded) and `parent_checkpoint_record_time`. The
+  parent must record that file with that sha256 and not be superseded. A
+  fork planned again keeps the record, since its config names the file and
+  its resume point descends from it. `readers_of` returns protocol runs and
+  forks that read the files, and, at any depth, every run that read a
+  recorded checkpoint of such a fork, each with `name` (the retired file it
+  descends from) and `via` (the forks on the way). DependentsExist, the
+  retired entries, the history note and the acknowledgment
+  (`supersede_dependents.runs`) list the whole set. `superseded(m)` is
+  transitive: a run whose parent is itself superseded is superseded, with
+  `via` and `root` (the retirement itself); such a run is checked against
+  its parent's file where it still is, and the contract check reads a
+  retired pretraining file at its kept path (`contract.check(...,
+  kept=store._kept_files(m))`). A running fork ends failed with
+  `ParentRetired` at its next link (TrainingHook.start; RunBusy instead,
+  changing nothing, while another process may still be training it) or
+  at its move to complete. A protocol run that read a superseded training
+  also ends failed at its move to complete, does not start on one, and is
+  not planned on one. A superseded training is not planned again under its
+  id: its config names the retired file by path and sha256, and a
+  different config needs a different id. Today no store call reaches any
+  of this for the aided arm: a fork plans, starts and validates only on a
+  complete decode pretraining, and a complete training is never planned
+  again, so the store never retires a file an aided training forked.
 - A retirement at a training's start (a resume before the file, a start
   from update 0) supersedes the readers without an acknowledgment, since no
   person is there to give one; the retired entries list them and the running
