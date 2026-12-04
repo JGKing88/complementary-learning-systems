@@ -7,17 +7,19 @@
  "registration": {
   "runbook": "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 4.4 (runs, step 4) and 7.4",
   "base_commit": "1771f63",
-  "before_results": "committed before any PPO run of the in-context agent, tuning or final, exists"
+  "before_results": "committed before any PPO run of the in-context agent, tuning or final, exists",
+  "revised": "2026-12-03, on base 4d51d35 and still before any PPO run of the in-context agent exists: both arms tuned, each selecting its own configuration; the pre-registered stage 2; a final run is its own fresh run; training links on any GPU; run ids and save directories (B16 round 6)"
  },
- "note": "The pre-registered tuning grid of the in-context agent's PPO arm (runbook 4.4 runs step 4: 'after a short PPO tuning run on the tuning sets (7.4), the chosen size, without and with xi, seeds 42 and 43, to the cap'). Runbook 7.4 lists the knobs a PPO arm may tune; this grid varies five of them one at a time around Agent-HaSH's own values (the center, c00), three levels each with the center in the middle, so a selected configuration other than the center always sits at an edge of its axis and the edge rule below applies to it. The other tunable knobs are held at Agent-HaSH's values, each with its reason under 'held'. Everything the comparison depends on (reward and shaping, discount and GAE lambda, inputs, the network, the lifetimes, the gate, trial caps, the budget's step targets) is in base_args and is the final runs' own setting; the contract kind ictx-ppo-train checks it. analysis/paper_memory/ppo_grid.py expands the grid into train_navigate argument lists and checks that 'configs' is exactly the one-at-a-time expansion of 'axes'.",
+ "note": "The pre-registered tuning grid of the in-context agent's PPO arm (runbook 4.4 runs step 4: 'after a short PPO tuning run on the tuning sets (7.4), the chosen size, without and with xi, seeds 42 and 43, to the cap'). Runbook 7.4 lists the knobs a PPO arm may tune; this grid varies five of them one at a time around Agent-HaSH's own values (the center, c00), three levels each with the center in the middle, so a selected configuration other than the center always sits at an edge of its axis and the edge rule below applies to it. After that one-axis stage and any extension, stage 2 trains one configuration made of each axis's winner, if it is new. The other tunable knobs are held at Agent-HaSH's values, each with its reason under 'held'. Everything the comparison depends on (reward and shaping, discount and GAE lambda, inputs, the network, the lifetimes, the gate, trial caps, the budget's step targets) is in base_args and is the final runs' own setting; the contract kind ictx-ppo-train checks it. Each arm, noxi and xi, runs the whole grid on its own. analysis/paper_memory/ppo_grid.py expands the grid into train_navigate argument lists, names every run (ppo_grid.runs), applies the selection rule and stage 2 (ppo_grid.tuning_plan), and checks that 'configs' is exactly the one-at-a-time expansion of 'axes'.",
  "model": "ictx",
  "contract_kind": "ictx-ppo-train",
  "learner": "ppo: train_navigate's lifetime stage without sup=1 (updates/ppo.py on each row's lifetime packed into one trajectory by rollout/lifetime.py, returns across trials)",
  "hidden_size": "the pilot's choice at review R2 (runbook 4.4 run 1), 512 or 2048; the grid is the same at either and is run once, at the chosen size",
  "arms": [
+  "noxi",
   "xi"
  ],
- "arms_reason": "Tuned on the xi arm, and the selected configuration is used for both arms, the rule the DAgger pilot uses for the size (runbook 4.4 run 1: chosen with xi, used without and with). Tuning each arm separately doubles the trainings.",
+ "arms_reason": "The PPO arm is noxi and xi only (runbook 4.4 step 4). Each arm runs the whole grid, the edge rule and stage 2 on its own and selects its own configuration by the selection rule; an arm's final runs use its own selection. The size is not tuned here: both arms use the pilot's (runbook 4.4 run 1).",
  "training_seeds": [
   42
  ],
@@ -34,7 +36,8 @@
    200
   ]
  },
- "seeds_reason": "Runbook 7.4's two tuning seeds per configuration are the two tuning protocol seeds, as in the in-weights grid; each configuration trains once, with seed 42 on stream 42, and is scored on stream 42's tuning sets (protocol seeds 9001 and 9002, held-out half, runbook D9). The selected configuration's final seed-42 run repeats its tuning run's first 16M steps.",
+ "seeds_reason": "Runbook 7.4's two tuning seeds per configuration are the two tuning protocol seeds, as in the in-weights grid; each configuration trains once, with seed 42 on stream 42, and is scored on stream 42's tuning sets (protocol seeds 9001 and 9002, held-out half, runbook D9). A final run is its own fresh run from step 0 at the selected configuration: it neither continues nor repeats a tuning run.",
+ "gpu": "Training links ask for any GPU, with no A100 pin, on ou_bcs_normal and pi_fiete, which do not preempt (runbook 8.2). The same seed gives different numbers on an H100 and an A100 from the first update (B16 measured it), so no run is expected to match another bit for bit across GPU types.",
  "budget": {
   "env_steps": "16M",
   "flag": [
@@ -45,11 +48,20 @@
   "reason": "Agent-HaSH's whole training (1,000 updates, about 16M environment steps) and a tenth of the 160M cap; 16M is one of the nine step targets, so the tuning point is a checkpoint every final run also saves. --stop_at_env_steps ends the run there while the config keeps the final runs' step targets and stop_at_last_step_target, which the contract checks."
  },
  "selection": {
+  "margin": 0.02,
+  "pin_window": 0.1,
   "primary": "ACC at 10 arenas (success on every arena at the end of the protocol, plan 2.7), averaged over schedules 100 and 200 and tuning protocol seeds 9001 and 9002: four protocol runs of navigate_s16M.pt per configuration, with the contract's evaluation settings (sampled actions).",
-  "ties": "Configurations within 0.02 of the best primary score (the plan's flatness margin) are tied. Among them the highest P (success on each arena at the end of its own block, plan 2.7), averaged the same way; if still within 0.02, the lowest mean pin_step_frac in lifetime_ppo.jsonl over the last 10 percent of the run's updates (runbook D7); then the center c00 if it is among them; then the lowest configuration id.",
+  "ties": "Configurations within 0.02 of the best primary score (the plan's flatness margin) are tied. Among them the highest P (success on each arena at the end of its own block, plan 2.7), averaged the same way; if still within 0.02, the lowest mean pin_step_frac in lifetime_ppo.jsonl over the last 10 percent of the run's updates (runbook D7); then the center c00 if it is among them; then the lowest configuration id, ids compared as strings (so c02 before c02x before cmb). The same rule picks each axis's winner in stage 2 and picks between stage 2's configuration and the one-axis stage's selection.",
   "reporting": "Every configuration's scores are reported; none is dropped or rerun except after an infrastructure failure, with the same config and seed."
  },
  "edge_rule": "Runbook 7.4: if the selected configuration is not the center, its value is the lowest or highest level of its axis; that axis gets one more configuration, at the axis's 'extend' value on that side with every other knob at the center, trained and scored the same way, once. Selection is then redone over all configurations by the same rule. An edge whose 'extend' is null cannot extend (its 'extend_note' says why) and is recorded as selected at the edge.",
+ "stage_2": {
+  "id": "cmb",
+  "after": "the one-axis stage and the edge rule's extension, if there is one",
+  "rule": "Each axis's winner is the selection rule applied to that axis's configurations alone: the center c00, the axis's two other levels, and the extension if the edge rule added one on that axis. Configuration cmb takes each axis's winning value. It is trained and scored the same way, once, only if its values differ from every configuration the arm has already run (when at most one axis's winner is off the center, cmb is the center or that axis's configuration and is not run).",
+  "selection": "The arm's final selection is the selection rule applied to two configurations: cmb and the configuration the one-axis stage selected after the edge rule. Without cmb it is the one-axis stage's selection.",
+  "after_stage_2": "nothing: no extension follows stage 2, and its selection is final"
+ },
  "encoder": "/orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt",
  "stream_file": "streams/stream_{seed}.jsonl.gz",
  "base_args": [
@@ -365,7 +377,7 @@
   }
  },
  "not_knobs": {
-  "freeze_log_std": "Runbook 7.4 lists 'the initial log standard deviation and whether it learns'. Under the contract's head (action_polar with state_dependent_std) the spreads are heads of the state, and policy/polar_head.py's _spread_param ignores freeze_log_std for a state-dependent spread, so 'whether it learns' cannot be set without changing the frozen head. base_args passes --no-freeze_log_std, Agent-HaSH's.",
+  "freeze_log_std": "Runbook 7.4 lists 'the initial log standard deviation and whether it learns'. The frozen polar head (runbook 0.4, decision of 12-02: the head frozen for every model, its initial spread tunable only for PPO arms) overrides 7.4's 'whether it learns'. Under the contract's head (action_polar with state_dependent_std) the spreads are heads of the state, and policy/polar_head.py's _spread_param ignores freeze_log_std for a state-dependent spread, so 'whether it learns' cannot be set without changing the frozen head. base_args passes --no-freeze_log_std, Agent-HaSH's.",
   "init_log_std": "The polar head does not read it: its spreads start at init_log_kappa (the heading, an axis here) and init_speed_nu (the speed, frozen by the contract). base_args passes Agent-HaSH's -1.8."
  },
  "configs": [
@@ -491,11 +503,28 @@
    }
   }
  ],
+ "runs": {
+  "thread": "T4",
+  "kind": "training",
+  "tuning_model": "ictx-gru{hidden}-ppo-{config}",
+  "final_model": "ictx-gru{hidden}-ppo",
+  "final_seeds": [
+   42,
+   43
+  ],
+  "save_dir": "ckpts",
+  "tuning_checkpoint": "16M",
+  "note": "Run ids follow the store's grammar {thread}-{model}-{arm}-s{seed}. A tuning training is T4-ictx-gru{hidden}-ppo-{config}-{arm}-s42, with {config} c00 to c10, an extension such as c02x, or cmb; its four tuning protocol runs are {training}@16M--10x{schedule}--p{protocol seed}. A final training is T4-ictx-gru{hidden}-ppo-{arm}-s{seed}, seeds 42 and 43 to the cap (runbook 4.4 step 4), at the arm's selected configuration. Every training saves to <run directory>/ckpts and passes --pm_run_dir <run directory>; ppo_grid.runs gives each run's id, contract kind and train_navigate arguments."
+ },
  "counts": {
   "axes": 5,
   "configs": 11,
-  "trainings": 11,
-  "protocol_runs": 44,
-  "extensions_at_most": 1
+  "arms": 2,
+  "trainings_per_arm_at_most": 13,
+  "protocol_runs_per_arm_at_most": 52,
+  "trainings_at_most": 26,
+  "protocol_runs_at_most": 104,
+  "extensions_per_arm_at_most": 1,
+  "stage_2_per_arm_at_most": 1
  }
 }
