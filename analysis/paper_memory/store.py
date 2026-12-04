@@ -418,9 +418,10 @@ def write_into_run(run: str | os.PathLike, name: str, write) -> Path:
     """Write ``name`` into a run directory, read-only or not.
 
     For the store's sanctioned writers into a complete run: the validator's
-    verdict in the manifest, ``pm score``'s summary.json and the trainer's
-    last heartbeat (state complete, ``TrainingHook.finish``). The directory
-    gets its owner's write bit for the rename and loses it again after.
+    verdict in the manifest, ``pm score``'s summary.json, the trainer's last
+    heartbeat (state complete, ``TrainingHook.finish``) and a contract
+    re-stamp (``reinstall_contract``). The directory gets its owner's write
+    bit for the rename and loses it again after.
     """
     d = run_path(run)
     mode = os.stat(d).st_mode
@@ -2682,11 +2683,19 @@ def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) ->
     return m
 
 
+# History entries that record something at the run's current status
+# without moving it: a refused start's rename (``retired_rename_refused``)
+# and a contract re-stamp (``contract_restamped``, ``reinstall_contract``).
+NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped")
+
+
 def _failure_of(m: Mapping) -> dict:
     """The failure a resume mark answers: the run's last history entry, not
-    counting refused starts (``retired_rename_refused``), which leave the
-    failure the mark answered in place."""
-    last = next((e for e in reversed(m["history"]) if "retired_rename_refused" not in e),
+    counting refused starts (``retired_rename_refused``) and contract
+    re-stamps (``contract_restamped``), which leave the failure the mark
+    answered in place."""
+    last = next((e for e in reversed(m["history"])
+                 if not any(k in e for k in NOTE_ENTRIES)),
                 m["history"][-1])
     return {"status": last.get("status"), "time": last.get("time"),
             "reason": last.get("reason")}
@@ -4590,6 +4599,177 @@ def _mark_warnings(d: Path, m: Mapping) -> list[str]:
 def all_runs() -> list[Path]:
     d = paths.runs_dir()
     return sorted(p for p in d.iterdir() if p.is_dir()) if d.exists() else []
+
+
+# ---------------------------------------------------------------------------
+# pm contract reinstall (round 13 item 15)
+# ---------------------------------------------------------------------------
+
+def contract_recheck(m: Mapping) -> list[str]:
+    """Every way run ``m``'s config breaks the tree's contract, [] if none:
+    under its recorded kind (``contract.mismatches``, and the kind's model
+    against the run id's, as ``contract.check`` does, without comparing the
+    store's installed copy); for a registered training (no kind), the
+    contract's groups for its model (``contract.model_mismatches``, as
+    ``register_finished_training`` checks it). A run with neither has
+    nothing to check. The contract compares every pinned value a config
+    holds, and a run's config holds every value it used, so [] means each
+    value the run used is one the contract allows."""
+    rid = parse_run_id(m["run_id"])
+    family = model_family(rid.model)
+    ckind = (m.get("contract") or {}).get("kind")
+    try:
+        if ckind is not None:
+            kinds = contract.load()["kinds"]
+            out = []
+            if ckind in kinds and kinds[ckind]["model"] != family:
+                out.append(f"kind {ckind} is a {kinds[ckind]['model']} kind, but the run "
+                           f"id names model {family}")
+            return out + [str(x) for x in contract.mismatches(
+                ckind, m["arm"], m["config"], kept=_kept_files(m))]
+        if m.get("registered"):
+            return [str(x) for x in contract.model_mismatches(family, m["arm"], m["config"])]
+    except contract.ContractError as exc:
+        return list(exc.problems)
+    return []
+
+
+def _registry_difference(store_reg: Path, repo_reg: Path) -> str | None:
+    """How the store's test-set registry differs from git's, or None."""
+    a, b = contract.load_registry(store_reg), contract.load_registry(repo_reg)
+    if contract._dump_registry(a) == contract._dump_registry(b):
+        return None
+    ka = {json.dumps(e, sort_keys=True) for e in a.get("entries", [])}
+    kb = {json.dumps(e, sort_keys=True) for e in b.get("entries", [])}
+    return (f"the store's test-set registry {store_reg} differs from git's {repo_reg}: "
+            f"entries only in the store {sorted(ka - kb)}, only in git {sorted(kb - ka)}")
+
+
+def reinstall_contract(reason: str, apply: bool = False) -> dict:
+    """Install the tree's contract in a store that holds another one, and
+    re-stamp the runs it still covers (`pm contract reinstall --reason TEXT
+    [--apply]`). Returns the report; with ``apply`` False (the default)
+    nothing is written.
+
+    a. The installed contract_v1.json and its hash file move into
+       ``contract/retired/<old sha256>_<UTC>/`` (never deleted), and
+       ``contract.install`` installs the tree's copy. The test-set registry
+       is left alone; if the store's copy differs from git's it refuses
+       (StoreError, naming the entries that differ) before anything moves.
+    b. Every run whose manifest names another contract sha256 is checked
+       against the tree's contract under its recorded kind
+       (``contract_recheck``). One that passes, every value it used still
+       allowed, is re-stamped: ``manifest.contract.sha256`` becomes the new
+       sha256, and a history entry at its current status names the old and
+       new sha256, the reason, who and when (``contract_restamped``). A
+       registered T1 training keeps ``registered`` and its file hashes. A
+       read-only run directory gets its write bit for the write and loses
+       it again (``write_into_run``), as the validator's write does. Each
+       manifest is read again just before its write and written from that
+       read, so a write made since (a verdict) is kept; a run whose status,
+       config or contract changed since the check is skipped and reported.
+       A run that fails is left as it is and listed as needing a rerun
+       under the new contract (runbook §0.4, 12-02: a run made under the
+       draft is rerun if a value it used changes).
+    c. The index is rebuilt (with the smoke and regression runs if the old
+       index held them).
+
+    Refused with ``apply`` (StoreError, nothing written) while any run is
+    running, since its trainer or driver writes its manifest. Running it
+    again after a part-way apply finishes the job: a contract already
+    installed is not moved, and runs already re-stamped are not touched.
+    An unreadable manifest is reported and left alone.
+    """
+    if not (isinstance(reason, str) and reason.strip()):
+        raise StoreError("reinstalling the contract needs a reason")
+    reason = reason.strip()
+    new = contract.sha256()                     # the tree's file is the frozen one
+    inst = contract.installed_path()
+    hfile = inst.parent / contract.HASH_NAME
+    diff = _registry_difference(contract.registry_path(), contract.repo_registry_path())
+    if diff is not None and contract.registry_path().exists():
+        raise StoreError(f"{diff}. reinstall leaves the registry alone, so it refuses; "
+                         "reconcile the two copies first")
+    old = file_sha256(inst) if inst.exists() else None
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    retired_dir = None
+    moves: list[tuple[str, str]] = []
+    if old is not None and old != new:
+        retired_dir = paths.contract_dir() / "retired" / f"{old}_{stamp}"
+        moves = [(str(f), str(retired_dir / f.name)) for f in (inst, hfile) if f.exists()]
+    report = {"apply": bool(apply), "reason": reason, "installed_sha256": old,
+              "new_sha256": new, "moves": moves, "install": old != new,
+              "restamped": [], "reruns": [], "running": [], "skipped": [],
+              "unreadable": [], "current": 0, "index": None}
+    checked = {}
+    for d in all_runs():
+        try:
+            m = read_manifest(d)
+        except (StoreError, ValueError, OSError) as exc:
+            report["unreadable"].append({"run_id": d.name, "why": str(exc)})
+            continue
+        was = (m.get("contract") or {}).get("sha256")
+        if was == new:
+            report["current"] += 1
+            continue
+        row = {"run_id": m["run_id"], "status": m["status"], "from": was,
+               "kind": (m.get("contract") or {}).get("kind")}
+        if m["status"] == "running":
+            report["running"].append(row)
+            continue
+        problems = contract_recheck(m)
+        if problems:
+            report["reruns"].append({**row, "problems": problems})
+        else:
+            report["restamped"].append(row)
+            checked[m["run_id"]] = m
+    if not apply:
+        return report
+    if report["running"]:
+        raise StoreError(f"{len(report['running'])} run(s) are running "
+                         f"({[r['run_id'] for r in report['running']][:5]}); their "
+                         "trainers write their manifests, so reinstall --apply waits until "
+                         "none is. Nothing was written")
+    for src, dst in moves:
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dst)
+    contract.install()                  # writes only what is missing or not the tree's
+    t = now_iso()
+    who = _who()
+    done = []
+    for row in report["restamped"]:
+        d = paths.run_dir(row["run_id"])
+        before = checked[row["run_id"]]
+        try:
+            now = read_manifest(d)
+        except (StoreError, ValueError, OSError) as exc:
+            report["skipped"].append({**row, "why": f"its manifest cannot be read now ({exc})"})
+            continue
+        changed = [k for k in ("status", "config_hash", "contract")
+                   if now.get(k) != before.get(k)]
+        if changed:
+            report["skipped"].append({**row, "why": f"its {', '.join(changed)} changed since "
+                                      "the check; run the reinstall again"})
+            continue
+        now["contract"] = dict(now["contract"], sha256=new)
+        now["history"].append({
+            "status": now["status"], "time": t, "job": None, "env_steps": None,
+            "reason": (f"contract reinstalled: its config passes contract {new} under its "
+                       f"kind, so it is re-stamped from {row['from']}: {reason}"),
+            "contract_restamped": {"from": row["from"], "to": new, "reason": reason,
+                                   "by": who, "time": t,
+                                   "retired_to": None if retired_dir is None
+                                   else str(retired_dir)}})
+        write_into_run(d, MANIFEST, lambda p, m=now: atomic_write_json(p, m))
+        done.append(row)
+    report["restamped"] = done
+    nonpaper = False
+    if index_path().exists():
+        import csv
+        with open(index_path(), newline="") as f:
+            nonpaper = any(r.get("kind") in NONPAPER_KINDS for r in csv.DictReader(f))
+    report["index"] = str(write_index(nonpaper=nonpaper))
+    return report
 
 
 # ---------------------------------------------------------------------------
