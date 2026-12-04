@@ -1381,10 +1381,24 @@ def test_squeue_lists_an_ended_job_for_minutes_and_that_reads_as_gone(monkeypatc
     assert store._slurm_job_alive(None) is None
 
 
+class _NoGPU:
+    """Stands in for store._GPU, so a heartbeat on a GPU node does not call
+    nvidia-smi through the subprocess.run a test has stubbed for squeue."""
+
+    def name(self):
+        return None
+
+    def stats(self):
+        return {}
+
+
 def test_a_quick_resubmission_after_the_job_ended_starts(monkeypatch):
     """The watchdog's cancel-and-resubmit: the old job's heartbeat says
-    running a minute ago, and squeue still lists the job as CANCELLED."""
+    running a minute ago, and squeue still lists the job as CANCELLED. The
+    GPU sampler is stubbed (round 13 item 5): on a GPU node it calls
+    nvidia-smi through the stubbed subprocess.run, which takes only squeue."""
     import time
+    monkeypatch.setattr(store, "_GPU", _NoGPU)
     contract.install()
     rid = "smoke--T0-toy-noxi-s7"
     store.plan_run(rid, "smoke", {"config": {"anything": 1}})
