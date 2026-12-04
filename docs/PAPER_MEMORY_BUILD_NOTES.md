@@ -890,7 +890,24 @@ reviewer's six survivors) killed all 19.
   refusal of the wrong or a dirty commit names the parts' commit and
   snapshot.
 
-**B14 round 4: tests.** ROUND4_TESTS
+**B14 round 4: tests.** B14 has 126 tests (65 in `test_b14_incontext.py`,
+22 in `test_b14_store.py`, 39 in `test_b14_probe.py`); B11's file has 101.
+On the login node, with PM_ROOT and CLS_RUNS exported to scratch, the B14
+files, B11's, test_launcher, test_xi_tables, test_store and test_protocol
+(not slow): 729 passed, 1 skipped (needs a GPU), and the scratch store was
+empty afterwards. test_layering: 4 failed, 29 passed, the same violations
+line for line as 40387f7, none in paper_memory. The mutation run
+(`run_r4_mutants.py` on a copy of fd9e9bb, 10 mutants: both drivers'
+round 3 order, the DESIGN text, three private accesses, `git_code` bound at
+import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
+10.
+
+**B14 round 4: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | both protocol drivers end a planned run parent_changed right after the plan, before the model load, the ξ load and the scaffold check | a parent run again with another scaffold would otherwise end its downstream runs refused, left planned on a stale sha256 | a few lines per driver |
+| 12-04 | `protocol` and `store` keep public names (`git_code`, `sigterm_handler`, `stop`, `play`, `Killed`, `flatten`) that call the private ones | other drivers then need no private attribute access, and tests that patch the private names keep working | none |
 
 ## Run ids, parents and the store (B4, B5)
 
