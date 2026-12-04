@@ -323,7 +323,9 @@ decision for Jack):
   the new attempt with a reason (`pm plan --rerun RUN --reason TEXT`), the
   one exception to "a complete run is never redone". Every file in its run
   directory but the manifest moves into `superseded.<UTC time>/` there,
-  read-only, logged file by file in a history entry at the old status
+  read-only (a subdirectory gets its owner write bit back just before its
+  move, since the rename rewrites its `..`), logged file by file in a
+  history entry at the old status
   (`results_set_aside: {to, files}`); the planned entry has `superseded`,
   `by`, the old `validation` and `results_set_aside`. The parent must record
   the file anew first.
