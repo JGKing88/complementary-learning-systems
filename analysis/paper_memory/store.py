@@ -4655,6 +4655,26 @@ def _registry_difference(store_reg: Path, repo_reg: Path) -> str | None:
             f"entries only in the store {sorted(ka - kb)}, only in git {sorted(kb - ka)}")
 
 
+def _revalidate(run_ids: list[str]) -> list[dict]:
+    """Validate each ended run of ``run_ids`` again and write its verdict
+    (``validate(write=True)``), so the index and the loader count it under
+    the contract now installed; one row per run: its id, the verdict, the
+    problems and whether the verdict was written (not if the manifest
+    changed meanwhile). A run that is not ended now is left out."""
+    out = []
+    for rid in dict.fromkeys(run_ids):
+        try:
+            if read_manifest(rid)["status"] not in ("complete", *STOPPED):
+                continue
+        except (StoreError, ValueError, OSError):
+            continue
+        v = validate(rid, write=True)
+        out.append({"run_id": rid, "valid": v.valid, "problems": v.problems,
+                    "written": not any("the verdict was not written" in w
+                                       for w in v.warnings)})
+    return out
+
+
 def reinstall_contract(reason: str, apply: bool = False) -> dict:
     """Install the tree's contract in a store that holds another one, and
     re-stamp the runs it still covers (`pm contract reinstall --reason TEXT
@@ -4681,8 +4701,13 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
        A run that fails is left as it is and listed as needing a rerun
        under the new contract (runbook §0.4, 12-02: a run made under the
        draft is rerun if a value it used changes).
-    c. The index is rebuilt (with the smoke and regression runs if the old
-       index held them).
+    c. Every ended run it checked, re-stamped or listed for a rerun, is
+       validated again and gets the verdict in its manifest
+       (``_revalidate``), so a rerun no longer counts as valid; so does an
+       ended run re-stamped by an earlier pass whose verdict names another
+       contract. The report's ``validated`` lists each verdict.
+    d. The index is rebuilt (with the smoke and regression runs if the old
+       index held them), after the verdicts.
 
     Refused with ``apply`` (StoreError, nothing written) while any run is
     running, since its trainer or driver writes its manifest. Running it
@@ -4710,8 +4735,9 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
     report = {"apply": bool(apply), "reason": reason, "installed_sha256": old,
               "new_sha256": new, "moves": moves, "install": old != new,
               "restamped": [], "reruns": [], "running": [], "skipped": [],
-              "unreadable": [], "current": 0, "index": None}
+              "unreadable": [], "current": 0, "validated": [], "index": None}
     checked = {}
+    stale_verdicts = []
     for d in all_runs():
         try:
             m = read_manifest(d)
@@ -4721,6 +4747,10 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         was = (m.get("contract") or {}).get("sha256")
         if was == new:
             report["current"] += 1
+            # Re-stamped by an earlier pass that stopped before its verdicts.
+            if (m["status"] in ("complete", *STOPPED) and
+                    (m.get("validation") or {}).get("contract_sha256") not in (None, new)):
+                stale_verdicts.append(m["run_id"])
             continue
         row = {"run_id": m["run_id"], "status": m["status"], "from": was,
                "kind": (m.get("contract") or {}).get("kind")}
@@ -4773,6 +4803,8 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         write_into_run(d, MANIFEST, lambda p, m=now: atomic_write_json(p, m))
         done.append(row)
     report["restamped"] = done
+    report["validated"] = _revalidate(
+        [r["run_id"] for r in [*done, *report["reruns"]]] + stale_verdicts)
     nonpaper = False
     if index_path().exists():
         import csv
