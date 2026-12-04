@@ -1,0 +1,159 @@
+# T2's two pretrainings (runbook §4.2 runs step 1, §1 order step 2), seed 42
+# on stream 42, without and with xi:
+#   T2-iw-pre-<arm>-s42  B9's native pretraining (contract kind iw-pretrain),
+#                        to the 160M cap; "flat" is judged later from protocol
+#                        runs on its step-target checkpoints, so it runs to
+#                        the cap unless a person stops it.
+#   T2-iw-ahc-<arm>-s42  B12's transplanted Agent-HaSH controller (contract
+#                        kind iw-transplant): one short link that writes the
+#                        zero-update navigate_final.pt and ends complete at 0
+#                        env steps. The store needs it as a run: the protocol
+#                        runs started from Agent-HaSH's controller (§4.2 runs
+#                        step 6) read T2-iw-ahc-<arm>-s42@final.
+# Flags: B9's commands.sh (smoke/pm_build/B9/commands.sh, BASE, NOXI, XI,
+# TARGETS, B12) without the flags the launcher sets for every link (--device,
+# --save_dir, --pm_run_dir, --resume_every, --exit_before_slurm_end_min),
+# which come from the profile train-iw. --arena_stream is the store's stream
+# file for seed 42; the store refuses any other.
+tranche: T2-iw-pretrain-s42
+profile: train-iw
+note: T2 pretrainings, seed 42 (runbook 4.2 runs step 1)
+runs:
+  - training: T2-iw-pre-noxi-s42
+    contract_kind: iw-pretrain
+    note: native pretraining without xi, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn --rnn_nonlinearity relu
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --log_kappa_min -1.0
+      --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05 --dir_soft 0.05
+      --schedule lifetime:200000,envs=1,k=1,sup=1,beta=0
+      --lifetime_order stream --teacher_mode goal --label_speed_frac 0.9
+      --sup_value_targets ppo
+      --batch_envs 8 --steps_per_rollout 100 --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --lr 3e-4 --n_minibatches 1 --sup_epochs 2 --gamma 0.99 --gae_lambda 0.95
+      --ckpt_every 0
+      --eval_every 250 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 10
+      --no-input_encoded_state
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+  - training: T2-iw-pre-xi-s42
+    contract_kind: iw-pretrain
+    note: native pretraining with xi, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn --rnn_nonlinearity relu
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --log_kappa_min -1.0
+      --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05 --dir_soft 0.05
+      --schedule lifetime:200000,envs=1,k=1,sup=1,beta=0
+      --lifetime_order stream --teacher_mode goal --label_speed_frac 0.9
+      --sup_value_targets ppo
+      --batch_envs 8 --steps_per_rollout 100 --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --lr 3e-4 --n_minibatches 1 --sup_epochs 2 --gamma 0.99 --gae_lambda 0.95
+      --ckpt_every 0
+      --eval_every 250 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 10
+      --input_encoded_state --encoded_state_unit_var --encoded_state_last
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+  - training: T2-iw-ahc-noxi-s42
+    contract_kind: iw-transplant
+    note: Agent-HaSH's seed-42 controller transplanted, without xi; trains nothing
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn --rnn_nonlinearity relu
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --log_kappa_min -1.0
+      --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05 --dir_soft 0.05
+      --schedule lifetime:200000,envs=1,k=1,sup=1,beta=0
+      --lifetime_order stream --teacher_mode goal --label_speed_frac 0.9
+      --sup_value_targets ppo
+      --batch_envs 8 --steps_per_rollout 100 --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --lr 3e-4 --n_minibatches 1 --sup_epochs 2 --gamma 0.99 --gae_lambda 0.95
+      --ckpt_every 0
+      --eval_every 250 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 10
+      --no-input_encoded_state
+      --warm_start_controller /orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt
+      --warm_start_only
+  - training: T2-iw-ahc-xi-s42
+    contract_kind: iw-transplant
+    note: Agent-HaSH's seed-42 controller transplanted, with xi at zero; trains nothing
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn --rnn_nonlinearity relu
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --log_kappa_min -1.0
+      --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05 --dir_soft 0.05
+      --schedule lifetime:200000,envs=1,k=1,sup=1,beta=0
+      --lifetime_order stream --teacher_mode goal --label_speed_frac 0.9
+      --sup_value_targets ppo
+      --batch_envs 8 --steps_per_rollout 100 --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --lr 3e-4 --n_minibatches 1 --sup_epochs 2 --gamma 0.99 --gae_lambda 0.95
+      --ckpt_every 0
+      --eval_every 250 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 10
+      --input_encoded_state --encoded_state_unit_var --encoded_state_last
+      --warm_start_controller /orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt
+      --warm_start_only

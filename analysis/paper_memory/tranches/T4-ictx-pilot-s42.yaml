@@ -1,0 +1,94 @@
+# T4's pilot (runbook §4.4 runs step 1, §1 order step 2): hidden 512 and
+# 2048, with xi, seed 42 on stream 42, "until the curriculum reaches 10
+# arenas or 48 hours pass". Its own ids, not the main arm's seed-42 xi
+# trainings: the plan counts "2 + 4 trainings" (pilot, then the chosen size
+# without and with xi, 2 seeds) and runbook §10 "2 pilots; 4 main"; and the
+# pilot's --stop_at_gate_n 10 is a config field (not a store segment field),
+# so a main arm that runs to the cap could not continue it under one id.
+#
+# Stops: the trainer's --stop_at_gate_n 10 ends the run complete (TRAINING_DONE)
+# once the curriculum gate has held at 10 arenas for a full window of 200
+# lifetimes; --stop_at_last_step_target ends it at 160M env steps, which
+# B13's rates put at about 40 to 45 h of training (runbook §0.2). Nothing in
+# the trainer or the launcher stops at 48 h of wall time: if the pilot has
+# done neither by then, a person scancels its live link (pm-<run id>); the
+# link reads that as no time limit and submits no next link, and the run
+# stays running at its resume point, so its step-target checkpoints can
+# still be tested (an @final cannot, since no navigate_final.pt is written).
+#
+# Flags: B13's pilot command (smoke/pm_build/B13/pilot_cmd.sh) with the
+# store's stream file for seed 42, without the flags the launcher sets for
+# every link (--device, --save_dir, --pm_run_dir, --resume_every,
+# --exit_before_slurm_end_min), which come from the profile train-ictx.
+# Width 2048 runs at --sup_accum_chunks 2 (B13 job 31374328: two passes of 8
+# peak at 66,155 MiB; one pass of 16 asks 67.7 GiB more than is free) and
+# with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True: B13's 66 GB is one
+# update, and B15's aided arm at the same width and accumulation ran out of
+# memory at u2 from fragmentation without it (job 31502149, 35 GiB reserved
+# but unallocated) and peaked at 69.9 GB with it (job 31522307).
+tranche: T4-ictx-pilot-s42
+profile: train-ictx
+note: T4 pilot, hidden 512 and 2048, with xi, seed 42 (runbook 4.4 runs step 1)
+runs:
+  - training: T4-ictx-gru512-pilot-xi-s42
+    contract_kind: ictx-train
+    note: pilot at hidden 512; stops at gate 10, 160M, or a person's scancel at 48 h
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --input_encoded_state --encoded_state_unit_var
+      --hidden_size 512 --num_rnn_layers 3 --rnn_cell gru --sup_accum_chunks 1
+      --batch_envs 8 --n_minibatches 1 --sup_epochs 2 --steps_per_rollout 200 --lr 3e-4
+      --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --schedule lifetime:5000,envs=10,k=10,sup=1,beta=0
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+      --ckpt_every 0 --stop_at_gate_n 10
+      --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 1
+  - training: T4-ictx-gru2048-pilot-xi-s42
+    contract_kind: ictx-train
+    note: pilot at hidden 2048, accumulation 2; stops at gate 10, 160M, or a person's scancel at 48 h
+    env:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --input_encoded_state --encoded_state_unit_var
+      --hidden_size 2048 --num_rnn_layers 3 --rnn_cell gru --sup_accum_chunks 2
+      --batch_envs 8 --n_minibatches 1 --sup_epochs 2 --steps_per_rollout 200 --lr 3e-4
+      --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --schedule lifetime:5000,envs=10,k=10,sup=1,beta=0
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+      --ckpt_every 0 --stop_at_gate_n 10
+      --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 1
