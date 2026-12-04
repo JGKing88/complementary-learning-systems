@@ -19,10 +19,15 @@ A superseded run (its parent retired the checkpoint it read; the index's
 ``superseded`` column holds why) is never counted: ``runs`` drops it unless
 called with ``include_superseded=True``, ``blockend``, ``per_update`` and
 ``summary`` refuse it (store.Superseded) unless called so, and ``table``
-always leaves it out. Since a
-complete run can become superseded after the index was written, ``table``
-checks each run it returns against its parent's manifest and raises
-StaleIndex when the index missed one.
+always leaves it out.
+
+The index can fall behind the store. ``runs`` reads the manifest of each
+row that matches its filters and checks the ``superseded`` column against
+the parent's manifest now (``store.superseded_reason``); ``table`` also
+checks that each run it returns is still complete and validated, with a
+summary. Either raises StaleIndex, naming `pm index` and every run that
+differs, before it loads anything, so a figure fails at its first call and
+never silently loses or gains a run.
 """
 from __future__ import annotations
 
@@ -48,7 +53,44 @@ def index_sha256() -> str:
 
 class StaleIndex(store.StoreError):
     """The index says something the store no longer does (a run superseded
-    since it was written, or a column it lacks); rebuild it with `pm index`."""
+    since it was written or no longer superseded, a run ``table`` counts
+    that is no longer complete and validated, or a column it lacks); rebuild
+    it with `pm index`."""
+
+
+def _stale(problems: list[str]) -> StaleIndex:
+    return StaleIndex(f"the index differs from the store for {len(problems)} run(s); "
+                      "rebuild it with `pm index`: " + "; ".join(problems))
+
+
+def _check_superseded(df) -> dict[str, dict]:
+    """Read the manifest of each row of ``df`` (but rows the index wrote as
+    unreadable) and compare its ``superseded`` column with the store now.
+    Returns the manifests by run id; StaleIndex naming every row that
+    differs or whose manifest cannot be read now."""
+    import pandas as pd
+
+    parents: dict = {}
+    manifests, problems = {}, []
+    for rid, was, status in zip(df["run_id"], df["superseded"], df["status"]):
+        if status == "unreadable":
+            continue
+        try:
+            m = store.read_manifest(rid)
+        except (store.StoreError, OSError, ValueError) as exc:
+            problems.append(f"{rid}: its manifest cannot be read now ({exc})")
+            continue
+        manifests[rid] = m
+        why = store.superseded_reason(m, parents)
+        was = None if pd.isna(was) else was
+        if why is not None and was is None:
+            problems.append(f"{rid}: {why}, after the index was written")
+        elif why is None and was is not None:
+            problems.append(f"{rid}: the index says it is superseded ({was}), and it is "
+                            f"no longer (it is {m.get('status')} now)")
+    if problems:
+        raise _stale(problems)
+    return manifests
 
 
 def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
@@ -59,8 +101,16 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
     schedule too, since it may be "k10pass"). Smoke and regression runs are
     dropped unless ``nonpaper``; with it they are kept whatever their final
     flag, like every other run (``runs`` filters only on what it is given).
-    Superseded runs are dropped unless ``include_superseded``.
+    Superseded runs are dropped unless ``include_superseded``. Each row that
+    matches the filters is checked against the store first
+    (``_check_superseded``): StaleIndex if the index missed a supersession
+    or marks a run that is no longer superseded.
     """
+    return _runs(nonpaper, include_superseded, filters)[0]
+
+
+def _runs(nonpaper: bool, include_superseded: bool, filters: dict):
+    """``runs`` and the manifests it read, by run id."""
     import pandas as pd
 
     path = store.index_path()
@@ -76,8 +126,6 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
                          "it); rebuild it with `pm index`")
     if not nonpaper:
         df = df[~df["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)]
-    if not include_superseded:
-        df = df[df["superseded"].isna()]
     unknown = set(filters) - set(df.columns)
     if unknown:
         raise KeyError(f"no index columns {sorted(unknown)}")
@@ -90,8 +138,11 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
         else:
             values = [str(v) for v in values]
         df = df[df[col].isin(values).fillna(False).astype(bool)]
+    manifests = _check_superseded(df)
+    if not include_superseded:
+        df = df[df["superseded"].isna()]
     df.attrs["index_sha256"] = index_sha256()
-    return df.reset_index(drop=True)
+    return df.reset_index(drop=True), manifests
 
 
 def _not_superseded(run_id: str, include_superseded: bool) -> None:
@@ -125,8 +176,10 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     """Tidy rows for a figure: one row per run, metric and position.
 
     Only complete, validated, not superseded protocol runs with a summary
-    (StaleIndex if a run the index counts is superseded since; rebuild it
-    with `pm index`), and only test-set runs (final True, no grid point): a
+    (StaleIndex, before anything is loaded, if a run the index counts is
+    superseded since, or is no longer complete, validated valid or with a
+    summary; rebuild it with `pm index`), and only test-set runs (final
+    True, no grid point): a
     tuning run is in the table only with
     ``tuning=True``, which drops that filter. With ``nonpaper``, complete,
     validated, scored smoke and regression runs of that shape too, whatever
@@ -160,22 +213,34 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
                    ("n_arenas", n)):
         if v is not None:
             sel[col] = v
-    idx = runs(nonpaper=nonpaper, **sel)
+    idx, manifests = _runs(nonpaper, False, sel)
     index_sha = idx.attrs.get("index_sha256")
     if not tuning:
         nonpaper_run = idx["kind"].isin(store.NONPAPER_KINDS).fillna(False).astype(bool)
         test_set = (idx["final"].fillna(False).astype(bool)
                     & idx["grid"].isna())
         idx = idx[nonpaper_run | test_set].reset_index(drop=True)
-    parents: dict = {}
-    late = [f"{rid}: {why}" for rid in idx["run_id"]
-            if (why := store.superseded_reason(store.read_manifest(rid), parents))]
-    if late:
-        raise StaleIndex(f"{len(late)} run(s) the index counts were superseded after it "
-                         "was written; rebuild it with `pm index`: " + "; ".join(late))
+    problems = []
+    for rid in idx["run_id"]:
+        m = manifests[rid]
+        verdict = (m.get("validation") or {}).get("verdict")
+        if m.get("status") != "complete":
+            problems.append(f"{rid}: the index counts it complete, and it is "
+                            f"{m.get('status')} now")
+        elif verdict != "valid":
+            problems.append(f"{rid}: the index counts it valid, and its validation "
+                            f"verdict is {verdict} now")
+        elif not (store.run_path(rid) / store.SUMMARY).exists():
+            problems.append(f"{rid}: the index counts its {store.SUMMARY}, and it has "
+                            "none now")
+    if problems:
+        raise _stale(problems)
     rows = []
     for rec in idx.to_dict("records"):
-        s = summary(rec["run_id"], include_superseded=True)      # checked above
+        try:
+            s = summary(rec["run_id"], include_superseded=True)  # checked above
+        except FileNotFoundError as exc:                         # moved since the check
+            raise _stale([f"{rec['run_id']}: {exc}"]) from None
         ident = {c: rec.get(c) for c in ID_COLUMNS}
         for metric in SCALARS:
             rows.append({**ident, "metric": metric, "position": pd.NA, "value": s[metric]})

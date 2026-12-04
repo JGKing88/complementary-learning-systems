@@ -4067,3 +4067,46 @@ def test_a_set_aside_refuses_when_its_claim_was_taken(monkeypatch, tmp_path):
         store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
     assert store.read_manifest(rid) == before and resume.exists()
     assert json.loads((d / store.CLAIM).read_text())["token"] == "another"
+
+
+def test_the_loader_refuses_an_index_the_store_has_moved_past(tmp_path):
+    """Round 12 item 2: runs() checks each row's superseded column against
+    the store, and table() also checks that each run it counts is still
+    complete and validated with a summary. Either raises StaleIndex naming
+    `pm index` before it loads anything: never a raw FileNotFoundError,
+    never a run silently dropped."""
+    f, rid16, fields = _complete_16m(tmp_path)
+    sha = contract.file_sha256(f)
+    path = store.index_path()
+    store.write_index()
+    before_retirement = path.read_bytes()
+    _retire_fresh()
+    why = (f"{rid16}: its parent {NATIVE} retired navigate_s16M.pt (sha256 {sha}), the file "
+           "it read, at ")
+    for call in (results.runs, lambda: results.runs(include_superseded=True, model="iw"),
+                 lambda: results.table(model="iw")):
+        with pytest.raises(results.StaleIndex, match=re.escape(
+                "rebuild it with `pm index`: " + why)):
+            call()
+    store.write_index()
+    while_superseded = path.read_bytes()
+    assert results.runs(run_id=rid16).empty and results.table(model="iw").empty
+    # Planned again on the new attempt: its summary moves into superseded.<UTC>/.
+    _new_attempt_writes(f)
+    store.plan_run(rid16, "protocol", fields, reason="its parent ran again from u0")
+    no_longer = (f"{rid16}: the index says it is superseded (its parent {NATIVE} retired "
+                 "navigate_s16M.pt")
+    for call in (lambda: results.runs(model="iw"), lambda: results.table(model="iw")):
+        with pytest.raises(results.StaleIndex, match=re.escape(no_longer)) as exc:
+            call()
+        assert str(exc.value).endswith("and it is no longer (it is planned now)")
+    path.write_bytes(before_retirement)
+    assert results.runs(run_id=rid16)["status"].tolist() == ["complete"]   # as the index says
+    with pytest.raises(results.StaleIndex, match=re.escape(
+            "rebuild it with `pm index`: "
+            f"{rid16}: the index counts it complete, and it is planned now")):
+        results.table(model="iw")
+    store.write_index()
+    assert results.table(model="iw").empty
+    assert results.runs(run_id=rid16)["status"].tolist() == ["planned"]
+    assert while_superseded != before_retirement
