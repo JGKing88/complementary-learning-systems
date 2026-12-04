@@ -91,6 +91,7 @@ import copy
 import dataclasses
 import hashlib
 import inspect
+import io
 import json
 import os
 import sys
@@ -431,13 +432,18 @@ class InWeightsModel:
     each starting from the checkpoint's weights."""
 
     def __init__(self, *, cfg, agent, device, raw_config=None, checkpoint="",
-                 embed_dim: int | None = None):
+                 embed_dim: int | None = None, checkpoint_sha256: str | None = None):
         check_supported(cfg)
         self.cfg = cfg
         self.agent = agent.eval()
         self.device = torch.device(device)
         self.raw_config = raw_config
         self.checkpoint = str(checkpoint)
+        # The sha256 of the bytes the weights came from (``load`` sets it).
+        # iw_run checks it against the parent's record and passes it to
+        # protocol.execute as ``loaded_sha256``, which ends the run with cause
+        # parent_changed if the file was written again after the load.
+        self.checkpoint_sha256 = checkpoint_sha256
         if embed_dim is None:
             embed_dim = (int(cfg.agent.encoded_state_dim or 0)
                          if cfg.agent.input_encoded_state else 0)
@@ -446,14 +452,16 @@ class InWeightsModel:
     @classmethod
     def load(cls, checkpoint, device: str = "cuda") -> "InWeightsModel":
         """The checkpoint through ``load_inweights_agent`` (its own config
-        and nothing else)."""
+        and nothing else). The file is read once, and ``checkpoint_sha256``
+        is the sha256 of exactly the bytes the weights came from."""
         from hopfield_nav.training.clone_methods import load_inweights_agent
 
         dev = torch.device(device if str(device) == "cpu" or torch.cuda.is_available()
                            else "cpu")
-        cfg, agent, ck = load_inweights_agent(str(checkpoint), dev)
+        data = Path(checkpoint).read_bytes()
+        cfg, agent, ck = load_inweights_agent(io.BytesIO(data), dev)
         return cls(cfg=cfg, agent=agent, device=dev, raw_config=ck["config"],
-                   checkpoint=checkpoint)
+                   checkpoint=checkpoint, checkpoint_sha256=hashlib.sha256(data).hexdigest())
 
 
 # ---------------------------------------------------------------------------
@@ -1327,11 +1335,23 @@ def plan_fields(run_id: str, *, checkpoint: str | None = None,
 def check_iw_model_is_planned(model: InWeightsModel, config: dict, parent: P.Parent,
                               adapter: InWeightsAdapter) -> None:
     """The loaded model and the adapter are the ones the config planned: the
-    file is the parent checkpoint, its config is the parent's recorded config
-    (up to its derived fields), and the adapter describes itself as planned."""
+    file is the parent checkpoint, the bytes the weights came from are the
+    ones the parent recorded, its config is the parent's recorded config (up
+    to its derived fields), and the adapter describes itself as ``config``
+    says. ``iw_run`` passes the store manifest's config when the run is
+    planned, so the adapter is checked against what the store holds."""
     if os.path.realpath(model.checkpoint) != os.path.realpath(parent.path):
         raise P.ProtocolError(f"the loaded model is {model.checkpoint}, not {parent.path}, "
                               f"the file {parent.training} recorded")
+    if model.checkpoint_sha256 is None:
+        raise P.ProtocolError("the model keeps no sha256 of the bytes its weights came "
+                              "from; load it with InWeightsModel.load")
+    if model.checkpoint_sha256 != parent.sha256:
+        raise P.ParentChanged(
+            f"the model's weights came from {parent.path} with sha256 "
+            f"{model.checkpoint_sha256}, but {parent.training} records sha256 "
+            f"{parent.sha256} for it now: the file was written again after the load. "
+            "Load the model again")
     changed = store.config_changes(config["train_config"], model.raw_config,
                                    parent.manifest.get("derived"))
     if changed:
@@ -1371,7 +1391,11 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
     adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
                                protocol_seed=protocol_seed, xi=xi,
                                log_path=paths.run_dir(run_id) / LEARNER_LOG)
-    check_iw_model_is_planned(model, cfg, parent, adapter)
+    d = paths.run_dir(run_id)
+    planned = (store.read_manifest(d).get("config")
+               if (d / store.MANIFEST).exists() else None)
+    check_iw_model_is_planned(model, planned if planned is not None else cfg, parent,
+                              adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                             cfg["goal_radius"])
@@ -1379,7 +1403,8 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
         return P.execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
                          model=fields["model"], method=fields["method"], note=fields["note"],
                          parent_checkpoint=fields["parent_checkpoint"],
-                         batched=not opts.unbatched, log=log)
+                         batched=not opts.unbatched, log=log,
+                         loaded_sha256=model.checkpoint_sha256)
     finally:
         adapter.close()
 
