@@ -348,7 +348,10 @@ decision for Jack):
   wires it on `pm plan --rerun`). The acknowledgment is logged with who, job
   and when in the history entry (`supersede_dependents`) and in each retired
   entry (`readers_acknowledged`). It is refused where nothing retired was
-  read, and on a run never planned (so is `beyond_limit`).
+  read, and on a run never planned (so is `beyond_limit`). The readers a
+  history entry lists are as of the scan, and the entry says so: a run that
+  moved to running during the scan read the file too and is superseded,
+  but is not listed (round 12).
 - A retirement at a training's start (a resume before the file, a start
   from update 0) supersedes the readers without an acknowledgment, since no
   person is there to give one; the retired entries list them and the running

@@ -1630,8 +1630,12 @@ def _supersede_check(m: Mapping, names: list[str], ack: bool, what: str,
 
 
 def _superseded_note(readers: list[dict]) -> str:
+    """The history's note of the protocol runs a retirement supersedes. The
+    list is as of the scan for readers (``readers_of``): a run that moved to
+    running during the scan read the file too, and is superseded, unlisted."""
     return ("" if not readers else
-            f"; that supersedes the protocol runs that read them: "
+            "; that supersedes the protocol runs that read them (listed as of the scan "
+            "for readers, so one that started during the scan is not listed): "
             f"{sorted({r['run_id'] for r in readers})}")
 
 
