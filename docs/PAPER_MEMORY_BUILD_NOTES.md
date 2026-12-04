@@ -2540,7 +2540,11 @@ this branch. Round 18's `test_probe_s1_launcher_half` now fails at its
 `unstarted_link(RID) == ("5001", "CANCELLED")` line, as it should: it
 records the state before part B, and the watchdog has since resubmitted
 job 5002. Two round 4 mutants named `never_started(events, job)`; their
-part B forms replace them (`tools/mutate6c.py`).
+part B forms replace them. On the snapshot of 6baf48a, job 31676670 ran
+test_watchdog.py (138 passed) and all 128 mutants (`tools/mutate6c.py`:
+75 from rounds 4 and 5, 45 from round 6 and its review fixes, 8 for part
+B); all 128 died. The fast suite on the same snapshot (job 31676664) gave 1,433 passed, 0 failed and 6 skipped; the scratch store held no file afterwards. Each test ran with PM_ROOT and CLS_RUNS on
+scratch, and B8 ran no watchdog against the real store.
 
 **Proposed §0.4 rows.** Each row is how the code stands on
 `pm-B8-watchdog-r6b` (on B7 round 18, 5b141d7); the coordinator decides.
