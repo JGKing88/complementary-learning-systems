@@ -1433,6 +1433,16 @@ def test_a_parent_written_again_before_the_model_check_ends_the_run_parent_chang
     if not planned_first:
         assert m["parent_checkpoint_sha256"] == new != model.checkpoint_sha256
     assert not (paths.run_dir(rid) / store.BLOCKEND).exists()
+    if planned_first:
+        # Round 15 item 6d: the launcher's re-plan passes the manifest's
+        # config, and the store plans it on the sha256 the parent records
+        # now, so the next start runs instead of ending parent_changed again.
+        from analysis.paper_memory import launcher
+        again = store.plan_run(rid, "smoke", launcher.replan_fields(m),
+                               reason="its parent recorded another file")
+        assert again["config"]["checkpoint_sha256"] == new
+        model = IW.InWeightsModel.load(f, device="cpu")
+        assert IW.iw_run(rid, model=model, **args)["status"] == "complete"
 
 
 @pytest.mark.usefixtures("repo_contract")

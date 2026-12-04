@@ -565,8 +565,109 @@ learners and records are in its module docstring.
   fails with the change reverted. When B14 rebases, it drops
   `b14_store_proposal.py` and the xfail, and adds its `ictx` line to the
   launcher's DRIVERS by hand, since its launcher hunk does not apply to
-  B7 round 16's launcher. Proposed §0.4 row: none (B14's schedule; the
-  store only reads its record).
+  B7 round 16's launcher. B14's reviewer ran a 10xk10pass run with the
+  proposal applied on a real pilot checkpoint (job 31624026, scratch
+  store): 145 store trials, valid. The reviewer's optional per-trial arena
+  column (S6, `store_arena`) is not added. The per-update schema is one
+  set of arrays for every driver, and `record_problems` refuses a missing
+  or an extra array, so the column would either have to be filled by
+  B6's, B11's, B16's and B14's writers alike (outside k10pass it equals
+  `block`) or need an optional-array rule the schema does not have. B14
+  documents how a trial's arena follows from `k10pass_trials`. Proposed
+  §0.4 row: none (B14's schedule; the store only reads its record).
+- The store root under pytest (round 15 item 5). On 12-04 a B4/B5 test
+  called `monkeypatch.undo()`, which also undid conftest's PM_ROOT, and
+  test_store's teardown, which walked `paths.root()`, then added user write
+  bits to every directory of the real store. The 6 complete run
+  directories have been user-writable since 14:44:20 UTC; every file in
+  them is still read-only, and Jack restores the directory modes. The
+  fixes: `paths.root()` raises `paths.RealStoreUnderTest` when PM_ROOT is
+  unset inside a pytest run (PYTEST_CURRENT_TEST is set, which pytest never
+  lets a test undo); every teardown that gives write bits back walks the
+  `pm_root` fixture (test_store, test_launcher, test_pm_run_dir,
+  test_protocol, test_score, test_transplant_e2e, test_pm_link); the test
+  uses `monkeypatch.context()`. The runs still read as valid because their
+  verdicts were written before the chmod: `validate()` itself flags a
+  complete run directory that is writable ("complete but writable"), but
+  the index and the loader read the stored verdict and never look at the
+  directory's mode. A later round could have the loader (or `pm index`)
+  check the mode of each complete run directory it serves. B8 round 4 adds
+  its own conftest guard (`_store_stays_temporary`) and a stub for
+  `launcher.slurm_run`; the store's refusal stays, and whichever lands
+  second merges conftest by hand. Proposed §0.4 row: none (a test-only
+  change).
+- A reinstall waits for every worker (round 15 item 6a). A protocol
+  driver's move to running takes no start claim, so `reinstall_contract
+  --apply` already refused while a run is running or the queue holds a
+  claimed run. A running worker with no claim may claim one next, so it
+  now also refuses while any worker heartbeat is fresh
+  (`store._fresh_workers`: `queue/workers/<job>/heartbeat.json` younger
+  than three of its intervals, `every_s`, 60 s when missing as the
+  launcher reads it, and not in state `exited`, the last beat a worker
+  writes as it ends). An unreadable heartbeat counts as fresh while the
+  file is younger than three of the store's default intervals (360 s).
+  The report's `workers_fresh` lists them, and `pm contract reinstall`
+  prints a `worker` line for each. Proposed §0.4 row: "12-04 | `pm
+  contract reinstall --apply` refuses while any worker's heartbeat is
+  fresh, as it refuses while a run is running or a claim is held (B4/B5
+  round 15) | a protocol driver's move to running takes no start claim |
+  none".
+- The validator checks an in-weights id's method and grid point (round 15
+  item 6c). `_iw_method_problems`, one of `_id_problems`' checks (so
+  plan_run and the validator both run it), reads the method token from an
+  `iw` protocol id: the model part between the family and the name of the
+  parent training (`T2-iw-ppo-ewc-pre-noxi-s42@final` reading
+  `T2-iw-pre-noxi-s42` is `ppo-ewc`). The manifest's `method`, the config's
+  `method` (B11's `config_keys`) and `learner_config.method_token` when
+  present must be that token, and the config's `learner` is `ppo` exactly
+  when the token starts with `ppo-`. A tuning id's `--gNN` must be the
+  config's `grid_point` (and `learner_config.grid_point`) as an integer.
+  A final id names its configuration by `--grid-config`, so its grid point
+  is not compared with the id. plan_run's planned fields now carry the
+  manifest's `method` for the check. The test fixtures' iw configs gained
+  `method` (and `grid_point` for a `--g` id), as B11's driver writes them;
+  test_store's transplant test plans its PPO case under an `iw-ppo-ewc`
+  id, since an `iw-ewc` id with the PPO learner is now refused. Proposed
+  §0.4 row: none (the id grammar of §6, now enforced).
+- A parent recorded again since the plan (round 15 item 6d).
+  `protocol.end_if_parent_changed_since_plan` ends a planned run failed
+  with cause `parent_changed` when the planned config's
+  `checkpoint_sha256` is not the one the driver built from the parent's
+  record now, and raises `store.ParentChanged`. `protocol.execute` runs it
+  for every adapter, after its check of a stopped run and before its
+  plan_run, which would otherwise refuse the changed config before the
+  try block and leave the run planned with nothing logged. B11's
+  `_end_if_parent_changed_since_plan` now calls it; iw_run keeps calling it
+  early, before `check_iw_model_is_planned` compares the loaded model with
+  the planned config. A parent_changed end alone would loop: the
+  launcher's re-plan (`launcher.replan_fields`) and `pm plan --rerun` pass
+  the manifest's own config, still naming the old sha256, so every start
+  would end the same way, and a parent_changed end counts toward no cap.
+  So a protocol run planned again is planned on the file its parent
+  records now (`store._refresh_config_sha`, in set_status's move to
+  planned): the config's `checkpoint_sha256` takes the parent's recorded
+  sha256 and the config hash follows, logged in the reason ("config
+  checkpoint_sha256 OLD -> NEW: ...") and as `checkpoint_sha256_refreshed`
+  in the history entry. The parent is the manifest's recorded one, or the
+  config's `pretraining` for a smoke run, which records none. This also
+  lets `pm plan --rerun` of a superseded run start under B6's and B11's
+  drivers, whose configs hold the sha256 (the store fixtures' configs do
+  not, which is why no test caught it). test_protocol has the Agent-HaSH
+  case through to a complete run; B11's planned-first test now plans the
+  run again with `launcher.replan_fields` and runs it to complete.
+  Proposed §0.4 row: "12-04 | a protocol run planned again is planned on
+  the checkpoint sha256 its parent records now; a planned run whose parent
+  recorded another file since the plan ends failed, cause parent_changed,
+  before it starts, for every driver (B4/B5 round 15) | the run id names a
+  label, not bytes; without the refresh a parent_changed run would end the
+  same way at every start | none".
+- A failed decode pretraining with no top-level cause (round 15 item 6b).
+  Not found. set_status refuses a move to failed or killed without a cause
+  from END_CAUSES and always writes `end_cause`, and the real store's
+  decode pretraining `T4-ictx-gru512-dpre-xi-aided-s42` went planned,
+  running, complete. Where this was seen (a run id, or a manifest from
+  before round 13, which reads as cause None) would let a later round look
+  again.
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time

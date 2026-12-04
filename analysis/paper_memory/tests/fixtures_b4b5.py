@@ -237,6 +237,10 @@ def protocol_config(model: str, train_config: dict, testset_hash: str, **over) -
         c.update(oracle_store_at_goal=True, lock_store_after_goal=True)
     if model in ("iw", "meta"):
         c["learner"] = "cloning"
+    if model == "iw":
+        # The method token the adapter records (config_keys), which an iw
+        # protocol id names; the fixtures' iw tests are ewc tests.
+        c["method"] = "ewc"
     if model in TRAIN_KINDS:
         c["train_kind"] = TRAIN_KINDS[model]
     if over.get("schedule") == "k10pass":
@@ -424,7 +428,8 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
     ckpt = parent_checkpoint(run_id)
     cfg = protocol_config("iw", parent_config(run_id), sha, n_arenas=rid.n_arenas,
                           schedule=rid.schedule, final=final, stream=rid.seed,
-                          pretraining=pretraining(run_id))
+                          pretraining=pretraining(run_id),
+                          **({"grid_point": int(rid.grid)} if rid.grid else {}))
     store.plan_run(run_id, "protocol", {"config": cfg, "testset_hash": sha,
                                          "final": final, "method": "ewc",
                                          "contract_kind": "iw-protocol",

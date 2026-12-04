@@ -2079,7 +2079,7 @@ def _paper_reader(started: bool = True, tranche: str = "B7-paper") -> Path:
     cfg = protocol_config("iw", store.read_manifest(NATIVE)["config"], sha,
                           pretraining=f"{NATIVE}@16M", train_kind="iw-pretrain")
     store.plan_run(PAPER16, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
-                                         "contract_kind": "iw-protocol",
+                                         "method": "ewc", "contract_kind": "iw-protocol",
                                          "parent_checkpoint": str(f)})
     if started:
         store.set_status(PAPER16, "running", job="5")
