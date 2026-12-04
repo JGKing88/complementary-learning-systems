@@ -44,7 +44,7 @@ temporary directory so no test touches the real store.
 | `methods_smoke.py` | B10 | GPU smoke: every method for a few cloning updates on a B9 or B12 checkpoint, with time and memory per method |
 | `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
 | `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
-| `inweights_adapter.py`, `grids/iw_ppo_grid_v1.json` | B11 | the in-weights agent at test: `InWeightsAdapter` with `CloneLearner` (B10's grid) and `PPOLearner` (the PPO grid); `learner_spec(run_id, train_config, ...)`, `plan_fields(run_id, ...)` for the launcher, `iw_run(run_id, ...)` and the CLI; `load_ppo_grid()` |
+| `inweights_adapter.py`, `grids/iw_ppo_grid_v1.json` | B11 | the in-weights agent at test: `InWeightsAdapter` with `CloneLearner` (B10's grid) and `PPOLearner` (the PPO grid); `learner_spec(run_id, train_config, ...)`, `plan_fields(run_id, ...)` for the launcher, `iw_run(run_id, ...)` and the CLI; `load_ppo_grid()`; the tuning selection `select_config`, `select_ppo_config` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -124,13 +124,26 @@ learners and records are in its module docstring.
   1.85, and epsilon 0.1. That is 13 configurations, 208 tuning runs (2
   methods, 2 arms, 2 schedules, 2 tuning seeds each). Selection is runbook
   4.2 step 2's rule: success on the current arena at least 0.5, then the best
-  mean retention; ties go to the center, then the lower id. The edge rule is
-  per axis, once, as in B16's grid. Two choices wait for Jack at R2: ppo-ewc
-  runs every configuration with EWC lam 100 (the cloning grid's middle
-  value, since no cloning selection exists yet), and a scale-only advantage
-  normalisation config is proposed but not registered, since it needs a
-  shared-code switch (a `PPOConfig` field and a `scale_only` argument to
-  `updates/ppo.normalize_advantages`) that B11 does not own.
+  mean retention; ties go to the center, then the lower id. Step 2 selects
+  nothing when no configuration reaches 0.5, and one-episode PPO smokes
+  scored P 0.29 to 0.32, so the grid registers a fallback, FOR JACK AT R3
+  (the coordinator's decision): the highest current-arena success, then
+  among the configurations within 0.02 of it the best mean retention, then
+  the center, then the lower id. `select_config` applies both (and says
+  which chose) and `select_ppo_config` reads the grid's `selection` entry.
+  The cloning grid (B10's v2) records no selection of its own: its only one
+  is `old_fixed.selection`, the old suite's rule, which B10's tests pin
+  equal to v1's, so the fallback lives in `select_config` for it (no
+  center). The edge rule is per axis, once, as in B16's grid. Choices
+  waiting for Jack at R2: ppo-ewc runs every configuration with EWC lam 100
+  (the cloning grid's middle value, since no cloning selection exists yet);
+  the gradient clip is held at 1.0 and the value coefficient varied, to stay
+  near step 3's 12 configurations (the clip acts only on an update whose
+  gradient norm passes 1.0, and the lr axis already scales every step);
+  whether the spread learns is dropped (next bullets); and a scale-only
+  advantage normalisation config is proposed but not registered, since it
+  needs a shared-code switch (a `PPOConfig` field and a `scale_only`
+  argument to `updates/ppo.normalize_advantages`) that B11 does not own.
 - One-episode PPO. Each update is `ppo_update` on the store-allowed episode
   as one trajectory with no padding, so the advantages are normalised over
   that episode, `adv_norm_real_steps` is moot, and `n_minibatches` is inert:
@@ -150,7 +163,8 @@ learners and records are in its module docstring.
   speed nu) stop learning, and a state-dependent spread head keeps
   learning. The contract's parents have a state-dependent spread, where the
   flag would do nothing, so `--freeze-spread` is refused for them and the
-  grid does not vary it. The initial-spread axis resets the head to zero
+  grid does not vary it (runbook 7.4's "whether it learns", dropped: FOR JACK
+  AT R2). The initial-spread axis resets the head to zero
   weight and bias 1.85 (`PolarHead.reset_spread`).
 - The lr is constant with fresh Adam moments per run. `train_navigate`'s lr
   warmup is a trainer schedule that `ppo_update` does not run, and
@@ -166,14 +180,22 @@ learners and records are in its module docstring.
   `fixed.method_seed`), for PPO-EWC too. A CPU run sets torch to
   `CPU_THREADS` (1) intra-op threads for the run and records it in the
   config (`adapter.cpu_threads`), since a reduction's rounding depends on the
-  thread count. On the GPU, runs are the same across processes: an EWC
+  thread count. A CPU run still repeats only on hosts with the same CPU
+  capability: at 1 thread all 12 learners' digests differ between AVX2 and
+  AVX512 hosts (round 2 review). The run's host capability
+  (`torch.backends.cpu.get_cpu_capability()`, with the threads and the
+  machine: `cpu_record`) goes to adapter.json's record and learner.jsonl's
+  header, not to the config, which the launcher plans on another host and
+  which does not say whether the run computes on the CPU. On the GPU, runs are the same across processes: an EWC
   (C_ewc_lam100) and a PPO-EWC (c00) 3 x 20 run, each in two processes with
   global torch seeds 1 and 2 (smoke--T2-iw-ewc-ahc-noxi-s42@final--3x20--p0,
   smoke--T2-iw-ppo-ewc-ahc-noxi-s42@final--3x20--p0), gave identical record
   lines (123 each), manifest fields and final fingerprints, and each final
   fingerprint equals a fresh StateDigest's (job 31587728, A100, snapshot
   pm-build-B11-bf64092, `r2_31587728/xproc_compare.json` under
-  `smoke/pm_build/B11/`).
+  `smoke/pm_build/B11/`). It held again from snapshot pm-build-B11-242f95e
+  (job 31593237, `r3_31593237/xproc_compare.json`), with the same record
+  lines as job 31587728.
 - The labels (cloning) are B9's goal-mode teacher's whatever the parent's
   teacher_mode was: the unit vector to the goal cell times lo + label_speed_frac
   (hi - lo), all three read from the parent's config (0.95 cells at the
@@ -186,11 +208,28 @@ learners and records are in its module docstring.
   policy gets the arena's index in the run's set at every store-allowed
   episode and per row in batched evaluation.
 - The parent's bytes. `InWeightsModel.load` reads the file once, hashes
-  those bytes and loads from them; `check_iw_model_is_planned` compares that
-  sha256 with the parent's recorded one, and `protocol.execute` gets it as
-  `loaded_sha256`, so a parent written again after the load ends the run
-  with cause parent_changed. The adapter is checked against the store
-  manifest's planned config when the run is planned.
+  those bytes and loads from them (a test rewrites the file between the
+  read and the load). A parent written again after the load always ends the
+  run failed with cause parent_changed, which the launcher plans again,
+  and never leaves it planned (which the launcher reads as refused):
+  `check_iw_model_is_planned` does not refuse a changed sha256;
+  `protocol.execute` gets the loaded one as `loaded_sha256` and compares it
+  at the move to running. A run the launcher planned before the parent
+  recorded the new file holds the old sha256 in its config, which execute
+  could not plan again, so `iw_run` ends it failed with that cause first
+  (`store.ParentChanged`). Tests cover both windows, planned and not. The
+  adapter is checked against the store manifest's planned config when the
+  run is planned.
+- The policy's RNNs are flattened after the learner's deep copy
+  (`flatten_rnns`, the multihead and XdG wrappers' base included), so cuDNN
+  does not compact them at every forward pass. On an A100 (job 31593237,
+  `r3_31593237/flat_gpu.json` under `smoke/pm_build/B11/`), each flattened
+  policy gave the same outputs bit for bit as an unflattened copy of it and
+  raised no warning, while the unflattened copies of the naive, multihead
+  and ppo-naive policies warned. One forward step at 30 rows took 1.31 ms
+  flattened against 1.42 ms (naive) and 1.41 ms (ppo-naive) unflattened, so
+  unflattened was 7 to 8% slower; multihead (41.3 ms, one head call per
+  row) and XdG did not change. The job's two CLI runs printed no warning.
 - The fingerprint (`StateDigest`) keeps no copy of any tensor. Tensors
   outside a replay store (weights, gradients, optimizer moments, method
   statistics) are hashed in full at every call where they live: on the GPU
@@ -202,8 +241,26 @@ learners and records are in its module docstring.
   item, its tensors and their version counters are unchanged, and each call
   rehashes 1 MiB of stored items in turn, failing the run if one no longer
   matches its digest (a write through `.data` or a numpy view would bypass
-  the counter; no learner code writes a stored tensor). The digest always
-  equals a fresh StateDigest's. Its cost was measured in job 31587728 (A100,
+  the counter; no learner code writes a stored tensor). After each block-end
+  evaluation (the second fingerprint call after `block_boundary`) the
+  adapter rehashes every stored item (`StateDigest.audit_all`). The digest
+  always equals a fresh StateDigest's. What is guaranteed: any change to a
+  tensor outside a store (weights, gradients, optimizer state, method
+  statistics), by any route, and any torch write, replacement, insertion or
+  removal in a store, fails the run at the evaluation batch it happens in.
+  A write to a stored item that bypasses its version counter fails the run
+  by the end of that block's block-end evaluation, unless a torch write to
+  the same item comes first and makes its bytes the item's digest again.
+  A test writes through `.data` during an update evaluation with the rolling
+  audit off and the run fails at the block-end audit. In job 31593237 (A100,
+  `r3_31593237/fp_paper.json`) a full audit took 0.92, 1.85 and 3.70 s at
+  1505, 3005 and 6005 stored episodes (1.2, 2.4 and 4.9 GiB). Over the 30
+  block ends of a 30 x 200 ER run (200 (k + 1) episodes after block k) that
+  is 57 s of a modelled 5836 s, 1.0%. The per-call digest in the same job
+  projects to 222 s, 3.8%, so the fingerprint costs 4.8% of the run in all.
+  The model ran faster than in job 31587728 (5836 s modelled against 7053
+  s), partly from the flattened RNNs, so the share rose; an H100's shorter
+  wall time would likely put it above 5% (not measured). Its cost was measured in job 31587728 (A100,
   `r2_31587728/fp_paper.json` under `smoke/pm_build/B11/`) with ER and an
   unbounded buffer on the xi arm, the largest store in the grid. In
   smoke--T2-iw-er-ahc-xi-s42@final--30x4--p0, 300 calls took 3.72 s of the
@@ -237,6 +294,12 @@ learners and records are in its module docstring.
   `RunSpec.protocol_args()` plus `--log`. What is missing is an entry
   `"iw": Driver("analysis.paper_memory.inweights_adapter", models=("iw",))`
   in `DRIVERS` and `DEFAULT_DRIVER`.
+- One edit in B10's tests (round 3 review): with one task id per row, B10's
+  multihead runs each head on its own rows, and a GEMM's rounding depends on
+  the batch shape (about 5e-7 apart on Intel hosts), so
+  `test_multihead_starts_as_the_agent_bit_for_bit` compares each routed row
+  bit for bit with its head on the same sub-batch, and the trunk's outputs
+  with the agent's.
 
 ## Run ids, parents and the store (B4, B5)
 
