@@ -30,6 +30,12 @@ exact arithmetic, because packing keeps each row's real steps in order and
 the collector carries the state across trials; any gap is floating-point
 drift between one long sequence and many one-step calls, and it sets the
 ratio PPO starts from.
+
+``pool_stats`` measures the padding in PPO's pool. Packing pads every row to
+the update's longest lifetime with steps that are not alive. The losses
+divide by alive steps only, but ``ppo_update`` normalises the advantages
+over the whole pool, padding included (as zeros), unless
+``PPOConfig.adv_norm_real_steps`` is set.
 """
 from __future__ import annotations
 
@@ -127,13 +133,34 @@ def wall_stats(rollouts) -> dict[str, float]:
     return out
 
 
+def pool_stats(batches) -> dict[str, float]:
+    """The size of PPO's pool and how much of it is padding.
+
+    ``batches`` are the rollouts ``ppo_update`` pools along rows: one per
+    lifetime after ``lifetime.pad_common``, or the collector's rollouts in
+    every other stage. ``pool_rows`` rows of ``pool_len`` steps hold
+    ``pool_steps`` alive steps; ``pool_padded_frac`` is the rest's share.
+    A rollout without an alive mask has no padding.
+    """
+    rows = cells = alive = 0.0
+    T = 0
+    for b in batches:
+        n, t = int(b.obs.shape[0]), int(b.obs.shape[1])
+        rows += n
+        cells += n * t
+        T = max(T, t)
+        alive += float(n * t if b.alive_mask is None else b.alive_mask.sum())
+    return {"pool_rows": rows, "pool_len": float(T), "pool_steps": alive,
+            "pool_padded_frac": 1.0 - alive / cells if cells else float("nan")}
+
+
 def record(*, update: int, cum_env_steps: int, env_steps: int, arenas: int,
            losses: dict, lifetime_summary: dict, walls: dict,
-           replay: dict | None, gate=None) -> dict:
+           replay: dict | None, gate=None, pool: dict | None = None) -> dict:
     """One flat dict per update: the counters, PPO's statistics, success
     (``lifetime.summarise``, plus the gate's pooled rates when it runs),
     the wall statistics (wall_ prefix where a name would clash with PPO's
-    clip_frac) and the replay check."""
+    clip_frac), the replay check and the pool's padding (``pool_stats``)."""
     rec = {"update": int(update), "cum_env_steps": int(cum_env_steps),
            "env_steps": int(env_steps), "arenas": int(arenas)}
     for k in _PPO_KEYS:
@@ -149,6 +176,8 @@ def record(*, update: int, cum_env_steps: int, env_steps: int, arenas: int,
     for k, v in walls.items():
         rec[("wall_" + k) if k in ("clip_frac", "realized_mag") else k] = float(v)
     for k, v in (replay or {}).items():
+        rec[k] = float(v)
+    for k, v in (pool or {}).items():
         rec[k] = float(v)
     return rec
 
@@ -171,6 +200,8 @@ def format_line(rec: dict) -> str:
             f"(search {_f(g('pin_step_frac_search'))}, known {_f(g('pin_step_frac_known'))}) "
             f"pin_rows={_f(g('pin_frac'))} edge={_f(g('edge_frac'))} "
             f"wall_clip={_f(g('wall_clip_frac'))} "
+            f"| pool rows={g('pool_rows', 0):.0f} len={g('pool_len', 0):.0f} "
+            f"padded={_f(g('pool_padded_frac'))} "
             f"| replay kl={g('replay_kl', float('nan')):.2e} "
             f"dlogp_max={g('replay_dlogp_max', float('nan')):.2e} "
             f"dvalue_max={g('replay_dvalue_max', float('nan')):.2e}")
@@ -198,5 +229,5 @@ def read(path: str) -> list[dict]:
     return [by_update[u] for u in sorted(by_update)]
 
 
-__all__ = ["RECORD_NAME", "append", "format_line", "read", "record",
+__all__ = ["RECORD_NAME", "append", "format_line", "pool_stats", "read", "record",
            "replay_check", "wall_stats"]
