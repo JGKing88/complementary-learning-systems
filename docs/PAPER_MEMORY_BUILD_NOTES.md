@@ -500,16 +500,27 @@ decision for Jack):
   manifest now (round 12). For a row the index says is complete it also
   compares the status, the validation verdict and has_summary with the
   store (round 13 item 6; the summary costs one stat, the rest come from the
-  manifest it already read; other statuses are not checked again), so
-  neither `runs()` nor `table()` returns a run that is no longer complete,
-  valid and scored (a superseded run planned again has moved its summary
-  into `superseded.<UTC>/`). Either raises `results.StaleIndex`, naming
+  manifest it already read), so neither `runs()` nor `table()` returns a run
+  that is no longer complete, valid and scored (a superseded run planned
+  again has moved its summary into `superseded.<UTC>/`). For a row of
+  another status it checks whether the run is complete now, and the filters
+  on status, valid and has_summary (`results.STATE_COLUMNS`) apply only
+  after the check (round 14 item 9), so `runs(status="complete")` and
+  `table()` raise for a run that completed after the index was written
+  instead of leaving it out. A row the index wrote as unreadable has no
+  columns but its id, so every query checks it. Other status changes
+  (planned to running, running to failed) are not differences, since none
+  adds or removes a complete run. A run planned after the index was written
+  has no row, so no check sees it: rebuild the index before a figure.
+  Either raises `results.StaleIndex`, naming
   `pm index` and every run that differs, before it loads anything, so a
   figure fails at its first call and never silently loses or gains a run.
   `runs()` also raises it for an index without the column. Each matching
   manifest costs about 4.6 ms on the pool (the coordinator's measure, round
   13), so `table()` drops tuning runs before the re-check (round 13 item
-  7), and an unfiltered `runs()` over 3,000 runs takes about 14 s.
+  7), and an unfiltered `runs()` over 3,000 runs takes about 14 s; since
+  round 14 item 9 a filter on the status no longer narrows what is read, so
+  filter on the identity columns.
   `table()` refuses a caller's filter on the columns it selects on itself
   (round 14 item 8, `results.TABLE_SELECTS`: kind, status, valid,
   has_summary), since one would override its selection (`valid=False`
