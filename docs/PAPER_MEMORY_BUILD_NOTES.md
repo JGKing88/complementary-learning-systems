@@ -2546,6 +2546,45 @@ test_watchdog.py (138 passed) and all 128 mutants (`tools/mutate6c.py`:
 B); all 128 died. The fast suite on the same snapshot (job 31676664) gave 1,433 passed, 0 failed and 6 skipped; the scratch store held no file afterwards. Each test ran with PM_ROOT and CLS_RUNS on
 scratch, and B8 ran no watchdog against the real store.
 
+**Round 6c** (branch `pm-B8-watchdog-r6c`, from 7d9cc84). The review of
+6b approved it with one test gap and three nits, all in conftest's audit
+hook; the watchdog itself does not change, so no §0.4 row changes.
+1. No test checked that the fixture clears the audit flag after a marked
+   test. The reviewer's cf-flag-not-cleared (the `_AUDIT["on"] = None`
+   line deleted) survived all 138 tests, and with the flag left set every
+   later test ran under the finished test's roots, the whole real runs
+   root among them. Two pairs of tests now run in order: a marked test
+   whose setup fails (xfail, strict) and then an unmarked test that finds
+   the flag clear, and a marked test that skips in its body and then the
+   same check (the review's k2 and k3). With the line deleted, both checks
+   fail.
+2. The hook sees writes through Python's I/O and os calls only. A C
+   extension that writes by itself raises no audit event: torch.save
+   through its zip writer and sqlite3 wrote into the named store
+   unrefused (the review's g1 and g2). The docstrings now say so, next to
+   child processes.
+3. The bytecode cache allowance read the path before its links, so a
+   directory named `__pycache__` that linked elsewhere in the store let a
+   write through (g3). It now needs `__pycache__` in the path both as
+   given and resolved. A test makes that link and is refused.
+4. The hook's own busy flag was one for all threads, so a write from a
+   second thread during the first thread's check went unchecked. It is a
+   `threading.local()` now, and a test writes from a second thread while
+   the first is inside the check: both writes are refused. With the shared
+   flag the second write lands.
+test_watchdog.py has 144 tests. On the snapshot of b4c045c, job 31683395 ran
+test_watchdog.py (142 passed, 1 skipped, 1 xfailed: the two marked tests
+that end early on purpose) and all 131 mutants (`tools/mutate6d.py`: 6b's
+128 plus cf-flag-not-cleared, a shared busy flag and the old `__pycache__`
+test); all 131 died. The fast suite on the same snapshot (job 31683390) gave
+1,437 passed, 0 failed, 7 skipped and 1 xfailed. Each revert run by hand
+failed its tests: with `_AUDIT["on"] = None` deleted, both flag checks
+failed (the setup-error one and the skip one); with a shared busy flag the
+second thread's write landed; with the old allowance the write through the
+`__pycache__` link went through. Round 6 rebased cleanly onto B4/B5 round
+16 (5662199), and the fast suite on the rebased head (snapshot of d637904,
+job 31685051) gave 1,448 passed, 0 failed, 3 skipped and 1 xfailed.
+
 **Proposed §0.4 rows.** Each row is how the code stands on
 `pm-B8-watchdog-r6b` (on B7 round 18, 5b141d7); the coordinator decides.
 Rows 10, 12 and 13 change in round 6, and row 14 is new. Part B changes
@@ -2808,13 +2847,17 @@ rows 13 and 14 again.
   scaffold's source run and its encoder under the real runs root. Its
   store root may lie in the store VAR names and its runs root is
   `cls_paths.DEFAULT_RUNS_ROOT`. A Python audit hook, on only during such
-  a test, fails it at any write under either before the write happens: an
-  open for writing (open, os.open, an append), a rename or replace, an
+  a test, fails it at any write under either through Python's I/O and os
+  calls, before the write happens: an open for writing (open, os.open,
+  an append), a rename or replace, an
   unlink, an rmdir, a mkdir that would create a directory, a symlink, a
   hard link, a chmod, a chown, a utime, a truncate and an rmtree, also
   through a symlink and against a directory's descriptor. Writes in its
-  own tmp_path and Python's bytecode cache go through, and the hook does
-  not see its child processes.
+  own tmp_path and Python's bytecode cache (`__pycache__` in the path as
+  given and resolved) go through. The hook does not see a C extension
+  that writes by itself (torch.save's zip writer, sqlite3) or a child
+  process. Its busy flag is per thread, and the fixture clears its flag
+  after the test, however the test ends.
   The parity test writes its `PM_XI_PARITY_REPORT` first, so a report
   under the real roots fails before the GPU work. Python cannot remove an
   audit hook, so conftest adds one at the first marked test and gates it
