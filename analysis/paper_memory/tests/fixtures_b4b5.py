@@ -94,14 +94,16 @@ def ppo_config(arm: str = "noxi", tuning: bool = False) -> dict:
     """An in-context PPO arm config (ictx-ppo-train; ictx-ppo-tune with
     ``tuning``): train_config("ictx", arm) with B16's lifetimes (one lifetime
     stage, envs=10, k=10, no sup; 200-step trials; 8 rows per lifetime; the
-    gate at 0.9 over 200 lifetimes from 2 arenas) and, for a tuning run, the
-    stop at 16M. stop_at_env_steps is written out because this branch's
-    TrainConfig predates B16's field."""
+    gate at 0.9 over 200 lifetimes from 2 arenas; advantages normalised over
+    the alive steps) and, for a tuning run, the stop at 16M. The PPO arm is
+    noxi and xi only. stop_at_env_steps and ppo.adv_norm_real_steps are
+    written out because this branch's TrainConfig predates B16's fields."""
     cfg = train_config("ictx", arm)
     cfg.update(training_mode="ppo", schedule=PPO_SCHEDULE, steps_per_rollout=200,
                batch_envs=8, lifetime_gate=0.9, lifetime_gate_window=200,
                lifetime_gate_start=2,
                stop_at_env_steps=TUNING_BUDGET if tuning else None)
+    cfg["ppo"]["adv_norm_real_steps"] = True
     return cfg
 
 
