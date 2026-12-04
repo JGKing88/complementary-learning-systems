@@ -12,8 +12,11 @@ torch checkpoint. ``--link_after N`` ends each link after N updates;
 ``--fail_at U`` raises at update U; ``--transient_fail_at U`` raises at
 update U only the first time (a marker file in the save_dir remembers it);
 ``--die_at U`` writes the resume file at update U and then SIGKILLs itself,
-as a node failure would end a link; ``--bad_bytes 1`` prints a line that is
-not UTF-8. As train_navigate, ``--resume_every N`` writes the resume file
+as a node failure would end a link; ``--hang_at U`` (the first time only, as
+``--transient_fail_at``) stops the heartbeat thread after update U's beat and
+sleeps until a signal ends it, as a trainer whose process froze (B8's
+watchdog tests and smoke); ``--bad_bytes 1`` prints a line that is not
+UTF-8. As train_navigate, ``--resume_every N`` writes the resume file
 every N updates and ``--exit_before_slurm_end_min M`` ends the link (resume
 file, LINK_DONE) after the first update that finishes with less than M
 minutes before SLURM_JOB_END_TIME (off when that is unset); ``--update_s S``
@@ -48,6 +51,7 @@ class FakeConfig:
     fail_at: int = 0
     transient_fail_at: int = 0
     die_at: int = 0
+    hang_at: int = 0
     bad_bytes: int = 0
     update_s: float = 0.0
     save_dir: str | None = None
@@ -64,7 +68,7 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fake_trainer")
     for f in dataclasses.fields(FakeConfig):
         typ = {"seed": int, "updates": int, "link_after": int, "fail_at": int, "bad_bytes": int,
-               "transient_fail_at": int, "die_at": int,
+               "transient_fail_at": int, "die_at": int, "hang_at": int,
                "resume_every": int, "exit_before_slurm_end_min": float,
                "update_s": float}.get(f.name, str)
         p.add_argument(f"--{f.name}", type=typ, default=None)
@@ -147,6 +151,13 @@ def main(argv=None) -> int:
             if cfg.transient_fail_at == u and not os.path.exists(once):
                 open(once, "w").close()
                 raise RuntimeError(f"fake trainer: a transient failure at u{u}")
+            hung = os.path.join(cfg.save_dir, "hung")
+            if cfg.hang_at == u and not os.path.exists(hung):
+                open(hung, "w").close()
+                hook.heartbeat.stop_thread()
+                print(f"fake trainer: hanging at u{u} (no more heartbeats)", flush=True)
+                while True:
+                    time.sleep(3600)
             if cfg.die_at == u:
                 _write_resume(cfg, u)
                 os.kill(os.getpid(), signal.SIGKILL)
