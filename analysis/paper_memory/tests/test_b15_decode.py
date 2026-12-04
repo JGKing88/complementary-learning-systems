@@ -560,6 +560,34 @@ def test_a_retired_parent_fails_through_the_parser_naming_the_store_state(
     assert tn._missing_parent_message(str(gone), None) == f"{gone} does not exist"
 
 
+def test_a_pretraining_fork_loads_the_bytes_it_hashed(pm_root, tmp_path):
+    """The recorded sha256 is the sha256 of the weights that train: with
+    decode_pretrain_parent_sha256 set, the fork reads the parent once,
+    compares the hash and loads from those bytes. A file changed since
+    build_run, or renamed aside, stops the run with a message."""
+    import hopfield_nav.train_navigate as tn
+    from hopfield_nav.training import inweights
+    f = tmp_path / "pre" / "navigate_final.pt"
+    f.parent.mkdir()
+    torch.save({"agent_state_dict": {"w": torch.ones(2)}, dp.RECORD_KEY: {}}, f)
+    cfg = TrainConfig()
+    assert torch.equal(tn._load_fork_parent(str(f), cfg, "cpu")["agent_state_dict"]["w"],
+                       torch.ones(2))                 # no sha256 recorded: a plain load
+    cfg.decode_pretrain_parent = str(f)
+    cfg.decode_pretrain_parent_sha256 = inweights.file_sha256(str(f))
+    ck = tn._load_fork_parent(str(f), cfg, "cpu")
+    assert torch.equal(ck["agent_state_dict"]["w"], torch.ones(2))
+    torch.save({"agent_state_dict": {"w": torch.zeros(2)}, dp.RECORD_KEY: {}}, f)
+    with pytest.raises(SystemExit, match="changed between the check and the load") as exc:
+        tn._load_fork_parent(str(f), cfg, "cpu")
+    assert cfg.decode_pretrain_parent_sha256 in str(exc.value)
+    kept = Path(f"{f}.retired.20261203T120000Z")
+    f.rename(kept)
+    with pytest.raises(SystemExit, match=re.escape(
+            f"--load_checkpoint {f} does not exist; it was renamed aside as {kept}")):
+        tn._load_fork_parent(str(f), cfg, "cpu")
+
+
 def test_a_pretraining_outside_the_store_has_nothing_to_check(tmp_path):
     """The store refuses one for a paper aided run at plan time; a smoke store
     run may fork it. A store pretraining without a manifest is refused."""
