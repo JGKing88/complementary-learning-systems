@@ -793,8 +793,12 @@ def test_the_state_digest_equals_a_fresh_one_after_any_change():
     second = d(list(t.items()), [("s", 1)])
     assert second != first and second == IW.StateDigest()(list(t.items()), [("s", 1)])
     assert d(list(t.items()), [("s", 2)]) != second
+    # a write behind the version counter: outside a store every byte is
+    # hashed at every call, so it shows at once
     t["a"].data[0] = -0.0
-    assert d(list(t.items()), [("s", 1)]) == IW.StateDigest()(list(t.items()), [("s", 1)])
+    third = d(list(t.items()), [("s", 1)])
+    assert third != second
+    assert third == IW.StateDigest()(list(t.items()), [("s", 1)])
 
 
 def _clone_batch(i: float, steps: int = 3):
@@ -854,8 +858,9 @@ def test_a_store_has_no_copy_and_an_unchanged_item_is_not_hashed_again(monkeypat
     m = _Held(40)
     d = IW.StateDigest(audit_bytes=0)
     _digest_of(m, d)
-    # the copies are the weight's alone; the stores' items are held, not copied
-    assert set(d._cache) == {"m.w"}
+    # no copies: the weight is hashed where it lives, the stores' items are
+    # held (the same tensor objects), not copied
+    assert not hasattr(d, "_cache")
     stored = {id(t) for b in m.buf for t in (b.obs, b.teacher_move_action,
                                                b.move_label_mask)}
     stored |= {id(t) for pair in m.targets for t in pair}
@@ -864,11 +869,64 @@ def test_a_store_has_no_copy_and_an_unchanged_item_is_not_hashed_again(monkeypat
     hashed = []
     real = IW._bytes_digest
     monkeypatch.setattr(IW, "_bytes_digest", lambda t: hashed.append(t) or real(t))
+    # the weight (outside a store) is hashed in full at every call; an
+    # unchanged store item is not hashed again
     _digest_of(m, d)
-    assert hashed == []
+    assert len(hashed) == 1 and hashed[0] is m.w
+    hashed.clear()
     m.buf[5].obs.add_(1.0)
     _digest_of(m, d)
-    assert len(hashed) == 3 and any(t is m.buf[5].obs for t in hashed), hashed
+    assert len(hashed) == 4 and any(t is m.w for t in hashed), hashed
+    assert any(t is m.buf[5].obs for t in hashed), hashed
+
+
+def _word_hash_reference(t: torch.Tensor) -> str:
+    """``_word_hashes`` for one tensor in plain Python integers."""
+    def low(x):
+        x ^= x >> 16
+        x = (x * 0x7FEB352D) & 0xFFFFFFFF
+        x ^= x >> 15
+        x = (x * 0x846CA68B) & 0xFFFFFFFF
+        return x ^ (x >> 16)
+
+    b = IW._u8(t).numpy().tobytes()
+    n = len(b)
+    b += bytes((-n) % 4)
+    words = np.frombuffer(b, dtype="<u4").tolist()
+    s1 = sum(low(w ^ ((i * 0x9E3779B1) & 0xFFFFFFFF)) for i, w in enumerate(words))
+    s2 = sum(low(w ^ ((i * 0x85EBCA77) & 0xFFFFFFFF) ^ 0x5BD1E995)
+             for i, w in enumerate(words))
+    return f"{n}:{s1:016x}{s2:016x}"
+
+
+def test_the_word_hash_is_exact_integer_arithmetic_and_sees_any_change(monkeypatch):
+    g = torch.Generator().manual_seed(3)
+    ts = [torch.randn(5, 7, generator=g), torch.randint(-128, 127, (13,), dtype=torch.int8,
+                                                      generator=g),
+          torch.rand(3, generator=g) > 0.5, torch.randn(2, 3, dtype=torch.float64,
+                                                         generator=g),
+          torch.zeros(0), torch.tensor(-0.0), torch.full((9,), float("nan"))]
+    got = IW._word_hashes(ts)
+    assert got == [_word_hash_reference(t) for t in ts]
+    # a tensor's hash does not depend on the batch it is hashed in
+    monkeypatch.setattr(IW, "_WORD_BATCH", 1)
+    assert IW._word_hashes(ts) == got
+    assert IW._word_hashes(ts[::-1]) == got[::-1]
+    x = torch.randn(64, generator=g)
+    base = IW._word_hashes([x])[0]
+    def swap(y):
+        y[5], y[9] = y[9].clone(), y[5].clone()
+
+    def two_signs(y):
+        y[1:3] = -y[1:3]
+
+    for change in (lambda y: y[17].neg_(),                    # one sign bit
+                   lambda y: y.view(torch.int32)[3].add_(1),   # one low bit
+                   swap, two_signs):
+        y = x.clone()
+        change(y)
+        assert not torch.equal(y, x)
+        assert IW._word_hashes([y])[0] != base
 
 
 def test_a_write_behind_the_version_counter_is_caught_by_the_audit():
@@ -1089,6 +1147,25 @@ def test_a_paper_run_end_to_end_from_the_launchers_plan(monkeypatch):
     assert v.valid, v.problems
     s = score.score(PAPER)
     assert {"P", "ACC", "forgetting"} <= set(s)
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_iw_run_checks_the_adapter_against_the_stores_planned_config(monkeypatch):
+    """When the run is planned, iw_run checks the adapter against the store
+    manifest's config, not only against the config it plans again."""
+    _registered_fake_set()
+    ckpt = parent_checkpoint(PAPER)
+    args = dict(pretraining=pretraining(PAPER), checkpoint=ckpt, stream=42,
+                protocol_seed=0, n_arenas=10, episodes=10,
+                driver_args=["--grid-config", "C_ewc_lam100", "--device", "cpu"])
+    fields = IW.plan_fields(PAPER, **args)
+    fields["config"]["learner_config"]["update"] = "another learner's update"
+    store.plan_run(PAPER, "protocol", fields)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    with pytest.raises(P.ProtocolError, match="the config planned"):
+        IW.iw_run(PAPER, model=small_model(raw_config=parent_config(PAPER), checkpoint=ckpt),
+                  **args)
+    assert store.read_manifest(paths.run_dir(PAPER))["status"] == "planned"
 
 
 @pytest.mark.usefixtures("repo_contract")
