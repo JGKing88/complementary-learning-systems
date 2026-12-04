@@ -1070,13 +1070,20 @@ def test_the_ppo_arm_trains_the_main_arms_lifetimes_by_ppo():
     assert [(m.group, m.key) for m in contract.mismatches("ictx-ppo-train", "noxi",
                                                           cfg)] == [
         ("kind (ictx-ppo-train)", "ppo.adv_norm_real_steps")]
-    # Missing before B16 lands; TrainConfig's defaults (None, False) after.
-    for block, key in ((None, "stop_at_env_steps"), ("ppo", "adv_norm_real_steps")):
+    # A missing key reads as B16's TrainConfig default. stop_at_env_steps
+    # None is ictx-ppo-train's pin, so only adv_norm_real_steps (default
+    # False) mismatches; in a tuning run the missing stop is refused too.
+    defaults = TrainConfig()
+    assert defaults.stop_at_env_steps is None and defaults.ppo.adv_norm_real_steps is False
+    for block, key, want in ((None, "stop_at_env_steps", []),
+                             ("ppo", "adv_norm_real_steps", ["ppo.adv_norm_real_steps"])):
         cfg = ppo_config()
         del (cfg[block] if block else cfg)[key]
-        want = f"{block}.{key}" if block else key
-        assert [m.key for m in contract.mismatches("ictx-ppo-train", "noxi", cfg)] == [
-            want], want
+        assert [m.key for m in contract.mismatches("ictx-ppo-train", "noxi", cfg)] == want, key
+    cfg = ppo_config(tuning=True)
+    del cfg["stop_at_env_steps"]
+    assert [m.key for m in contract.mismatches("ictx-ppo-tune", "noxi", cfg)] == [
+        "stop_at_env_steps"]
 
 
 def test_tuning_and_final_ppo_runs_are_apart():
