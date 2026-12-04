@@ -1,0 +1,1040 @@
+"""The meta-learned in-weights agents (B17, paper memory thread T3).
+
+Plan section 2.5 and runbook section 4.3. The meta-learned agent is the
+in-weights agent (Agent-HaSH's controller network, memory off, the polar head)
+whose starting weights are meta-trained across lifetimes, so that plain
+gradient steps at test interfere less. This module holds the meta-training,
+which ``train_navigate`` runs in place of its supervised update when
+``--meta_inner_config`` names an inner learner, and the protocol driver that
+tests a meta-trained start.
+
+Inner loop
+----------
+One lifetime is T4's training lifetime (``rollout/lifetime.py``): up to 10
+arenas in stream order, block i is k consecutive trials in the new arena i
+and then one trial in each earlier arena, 8 rows per lifetime, trials capped
+at the collector's T. Two things differ from the in-context agent's
+lifetime. The recurrent state resets at the start of every trial. After each
+trial in a new arena (``FIRST`` and ``FOLLOW_UP`` trials), each row takes one
+cloning step on that trial's labels (D8: the goal-mode teacher's labels, the
+labels the in-weights agents get at test). The trials of the pass over
+earlier arenas (``RETURN``) take no step.
+
+Each row has its own copy of the weights. The copies are one stacked tensor
+per parameter, of shape (rows, ...), and one forward pass runs every row:
+the one-layer ReLU RNN by batched matrix products (``bmm``), the heads by
+per-row linear maps, and the polar head's own ``forward`` on the stacked
+features. ``torch.func.vmap`` cannot run ``nn.RNN`` (``aten::rnn_relu`` has
+no batching rule), which is why the trunk is written out; ``StackedPolicy``
+equals ``NavAgent.forward`` row by row (tested to float tolerance).
+
+The inner step is B11's naive cloning learner exactly
+(``training.clone_methods.CloneRunner.learn`` with one B10 grid v2
+configuration of method none): the loss is the masked mean over the trial's
+labelled steps of -(log p(heading) + 0.2 log p(speed)), the row's gradient is
+clipped to norm 1.0 over the parameters that get one, and Adam (torch's
+defaults: betas 0.9 and 0.999, eps 1e-8) takes one step with moments that
+start fresh with the lifetime and carry across its arenas (no reset at
+block boundaries). A row whose trial has no labelled step (it started on the
+goal) takes no step, and its Adam step count does not move, as
+``CloneLearner.learn`` skips such an episode. The store and value heads get
+no gradient, as in ``clone_update``. ``RowAdam`` is that Adam, with a step
+count per row.
+
+Outer loss
+----------
+At the end of the lifetime, each row's cloning loss on every arena of the
+lifetime is taken at its adapted weights, on the trials the lifetime
+recorded (the new-arena trials and the pass): per arena, the masked mean
+NLL over the labelled steps of all its trials, then the mean over the
+arenas, so the oldest arena weighs as much as the newest and forgetting is
+in the loss. The update is first-order: the gradient of a row's outer loss
+at its adapted weights stands in for the gradient at the starting weights.
+An update averages the rows of its lifetimes (two lifetimes of 8 rows, run
+one after the other) and takes one step of the trainer's own optimizer
+(Adam at ``--lr``), clipped at ``ppo.max_grad_norm``.
+
+With ``--meta_per_weight_lr`` each adapted weight has its own inner learning
+rate alpha (the plastic network's alpha), shared by the rows and
+meta-trained beside the starting weights: the inner step is
+alpha * (Adam's direction), alpha starts at the inner learner's lr, and its
+first-order gradient is -alpha * g * (sum of the row's Adam directions),
+taken by its own Adam at ``--lr``. B11's learner has one lr, so a protocol
+run cannot test such a start and the driver here refuses one.
+
+The protocol driver
+-------------------
+A meta-trained checkpoint is tested by B11's in-weights driver
+(``inweights_adapter.iw_run``), with the meta-training as parent: run ids
+``T3-meta-<method>-pre-<arm>-s<seed>@<ckpt>--<n>x<schedule>--p<seed>``
+under contract kind meta-protocol. ``plan_fields`` and ``main`` here add two
+checks to B11's: the parent is a meta-training of this module without
+per-weight lrs, and a naive test (plain steps) runs the parent's own inner
+learner. A naive test with no ``--grid-config`` gets the parent's.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from hopfield_nav.policy.agent import NavAgent
+
+from . import method_grid
+
+#: The inner learner when a run names none: the grid's naive reference (B10
+#: grid v2 R_none, lr 1.25e-4, one epoch, one minibatch, no reset; the same
+#: arguments as A_lr1e-3_rst0_ep1).
+DEFAULT_INNER_CONFIG = "R_none"
+#: The parameters a row adapts, in ``agent.named_parameters()`` order: every
+#: parameter the cloning loss reaches (the trunk, the direction head and the
+#: polar head's three spread heads). The store and value heads get no
+#: gradient from it.
+ADAPTED = ("rnn.weight_ih_l0", "rnn.weight_hh_l0", "rnn.bias_ih_l0", "rnn.bias_hh_l0",
+           "movement_mean.weight", "movement_mean.bias",
+           "polar_head.log_kappa_head.weight", "polar_head.log_kappa_head.bias",
+           "polar_head.speed_mu_head.weight", "polar_head.speed_mu_head.bias",
+           "polar_head.speed_nu_head.weight", "polar_head.speed_nu_head.bias")
+NOT_ADAPTED = ("store_head.weight", "store_head.bias", "value_head.weight",
+               "value_head.bias")
+#: Trials per forward pass of the outer loss (memory, not results: the loss
+#: and its gradient are sums over trials).
+OUTER_CHUNK = 32
+#: The grid configuration fields an inner learner must have.
+INNER_FIELDS = {"method": "none", "arch": "rnn", "epochs": 1, "n_minibatches": 1,
+                "reset_optimizer_each_block": False, "given_arena_id": False}
+#: The training kind of a meta-training and the model family of its tests.
+FAMILY = "meta"
+
+
+# ---------------------------------------------------------------------------
+# The inner learner
+# ---------------------------------------------------------------------------
+
+def _adam_defaults() -> dict:
+    """torch's Adam defaults, which CloneRunner's ``Adam(params, lr=lr)``
+    uses."""
+    d = torch.optim.Adam([torch.zeros(1, requires_grad=True)], lr=1.0).defaults
+    return {"betas": [float(b) for b in d["betas"]], "eps": float(d["eps"])}
+
+
+def inner_learner(config_id: str, grid_path=None) -> dict:
+    """The inner learner a grid configuration names, as a run records it:
+    its id, lr, clip, speed weight, Adam's constants and the grid record
+    (``method_grid.grid_record``: the grid file, version, sha256 and id).
+    Refuses a configuration that is not one plain cloning step per episode
+    with moments carried across arenas (``INNER_FIELDS``)."""
+    from hopfield_nav.continual.policy_io import SPEED_WEIGHT
+
+    grid = method_grid.load(grid_path or method_grid.GRID_PATH)
+    hits = [c for c in grid["configs"] if c["id"] == config_id]
+    if len(hits) != 1:
+        raise ValueError(f"inner config {config_id!r}: {len(hits)} configurations of "
+                         f"{grid['name']} have that id")
+    c = hits[0]
+    bad = [f"{k} {c.get(k)!r} (not {v!r})" for k, v in INNER_FIELDS.items()
+           if c.get(k) != v]
+    if not c.get("ported"):
+        bad.append("not ported")
+    if bad:
+        raise ValueError(f"inner config {config_id!r} is not one plain cloning step per "
+                         "trial with moments kept across arenas: " + "; ".join(bad))
+    return {"config_id": c["id"], "lr": float(c["lr"]),
+            "max_grad_norm": float(grid["fixed"]["max_grad_norm"]),
+            "speed_weight": float(SPEED_WEIGHT), **_adam_defaults(),
+            "grid": method_grid.grid_record(grid, c["id"])}
+
+
+# ---------------------------------------------------------------------------
+# What a meta-training must be
+# ---------------------------------------------------------------------------
+
+def problems(cfg, stages) -> list[str]:
+    """Why ``cfg`` and ``stages`` cannot be meta-trained here; [] if they
+    can. The inner loop runs the contract's controller (one ReLU RNN layer,
+    the polar head with a state-dependent spread, no memory, no auxiliary
+    head) on T4's supervised lifetimes with the goal teacher, student
+    driving."""
+    from hopfield_nav.memory import backend as memory_backend
+
+    out = []
+    a = cfg.agent
+    want = {"movement_mode": "continuous", "action_polar": True,
+            "state_dependent_std": True, "freeze_log_std": False,
+            "freeze_speed": None, "rnn_cell": "rnn", "rnn_nonlinearity": "relu",
+            "num_rnn_layers": 1, "head_mlp_layers": 0, "aux_visited_weight": 0.0,
+            "aux_goal_weight": 0.0, "aux_disp_weight": 0.0, "freeze_trunk": False,
+            "trainable_memory": False, "recurrent_memory_checkpoint": ""}
+    for k, v in want.items():
+        have = getattr(a, k, v)
+        if have != v and not (v in ("", 0, 0.0, None, False) and not have):
+            out.append(f"agent.{k} is {have!r}, the meta-trained controller has {v!r}")
+    if not memory_backend.is_none(cfg):
+        out.append(f"agent.memory_backend is {a.memory_backend!r}, not 'none'")
+    if len(stages) != 1:
+        out.append(f"the schedule has {len(stages)} stages; a meta-training is one "
+                   "lifetime stage")
+    for st in stages:
+        if st.kind != "lifetime":
+            out.append(f"a {st.kind} stage; the inner loop runs lifetimes")
+            continue
+        if not st.sup:
+            out.append("a lifetime stage without sup=1; the inner loop learns from the "
+                       "teacher's labels")
+        betas = [b for b in (st.beta_start, st.beta_end) if b is not None]
+        if any(float(b) != 0.0 for b in betas):
+            out.append(f"beta={st.beta_start}->{st.beta_end}; the student drives (beta=0)")
+        if not st.k:
+            out.append("a lifetime stage without k; the inner loop runs block order "
+                       "(k trials in each new arena, then the pass)")
+        if not st.envs:
+            out.append("a lifetime stage without envs")
+    if getattr(cfg, "teacher_mode", None) != "goal":
+        out.append(f"teacher_mode {getattr(cfg, 'teacher_mode', None)!r}; the labels are "
+                   "the goal teacher's (D8)")
+    if getattr(cfg, "lifetime_order", None) != "stream":
+        out.append(f"lifetime_order {getattr(cfg, 'lifetime_order', None)!r}; T4's "
+                   "lifetimes are in stream order")
+    for k in ("obs_dropout", "ewc_lambda", "prior_kl_coef", "synth_rehearsal_steps"):
+        if float(getattr(cfg, k, 0.0) or 0.0) != 0.0:
+            out.append(f"{k} {getattr(cfg, k)}; the inner and outer losses would not see "
+                       "it")
+    for k in ("place_dropout", "heading_dropout"):
+        if float(getattr(cfg.hopfield, k, 0.0) or 0.0) != 0.0:
+            out.append(f"hopfield.{k} {getattr(cfg.hopfield, k)}; the inner and outer "
+                       "losses would not see it")
+    if getattr(cfg, "warm_start_only", None):
+        out.append("--warm_start_only trains nothing")
+    try:
+        inner_learner(cfg.meta_inner_config)
+    except (ValueError, KeyError, OSError) as exc:
+        out.append(str(exc))
+    return out
+
+
+def check(cfg, stages, fail) -> None:
+    """``train_navigate``'s check of a meta-training (``--meta_inner_config``
+    set): every problem in one message."""
+    bad = problems(cfg, stages)
+    if bad:
+        fail("--meta_inner_config: this run cannot be meta-trained:\n  "
+             + "\n  ".join(bad))
+
+
+# ---------------------------------------------------------------------------
+# One stacked copy of the weights per row
+# ---------------------------------------------------------------------------
+
+def _rowlin(w: torch.Tensor, b: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+    """Per-row linear map: ``w`` (R, O, H), ``b`` (R, O), ``f`` (R, ..., H)
+    gives (R, ..., O)."""
+    R, H = f.shape[0], f.shape[-1]
+    out = torch.baddbmm(b.unsqueeze(1), f.reshape(R, -1, H), w.transpose(1, 2))
+    return out.reshape(*f.shape[:-1], w.shape[1])
+
+
+class StackedPolicy:
+    """The agent's forward pass over R stacked copies of the adapted weights.
+
+    ``params`` maps each name in ``ADAPTED`` to a tensor of shape (R, ...);
+    the store and value heads and the xi scale buffer are the agent's own,
+    shared by the rows. Inputs are (R, N, T, D): N sequences per row, each
+    from a zero state."""
+
+    def __init__(self, agent):
+        named = dict(agent.named_parameters())
+        trainable = [n for n, p in agent.named_parameters() if p.requires_grad]
+        # train_navigate freezes the store head (--freeze_store); B11's learner
+        # leaves it trainable. Neither gives it a gradient.
+        if not (set(ADAPTED) <= set(trainable) <= set(ADAPTED) | set(NOT_ADAPTED)):
+            raise ValueError(f"the agent's trainable parameters {trainable} are not the "
+                             f"meta-trained controller's {list(ADAPTED + NOT_ADAPTED)}")
+        rnn = agent.rnn
+        if not (type(rnn).__name__ == "RNN" and rnn.num_layers == 1 and rnn.batch_first
+                and rnn.nonlinearity == "relu" and rnn.bias
+                and not rnn.bidirectional):
+            raise ValueError("the stacked forward runs a one-layer batch-first ReLU RNN "
+                             f"with biases, not {rnn}")
+        if agent.polar_head is None or agent.head_mlp is not None:
+            raise ValueError("the stacked forward runs the polar head with no head MLP")
+        self.agent = agent
+        self.hidden = int(rnn.hidden_size)
+
+    def params0(self) -> dict:
+        named = dict(self.agent.named_parameters())
+        return {n: named[n] for n in ADAPTED}
+
+    def stack(self, rows: int, dtype=None) -> dict:
+        """R detached copies of the agent's adapted weights."""
+        out = {}
+        for n, p in self.params0().items():
+            q = p.detach() if dtype is None else p.detach().to(dtype)
+            out[n] = q.unsqueeze(0).repeat(rows, *([1] * q.dim())).contiguous()
+        return out
+
+    def _inputs(self, x: torch.Tensor, dtype) -> torch.Tensor:
+        x = x.to(dtype)
+        sl = getattr(self.agent, "_xi_slice", None)
+        if sl is not None:
+            a, b = sl
+            x = torch.cat([x[..., :a], x[..., a:b] * self.agent.encoded_state_scale.to(x.device, dtype),
+                           x[..., b:]], dim=-1)
+        return x
+
+    def trunk(self, params: dict, x: torch.Tensor, h0: torch.Tensor | None = None):
+        """``(features (R, N, T, H), h_last (R, N, H))``."""
+        w_ih, w_hh = params["rnn.weight_ih_l0"], params["rnn.weight_hh_l0"]
+        b_ih, b_hh = params["rnn.bias_ih_l0"], params["rnn.bias_hh_l0"]
+        x = self._inputs(x, w_ih.dtype)
+        R, N, T, D = x.shape
+        H = self.hidden
+        gi = torch.baddbmm(b_ih.unsqueeze(1), x.reshape(R, N * T, D),
+                           w_ih.transpose(1, 2)).view(R, N, T, H)
+        h = x.new_zeros(R, N, H) if h0 is None else h0.to(w_ih.dtype)
+        w_hh_t, b_hh1 = w_hh.transpose(1, 2), b_hh.unsqueeze(1)
+        outs = []
+        for t in range(T):
+            # nn.RNN's cell: relu(linear_hh(h) + linear_ih(x)).
+            h = torch.relu(torch.baddbmm(b_hh1, h, w_hh_t) + gi[:, :, t])
+            outs.append(h)
+        return torch.stack(outs, dim=2), h
+
+    def move(self, params: dict, feats: torch.Tensor):
+        """The polar head's distribution on (R, ..., H) features: the agent's
+        ``PolarHead.forward`` with per-row heads in place of its Linears."""
+        from hopfield_nav.policy.polar_head import PolarHead
+
+        ph = self.agent.polar_head
+
+        def head(name):
+            return lambda f: _rowlin(params[f"polar_head.{name}.weight"],
+                                     params[f"polar_head.{name}.bias"], f)
+
+        proxy = SimpleNamespace(
+            dir_soft=ph.dir_soft, log_kappa_min=ph.log_kappa_min,
+            # read at every forward, as PolarHead reads its own (train_navigate
+            # may ramp it)
+            log_kappa_max=ph.log_kappa_max, mu_eps=ph.mu_eps, nu_min=ph.nu_min,
+            nu_max=ph.nu_max, lo=ph.lo, hi=ph.hi, speed_const=ph.speed_const,
+            log_kappa=None, speed_mu=None, speed_nu=None,
+            log_kappa_head=head("log_kappa_head"), speed_mu_head=head("speed_mu_head"),
+            speed_nu_head=head("speed_nu_head"), _read=PolarHead._read)
+        direction = _rowlin(params["movement_mean.weight"], params["movement_mean.bias"],
+                            feats)
+        return PolarHead.forward(proxy, feats, direction)
+
+    def store_value(self, feats: torch.Tensor):
+        """The shared store logits and values on (R, ..., H) features."""
+        a = self.agent
+        dt = feats.dtype
+        store = F.linear(feats, a.store_head.weight.to(dt), a.store_head.bias.to(dt))
+        value = F.linear(feats, a.value_head.weight.to(dt), a.value_head.bias.to(dt))
+        return store.squeeze(-1), value.squeeze(-1)
+
+    def nll_sums(self, params: dict, obs, labels, mask, speed_weight: float):
+        """Per row and sequence, the sum over steps of mask * -(log
+        p(heading) + speed_weight log p(speed)): (R, N)."""
+        from hopfield_nav.continual.policy_io import step_logp
+
+        feats, _ = self.trunk(params, obs)
+        dist = self.move(params, feats)
+        dt = feats.dtype
+        lp = step_logp(dist, labels.to(dt), speed_weight)
+        return -(lp * mask.to(dt)).sum(-1)
+
+
+class RowsAgent:
+    """What the collector drives: R rows, each acting with its own weights.
+
+    It reads like a ``NavAgent`` of batch R (``get_action_and_value`` is
+    NavAgent's own, on this forward), so ``collect_rollout`` runs a lifetime
+    trial unchanged with one row per weight copy."""
+
+    has_trainable_memory = False
+
+    def __init__(self, policy: StackedPolicy, params: dict):
+        self.policy = policy
+        self.params = params
+        self.cfg = policy.agent.cfg
+        self.rnn = policy.agent.rnn
+
+    @property
+    def obs_dim(self) -> int:
+        return int(self.rnn.input_size)
+
+    def eval(self):
+        return self
+
+    def train(self, mode: bool = True):
+        return self
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor | None = None):
+        """x (R, T, D), h (1, R, H) or None, as NavAgent's forward with B = R."""
+        from torch.distributions import Bernoulli
+
+        R = x.shape[0]
+        n_rows = next(iter(self.params.values())).shape[0]
+        if R != n_rows:
+            raise ValueError(f"{R} rows of input for {n_rows} weight copies")
+        h0 = None if h is None else h[0].unsqueeze(1)
+        feats, h_last = self.policy.trunk(self.params, x.unsqueeze(1), h0)
+        feats = feats[:, 0]
+        move = self.policy.move(self.params, feats)
+        store, value = self.policy.store_value(feats)
+        return move, Bernoulli(logits=store), value, h_last[:, 0].unsqueeze(0)
+
+    __call__ = forward
+    get_action_and_value = NavAgent.get_action_and_value
+
+
+# ---------------------------------------------------------------------------
+# Adam with one step count per row
+# ---------------------------------------------------------------------------
+
+class RowAdam:
+    """CloneRunner's clip and Adam step, for R rows at once.
+
+    Each row is its own optimizer: its gradient is clipped to
+    ``max_grad_norm`` over every adapted parameter (``clip_grad_norm_``'s
+    rule: coefficient max_norm / (total norm + 1e-6), at most 1), and its
+    moments and step count move only on a step it takes. ``alpha`` (per
+    parameter, shared by the rows) replaces the lr: the step is alpha times
+    Adam's direction m_hat / (sqrt(v_hat) + eps), and ``dir_sum`` adds up
+    each row's directions for alpha's first-order gradient."""
+
+    def __init__(self, theta: dict, *, lr: float, betas, eps: float,
+                 max_grad_norm: float, alpha: dict | None = None):
+        self.lr, self.eps, self.max_grad_norm = float(lr), float(eps), float(max_grad_norm)
+        self.b1, self.b2 = float(betas[0]), float(betas[1])
+        self.m = {n: torch.zeros_like(t) for n, t in theta.items()}
+        self.v = {n: torch.zeros_like(t) for n, t in theta.items()}
+        R = next(iter(theta.values())).shape[0]
+        self.steps = np.zeros(R, dtype=np.int64)
+        self.alpha = alpha
+        self.dir_sum = ({n: torch.zeros_like(t) for n, t in theta.items()}
+                        if alpha is not None else None)
+
+    @torch.no_grad()
+    def clip(self, grads: dict) -> tuple[dict, torch.Tensor]:
+        """The clipped gradients and each row's norm before the clip."""
+        g0 = next(iter(grads.values()))
+        R = g0.shape[0]
+        norms = torch.stack([g.reshape(R, -1).norm(dim=1) for g in grads.values()], dim=1)
+        total = norms.norm(dim=1)
+        coef = (self.max_grad_norm / (total + 1e-6)).clamp(max=1.0)
+        out = {n: g * coef.view(R, *([1] * (g.dim() - 1))) for n, g in grads.items()}
+        return out, total
+
+    @torch.no_grad()
+    def step(self, theta: dict, grads: dict, active: torch.Tensor) -> tuple[dict, torch.Tensor]:
+        """New weights after one step of every active row; inactive rows keep
+        their weights, moments and step count. Returns (theta, grad norms)."""
+        grads, norms = self.clip(grads)
+        act = active.detach().cpu().numpy().astype(bool)
+        self.steps[act] += 1
+        s = np.maximum(self.steps, 1).astype(np.float64)
+        dev = next(iter(theta.values())).device
+        out = {}
+        for n, p in theta.items():
+            g = grads[n]
+            shape = (p.shape[0],) + (1,) * (p.dim() - 1)
+            a = active.to(dev).view(shape)
+            bc1 = torch.as_tensor(1.0 - self.b1 ** s, dtype=p.dtype, device=dev).view(shape)
+            bc2 = torch.as_tensor(np.sqrt(1.0 - self.b2 ** s), dtype=p.dtype,
+                                  device=dev).view(shape)
+            m = torch.where(a, torch.lerp(self.m[n], g, 1.0 - self.b1), self.m[n])
+            v = torch.where(a, self.v[n] * self.b2 + (1.0 - self.b2) * g * g, self.v[n])
+            self.m[n], self.v[n] = m, v
+            d = (m / bc1) / (v.sqrt() / bc2 + self.eps)
+            d = torch.where(a, d, torch.zeros_like(d))
+            if self.alpha is None:
+                out[n] = p - self.lr * d
+            else:
+                out[n] = p - self.alpha[n].to(p.dtype) * d
+                self.dir_sum[n] += d
+        return out, norms
+
+
+# ---------------------------------------------------------------------------
+# The meta-training
+# ---------------------------------------------------------------------------
+
+def _trial(r):
+    """``(obs (R, L, D), labels (R, L, 2), mask (R, L), n_alive (R,))`` of a
+    collector rollout, cut to its last alive step (obs and labels are views,
+    not copies). ``mask`` is the teacher's label mask times the alive mask
+    (``as_clone_batch``'s); ``n_alive`` counts each row's alive steps, the
+    arrival step included, which is the length of B11's batch for the row."""
+    alive = r.alive_mask.float()
+    live = alive.sum(0) > 0
+    L = int(torch.nonzero(live).max().item()) + 1 if bool(live.any()) else 1
+    mask = (r.move_label_mask.float() * alive)[:, :L]
+    return (r.obs[:, :L], r.teacher_move_action[:, :L], mask,
+            alive.sum(1).to(torch.int64))
+
+
+class MetaTrainer:
+    """First-order meta-training of the agent's starting weights.
+
+    ``run_lifetime`` has ``lifetime.run_lifetime``'s signature and returns
+    its ``(rollouts, order)``, so ``train_navigate`` counts steps, scores
+    the trials and feeds the curriculum gate from them as it does for T4.
+    It also adds the lifetime's outer gradient to the update's sum.
+    ``outer_step`` then steps the starting weights once on the mean over the
+    update's rows. ``records`` (a list, None by default) keeps each
+    lifetime's starting and adapted weights and trials, for gate G1."""
+
+    def __init__(self, cfg, agent, *, inner: dict | None = None):
+        self.cfg = cfg
+        self.inner = dict(inner) if inner is not None else inner_learner(
+            cfg.meta_inner_config)
+        self.policy = StackedPolicy(agent)
+        self.per_weight = bool(getattr(cfg, "meta_per_weight_lr", False))
+        self.max_grad_norm = float(cfg.ppo.max_grad_norm)
+        self.log_alpha = None
+        self.alpha_opt = None
+        if self.per_weight:
+            self.log_alpha = {
+                n: torch.full((1, *p.shape), math.log(self.inner["lr"]), dtype=p.dtype,
+                              device=p.device, requires_grad=True)
+                for n, p in self.policy.params0().items()}
+            self.alpha_opt = torch.optim.Adam(list(self.log_alpha.values()),
+                                              lr=float(cfg.ppo.lr))
+        self.records: list | None = None
+        self._reset()
+
+    def _reset(self) -> None:
+        self.acc = None
+        self.alpha_acc = None
+        self.rows = 0
+        self.stats: dict[str, list] = {"outer": [], "outer_last": [], "outer_earlier": [],
+                                       "inner_first": [], "inner_last": [],
+                                       "inner_steps": [], "inner_skipped": [],
+                                       "inner_grad_norm": []}
+
+    def describe(self) -> str:
+        i = self.inner
+        return (f"meta-training: inner {i['config_id']} (lr {i['lr']:g}, clip "
+                f"{i['max_grad_norm']:g}, Adam betas {i['betas']} eps {i['eps']:g}, "
+                f"grid {i['grid']['name']} v{i['grid']['version']}), outer Adam at lr "
+                f"{self.cfg.ppo.lr:g} clip {self.max_grad_norm:g}, first-order, "
+                f"per-weight lr {'on' if self.per_weight else 'off'}")
+
+    # -- the inner loop ------------------------------------------------------
+
+    def alpha(self) -> dict | None:
+        if self.log_alpha is None:
+            return None
+        return {n: t.detach().exp() for n, t in self.log_alpha.items()}
+
+    def new_optimizer(self, theta: dict) -> RowAdam:
+        i = self.inner
+        return RowAdam(theta, lr=i["lr"], betas=i["betas"], eps=i["eps"],
+                       max_grad_norm=i["max_grad_norm"], alpha=self.alpha())
+
+    def inner_step(self, theta: dict, opt: RowAdam, trial) -> tuple[dict, dict]:
+        """One cloning step of every row that has a labelled step in
+        ``trial`` (``_trial``'s triple). Returns the new weights and the
+        step's per-row loss, grad norm and which rows stepped."""
+        obs, labels, mask = trial[:3]
+        msum = mask.sum(1)
+        active = msum > 0
+        leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
+        sums = self.policy.nll_sums(leaves, obs.unsqueeze(1), labels.unsqueeze(1),
+                                    mask.unsqueeze(1), self.inner["speed_weight"])[:, 0]
+        loss = sums / msum.to(sums.dtype).clamp_min(1.0)
+        if not bool(active.any()):
+            return theta, {"loss": loss.detach(), "active": active,
+                           "grad_norm": torch.zeros_like(loss)}
+        grads = torch.autograd.grad(loss.sum(), [leaves[n] for n in ADAPTED])
+        new, norms = opt.step(theta, dict(zip(ADAPTED, grads)), active)
+        return new, {"loss": loss.detach(), "active": active, "grad_norm": norms}
+
+    def run_inner(self, theta: dict, trials: list, kinds, opt: RowAdam | None = None):
+        """The inner loop on recorded trials: a step after each FIRST and
+        FOLLOW_UP trial. Returns the adapted weights and the steps' stats."""
+        from hopfield_nav.rollout.lifetime import RETURN
+
+        opt = opt or self.new_optimizer(theta)
+        steps = []
+        for tr, kind in zip(trials, kinds):
+            if int(kind) == RETURN:
+                continue
+            theta, st = self.inner_step(theta, opt, tr)
+            steps.append(st)
+        return theta, steps, opt
+
+    def run_lifetime(self, collector, agent, envs, offsets, *, n_envs: int, iters,
+                     epsilon: float, update_idx: int = 0, h0=None,
+                     teacher_beta: float | None = None, teacher_noise_deg: float = 30.0,
+                     k: int | None = None):
+        """One lifetime of R rows (the collector's batch) over
+        ``envs[:n_envs]`` in block order, with the inner steps; then the
+        outer gradient at the adapted weights. See the module docstring."""
+        from hopfield_nav.rollout.lifetime import RETURN, block_order, trial_kinds
+
+        if agent is not self.policy.agent:
+            raise ValueError("run_lifetime drives the agent this trainer was built on")
+        if h0 is not None:
+            raise ValueError("the meta-trained agent's state resets every trial")
+        if not k:
+            raise ValueError("the inner loop runs block order (k trials per new arena)")
+        if len(envs) < n_envs:
+            raise ValueError(f"a lifetime of {n_envs} arenas needs as many envs, got "
+                             f"{len(envs)}")
+        R = int(collector.B)
+        order = block_order(n_envs, k)
+        kinds = trial_kinds(order)
+        theta0 = self.policy.stack(R)
+        theta = theta0
+        opt = self.new_optimizer(theta)
+        rows_agent = RowsAgent(self.policy, theta)
+        fired = [None] * n_envs
+        rollouts, trials, steps = [], [], []
+        for t, j in enumerate(order):
+            env = envs[j]
+            was_active = getattr(env, "goals_active", True)
+            env.goals_active = True
+            try:
+                r = collector.collect_rollout(
+                    env, rows_agent, [None] * R, allow_store=True, h_rnn=None,
+                    env_offset=offsets[j], update_idx=update_idx, epsilon_now=epsilon,
+                    goal_in_memory_init=False, ends_on_goal=True, task_mode=True,
+                    store_fired_init=fired[j], freeze_done_state=True,
+                    teacher_beta=teacher_beta, teacher_noise_deg=teacher_noise_deg)
+            finally:
+                env.goals_active = was_active
+            fired[j] = r.store_fired_final
+            rollouts.append(r)
+            tr = _trial(r)
+            trials.append(tr)
+            if int(kinds[t]) != RETURN:
+                theta, st = self.inner_step(theta, opt, tr)
+                rows_agent.params = theta
+                steps.append(st)
+        outer = self.outer_gradient(theta, trials, order, opt)
+        self._note(steps, outer)
+        if self.records is not None:
+            self.records.append({
+                "order": list(order), "theta0": {n: v.detach().cpu() for n, v in theta0.items()},
+                "theta": {n: v.detach().cpu() for n, v in theta.items()},
+                "trials": [tuple(x.detach().cpu() for x in tr) for tr in trials],
+                "steps": [{k2: v.detach().cpu() for k2, v in st.items()} for st in steps],
+                "outer": {k2: (v.detach().cpu() if torch.is_tensor(v) else v)
+                          for k2, v in outer.items() if k2 != "grads"}})
+        return rollouts, order
+
+    # -- the outer loss ------------------------------------------------------
+
+    @staticmethod
+    def arena_weights(trials: list, order) -> torch.Tensor:
+        """(R, n_trials): the weight of each trial's sum of masked NLL in a
+        row's outer loss, the mean over arenas of each arena's masked mean
+        over its trials. An arena with no labelled step in any of a row's
+        trials drops out of that row's mean."""
+        order = [int(j) for j in order]
+        msum = torch.stack([tr[2].sum(1) for tr in trials], dim=1).double()   # (R, n)
+        arenas = sorted(set(order))
+        R, n = msum.shape
+        w = torch.zeros(R, n, dtype=torch.float64, device=msum.device)
+        per = []
+        for a in arenas:
+            cols = [t for t, j in enumerate(order) if j == a]
+            per.append(msum[:, cols].sum(1))
+        per = torch.stack(per, dim=1)                                          # (R, A)
+        n_ok = (per > 0).sum(1).clamp_min(1).double()
+        for ai, a in enumerate(arenas):
+            cols = [t for t, j in enumerate(order) if j == a]
+            den = per[:, ai]
+            wa = torch.where(den > 0, 1.0 / (den.clamp_min(1.0) * n_ok),
+                             torch.zeros_like(den))
+            w[:, cols] = wa.unsqueeze(1)
+        return w
+
+    def outer_gradient(self, theta: dict, trials: list, order, opt: RowAdam) -> dict:
+        """Each row's outer loss at its adapted weights and its gradient,
+        added to the update's sum over rows. Returns the per-row losses."""
+        dev = next(iter(theta.values())).device
+        dt = next(iter(theta.values())).dtype
+        w = self.arena_weights(trials, order).to(dev)
+        last = max(int(j) for j in order)
+        leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
+        acc = {n: torch.zeros_like(t) for n, t in theta.items()}
+        R = w.shape[0]
+        loss = torch.zeros(R, dtype=torch.float64, device=dev)
+        loss_last = torch.zeros_like(loss)
+        for c0 in range(0, len(trials), OUTER_CHUNK):
+            chunk = trials[c0:c0 + OUTER_CHUNK]
+            L = max(int(tr[0].shape[1]) for tr in chunk)
+            D = int(chunk[0][0].shape[2])
+            obs = torch.zeros(R, len(chunk), L, D, dtype=chunk[0][0].dtype, device=dev)
+            labels = torch.zeros(R, len(chunk), L, 2, dtype=chunk[0][1].dtype, device=dev)
+            mask = torch.zeros(R, len(chunk), L, dtype=chunk[0][2].dtype, device=dev)
+            for i, (o, lab, m, *_) in enumerate(chunk):
+                n = o.shape[1]
+                obs[:, i, :n] = o
+                labels[:, i, :n] = lab
+                mask[:, i, :n] = m
+            sums = self.policy.nll_sums(leaves, obs, labels, mask, self.inner["speed_weight"])
+            wc = w[:, c0:c0 + len(chunk)].to(sums.dtype)
+            part = (sums * wc).sum(1)
+            grads = torch.autograd.grad(part.sum(), [leaves[n] for n in ADAPTED])
+            for n, g in zip(ADAPTED, grads):
+                acc[n] += g
+            loss += part.detach().double()
+            in_last = torch.tensor([int(order[c0 + i]) == last for i in range(len(chunk))],
+                                   device=dev)
+            loss_last += (sums.detach() * wc.detach() * in_last).sum(1).double()
+        # Update sums over rows (mean taken in outer_step).
+        if self.acc is None:
+            self.acc = {n: torch.zeros_like(t[0], dtype=torch.float64) for n, t in theta.items()}
+        for n in ADAPTED:
+            self.acc[n] += acc[n].double().sum(0)
+        if self.per_weight:
+            if self.alpha_acc is None:
+                self.alpha_acc = {n: torch.zeros_like(t[0], dtype=torch.float64)
+                                  for n, t in theta.items()}
+            alpha = self.alpha()
+            for n in ADAPTED:
+                ga = -(acc[n] * alpha[n].to(dt) * opt.dir_sum[n])
+                self.alpha_acc[n] += ga.double().sum(0)
+        self.rows += R
+        n_arenas = len(set(int(j) for j in order))
+        return {"loss": loss, "loss_last": loss_last, "n_arenas": n_arenas}
+
+    def _note(self, steps: list, outer: dict) -> None:
+        loss = outer["loss"]
+        n_ar = max(int(outer["n_arenas"]), 1)
+        self.stats["outer"].extend(loss.cpu().tolist())
+        # loss_last carries 1/n_arenas of the last arena's mean; the earlier
+        # arenas share the rest.
+        last = (outer["loss_last"] * n_ar).cpu()
+        self.stats["outer_last"].extend(last.tolist())
+        if n_ar > 1:
+            earlier = ((loss - outer["loss_last"]) * n_ar / (n_ar - 1)).cpu()
+            self.stats["outer_earlier"].extend(earlier.tolist())
+        if steps:
+            act = torch.stack([s["active"].cpu() for s in steps], 1)          # (R, S)
+            losses = torch.stack([s["loss"].cpu() for s in steps], 1)
+            norms = torch.stack([s["grad_norm"].cpu() for s in steps], 1)
+            self.stats["inner_first"].extend(losses[:, 0].tolist())
+            self.stats["inner_last"].extend(losses[:, -1].tolist())
+            self.stats["inner_steps"].extend(act.sum(1).tolist())
+            self.stats["inner_skipped"].append(int((~act).sum()))
+            self.stats["inner_grad_norm"].extend(norms[act].tolist())
+
+    def outer_step(self, optimizer) -> dict:
+        """One step of the starting weights on the mean over the update's rows
+        of their outer gradients; returns the update's losses for the log."""
+        if not self.rows:
+            raise RuntimeError("outer_step before any lifetime of this update")
+        named = dict(self.policy.agent.named_parameters())
+        for n, p in named.items():
+            p.grad = None
+        params = [named[n] for n in ADAPTED]
+        for n, p in zip(ADAPTED, params):
+            p.grad = (self.acc[n] / self.rows).to(p.dtype)
+        gn = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        out = {}
+        if self.per_weight:
+            la = [self.log_alpha[n] for n in ADAPTED]
+            for n, t in zip(ADAPTED, la):
+                t.grad = (self.alpha_acc[n] / self.rows).to(t.dtype)
+            out["alpha_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(
+                la, self.max_grad_norm))
+            self.alpha_opt.step()
+            self.alpha_opt.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                out["log_alpha_mean"] = float(torch.cat(
+                    [t.reshape(-1) for t in la]).mean())
+
+        def mean(xs):
+            return float(np.mean(xs)) if len(xs) else float("nan")
+
+        s = self.stats
+        out = {"outer_loss": mean(s["outer"]), "outer_last_arena": mean(s["outer_last"]),
+               "outer_earlier_arenas": mean(s["outer_earlier"]),
+               "inner_loss_first": mean(s["inner_first"]),
+               "inner_loss_last": mean(s["inner_last"]),
+               "inner_steps": mean(s["inner_steps"]),
+               "inner_skipped": float(sum(s["inner_skipped"])),
+               "inner_grad_norm": mean(s["inner_grad_norm"]),
+               "grad_norm": float(gn), "rows": float(self.rows), **out}
+        self._reset()
+        return out
+
+    # -- resume --------------------------------------------------------------
+
+    def state_dict(self) -> dict:
+        """What a checkpoint and the resume point keep: the inner learner's
+        record, and with per-weight lrs, log alpha and its optimizer."""
+        out = {"inner": dict(self.inner), "per_weight_lr": self.per_weight}
+        if self.per_weight:
+            out["log_alpha"] = {n: t.detach().cpu() for n, t in self.log_alpha.items()}
+            out["alpha_opt"] = self.alpha_opt.state_dict()
+        return out
+
+    def load_state_dict(self, state: dict) -> None:
+        if state.get("inner") != self.inner:
+            raise ValueError(f"the saved meta-training's inner learner is "
+                             f"{state.get('inner')}, this run's {self.inner}")
+        if bool(state.get("per_weight_lr")) != self.per_weight:
+            raise ValueError("the saved meta-training and this run disagree on "
+                             "--meta_per_weight_lr")
+        if self.per_weight:
+            with torch.no_grad():
+                for n, t in self.log_alpha.items():
+                    t.copy_(state["log_alpha"][n].to(t.device))
+            self.alpha_opt.load_state_dict(state["alpha_opt"])
+
+
+# ---------------------------------------------------------------------------
+# Gate G1: the inner loop against B11's learner
+# ---------------------------------------------------------------------------
+
+def row_batches(record: dict, row: int) -> list[tuple[int, object]]:
+    """One row's inner-step batches from a lifetime record, as B11's adapter
+    builds them (``CloneBatch`` of one sequence cut to the row's own alive
+    steps), with the arena of each: [(arena, CloneBatch)] in trial order,
+    the new-arena trials only."""
+    from hopfield_nav.continual.policy_io import CloneBatch
+    from hopfield_nav.rollout.lifetime import RETURN, trial_kinds
+
+    out = []
+    kinds = trial_kinds(record["order"])
+    for (obs, labels, mask, n_alive), j, kind in zip(record["trials"], record["order"],
+                                                     kinds):
+        if int(kind) == RETURN:
+            continue
+        n = max(int(n_alive[row]), 1)
+        out.append((int(j), CloneBatch(obs=obs[row:row + 1, :n].clone(),
+                                       teacher_move_action=labels[row:row + 1, :n].clone(),
+                                       move_label_mask=mask[row:row + 1, :n].clone(),
+                                       initial_h=None)))
+    return out
+
+
+def b11_adapted(agent, inner: dict, batches: list, *, theta0_row: dict,
+                dtype=torch.float64, device="cpu", method_seed: int = 0,
+                n_tasks: int = 10) -> dict:
+    """The weights B11's learner ends at on one row's batches: a copy of
+    ``agent`` with the row's starting weights, in ``dtype``, through
+    ``method_grid.runner_for`` (the grid configuration ``inner`` records)
+    and ``CloneLearner``'s rule (no update on a batch without a labelled
+    step), with block_start at each new arena."""
+    import copy
+
+    from analysis.paper_memory.inweights_adapter import flatten_rnns
+
+    from pathlib import Path
+
+    f = Path(inner["grid"]["file"])
+    grid = method_grid.load(f if f.is_absolute() else method_grid.REPO / f)
+    if method_grid.grid_record(grid, inner["config_id"]) != inner["grid"]:
+        raise ValueError("the grid file changed since the inner learner was recorded")
+    config = next(c for c in grid["configs"] if c["id"] == inner["config_id"])
+    a = copy.deepcopy(agent).to(device=device, dtype=dtype)
+    with torch.no_grad():
+        named = dict(a.named_parameters())
+        for n, v in theta0_row.items():
+            named[n].copy_(v.to(device=device, dtype=dtype))
+    policy, runner = method_grid.runner_for(config, a, seed=method_seed, n_tasks=n_tasks,
+                                            grid=grid)
+    flatten_rnns(policy)
+    policy.eval()
+    block = None
+    for j, b in batches:
+        if j != block:
+            if block is not None:
+                runner.block_end(block)
+            runner.block_start(j)
+            block = j
+        if float(b.move_label_mask.sum()) == 0.0:
+            continue
+        b = b.to(device)
+        b.obs = b.obs.to(dtype)
+        b.teacher_move_action = b.teacher_move_action.to(dtype)
+        b.move_label_mask = b.move_label_mask.to(dtype)
+        runner.learn(b, j)
+    named = dict(policy.named_parameters())
+    return {n: named[n].detach().clone() for n in ADAPTED}
+
+
+def compare_weights(a: dict, b: dict, lr: float) -> dict:
+    """Largest absolute difference over the adapted weights, its ratio to
+    one step's size (the lr), and the share of entries that differ at all."""
+    worst, n_diff, n_all = 0.0, 0, 0
+    for n in ADAPTED:
+        x, y = a[n].detach().double().cpu(), b[n].detach().double().cpu()
+        d = (x - y).abs()
+        worst = max(worst, float(d.max()))
+        n_diff += int((d > 0).sum())
+        n_all += d.numel()
+    return {"max_abs": worst, "max_over_lr": worst / float(lr),
+            "frac_differing": n_diff / max(n_all, 1)}
+
+
+def g1_rows(trainer: MetaTrainer, record: dict, *, dtype=torch.float64,
+            device="cpu") -> list[dict]:
+    """Gate G1 on one recorded lifetime, per row: the inner loop replayed
+    from the record in ``dtype`` (``run_inner`` on the recorded trials)
+    against B11's learner in ``dtype`` on the same batches, both from the
+    row's starting weights. Also the live run's adapted weights (the
+    trainer's own dtype) against B11's learner in that dtype."""
+    from hopfield_nav.rollout.lifetime import trial_kinds
+
+    agent = trainer.policy.agent
+    inner = trainer.inner
+    R = next(iter(record["theta0"].values())).shape[0]
+    kinds = trial_kinds(record["order"])
+    theta0 = {n: v.to(device=device, dtype=dtype) for n, v in record["theta0"].items()}
+    trials = [tuple(x.to(device) for x in tr) for tr in record["trials"]]
+    # The stacked forward computes in the weights' dtype (inputs are cast),
+    # so the trainer's own policy replays in float64 from float64 weights.
+    theta_rep, _, _ = trainer.run_inner(theta0, trials, kinds)
+    live_dtype = next(iter(record["theta"].values())).dtype
+    out = []
+    for r in range(R):
+        batches = row_batches(record, r)
+        t0r = {n: v[r] for n, v in record["theta0"].items()}
+        ref = b11_adapted(agent, inner, batches, theta0_row=t0r, dtype=dtype, device=device)
+        ref_live = b11_adapted(agent, inner, batches, theta0_row=t0r, dtype=live_dtype,
+                               device=device)
+        out.append({
+            "row": r,
+            "steps": sum(1 for _, b in batches if float(b.move_label_mask.sum()) > 0),
+            "replay_vs_b11": compare_weights({n: v[r] for n, v in theta_rep.items()}, ref,
+                                             inner["lr"]),
+            "live_vs_b11": compare_weights({n: v[r] for n, v in record["theta"].items()},
+                                           ref_live, inner["lr"]),
+            "moved": compare_weights({n: v[r] for n, v in record["theta"].items()}, t0r,
+                                     inner["lr"])})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The meta-protocol driver: B11's in-weights driver on a meta-trained start
+# ---------------------------------------------------------------------------
+
+def _parent_config(pretraining: str | None, run_id: str, checkpoint: str | None):
+    from . import protocol as P
+
+    if pretraining is None:
+        raise P.ProtocolError(f"{run_id}: a meta-protocol test names its parent: "
+                              "--pretraining <training id>@<label>")
+    parent = P.resolve_parent(run_id, pretraining=pretraining, checkpoint=checkpoint)
+    tc = parent.manifest.get("config")
+    if not isinstance(tc, dict):
+        raise P.ProtocolError(f"{run_id}: the parent {parent.training}'s manifest holds no "
+                              "config")
+    return parent, tc
+
+
+def driver_args_for(run_id: str, *, checkpoint: str | None, pretraining: str | None,
+                    driver_args=()) -> list[str]:
+    """``driver_args`` checked for a meta-protocol run and completed: the
+    parent must be a meta-training of this module without per-weight lrs,
+    and a naive test runs the parent's inner learner (filled in when no
+    ``--grid-config`` is given; any other naive configuration is refused)."""
+    from . import protocol as P
+    from . import store
+
+    rid = store.parse_run_id(run_id)
+    if store.model_family(rid.model) != FAMILY:
+        raise P.ProtocolError(f"{run_id}: this driver runs the meta-learned agent, not "
+                              f"{store.model_family(rid.model)!r}")
+    parent, tc = _parent_config(pretraining, run_id, checkpoint)
+    inner_id = tc.get("meta_inner_config") or ""
+    if not inner_id:
+        raise P.ProtocolError(f"{run_id}: the parent {parent.training} was not meta-trained "
+                              "(its config has no meta_inner_config)")
+    if tc.get("meta_per_weight_lr"):
+        raise P.ProtocolError(f"{run_id}: the parent {parent.training} meta-trained "
+                              "per-weight inner lrs, which B11's learner cannot run")
+    args = list(driver_args)
+    token = rid.model.split("-")[1] if "-" in rid.model else ""
+    if token == "naive":
+        given = None
+        for i, a in enumerate(args):
+            if a == "--grid-config" and i + 1 < len(args):
+                given = args[i + 1]
+            elif a.startswith("--grid-config="):
+                given = a.split("=", 1)[1]
+        if rid.grid is not None:
+            raise P.ProtocolError(f"{run_id}: a naive test of a meta-trained start runs the "
+                                  f"parent's inner learner {inner_id}, not a grid point")
+        if given is None:
+            args += ["--grid-config", inner_id]
+        elif given != inner_id:
+            raise P.ProtocolError(f"{run_id}: --grid-config {given}, but the parent "
+                                  f"meta-trained with {inner_id}; plain steps at test are "
+                                  "the inner learner's")
+    return args
+
+
+def plan_fields(run_id: str, *, checkpoint: str | None = None,
+                pretraining: str | None = None, stream: int, protocol_seed: int,
+                n_arenas: int, episodes: int, driver_args=()) -> dict:
+    """The launcher's plan of a meta-protocol run: B11's ``plan_fields``
+    with ``driver_args_for``'s checks and default."""
+    from . import inweights_adapter as IW
+
+    args = driver_args_for(run_id, checkpoint=checkpoint, pretraining=pretraining,
+                           driver_args=driver_args)
+    return IW.plan_fields(run_id, checkpoint=checkpoint, pretraining=pretraining,
+                          stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
+                          episodes=episodes, driver_args=args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m analysis.paper_memory.meta``: B11's driver command line
+    (``inweights_adapter.main``) for a meta-protocol run."""
+    from . import inweights_adapter as IW
+    from . import paths
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args, _ = IW.build_parser().parse_known_args(argv)
+    fixed = {"--run-id", "--checkpoint", "--pretraining", "--stream", "--protocol-seed",
+             "--n-arenas", "--episodes", "--log"}
+    driver_args, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a.split("=", 1)[0] in fixed:
+            i += 1 if "=" in a else 2
+            continue
+        driver_args.append(a)
+        i += 1
+    driver_args = driver_args_for(args.run_id, checkpoint=args.checkpoint,
+                                  pretraining=args.pretraining, driver_args=driver_args)
+    t0 = time.time()
+    m = IW.iw_run(args.run_id, checkpoint=args.checkpoint, pretraining=args.pretraining,
+                  stream=args.stream, protocol_seed=args.protocol_seed,
+                  n_arenas=args.n_arenas, episodes=args.episodes, driver_args=driver_args,
+                  log=args.log)
+    print(f"[meta] {m['run_id']}  {m['status']}  env_steps={m['env_steps']}  "
+          f"wall={time.time() - t0:.1f}s  dir={paths.run_dir(m['run_id'])}", flush=True)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from . import inweights_adapter as IW
+    p = IW.build_parser()
+    p.prog = "python -m analysis.paper_memory.meta"
+    return p
+
+
+__all__ = ["ADAPTED", "DEFAULT_INNER_CONFIG", "FAMILY", "MetaTrainer", "NOT_ADAPTED",
+           "RowAdam", "RowsAgent", "StackedPolicy", "b11_adapted", "check",
+           "compare_weights", "driver_args_for", "g1_rows", "inner_learner", "main",
+           "plan_fields", "problems", "row_batches"]
+
+if __name__ == "__main__":
+    sys.exit(main())

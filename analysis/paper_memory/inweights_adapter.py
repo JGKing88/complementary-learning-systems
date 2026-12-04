@@ -133,6 +133,11 @@ from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
 ADAPTER_VERSION = 1
 LEARNER_SEED_TAG = "pm.iw.learner.v1"
 MODEL = "iw"
+#: The model families this driver tests: the in-weights agent's own
+#: pretrainings and B17's meta-trained starts (``analysis.paper_memory.meta``
+#: adds its checks and runs this driver). A run plans under contract kind
+#: ``<family>-protocol``.
+FAMILIES = (MODEL, "meta")
 
 #: The run-id token of each B10 method on the plain agent.
 CLONE_TOKENS = {"none": "naive", "er": "er", "clear": "clear", "derpp": "derpp",
@@ -554,7 +559,7 @@ def learner_spec(run_id: str, train_config, *, protocol_seed: int, n_arenas: int
     rid = store.parse_run_id(run_id)
     opts = _driver_opts(driver_args)
     parts = rid.model.split("-")
-    if parts[0] != MODEL:
+    if parts[0] not in FAMILIES:
         raise P.ProtocolError(f"{run_id}: this driver runs the in-weights agent, not "
                               f"{parts[0]!r}")
     name = list(parent_name) if parent_name is not None else []
@@ -1807,9 +1812,10 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
     rid = store.parse_run_id(run_id)
     if rid.shape != "protocol":
         raise P.ProtocolError(f"{run_id} is a {rid.shape} id, not a protocol run's")
-    if store.model_family(rid.model) != MODEL:
+    family = store.model_family(rid.model)
+    if family not in FAMILIES:
         raise P.ProtocolError(f"{run_id}: this driver runs the in-weights agent, not "
-                              f"{store.model_family(rid.model)!r}")
+                              f"{family!r}")
     if isinstance(episodes, bool) or not isinstance(episodes, int):
         raise P.ProtocolError(f"{run_id}: episodes {episodes!r}; this driver runs a "
                               "number of store-allowed episodes per arena")
@@ -1839,7 +1845,7 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         pretraining=parent.pretraining)
     paper = rid.kind not in store.NONPAPER_KINDS
     fields = P.protocol_fields(
-        cfg, contract_kind="iw-protocol" if paper else None, model=MODEL,
+        cfg, contract_kind=f"{family}-protocol" if paper else None, model=family,
         method=spec["method_token"], parent_checkpoint=parent.path,
         note=None if paper else "smoke run: no contract check")
     return fields, parent
