@@ -4,7 +4,7 @@
   "version": 1,
   "build": "B11",
   "registered": "2026-12-04",
-  "note": "The in-weights agent's PPO tuning grid (runbook 4.2 step 3, 7.4), registered before any PPO tuning result exists. It varies runbook 7.4's knobs one at a time around a center at Agent-HaSH's values (agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/run.json, config.ppo), as B16's grid does for the in-context agent: five scales at three levels with the center in the middle, and two two-setting axes. Both PPO learners (ppo-naive, ppo-ewc) run every configuration. The configs are ppo_grid.ofat of the axes, and inweights_adapter checks that on every load. A tuning run names its configuration as the run id's --gNN, NN being the configuration's index in configs (c00 is --g00); a final run names it with --grid-config cNN. Two decisions are marked FOR JACK AT R2: ppo-ewc's fixed lam, and a proposed scale-only advantage configuration not registered here (not_knobs).",
+  "note": "The in-weights agent's PPO tuning grid (runbook 4.2 step 3, 7.4), registered before any PPO tuning result exists. It varies runbook 7.4's knobs one at a time around a center at Agent-HaSH's values (agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/run.json, config.ppo), as B16's grid does for the in-context agent: five scales at three levels with the center in the middle, and two two-setting axes. Both PPO learners (ppo-naive, ppo-ewc) run every configuration. The configs are ppo_grid.ofat of the axes, and inweights_adapter checks that on every load. A tuning run names its configuration as the run id's --gNN, NN being the configuration's index in configs (c00 is --g00); a final run names it with --grid-config cNN. Decisions marked FOR JACK AT R2: ppo-ewc's fixed lam, the held gradient clip, the dropped spread flag, and a proposed scale-only advantage configuration not registered here (not_knobs). The selection's fallback, for when no configuration reaches step 2's 0.5, is marked FOR JACK AT R3.",
   "model": "iw",
   "methods": [
     "ppo-naive",
@@ -29,7 +29,13 @@
     "tuning": "T2-iw-<ppo-naive|ppo-ewc>-<parent>-<arm>-s42@final--10x<100|200>--p<9001|9002>--g<NN>",
     "final": "T2-iw-<ppo-naive|ppo-ewc>-<parent>-<arm>-s42@final--<n>x<schedule>--p<seed>, with --grid-config cNN"
   },
-  "selection": "Runbook 4.2 step 2's rule, the cloning methods' own: among configurations whose success on the current arena is at least 0.5, the best mean retention on the earlier arenas (cosyne2027/cl_results.py:152-169), per method and arm, over both schedules and both tuning seeds. Ties go to the center, then to the lower id. The learner record's pin share (learner.jsonl, D7) is reported beside each configuration; a selected configuration in the wall-pin basin is reported as such (runbook 7.4).",
+  "selection": {
+    "rule": "Runbook 4.2 step 2's rule, the cloning methods' own: among configurations whose success on the current arena is at least 0.5, the best mean retention on the earlier arenas (cosyne2027/cl_results.py:152-169), per method and arm, over both schedules and both tuning seeds. Ties go to the center, then to the lower id. The learner record's pin share (learner.jsonl, D7) is reported beside each configuration; a selected configuration in the wall-pin basin is reported as such (runbook 7.4).",
+    "usable_p": 0.5,
+    "fallback": "FOR JACK AT R3 (the coordinator's decision in B11's round 3 review). Step 2's rule selects nothing when no configuration reaches 0.5 (cosyne2027/cl_results.py:166-167 returns None), and one-episode PPO smokes scored P 0.29 to 0.32. Then: the highest current-arena success; among the configurations within fallback_margin of it, the best mean retention; then the center; then the lower id. The selection report says which of the two rules chose.",
+    "fallback_margin": 0.02,
+    "code": "inweights_adapter.select_ppo_config, which reads this entry and calls inweights_adapter.select_config (the same rule for the cloning grid, which records no selection of its own)"
+  },
   "edge_rule": "Runbook 7.4 ('that axis is extended by one step, once'), per axis, as B16's grid applies it: if the selected configuration sits at an edge of an axis not yet extended, that axis gets one more configuration at its 'extend' value on that side, every other knob at the center, run on the tuning sets the same way, and selection is redone over every configuration run so far. An axis is extended at most once. An edge whose 'extend' is null cannot extend ('extend_note' says why), and a selection there ends the rule for that axis.",
   "center": {
     "lr": 0.0001,
@@ -144,7 +150,7 @@
     },
     "max_grad_norm": {
       "value": 1.0,
-      "reason": "Agent-HaSH's gradient clip. Runbook 7.4 lists the value coefficient or the gradient clip; this grid varies the value coefficient."
+      "reason": "Agent-HaSH's gradient clip. Runbook 7.4 lists both the value coefficient and the gradient clip. The grid varies the value coefficient and holds the clip, to stay near runbook 4.2 step 3's 12 configurations: the value coefficient sets how far each one-episode update moves the shared trunk for the critic, while the clip acts only on an update whose gradient norm passes 1.0, and the lr axis already scales the size of every step. FOR JACK AT R2 with the other held knobs."
     },
     "target_kl": {
       "value": 0.1,
@@ -172,7 +178,7 @@
     }
   },
   "not_knobs": {
-    "freeze_spread": "Runbook 7.4's 'whether it learns'. The contract freezes a state-dependent spread for every model (policy_head state_dependent_std true), and under it train_navigate's freeze_log_std freezes nothing: PolarHead builds the spread as a head of the state and freezes only the global parameters, which a state-dependent head does not have. The adapter keeps that meaning and refuses --freeze-spread where it would do nothing.",
+    "freeze_spread (dropped, FOR JACK AT R2)": "Runbook 7.4's 'whether it learns', dropped from the grid. The contract freezes a state-dependent spread for every model (policy_head state_dependent_std true), and under it train_navigate's freeze_log_std freezes nothing: PolarHead builds the spread as a head of the state and freezes only the global parameters, which a state-dependent head does not have. The adapter keeps that meaning and refuses --freeze-spread where it would do nothing.",
     "gamma, gae_lambda": "The parent's, which the contract pins at Agent-HaSH's 0.99 and 0.95 (ppo_returns).",
     "reward": "The contract's ppo_returns, computed as the collector computes it.",
     "adv_scale_only (pending, FOR JACK AT R2)": "Proposed, not registered: one configuration that divides the advantages by the episode's standard deviation and keeps the mean, against the center's per-episode normalisation (minus the mean, over the sd; updates/ppo.normalize_advantages). On one episode the mean subtraction erases whether the episode went better or worse than the critic expected: a 2-step episode gets +0.707 and -0.707 whatever its returns. It needs a switch in shared code (a PPOConfig field and a scale_only argument to normalize_advantages, default unchanged), which B11 does not own. If Jack wants it, it is one more axis with levels [false, true], and one more configuration, c13."

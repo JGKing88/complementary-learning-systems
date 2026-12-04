@@ -67,7 +67,9 @@ learner's counters and the run's spec. ``StateDigest`` hashes every tensor
 outside a replay store in full at each call, on its device, with no copy; a
 replay store (gigabytes in a 30 x 200 xi run) has no copy either, and an
 item's digest is reused while its tensors' version counters stand, with a
-rolling audit of the stored bytes behind them.
+rolling audit of the stored bytes behind them at each call and a full one
+after each block-end evaluation (``StateDigest``'s docstring says what that
+guarantees).
 
 **The learner record** (``learner.jsonl`` in the run directory, written as
 the run goes, since the directory goes read-only when the run completes).
@@ -111,6 +113,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import operator
 import os
 import socket
@@ -170,8 +173,25 @@ PPO_RECORD_STATS = ("approx_kl", "clip_frac", "move_entropy", "value_loss")
 PPO_RECORD_MOTION = ("pin_frac", "pin_step_frac")
 #: torch's intra-op threads in a run whose model computes on the CPU
 #: (iw_run sets them for the run): a reduction's rounding depends on how
-#: many threads split it, so a CPU run repeats on any node.
+#: many threads split it. A CPU run repeats on hosts with the same CPU
+#: capability (``torch.backends.cpu.get_cpu_capability()``), not on any
+#: host: at 1 thread all 12 learners' digests differ between AVX2 and
+#: AVX512 hosts (the round 2 review). The run records its host's capability
+#: (``cpu_record``). GPU runs do not depend on it.
 CPU_THREADS = 1
+
+
+def cpu_record() -> dict:
+    """The host's CPU as a CPU run's results depend on it: torch's CPU
+    capability (the vector instruction set its kernels use), the intra-op
+    threads now, and the machine. Written to adapter.json's record and to
+    learner.jsonl's header line, not to the config: the launcher plans the
+    config on another host, and the config does not say which device the
+    run computes on."""
+    import platform
+
+    return {"capability": torch.backends.cpu.get_cpu_capability(),
+            "threads": torch.get_num_threads(), "machine": platform.machine()}
 
 LABEL_RULE = (
     "store-allowed episodes only: at a step taken from outside the goal radius the "
@@ -354,6 +374,61 @@ def load_ppo_grid(path: str | os.PathLike | None = None) -> dict:
         raise P.ProtocolError(f"{path}: its configs are not the one-at-a-time expansion "
                               "of its axes")
     return grid
+
+
+#: Runbook 4.2 step 2: the current-arena success a configuration needs.
+SELECT_USABLE_P = 0.5
+#: FOR JACK AT R3: when no configuration reaches SELECT_USABLE_P, those
+#: within this much of the highest current-arena success tie.
+SELECT_FALLBACK_MARGIN = 0.02
+_SELECT_EPS = 1e-9
+
+
+def select_config(scores: dict, *, center: str | None = None,
+                  usable_p: float = SELECT_USABLE_P,
+                  margin: float = SELECT_FALLBACK_MARGIN) -> tuple[str, str]:
+    """The tuning selection over ``scores`` ({config id: {"p": current-arena
+    success, "retention": mean retention on the earlier arenas}}, each
+    averaged over schedules and tuning seeds), and which rule chose:
+    ``("<id>", "step2")`` or ``("<id>", "fallback")``.
+
+    Step 2 (runbook 4.2): among configurations with p at least ``usable_p``,
+    the best retention. The fallback (FOR JACK AT R3), when none reaches
+    ``usable_p``: the configurations within ``margin`` of the highest p, and
+    among them the best retention. Either way, retention ties (exact) go to
+    ``center`` if it is among them, then to the lowest id as a string. The
+    same rule serves the cloning grid (no center) and the PPO grid
+    (``select_ppo_config``)."""
+    if not scores:
+        raise P.ProtocolError("nothing to select from")
+    for i, sc in scores.items():
+        for k in ("p", "retention"):
+            v = sc.get(k) if isinstance(sc, dict) else None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise P.ProtocolError(f"configuration {i}: {k} = {v!r} is not a finite number")
+    pool = [i for i in scores if scores[i]["p"] >= usable_p]
+    rule = "step2"
+    if not pool:
+        top = max(sc["p"] for sc in scores.values())
+        pool = [i for i in scores if scores[i]["p"] >= top - margin - _SELECT_EPS]
+        rule = "fallback"
+    best = max(scores[i]["retention"] for i in pool)
+    tied = sorted(i for i in pool if scores[i]["retention"] == best)
+    return (center if center in tied else tied[0]), rule
+
+
+def select_ppo_config(scores: dict, grid: dict | None = None) -> tuple[str, str]:
+    """``select_config`` with the PPO grid's registered selection: its
+    usable_p, its fallback_margin and its center (``configs[0]``)."""
+    grid = load_ppo_grid() if grid is None else grid
+    sel = grid["selection"]
+    known = {c["id"] for c in grid["configs"]}
+    unknown = sorted(set(scores) - known)
+    if unknown:
+        raise P.ProtocolError(f"scores for configurations the grid does not hold: {unknown}")
+    return select_config(scores, center=grid["configs"][0]["id"],
+                         usable_p=float(sel["usable_p"]),
+                         margin=float(sel["fallback_margin"]))
 
 
 def ppo_grid_record(grid: dict, config_id: str) -> dict:
@@ -727,6 +802,20 @@ def _item_parts(item):
     return tuple(d), tuple(d.values())
 
 
+def flatten_rnns(module: torch.nn.Module) -> int:
+    """``flatten_parameters()`` on every recurrent module ``module`` holds
+    (a wrapper's base included); returns how many. A deep copy leaves an
+    RNN's weights in separate tensors, and cuDNN then copies them into one
+    chunk at every forward pass (its "not part of single contiguous chunk"
+    warning). Flattening moves them into one chunk once; the values do not
+    change, so the outputs are the same bit for bit. On the CPU it does
+    nothing."""
+    rnns = [m for m in module.modules() if isinstance(m, torch.nn.RNNBase)]
+    for m in rnns:
+        m.flatten_parameters()
+    return len(rnns)
+
+
 def _versions(tensors) -> list:
     return [t._version for t in tensors]
 
@@ -746,9 +835,17 @@ class StateDigest:
     their version counters are the ones of the last call: every in-place
     write through torch bumps a tensor's counter. A write that bypasses the
     counter (through ``.data`` or a numpy view) would pass that gate, so each
-    call also rehashes ``audit_bytes`` of stored items in turn and raises
-    ``StateDigestAudit`` when one no longer matches its digest. No learner
-    code writes a stored tensor at all (B11 build notes)."""
+    call also rehashes ``audit_bytes`` of stored items in turn, and
+    ``audit_all`` rehashes every held item; both raise ``StateDigestAudit``
+    when an item no longer matches its digest. No learner code writes a
+    stored tensor at all (B11 build notes).
+
+    What is guaranteed, then: any change to a tensor outside a store, by
+    any route, and any torch write, replacement, insertion or removal in a
+    store, changes the next call's digest. A counter-bypassing write to a
+    stored item is caught by the next ``audit_all`` (the adapter runs one at
+    each block end), unless a torch write to the same item comes first and
+    makes the item's bytes its digest again."""
 
     def __init__(self, audit_bytes: int | None = None):
         self._items: dict[int, tuple] = {}
@@ -841,23 +938,34 @@ class StateDigest:
                 nbytes += t.numel() * t.element_size()
         return h.digest(), nbytes
 
+    def _check(self, entry) -> int:
+        """Rehash one held item; raise StateDigestAudit if it no longer
+        matches its digest. Returns its bytes."""
+        item, d, nbytes = entry[0], entry[5], entry[6]
+        if self._item_digest(item, {})[0] != d:
+            raise StateDigestAudit(
+                f"a stored {type(item).__name__}'s bytes changed while its "
+                "tensors' version counters did not: something wrote to it "
+                "through .data or a numpy view")
+        return nbytes
+
     def _audit(self) -> None:
         entries = list(self._items.values())
         if not entries or self.audit_bytes <= 0:
             return
         i, spent = self._audit_at % len(entries), 0
         for _ in range(len(entries)):
-            item, d, nbytes = entries[i][0], entries[i][5], entries[i][6]
-            if self._item_digest(item, {})[0] != d:
-                raise StateDigestAudit(
-                    f"a stored {type(item).__name__}'s bytes changed while its "
-                    "tensors' version counters did not: something wrote to it "
-                    "through .data or a numpy view")
+            spent += max(self._check(entries[i]), AUDIT_ITEM_FLOOR)
             i = (i + 1) % len(entries)
-            spent += max(nbytes, AUDIT_ITEM_FLOOR)
             if spent >= self.audit_bytes:
                 break
         self._audit_at = i
+
+    def audit_all(self) -> int:
+        """Rehash every stored item the last call held and compare it with
+        its digest (``StateDigestAudit`` on the first that differs). Returns
+        the bytes hashed."""
+        return sum(self._check(e) for e in list(self._items.values()))
 
 
 def _state_items(obj, prefix: str, tensors: list, scalars: list, seen: dict,
@@ -975,6 +1083,7 @@ class CloneLearner:
                                   f"the run planned {spec['config']['id']}")
         self.policy, self.runner = method_grid.runner_for(
             config, agent, seed=spec["method_seed"], n_tasks=spec["n_tasks"], grid=grid)
+        flatten_rnns(self.policy)
         if self.runner.describe()["grid"] != spec["grid"]:
             raise P.ProtocolError("the runner's grid record is not the planned one")
         self.policy.eval()
@@ -1058,6 +1167,7 @@ class PPOLearner:
         from hopfield_nav.training.world_setup import set_phase_freeze
 
         self.policy = copy.deepcopy(agent)
+        flatten_rnns(self.policy)
         polar = getattr(self.policy, "polar_head", None)
         if spec["init_log_kappa"] is not None:
             polar.reset_spread(spec["init_log_kappa"])
@@ -1242,6 +1352,9 @@ class InWeightsAdapter(Adapter):
         self._ep: _Episode | None = None
         self._batch = None
         self._digest = StateDigest()
+        # fingerprint calls since block_boundary; the second is the after-call
+        # of the block-end evaluation, which runs StateDigest.audit_all
+        self._calls_since_boundary: int | None = None
 
     # -- what the run records -------------------------------------------
 
@@ -1256,6 +1369,8 @@ class InWeightsAdapter(Adapter):
             meta = dict(getattr(self.xi, "meta", {}) or {})
             meta.pop("arenas", None)
             out["xi_tables"] = meta
+        out["device"] = str(self.device)
+        out["cpu"] = cpu_record()
         return out
 
     def open_log(self) -> None:
@@ -1280,7 +1395,7 @@ class InWeightsAdapter(Adapter):
             "job_id": job if task is None else f"{job}_{task}",
             "host": socket.gethostname(), "pid": os.getpid(),
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "earlier_record": aside},
+            "earlier_record": aside, "device": str(self.device), "cpu": cpu_record()},
             "adapter": {"name": self.name, "version": ADAPTER_VERSION},
             "learner": self.spec["learner"], "method": self.spec["method_token"]})
 
@@ -1330,7 +1445,18 @@ class InWeightsAdapter(Adapter):
         self.learner.state(tensors, scalars, seen)
         scalars.append(("adapter", self.block, self.n_store))
         scalars.append(("spec", json.dumps(self.spec, sort_keys=True, default=str)))
-        return self._digest(tensors, scalars)
+        digest = self._digest(tensors, scalars)
+        if self._calls_since_boundary is not None:
+            self._calls_since_boundary += 1
+            if self._calls_since_boundary == 2:
+                # protocol.evaluate reads the fingerprint before and after each
+                # batch: this is the block-end batch's after-call. Every stored
+                # item is hashed again, so a write that bypassed a version
+                # counter in any evaluation of the block (this one included)
+                # fails the run here.
+                self._calls_since_boundary = None
+                self._digest.audit_all()
+        return digest
 
     # -- inputs -------------------------------------------------------------
 
@@ -1376,6 +1502,7 @@ class InWeightsAdapter(Adapter):
             self.learner.block_start(k)
 
     def block_boundary(self, k: int) -> None:
+        self._calls_since_boundary = 0
         if self.spec["learner"] == "ppo":
             self.check_ppo_record(k)
         with seeded_torch(derived_seed(self.stream, self.protocol_seed, "block_end", k),
@@ -1730,23 +1857,24 @@ def plan_fields(run_id: str, *, checkpoint: str | None = None,
 def check_iw_model_is_planned(model: InWeightsModel, config: dict, parent: P.Parent,
                               adapter: InWeightsAdapter) -> None:
     """The loaded model and the adapter are the ones the config planned: the
-    file is the parent checkpoint, the bytes the weights came from are the
-    ones the parent recorded, its config is the parent's recorded config (up
-    to its derived fields), and the adapter describes itself as ``config``
-    says. ``iw_run`` passes the store manifest's config when the run is
-    planned, so the adapter is checked against what the store holds."""
+    file is the parent checkpoint, the model kept the sha256 of the bytes its
+    weights came from, its config is the parent's recorded config (up to its
+    derived fields), and the adapter describes itself as ``config`` says.
+    ``iw_run`` passes the store manifest's config when the run is planned,
+    so the adapter is checked against what the store holds.
+
+    A sha256 that differs from the parent's record (the file written again
+    after the load) is not refused here: a refusal before ``P.execute``
+    would leave a planned run planned, which the launcher reads as refused
+    and does not plan again. ``P.execute`` compares ``loaded_sha256`` with
+    the sha256 the store records at the move to running and ends the run
+    failed with cause parent_changed, which the launcher plans again."""
     if os.path.realpath(model.checkpoint) != os.path.realpath(parent.path):
         raise P.ProtocolError(f"the loaded model is {model.checkpoint}, not {parent.path}, "
                               f"the file {parent.training} recorded")
     if model.checkpoint_sha256 is None:
         raise P.ProtocolError("the model keeps no sha256 of the bytes its weights came "
                               "from; load it with InWeightsModel.load")
-    if model.checkpoint_sha256 != parent.sha256:
-        raise P.ParentChanged(
-            f"the model's weights came from {parent.path} with sha256 "
-            f"{model.checkpoint_sha256}, but {parent.training} records sha256 "
-            f"{parent.sha256} for it now: the file was written again after the load. "
-            "Load the model again")
     changed = store.config_changes(config["train_config"], model.raw_config,
                                    parent.manifest.get("derived"))
     if changed:
@@ -1761,6 +1889,29 @@ def check_iw_model_is_planned(model: InWeightsModel, config: dict, parent: P.Par
     if live != planned or bad:
         raise P.ProtocolError(f"the adapter describes itself as {live} (differing keys "
                               f"{bad}), but the config planned {planned}")
+
+
+def _end_if_parent_changed_since_plan(run_id: str, m0: dict | None, cfg: dict,
+                                      parent: P.Parent) -> None:
+    """End a planned run failed with cause parent_changed when its parent
+    recorded a different file since the plan (the planned config's
+    checkpoint_sha256 is not the parent's record now). ``P.execute`` would
+    plan the run again with the new sha256, the store would refuse the
+    different config hash before the run's try block, and the run would
+    stay planned, which the launcher reads as refused; a parent_changed end
+    the launcher plans again. Raises store.ParentChanged after the end."""
+    if m0 is None or m0.get("status") != "planned":
+        return
+    was = (m0.get("config") or {}).get("checkpoint_sha256")
+    if was is None or was == cfg["checkpoint_sha256"]:
+        return
+    reason = (f"{run_id}: planned on {parent.path} with sha256 {was}, but "
+              f"{parent.training} records sha256 {cfg['checkpoint_sha256']} for it now: "
+              "the file was written again after the plan, so the run ends failed "
+              "(cause parent_changed) before it starts, and the launcher plans it again")
+    store.set_status(paths.run_dir(run_id), "failed", reason=reason, env_steps=0,
+                     cause="parent_changed")
+    raise store.ParentChanged(reason)
 
 
 def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | None = None,
@@ -1787,8 +1938,9 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
                                protocol_seed=protocol_seed, xi=xi,
                                log_path=paths.run_dir(run_id) / LEARNER_LOG)
     d = paths.run_dir(run_id)
-    planned = (store.read_manifest(d).get("config")
-               if (d / store.MANIFEST).exists() else None)
+    m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
+    planned = m0.get("config") if m0 is not None else None
+    _end_if_parent_changed_since_plan(run_id, m0, cfg, parent)
     check_iw_model_is_planned(model, planned if planned is not None else cfg, parent,
                               adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
@@ -1861,8 +2013,10 @@ __all__ = ["ADAPTER_VERSION", "AGENTHASH_PPO", "CLONE_TOKENS", "CloneLearner",
            "CPU_THREADS", "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner",
            "PPO_RECORD_MOTION", "PPO_RECORD_STATS", "PPO_TOKENS",
            "STORE_MIN", "StateDigest", "StateDigestAudit", "check_iw_model_is_planned",
-           "check_supported", "clone_token", "derived_seed", "describe_model", "iw_run",
-           "learner_spec", "main", "plan_fields", "seeded_torch"]
+           "check_supported", "clone_token", "cpu_record", "derived_seed",
+           "describe_model", "flatten_rnns", "iw_run",
+           "learner_spec", "load_ppo_grid", "main", "plan_fields", "seeded_torch",
+           "select_config", "select_ppo_config"]
 
 if __name__ == "__main__":
     sys.exit(main())
