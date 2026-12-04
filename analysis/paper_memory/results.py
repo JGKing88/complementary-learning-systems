@@ -225,6 +225,11 @@ def _test_set_rows(df):
     return df[nonpaper_run | test_set]
 
 
+# The columns table() selects on itself; a caller's filter on one would
+# override the selection (round 14 item 8), so table() refuses it.
+TABLE_SELECTS = ("kind", "status", "valid", "has_summary")
+
+
 def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
           tuning: bool = False, **filters):
     """Tidy rows for a figure: one row per run, metric and position.
@@ -242,7 +247,9 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     (P, ACC, forgetting, spl_own, spl_final) have position NA;
     ``success_by_arrival`` has position j = 1..K (arrival order) and
     ``success_vs_n`` position N = 1..K. ``n`` is the arena count. Other
-    keyword filters go to ``runs``.
+    keyword filters go to ``runs``, but not one on the columns table()
+    selects on itself (TABLE_SELECTS: kind, status, valid, has_summary),
+    which would override that selection: ValueError.
 
     Model naming. ``model`` is the model family: the first token of the run
     id's model part (``store.model_family``), one of the contract's models
@@ -260,6 +267,12 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     if not tuning and {"final", "grid"} & set(filters):
         raise ValueError("table() reads only test-set runs (final True, no grid "
                          "point); pass tuning=True to filter on final or grid")
+    fixed = sorted(set(TABLE_SELECTS) & set(filters))
+    if fixed:
+        raise ValueError(f"table() takes no filter on {fixed}: it selects complete, "
+                         "validated valid protocol runs with a summary itself (and smoke "
+                         "and regression runs with nonpaper=True); runs() filters on "
+                         "those columns")
     kinds = ["protocol", *store.NONPAPER_KINDS] if nonpaper else "protocol"
     sel = {"kind": kinds, "status": "complete", "valid": True,
            "has_summary": True, **filters}
