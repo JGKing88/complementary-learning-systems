@@ -672,7 +672,7 @@ def test_a_ppo_block_cannot_end_without_its_learner_record(model, monkeypatch):
         ad.block_boundary(0)
 
 
-def test_a_grid_configs_given_arena_id_must_match_the_policy_it_builds(model, monkeypatch):
+def test_a_grid_configs_given_arena_id_must_match_the_policy_it_builds(model):
     import copy as copy_
 
     for key, given in (("multihead", True), ("xdg", True), ("none", False)):
@@ -682,10 +682,12 @@ def test_a_grid_configs_given_arena_id_must_match_the_policy_it_builds(model, mo
         grid = copy_.deepcopy(IW._load_grid(spec["grid"]))
         grid["configs"][spec["grid_point"]]["given_arena_id"] = not given
         spec["config"]["given_arena_id"] = not given
-        monkeypatch.setattr(IW, "_load_grid", lambda rec, g=grid: g)
-        with pytest.raises(P.ProtocolError, match="given_arena_id"):
-            adapter_for(model, spec)
-        monkeypatch.undo()
+        # Its own MonkeyPatch: the test's ``monkeypatch.undo()`` would also undo
+        # conftest's PM_ROOT, and paths.root() would then name the real store.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(IW, "_load_grid", lambda rec, g=grid: g)
+            with pytest.raises(P.ProtocolError, match="given_arena_id"):
+                adapter_for(model, spec)
 
 
 # ---------------------------------------------------------------------------

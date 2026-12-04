@@ -234,8 +234,9 @@ TRAIN_PARTITIONS = ("ou_bcs_normal", "pi_fiete")     # runbook §8.2: non-preemp
 WORKER_PARTITIONS = ("ou_bcs_low", "mit_preemptable", "mit_normal_gpu")
 # Partition time limits (sinfo -o "%P %l", 2026-12-03) that are shorter than
 # a profile could ask for; a profile's time_min must fit every partition it
-# lists (``profile_problems``).
-PARTITION_MAX_MIN = {"mit_normal_gpu": 360}
+# lists (``profile_problems``). ou_bcs_normal's 1 day (sinfo 2026-12-04) is
+# over every profile's time_min; the watchdog's own job checks it (B8 round 4).
+PARTITION_MAX_MIN = {"mit_normal_gpu": 360, "ou_bcs_normal": 1440}
 
 PROFILES: dict[str, Profile] = {p.name: p for p in (
     Profile(
