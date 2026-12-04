@@ -13,15 +13,26 @@ one-at-a-time expansion of its ``axes`` (so the file cannot drift from what
 its axes say), and turns a configuration into a ``train_navigate`` argument
 list. ``extension`` gives the one extra configuration the edge rule adds.
 
+Each arm (noxi, xi) runs the grid on its own. ``runs`` names every tuning or
+final training of the arms with its contract kind and arguments, so a
+launcher or a test can check each one against the kind (``check_run``).
+``tuning_plan`` applies the selection rule, the edge rule and stage 2 to one
+arm's scores: it says which configurations are still to run and, once none
+are, the arm's selection.
+
     python -m analysis.paper_memory.ppo_grid                    # the grid as a table
     python -m analysis.paper_memory.ppo_grid --args c00 --hidden 512 --arm xi \\
         --seed 42 --save_dir /path/to/run                       # one tuning run's arguments
+    python -m analysis.paper_memory.ppo_grid --runs tuning --hidden 512   # every tuning run
+    python -m analysis.paper_memory.ppo_grid --runs final --hidden 512 \\
+        --select noxi=c00 --select xi=c03                       # the final runs
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import shlex
 from pathlib import Path
 
@@ -101,6 +112,12 @@ def load(path: Path | str = GRID_PATH) -> dict:
             if float(got) != float(h["value"]):
                 problems.append(f"held {name}: base_args has {h['flag']} {got}, "
                                 f"the grid says {h['value']}")
+    if not grid["arms"] or set(grid["arms"]) - set(grid["arm_args"]):
+        problems.append(f"arms {grid['arms']} are not among arm_args {sorted(grid['arm_args'])}")
+    ids = {c["id"] for c in grid["configs"]}
+    s2 = grid["stage_2"]["id"]
+    if s2 in ids or s2 in {f"{i}x" for i in ids}:
+        problems.append(f"stage 2's id {s2} is also a configuration's or an extension's")
     if problems:
         raise GridError(f"{path}: " + "; ".join(problems))
     return grid
@@ -110,7 +127,11 @@ def configs(grid: dict | None = None) -> list[dict]:
     return list((grid or load())["configs"])
 
 
-def config(grid: dict, config_id: str) -> dict:
+def config(grid: dict, config_id: str | dict) -> dict:
+    """A configuration of the grid by id; a configuration dict (an extension,
+    stage 2's) is returned as it is."""
+    if isinstance(config_id, dict):
+        return config_id
     for c in grid["configs"]:
         if c["id"] == config_id:
             return c
@@ -139,7 +160,7 @@ def stream_for(grid: dict, seed: int) -> Path:
     return paths.root() / grid["stream_file"].format(seed=seed)
 
 
-def train_args(grid: dict, config_id: str, *, hidden: int, arm: str, seed: int,
+def train_args(grid: dict, config_id: str | dict, *, hidden: int, arm: str, seed: int,
                save_dir: str, tuning: bool = True, stream: str | None = None,
                encoder: str | None = None) -> list[str]:
     """``train_navigate``'s arguments (after ``-m hopfield_nav.train_navigate``)
@@ -147,7 +168,9 @@ def train_args(grid: dict, config_id: str, *, hidden: int, arm: str, seed: int,
     input flags, the configuration's knobs and, for a tuning run, the budget.
 
     ``stream`` defaults to the store's stream file for ``seed``. A final run
-    is ``tuning=False`` with the selected configuration.
+    is ``tuning=False`` with the selected configuration. ``config_id`` is an
+    id of the grid's configurations or a configuration dict (an extension,
+    stage 2's).
     """
     if hidden not in HIDDEN_SIZES:
         raise GridError(f"hidden {hidden} is not one of the contract's {HIDDEN_SIZES}")
@@ -188,10 +211,216 @@ def extension(grid: dict, config_id: str) -> dict | None:
             "side": side}
 
 
-def describe(grid: dict, config_id: str, path: Path | str = GRID_PATH) -> dict:
+def describe(grid: dict, config_id: str | dict, path: Path | str = GRID_PATH) -> dict:
     """What a run records about where its configuration came from."""
+    c = config(grid, config_id)
     return {"name": grid["name"], "version": grid["version"], "sha256": sha256(path),
-            "config": config_id, "values": config(grid, config_id)["values"]}
+            "config": c["id"], "values": c["values"]}
+
+
+# ---------------------------------------------------------------------------
+# Run ids, kinds and arguments
+# ---------------------------------------------------------------------------
+
+def model_part(grid: dict, hidden: int, config_id: str | None = None) -> str:
+    """The run id's model part: a tuning run's names its configuration, a
+    final run's does not."""
+    r = grid["runs"]
+    if config_id is None:
+        return r["final_model"].format(hidden=hidden)
+    return r["tuning_model"].format(hidden=hidden, config=config_id)
+
+
+def run_id(grid: dict, *, hidden: int, arm: str, seed: int,
+           config_id: str | None = None) -> str:
+    """A training's run id (``store.training_id``); ``config_id`` None names
+    a final run."""
+    from . import store
+    return store.training_id(grid["runs"]["thread"], model_part(grid, hidden, config_id),
+                             arm, seed)
+
+
+def runs(grid: dict, *, hidden: int, stage: str = "tuning", configs=None,
+         selected: dict | None = None, arms=None, stream: str | None = None,
+         encoder: str | None = None) -> list[dict]:
+    """Every training of one stage, one dict per run: ``run_id``, ``kind``
+    (the contract kind the run is planned under), ``arm``, ``seed``,
+    ``config`` (its id), ``values``, ``save_dir`` and ``argv``,
+    ``train_navigate``'s arguments after ``-m hopfield_nav.train_navigate``.
+
+    ``stage="tuning"``: for each arm, the configurations ``configs`` (ids or
+    dicts; default the grid's eleven) at each training seed, with the
+    budget. ``stage="final"``: for each arm, ``selected[arm]`` (an id or a
+    dict, as ``tuning_plan`` returns it) at each final seed, to the cap.
+    Each run saves to ``<run directory>/ckpts`` and passes ``--pm_run_dir
+    <run directory>`` (``paths.run_dir``, under PM_ROOT when set).
+    """
+    from . import paths
+    arms = list(grid["arms"] if arms is None else arms)
+    if stage == "tuning":
+        todo = [(arm, config(grid, c), seed) for arm in arms
+                for c in (grid["configs"] if configs is None else configs)
+                for seed in grid["training_seeds"]]
+    elif stage == "final":
+        if selected is None or set(arms) - set(selected):
+            raise GridError(f"final runs need a selected configuration for every arm "
+                            f"{arms}, got {selected}")
+        todo = [(arm, config(grid, selected[arm]), seed) for arm in arms
+                for seed in grid["runs"]["final_seeds"]]
+    else:
+        raise GridError(f"stage is 'tuning' or 'final', not {stage!r}")
+    out = []
+    for arm, c, seed in todo:
+        rid = run_id(grid, hidden=hidden, arm=arm, seed=seed,
+                     config_id=c["id"] if stage == "tuning" else None)
+        rdir = paths.run_dir(rid)
+        save = rdir / grid["runs"]["save_dir"]
+        argv = train_args(grid, c, hidden=hidden, arm=arm, seed=seed, save_dir=str(save),
+                          tuning=stage == "tuning", stream=stream, encoder=encoder)
+        out.append({"run_id": rid, "kind": grid["contract_kind"], "arm": arm, "seed": seed,
+                    "config": c["id"], "values": dict(c["values"]), "save_dir": str(save),
+                    "argv": argv + ["--pm_run_dir", str(rdir)]})
+    return out
+
+
+def tuning_protocol_ids(grid: dict, training: str) -> list[str]:
+    """The four tuning protocol runs of a tuning training: its budget's
+    checkpoint on the tuning sets' schedules and protocol seeds."""
+    from . import store
+    ts = grid["tuning_sets"]
+    return [store.protocol_id(training, grid["runs"]["tuning_checkpoint"], ts["n_arenas"],
+                              sch, ps)
+            for sch in ts["schedules"] for ps in ts["protocol_seeds"]]
+
+
+def check_run(run: dict) -> str:
+    """The run's config, as its first link would build it, checked against
+    its contract kind (``contract.check``); returns the contract's sha256 or
+    raises ContractError."""
+    from dataclasses import asdict
+    from hopfield_nav import train_navigate as tn
+    from . import contract, store
+    cfg = asdict(tn.build_run(run["argv"])[0])
+    model = store.model_family(store.parse_run_id(run["run_id"]).model)
+    return contract.check(run["kind"], run["arm"], cfg, model)
+
+
+# ---------------------------------------------------------------------------
+# Selection, the edge rule and stage 2
+# ---------------------------------------------------------------------------
+
+def pin_score(records: list[dict], window: float = 0.1) -> float:
+    """The mean ``pin_step_frac`` over the last ``window`` of a run's updates
+    (at least one), from ``lifetime_ppo.read``: the selection rule's third
+    criterion."""
+    recs = sorted(records, key=lambda r: r["update"])
+    if not recs:
+        raise GridError("no lifetime_ppo records to take a pin score from")
+    tail = recs[-max(1, math.ceil(window * len(recs))):]
+    return sum(float(r["pin_step_frac"]) for r in tail) / len(tail)
+
+
+# Comparisons "within the margin" allow this much float error, so a score
+# exactly the margin below the best is tied with it.
+_EPS = 1e-9
+
+
+def select(grid: dict, scores: dict, ids=None) -> str:
+    """The selection rule over ``ids`` (default every scored id).
+
+    ``scores[id]`` holds ``acc`` (ACC at 10 arenas), ``p`` (P) and ``pin``
+    (``pin_score``), each averaged as the grid's selection says. The ids
+    within the margin of the best ACC tie; among them those within the
+    margin of the best P; among them the lowest pin; then the center if it
+    is left; then the lowest id as a string.
+    """
+    ids = sorted(scores if ids is None else ids)
+    if not ids:
+        raise GridError("nothing to select from")
+    for i in ids:
+        if i not in scores:
+            raise GridError(f"configuration {i} has no score")
+        for k in ("acc", "p", "pin"):
+            v = scores[i].get(k)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise GridError(f"configuration {i}: {k} = {v!r} is not a finite number")
+    m = float(grid["selection"]["margin"])
+    tied = list(ids)
+    for k in ("acc", "p"):
+        best = max(scores[i][k] for i in tied)
+        tied = [i for i in tied if scores[i][k] >= best - m - _EPS]
+    low = min(scores[i]["pin"] for i in tied)
+    tied = [i for i in tied if scores[i]["pin"] == low]
+    center = grid["configs"][0]["id"]
+    return center if center in tied else min(tied)
+
+
+def axis_winners(grid: dict, scores: dict, known: dict) -> dict:
+    """Each axis's winner: the selection rule over the center and the axis's
+    configurations among ``known`` (id -> configuration, the extension
+    included) that have scores. Returns knob -> winning configuration id."""
+    center = grid["configs"][0]["id"]
+    out = {}
+    for a in grid["axes"]:
+        ids = [center] + [i for i, c in known.items()
+                          if c.get("axis") == a["knob"] and i in scores]
+        out[a["knob"]] = select(grid, scores, ids)
+    return out
+
+
+def combined(grid: dict, scores: dict, known: dict) -> dict | None:
+    """Stage 2's configuration: each axis's winning value. None when its
+    values are those of a configuration in ``known`` (it has already run)."""
+    win = axis_winners(grid, scores, known)
+    vals = {k: known[i]["values"][k] for k, i in win.items()}
+    if any(c["values"] == vals for c in known.values()):
+        return None
+    return {"id": grid["stage_2"]["id"], "axis": None, "values": vals, "stage": 2,
+            "winners": win}
+
+
+def tuning_plan(grid: dict, scores: dict) -> dict:
+    """Where one arm's tuning stands, from the scores of what it has run.
+
+    Returns ``run``, the configurations still to train and score (the
+    grid's eleven, then the edge rule's extension, then stage 2's), and,
+    once ``run`` is empty, ``selected``: the arm's final configuration (a
+    dict). Also ``stage_1`` (the one-axis selection after the edge rule),
+    ``extension`` and ``combined`` (dicts or None) and ``known`` (every
+    configuration the plan has called for, by id). Scores of ids the plan
+    has not called for are ignored. Scores are keyed by id: the extension
+    and stage 2's configuration are fixed by scores that exist before they
+    run, so within one arm each id names one configuration, and the run's
+    own arguments record its values.
+    """
+    stage1 = list(grid["configs"])
+    known = {c["id"]: c for c in stage1}
+    out = {"run": [], "selected": None, "stage_1": None, "extension": None,
+           "combined": None, "known": known}
+    missing = [c for c in stage1 if c["id"] not in scores]
+    if missing:
+        out["run"] = missing
+        return out
+    ext = extension(grid, select(grid, scores, list(known)))
+    if ext is not None:
+        known[ext["id"]] = ext
+        out["extension"] = ext
+        if ext["id"] not in scores:
+            out["run"] = [ext]
+            return out
+    s1 = select(grid, scores, list(known))
+    out["stage_1"] = known[s1]
+    cmb = combined(grid, scores, known)
+    if cmb is None:
+        out["selected"] = known[s1]
+        return out
+    known[cmb["id"]] = cmb
+    out["combined"] = cmb
+    if cmb["id"] not in scores:
+        out["run"] = [cmb]
+        return out
+    out["selected"] = known[select(grid, scores, [s1, cmb["id"]])]
+    return out
 
 
 def _main(argv=None) -> int:
@@ -204,8 +433,18 @@ def _main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save_dir", default="SAVE_DIR")
     ap.add_argument("--final", action="store_true", help="no tuning budget")
+    ap.add_argument("--runs", choices=["tuning", "final"], default=None,
+                    help="print every run of the stage: id, kind and command")
+    ap.add_argument("--select", action="append", default=[], metavar="ARM=CONFIG",
+                    help="with --runs final: the arm's selected configuration")
     a = ap.parse_args(argv)
     grid = load(a.grid)
+    if a.runs:
+        sel = dict(x.split("=", 1) for x in a.select) if a.select else None
+        for r in runs(grid, hidden=a.hidden, stage=a.runs, selected=sel):
+            print(f"{r['run_id']}  {r['kind']}  "
+                  + shlex.join(["python", "-m", "hopfield_nav.train_navigate", *r["argv"]]))
+        return 0
     if a.args:
         print(shlex.join(["python", "-m", "hopfield_nav.train_navigate",
                           *train_args(grid, a.args, hidden=a.hidden, arm=a.arm,

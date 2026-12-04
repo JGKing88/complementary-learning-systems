@@ -454,6 +454,11 @@ class PPOConfig:
     adaptive_kl_factor: float = 1.5
     adaptive_lr_min: float = 1e-6
     adaptive_lr_max: float = 1e-3
+    # Paper memory B16: normalise the advantages over the alive steps only.
+    # Off, the mean and sd run over the whole pool, and a pool of packed
+    # lifetimes (rows padded to the longest) counts its padding as zeros.
+    # Without padding the two rules give the same numbers.
+    adv_norm_real_steps: bool = False
 
 
 @dataclass

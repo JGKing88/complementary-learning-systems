@@ -203,6 +203,31 @@ def _pool_rollouts(
     }
 
 
+def normalize_advantages(advantages: torch.Tensor, alive: torch.Tensor | None,
+                         real_steps_only: bool = False) -> torch.Tensor:
+    """Advantages over the pool, shifted to mean 0 and scaled to sd 1.
+
+    By default the mean and sd are taken over every cell of the pool. A row
+    that ended early (``alive``, the lifetimes PPO packs) is padded with
+    advantages of 0, so the padding pulls the mean towards 0 and shrinks the
+    sd, by more the more of the pool is padding. ``real_steps_only``
+    (``PPOConfig.adv_norm_real_steps``, B16) takes both over the alive steps
+    alone and leaves the padding at 0. With no alive mask both rules are the
+    same arithmetic. With a mask and no padding they differ only in the
+    order of summation (equal bit for bit in test_b16_ppo, on CPU).
+    """
+    if real_steps_only and alive is not None:
+        keep = alive > 0
+        real = advantages[keep]
+        mean = real.mean()
+        std = real.std().clamp_min(1e-8)
+        return torch.where(keep, (advantages - mean) / std,
+                           torch.zeros_like(advantages))
+    mean = advantages.mean()
+    std = advantages.std().clamp_min(1e-8)
+    return (advantages - mean) / std
+
+
 def ppo_update(
     agent: nn.Module,
     rollouts: list[RolloutBatch],
@@ -281,9 +306,9 @@ def ppo_update(
 
     # Normalize advantages across the full pool (not per-minibatch — that would
     # inject minibatch-dependent bias into the policy gradient).
-    adv_mean = advantages.mean()
-    adv_std = advantages.std().clamp_min(1e-8)
-    advantages = (advantages - adv_mean) / adv_std
+    advantages = normalize_advantages(
+        advantages, alive_mask,
+        real_steps_only=bool(getattr(cfg, "adv_norm_real_steps", False)))
 
     effective_bc_weight = cfg.store_bc_weight * aux_scale
 
