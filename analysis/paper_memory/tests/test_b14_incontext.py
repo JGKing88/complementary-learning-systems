@@ -737,3 +737,51 @@ def test_the_equivalence_check_needs_the_protocols_goal_radius_and_cap(monkeypat
     with pytest.raises(ValueError, match=match):
         EQ.run_checkpoint("ck.pt", stream=42, protocol_seed=0, n_arenas=3, k=2, rows=1,
                           field=stub_vh(), device="cpu", batches=(1,), tf32_training=False)
+
+
+def test_b14_modules_reach_no_private_name_of_another_module():
+    """Round 4, N2: B14's modules use other modules' public names only
+    (``protocol.git_code``, ``store.flatten`` and so on), not attribute
+    access to a private one, which test_layering's import check cannot see."""
+    import ast
+    from pathlib import Path
+
+    root = Path(IC.__file__).parent
+    bad = []
+    for name in ("incontext_adapter", "ictx_probe", "ictx_equivalence", "ictx_jobs"):
+        tree = ast.parse((root / f"{name}.py").read_text())
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level >= 1 and not node.module:
+                mods |= {a.asname or a.name for a in node.names}
+            elif isinstance(node, ast.Import):
+                mods |= {a.asname or a.name.split(".")[0] for a in node.names}
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and node.value.id in mods and node.attr.startswith("_")
+                    and not node.attr.startswith("__")):
+                bad.append(f"{name}.py:{node.lineno} {node.value.id}.{node.attr}")
+    assert bad == []
+
+
+def test_the_public_names_call_the_private_ones(monkeypatch):
+    """Round 4, N2: protocol's and store's public names call the private
+    ones when called, so a test that patches the private name patches the
+    public one too, and the private names keep working for other callers."""
+    from analysis.paper_memory import store
+
+    monkeypatch.setattr(P, "_git_code", lambda: {"sha": "patched"})
+    assert P.git_code() == {"sha": "patched"}
+    assert P.Killed is P._Killed
+    seen = []
+    monkeypatch.setattr(P, "_stop", lambda *a: seen.append(a))
+    P.stop("d", "failed", "why", 3, "refused")
+    monkeypatch.setattr(P, "_sigterm_handler", lambda s: seen.append(("sig", s)) or "h")
+    assert P.sigterm_handler({"x": 1}) == "h"
+    monkeypatch.setattr(P, "_play", lambda *a, **k: seen.append(("play", a, k)) or [])
+    assert P.play("ad", ["row"], 5, P.STORE, batch=False) == []
+    assert seen == [("d", "failed", "why", 3, "refused", None), ("sig", {"x": 1}),
+                    ("play", ("ad", ["row"], 5, P.STORE),
+                     {"batch": False, "action_log": None})]
+    assert store.flatten({"a": {"b": 1}, "c": 2}) == store._flatten({"a": {"b": 1}, "c": 2}) \
+        == {"a.b": 1, "c": 2}

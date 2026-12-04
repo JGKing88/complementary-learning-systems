@@ -955,8 +955,12 @@ def test_a_paper_pool_needs_its_parts_commit_and_goes_stale_when_a_part_changes(
     assert "verdict" not in part["result"]["primary"]
     assert isinstance(part["result"]["primary"]["part_verdict"], bool)
     _code(monkeypatch, "d" * 16)
-    with pytest.raises(PR.ProbeError, match="runs from its parts' commit c{16}, not d{16}"):
+    with pytest.raises(PR.ProbeError,
+                       match="runs from its parts' commit c{16}, not d{16}") as e:
         PR.pool_run(pool)
+    # round 4, N3: the refusal says where to run the pool from
+    assert f"commit {'c' * 16}, snapshot {CLEAN['snapshot']}" in str(e.value)
+    assert "scripts/snapshot_code.sh" in str(e.value)
     assert not (paths.run_dir(pool) / store.MANIFEST).exists()
     _code(monkeypatch, "c" * 16)
     assert PR.pool_run(pool)["status"] == "complete"
@@ -1040,3 +1044,19 @@ def test_a_pool_refuses_unfinished_parts_old_versions_and_states_that_change(mon
         PR.pool_run(moving, protocol_seeds=(0, 1))
     m = store.read_manifest(moving)
     assert m["status"] == "failed" and not (paths.run_dir(moving) / PR.STATES).exists()
+
+
+def test_the_recorded_design_says_the_recognition_gain_counts_revisits():
+    """Round 4, N1: DESIGN, which every probe records in its config, says
+    what the notes and PROBE_VERSION 3 say about the recognition gain."""
+    assert PR.PROBE_VERSION == 3
+    g = PR.DESIGN["gain_test"]
+    assert "revisits only" in g and "outside the block-end arena" in g
+
+
+def test_the_pool_help_says_where_to_run_the_pool_from():
+    """Round 4, N3: --pool's help names the parts' code snapshot and how to
+    make one at their commit."""
+    text = " ".join(PR.build_parser().format_help().split())
+    assert "code snapshot of the parts' commit" in text
+    assert "scripts/snapshot_code.sh" in text

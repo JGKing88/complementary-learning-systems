@@ -103,7 +103,7 @@ def smoke_parent(training: str, checkpoint: str) -> str:
     raw = dict(ck["config"])
     raw["save_dir"] = str(ckpts)
     store.plan_run(training, "smoke", {"config": raw, "note": f"copy of {checkpoint}"})
-    flat = store._flatten(ck["config"])
+    flat = store.flatten(ck["config"])
     m = store.read_manifest(training)
     m["derived"] = {k: flat.get(k) for k in store.DERIVED_FIELDS}
     store.atomic_write_json(store.manifest_path(paths.run_dir(training)), m)

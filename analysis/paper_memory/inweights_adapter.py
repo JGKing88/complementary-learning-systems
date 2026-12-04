@@ -1900,10 +1900,10 @@ def _end_if_parent_changed_since_plan(run_id: str, m0: dict | None, cfg: dict,
     recorded a different file since the plan (the planned config's
     checkpoint_sha256 is not the parent's record now). Since round 15 item
     6d ``P.execute`` runs the same check for every adapter
-    (``P.end_if_parent_changed_since_plan``); this driver runs it earlier,
-    before ``check_iw_model_is_planned`` compares the loaded model with the
-    planned config and would refuse it first. Raises store.ParentChanged
-    after the end."""
+    (``P.end_if_parent_changed_since_plan``); this driver runs it first,
+    before the model load, the xi scaffold check and
+    ``check_iw_model_is_planned``, any of which would refuse it first (B14
+    round 4). Raises store.ParentChanged after the end."""
     if m0 is None or m0.get("status") != "planned":
         return
     P.end_if_parent_changed_since_plan(run_id, cfg, parent=parent.training)
@@ -1922,6 +1922,13 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
                            stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
                            episodes=episodes, driver_args=driver_args)
     cfg = fields["config"]
+    d = paths.run_dir(run_id)
+    m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
+    planned = m0.get("config") if m0 is not None else None
+    # First, before the model load, the xi load and the scaffold check, any
+    # of which would refuse a parent written again with another config or
+    # scaffold before the run could end parent_changed (B14 round 4).
+    _end_if_parent_changed_since_plan(run_id, m0, cfg, parent)
     opts = _driver_opts(driver_args)
     if model is None:
         model = InWeightsModel.load(parent.path, device=opts.device)
@@ -1936,10 +1943,6 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
     adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
                                protocol_seed=protocol_seed, xi=xi,
                                log_path=paths.run_dir(run_id) / LEARNER_LOG)
-    d = paths.run_dir(run_id)
-    m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
-    planned = m0.get("config") if m0 is not None else None
-    _end_if_parent_changed_since_plan(run_id, m0, cfg, parent)
     check_iw_model_is_planned(model, planned if planned is not None else cfg, parent,
                               adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)

@@ -838,8 +838,13 @@ unchanged.
 21 in `test_b14_store.py`, 37 in `test_b14_probe.py`); B11's file has one
 more (100). On the login node, with PM_ROOT and CLS_RUNS exported to
 scratch, the B14 files, B11's, test_launcher and test_xi_tables: 442 passed,
-1 skipped (needs a GPU), and the scratch store was empty afterwards. The GPU
-job and the mutation run are below.
+1 skipped (needs a GPU), and the scratch store was empty afterwards. From
+snapshot `pm-build-B14r3-e588631` on one A100 (job 31642282, 19 min): the
+paper_memory fast suite, GPU-only tests included, gave 1255 passed, 1 skipped
+(Agent-HaSH's run.json is not here), 0 failed; the slow protocol tests 8
+passed; test_layering 4 failed, 29 passed, none in paper_memory. The
+mutation run (job 31642284, 19 mutants over the round 3 changes and the
+reviewer's six survivors) killed all 19.
 
 **B14 round 3: proposed runbook §0.4 rows.**
 
@@ -850,6 +855,42 @@ job and the mutation run are below.
 | 12-04 | a paper pool runs from its parts' commit | the pooled analysis must be the code the parts ran; the alternative (a probe version bump for every change to `analyse`) relies on people remembering | none |
 | 12-04 | a pool is stale when a part's states change after it; `pool_problems` says so, and `store.validate` should call it (exact change above, B4/B5's) | a part rerun after its pool would otherwise leave a statistic that no longer matches its parts | none |
 | 12-04 | the recognition gain counts revisits only | the echo of the block-end arena would otherwise carry part of the gain | one function, before the first paper probe |
+
+**B14 round 4** (branch `pm-B14-ictx-adapter-r4`, from 8b9a77b, where rounds
+1 to 3 landed).
+
+- S1, the parent check first. Both drivers now end a planned run whose
+  parent recorded another file since the plan right after `_plan`, before
+  the model load, the ξ load and the scaffold check: `ictx_run` calls
+  `protocol.end_if_parent_changed_since_plan`, and `iw_run` reads the
+  manifest and calls B11's `_end_if_parent_changed_since_plan` there.
+  Before, a parent run again with another scaffold key (encoder_gain, say)
+  while the tables still recorded the old scaffold made the run end
+  refused by the scaffold check, left planned on the stale sha256. One test
+  per driver writes the parent again with encoder_gain + 1, passes the old
+  tables and checks the parent_changed end.
+- N1. `DESIGN["gain_test"]`, which every probe records in its config, now
+  says that the recognition gain counts revisits only (the episodes outside
+  the block-end arena), as the notes and `PROBE_VERSION` 3 say.
+- N2. B14's modules use public names only. `protocol.py` gains `git_code`,
+  `sigterm_handler`, `stop`, `play` and `Killed`, and `store.py` gains
+  `flatten`, next to `_flatten` and away from B7 round 17's lines. Each
+  public function calls the private one when called, so the private names
+  keep working, and a test that patches `_git_code` patches `git_code` too.
+  A test parses B14's four modules and fails on any attribute access to
+  another module's private name.
+- N3. Where a person runs a paper pool from: the code snapshot of the parts'
+  commit, the directory their manifests record as `code.snapshot` (under
+  `cls_runs/code`), for example
+  `cd /orcd/pool/003/jackking/cls_runs/code/<tag> && PM_ROOT=... python -m
+  analysis.paper_memory.ictx_probe --pool --run-id <pool id>`. If that
+  snapshot is gone, check the parts' commit out in a clean tree (`git
+  worktree add DIR SHA`) and run `scripts/snapshot_code.sh TAG` there, which
+  archives that HEAD. `--pool`'s help says this (`POOL_FROM`), and a pool's
+  refusal of the wrong or a dirty commit names the parts' commit and
+  snapshot.
+
+**B14 round 4: tests.** ROUND4_TESTS
 
 ## Run ids, parents and the store (B4, B5)
 

@@ -1142,6 +1142,34 @@ def _sigterm_handler(stopping: dict):
     return on_sigterm
 
 
+# Public names for other drivers (B14 round 4: the probe ends its runs as
+# execute does). Each calls the private one when called, so a test that
+# patches the private name (``_git_code``, say) patches the public one too.
+Killed = _Killed
+
+
+def git_code() -> dict:
+    """The process's code: sha, snapshot and dirty (``_git_code``)."""
+    return _git_code()
+
+
+def sigterm_handler(stopping: dict):
+    """SIGTERM's handler for one run (``_sigterm_handler``)."""
+    return _sigterm_handler(stopping)
+
+
+def stop(d, status: str, reason: str, env_steps: int, cause: str,
+         exc: BaseException | None = None) -> None:
+    """Mark a run that has not finished failed or killed (``_stop``)."""
+    return _stop(d, status, reason, env_steps, cause, exc)
+
+
+def play(adapter: Adapter, rows: list[Row], cap: int, mode: str, *, batch: bool,
+         action_log: ActionLog | None = None) -> list[EpisodeResult]:
+    """Play ``rows`` to arrival or ``cap`` moves (``_play``)."""
+    return _play(adapter, rows, cap, mode, batch=batch, action_log=action_log)
+
+
 def check_arenas(arenas: list[Arena], config: dict) -> None:
     """The arenas are the ones the config names, before anything runs: its
     arena count, in arrival order, at its goal radius, each env built from

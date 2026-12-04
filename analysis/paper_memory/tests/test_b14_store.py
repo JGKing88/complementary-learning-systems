@@ -156,7 +156,8 @@ def smoke_parent(tid: str, cfg, seed: int = 0, embed: int = 0) -> str:
     return str(f)
 
 
-def _rewrite_parent(parent: str, f: str, seed: int, config_change: dict | None = None) -> str:
+def _rewrite_parent(parent: str, f: str, seed: int, config_change: dict | None = None,
+                    arm: str = "noxi") -> str:
     """The parent's file written again and its new bytes recorded (B11's
     probe); ``config_change`` updates the file's config. Returns the new
     sha256."""
@@ -166,7 +167,7 @@ def _rewrite_parent(parent: str, f: str, seed: int, config_change: dict | None =
     for p in (d, d / "ckpts", Path(f)):
         os.chmod(p, os.stat(p).st_mode | 0o200)
     torch.manual_seed(seed)
-    other = load_agent(small_cfg("noxi"), None, 0, torch.device("cpu"))
+    other = load_agent(small_cfg(arm), None, EMBED if arm == "xi" else 0, torch.device("cpu"))
     torch.save({"agent_state_dict": other.state_dict(),
                 "config": {**store.read_manifest(parent)["config"], **(config_change or {})}},
                f)
@@ -258,6 +259,27 @@ def test_a_parent_written_again_with_another_config_after_the_plan_ends_parent_c
     with pytest.raises(store.ParentChanged, match="written again after the plan"):
         IC.ictx_run(RID, **SMOKE_ARGS)
     m = store.read_manifest(RID)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_written_again_with_another_scaffold_ends_parent_changed_not_refused():
+    """Round 4, S1: the parent check runs before the model load, the xi load
+    and the scaffold check. A parent written again after the plan with
+    another encoder_gain, with the old tables passed in, ends the planned run
+    parent_changed (which the launcher plans again) instead of a scaffold
+    refusal that would leave it planned on the old sha256."""
+    specs = _registered_fake_set()
+    parent = "smoke--T4-ictx-gru16-xi-s42"
+    f = smoke_parent(parent, small_cfg("xi"), embed=EMBED)
+    rid = f"{parent}@final--3x2--p0"
+    args = {**SMOKE_ARGS, "pretraining": f"{parent}@final"}
+    store.plan_run(rid, "smoke", IC.plan_fields(rid, **args))
+    gain = store.read_manifest(parent)["config"]["encoder_gain"]
+    _rewrite_parent(parent, f, 99, config_change={"encoder_gain": gain + 1}, arm="xi")
+    with pytest.raises(store.ParentChanged, match="written again after the plan"):
+        IC.ictx_run(rid, xi=stub_xi(specs[:3]), **args)
+    m = store.read_manifest(rid)
     assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
 
 
