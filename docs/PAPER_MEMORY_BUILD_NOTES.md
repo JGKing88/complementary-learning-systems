@@ -1058,6 +1058,14 @@ when the change is reverted (the list is at the end of this block).
   hook acting at once whatever the count; a count that is not a count
   read as a request; no validator warning. On the login node, test_store,
   test_pm_run_dir and test_pm_link (slow tests included): 272 passed.
+- Suite results, from snapshot `pm-B45-r17-a` (code 28b6306: wave1 at
+  5b141d7 with round 16 and round 17 on top; on 5662199 the tree differs
+  only by the runbook's round 16 rows). The fast suite in job 31683397:
+  1,418 passed, 0 failed, 6 skipped (the snapshot has no `.git`, which B7
+  round 18 now handles). Job 31683406 on an A100: the golden Agent-HaSH
+  test passed, all 28 of `test_continue.py` passed, and the paper_memory
+  slow tests gave 75 passed, 3 skipped. train_navigate.py did not change
+  in round 17.
 
 Round 16 (branch `pm-B45-r16`, from ba977ae). No contract change:
 contract.yaml, contract.py and the contract kinds are untouched, so there
