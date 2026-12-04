@@ -337,7 +337,7 @@ def synthetic_domain(cfg, ex: dict) -> dict:
         "place_bounds": [x_lo, y_lo, x_hi, y_hi],
         "arena_size": size,
         "xi_cells": cells,
-        "avoid": [[list(o), int(s)] for o, s in ex["avoid"]],
+        "avoid": [[int(o[0]), int(o[1]), int(s)] for o, s in ex["avoid"]],
         "margin": int(ex["margin"]),
         "period": int(ex["period"]),
         "goal_cells": len(ex["goal_cells"]),
