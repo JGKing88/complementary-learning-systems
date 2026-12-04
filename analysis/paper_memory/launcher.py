@@ -2805,7 +2805,7 @@ def _stop_protocol(run_id: str, stop: Mapping, *, out: Callable[[str], None]) ->
     f = find_queue_file(run_id)
     if f is None:
         out(f"stopped    {run_id}: it has no queue file; no worker will run it")
-        return 0
+        return _stop_dead_attempt(run_id, stop, out)
     if f.parent == todo_dir():
         me = claimed_dir(f"pm-stop-{socket.gethostname()}-{os.getpid()}")
         me.mkdir(parents=True, exist_ok=True)
@@ -2819,7 +2819,7 @@ def _stop_protocol(run_id: str, stop: Mapping, *, out: Callable[[str], None]) ->
                      "why": stop_reason(stop)})
                 if move_claim(mine, rec, done_dir() / f.name):
                     out(f"stopped    {run_id}: its queue file is in done/ (outcome stopped)")
-                    return 0
+                    return _stop_dead_attempt(run_id, stop, out)
         finally:
             with contextlib.suppress(OSError):
                 me.rmdir()
@@ -2828,8 +2828,33 @@ def _stop_protocol(run_id: str, stop: Mapping, *, out: Callable[[str], None]) ->
     if f is not None and f.parent.parent == claimed_dir():
         out(f"stopped    {run_id}: worker {where} holds it; it stops the driver within its "
             "poll interval and sends the queue file to done/")
-    else:
-        out(f"stopped    {run_id}: its queue file is in {where}/; no worker starts it")
+        return 0
+    out(f"stopped    {run_id}: its queue file is in {where}/; no worker starts it")
+    return _stop_dead_attempt(run_id, stop, out)
+
+
+def _stop_dead_attempt(run_id: str, stop: Mapping, out: Callable[[str], None]) -> int:
+    """A protocol run that no worker holds but the store has running (its
+    worker or a hand run died: ``_heartbeat_job_alive``) ends killed with the
+    stop's reason, as a worker that meets the stop records it. A run a live
+    job holds is left alone and the call returns 1: run pm stop again once
+    the job is gone."""
+    try:
+        st = store.read_manifest(run_id)["status"]
+    except (store.StoreError, OSError, ValueError, KeyError):
+        return 0
+    if st != "running":
+        return 0
+    alive, job = _heartbeat_job_alive(run_id)
+    if alive:
+        out(f"pm stop: {run_id} is running under job {job}, outside the queue; it is not "
+            "marked killed while that job lives (run pm stop again once it is gone)")
+        return 1
+    err = set_stopped(run_id, "killed", stop_reason(stop), stop_cause())
+    if err:
+        out(f"pm stop: {err}; the stop is recorded, and no worker starts the run")
+        return 1
+    out(f"stopped    {run_id}: killed (its job {job or '?'} is gone)")
     return 0
 
 
@@ -3668,6 +3693,16 @@ def _dir_idle_s(d: Path) -> float:
     return time.time() - newest
 
 
+def _heartbeat_job_alive(run_id: str) -> tuple[bool, str]:
+    """(whether the job a running run's heartbeat names may still hold it,
+    that job): a Slurm job by its squeue state (``holding``), a staging or
+    local claim directory by ``_named_dir_alive``, and no job as gone."""
+    hb_job = str(_heartbeat(run_id).get("job") or "")
+    alive = (holding(job_states([hb_job]).get(hb_job)) if is_job_id(hb_job)
+             else _named_dir_alive(hb_job) if hb_job else False)
+    return alive, hb_job
+
+
 def _named_dir_alive(name: str) -> bool:
     """A claim directory with a staging or local name (never a Slurm job):
     alive while its worker's heartbeat is fresh (3 of its intervals) or
@@ -3928,9 +3963,7 @@ class Worker:
             # A person stopped it (pm stop): to done/, never started. A run
             # still running whose job is gone ends killed with the stop.
             if st == "running":
-                hb_job = str(_heartbeat(rid).get("job") or "")
-                alive = (holding(job_states([hb_job]).get(hb_job)) if is_job_id(hb_job)
-                         else _named_dir_alive(hb_job) if hb_job else False)
+                alive, _hb_job = _heartbeat_job_alive(rid)
                 if alive:
                     self.skip.add(rid)
                     self._to(mine, rec, "todo")
@@ -3957,9 +3990,7 @@ class Worker:
             self._to(mine, rec, "done")
             return False
         if st == "running":
-            hb_job = str(_heartbeat(rid).get("job") or "")
-            alive = (holding(job_states([hb_job]).get(hb_job)) if is_job_id(hb_job)
-                     else _named_dir_alive(hb_job) if hb_job else False)
+            alive, hb_job = _heartbeat_job_alive(rid)
             if alive:
                 self.skip.add(rid)
                 self._to(mine, rec, "todo")

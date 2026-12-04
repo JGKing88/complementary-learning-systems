@@ -996,12 +996,15 @@ turn (its output is `mutants_r16.out` next to it).
   reason ("stopped by a person (pm stop, WHO at TIME): TEXT"). A link that
   ends first (Slurm's SIGTERM) marks it the same way. A planned training
   stays planned, and a failed or killed one keeps its end. A protocol run:
-  its file in todo/ goes to done/; a worker running its driver sends it
-  SIGTERM within its poll interval, and the file goes to done/ without a
-  crash counted. The driver records its own killed end (cause signal, its
-  own reason), since the store has no move from killed to killed; the stop
-  record says it was a person's decision. pm stop cancels no worker job,
-  since a worker runs other runs too.
+  its file in todo/ goes to done/, and a run the store has running with no
+  live job behind its heartbeat (a dead attempt) ends killed with the
+  stop's reason; one running under a live job outside the queue is left to
+  that job, and pm stop exits 1 and says so. A worker running its driver
+  sends it SIGTERM within its poll interval, and the file goes to done/
+  without a crash counted. The driver records its own killed end (cause
+  signal, its own reason), since the store has no move from killed to
+  killed; the stop record says it was a person's decision. pm stop cancels
+  no worker job, since a worker runs other runs too.
 - Lifting a stop. `pm launch TRANCHE --resume RUN` lifts it: the record
   moves to `queue/stops/lifted/<run>.<time>.json` with who lifted it and
   why. A killed training gets a `pm resume` mark that says so
@@ -1037,9 +1040,22 @@ turn (its output is `mutants_r16.out` next to it).
   joined by single hyphens (`METHOD_RE`), for B11's `ppo-naive` and
   `ppo-ewc`; the adapter reads the token as the model part between `iw-` and
   the parent's name, and a grid point `--gNN` as the two-digit index in that
-  method's grid file. A scratch-store dry run planned iw protocol runs on a
-  `T2-iw-pre-noxi-s42@16M` checkpoint (see the round's report for the
-  ids and fields).
+  method's grid file. A scratch-store dry run at 636645a
+  (`smoke/pm_build/B7/r16/iw/`: `dryrun.py`, output `dryrun.out`) planned
+  the real tranche's T2-iw-pre-noxi-s42 (on the scratch stream file), moved
+  it to running, recorded a placeholder `navigate_s16M.pt`, and pm plan then
+  planned four iw protocol runs with contract kind iw-protocol through
+  B11's `plan_fields`: `T2-iw-ewc-pre-noxi-s42@16M--10x200--p3` (final,
+  `--grid-config C_ewc_lam100`, grid point 23),
+  `T2-iw-naive-pre-noxi-s42@16M--10x200--p9001--g07` (A_lr1e-3_rst1_ep4),
+  `T2-iw-er-pre-noxi-s42@16M--10x200--p9001--g15` (B_er_buf200_rb1) and
+  `T2-iw-ppo-naive-pre-noxi-s42@16M--10x200--p9001--g07` (c07 of
+  `iw_ppo_grid_v1.json`, learner method none), all tuning runs with final
+  false. `pm launch --dry-run --k 4` showed one worker job running
+  `scripts/pm worker` for the four. A grid point of another method is
+  refused at plan time by the driver: er at `--g07` gave "the run id's
+  method 'er', but A_lr1e-3_rst1_ep4 is 'naive'" and pm plan wrote
+  nothing.
 - PPO trainings and GPU memory (addition C). PPO trainings are ictx
   trainings and take profile `train-ictx` (no other ictx training profile
   exists): partitions ou_bcs_normal and pi_fiete, `--gres=gpu:1`, no
