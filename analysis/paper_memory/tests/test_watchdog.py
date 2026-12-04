@@ -928,6 +928,219 @@ def test_a_link_a_person_cancelled_reads_unclear_and_waits(tmp_path, wslurm):
     assert store.read_manifest(RID)["status"] == "running"
 
 
+# A person's decisions: pm stop (B7 round 16), a scancel without it, and a
+# chain whose last link never started (pm launch refuses it, B7 round 17).
+
+def _stop(rid: str = RID) -> int:
+    """pm stop, through the launcher: it records the stop, then cancels the
+    run's live links and marks a training killed (cause signal until the
+    store has ``stopped``)."""
+    return launcher.stop_run(rid, "test: a person stops it", out=_quiet, wait_s=5.0,
+                             poll_s=0.01)
+
+
+def _stop_record_only(rid: str = RID) -> None:
+    """pm stop's record alone, as when its scancel failed."""
+    m = store.read_manifest(rid)
+    launcher.stops_dir().mkdir(parents=True, exist_ok=True)
+    store.atomic_write_json(launcher.stop_path(rid), {
+        "run_id": rid, "shape": store.shape_of(m), "reason": "test: a person stops it",
+        "by": "someone", "time": store.now_iso(), "status_at_stop": m["status"]})
+
+
+@pytest.mark.parametrize("how", ["node_fail", "stall_cancel", "lifted"])
+def test_a_stopped_training_is_never_resubmitted_whatever_its_end(tmp_path, wslurm, how):
+    """node_fail: a link that ended on a node failure, then pm stop. stall_cancel:
+    pm stop lands while the watchdog cancels a stalled link (the scancel
+    reaches the job as pm stop runs), so the run is killed with cause signal
+    after the watchdog's own stall cancel, a link of round 15 code that
+    records no stopped outcome. lifted: a link that ended ``stopped`` whose
+    stop a person lifted without a new link. None is resubmitted or
+    reported; each is logged."""
+    batch = _chain(tmp_path)
+    _pass()
+    if how == "stall_cancel":
+        _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+        _resume_file()
+        _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+        wslurm.on_cancel["5001"] = _stop
+    else:
+        _start_link(wslurm, "5001", batch)
+        _resume_file()
+    if how == "node_fail":
+        wslurm.finish("5001", "NODE_FAIL")
+        assert _stop() == 0
+    elif how == "lifted":
+        _stop_record_only()
+        launcher.chain_event(RID, "link_end", job="5001", link=1, outcome=launcher.STOPPED,
+                             rc=3, note="stopped by a person (test)")
+        launcher.set_stopped(RID, "killed", "stopped by a person (test)", launcher.stop_cause())
+        wslurm.finish("5001", f"CANCELLED by {os.getuid()}")
+        assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
+    for _ in range(3):
+        _pass()
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and store.end_cause(m) == launcher.stop_cause()
+    if how == "stall_cancel":
+        assert ["scancel", "5001"] in wslurm.actions() and _events("cancel")
+    assert not _wd_submissions() and len(wslurm.sbatches()) == 1
+    assert not _events("person") and not (paths.run_dir(RID) / store.RESUME_MARK).exists()
+    (info,) = [e for e in _events("info") if e.get("job") == "5001"]
+    assert "a person's decision" in info["action"]
+    assert ("lifted since" if how == "lifted" else "a person stopped the run") in info["reason"]
+
+
+def test_a_stopped_runs_links_are_neither_widened_nor_cancelled(tmp_path, wslurm):
+    """pm stop's scancel failed: its pending link is not widened, and once it
+    runs, a stalled heartbeat cancels nothing. status.json lists the stop."""
+    batch = _chain(tmp_path)
+    _set_overflow(batch, "smoke-train", ["pi_fiete", "mit_normal_gpu"])
+    _pass()
+    _stop_record_only()
+    t = time.time()
+    wslurm.set("5001", reason="Priority", submit=t - 3700, eligible=t - 3700)
+    _pass()
+    _pass()
+    _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    _pass()
+    _pass()
+    assert not [a for a in wslurm.actions() if a[0] in ("scontrol", "scancel")]
+    (info,) = [e for e in _events("info") if e.get("job") == "5001"]
+    assert "a person stopped the run" in info["reason"]
+    assert not _events("stall") and not _events("partitions")
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert [(r["run_id"], r["reason"], r["shape"]) for r in st["stopped"]] == [
+        (RID, "test: a person stops it", "training")]
+
+
+def test_resubmit_reads_the_stop_under_the_lock(tmp_path, wslurm):
+    """pm stop recorded after the pass decided to resubmit: the watchdog's
+    own check under the lock stops it, before submit_link's refusal."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    wslurm.finish("5001", "NODE_FAIL")
+    _stop_record_only()
+    w = _wd()
+    w.book = watchdog.read_book()
+    assert w.resubmit_link("5001", RID, "Slurm ended it with NODE_FAIL", resume=False) is True
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    (info,) = _events("info")
+    assert "a person stopped the run" in info["reason"] and info["action"] == \
+        "nothing resubmitted"
+    assert not _events("note")
+
+
+def test_stopped_protocol_runs_get_no_rerun_and_no_worker(tmp_path, ckpt, wslurm, monkeypatch):
+    """Three protocol runs a person stopped: one a live worker holds, one in
+    todo/ (pm stop sends it to done/ with outcome stopped) and one that
+    failed on an infrastructure fault (a rerun case but for the stop). When
+    the worker dies, its claim goes back to todo/ (the next worker sends it
+    to done/), nothing is rerun and no worker replaces it."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B8-stop")
+    assert _launch(tmp_path / "B8-stop.yaml", k=1)[0] == 0
+    (wjob,) = [j for j, (n, _s) in wslurm.jobs.items() if n == "pm-worker-B8-stop-1"]
+    _pass()
+    wslurm.run(wjob, start=time.time() - 600, node="node9")
+    d = launcher.claimed_dir(wjob)
+    d.mkdir(parents=True)
+    os.rename(launcher.todo_dir() / f"{ids[0]}.json", d / f"{ids[0]}.json")
+    store.set_status(ids[0], "running", job=wjob)
+    _beat(launcher.workers_dir() / wjob, wjob, time.time() - 30)
+    _to_done(ids[2], "failed", "failed", "RuntimeError: CUDA error: uncorrectable ECC error "
+             "encountered", "raised")
+    for rid in ids:
+        assert _stop(rid) == 0
+    assert json.loads((launcher.done_dir() / f"{ids[1]}.json").read_text())["outcome"] == \
+        launcher.STOPPED
+    # ids[1]'s stop is lifted with no requeue: its outcome still reads stopped.
+    assert launcher.lift_stop(ids[1], "test: lifted, not requeued") is not None
+    called = []
+    monkeypatch.setattr(launcher, "rerun", lambda *a, **k: called.append(a))
+    # A rerun decided before the stop landed reads it too.
+    w = _wd()
+    w.rerun_protocol(ids[2], "it failed on an infrastructure fault (test)",
+                     json.loads((launcher.done_dir() / f"{ids[2]}.json").read_text()))
+    assert called == [] and "not planned again" in _events("info")[-1]["action"]
+    _pass()
+    wslurm.finish(wjob, "NODE_FAIL", gpus=1)
+    _pass()
+    _pass()
+    assert called == [] and not _events("rerun") and not _events("replace")
+    assert (launcher.todo_dir() / f"{ids[0]}.json").exists()
+    (claims,) = _events("claims")
+    assert ids[0] in claims["runs"] and "stopped runs among them" in claims["action"]
+    assert "no runs of its tranche wait" in [e for e in _events("info")
+                                             if e.get("job") == wjob][0]["action"]
+    left = {e["run_id"] for e in _events("info") if "a person's decision" in e["action"]}
+    assert left == {ids[1], ids[2]}
+    assert not [e for e in _events("person") if e.get("run_id") in ids]
+
+
+@pytest.mark.parametrize("state", ["CANCELLED by 12345", "NODE_FAIL", "COMPLETED"])
+def test_a_scancel_without_pm_stop_waits_for_a_person(tmp_path, wslurm, state):
+    """The launcher ends a link SIGTERMed before its time limit with no stop
+    record ``unclear`` with ``wait_for: person`` (B7 round 16). Whatever
+    Slurm's end state, the watchdog reports it once and submits nothing."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="unclear", rc=-15,
+                         status="running", sigterm=True, wait_for="person",
+                         note="a scancel without pm stop (test)")
+    wslurm.finish("5001", state)
+    for _ in range(3):
+        _pass()
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    (p,) = _events("person")
+    assert p["job"] == "5001" and "a scancel without pm stop" in p["reason"]
+    assert f"pm launch --resume {RID}" in p["reason"]
+
+
+def test_the_watchdogs_own_scancel_is_not_a_persons(tmp_path, wslurm):
+    """The watchdog cancels a stalled link; the link records ``unclear`` with
+    ``wait_for: person`` (no pm stop), as run_link does for any SIGTERM
+    before the limit. The watchdog sent that scancel, so it resubmits."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch, started_ago=40 * 60)
+    _resume_file()
+    _beat(paths.run_dir(RID), "5001", time.time() - 25 * 60)
+    wslurm.on_cancel["5001"] = lambda: launcher.chain_event(
+        RID, "link_end", job="5001", link=1, outcome="unclear", rc=-15, status="running",
+        sigterm=True, wait_for="person", note="a scancel without pm stop (test)")
+    _pass()
+    _pass()
+    assert ["scancel", "5001"] in wslurm.actions()
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+    assert not _events("person")
+
+
+@pytest.mark.parametrize("state", ["NODE_FAIL", "CANCELLED by 12345", None])
+def test_a_chain_whose_last_link_never_started_is_a_persons(tmp_path, wslurm, monkeypatch,
+                                                             state):
+    """Link 1 left Slurm without starting (cancelled while pending, or
+    ended before run_link began): the chain's last event is its submitted
+    and there is no link_start. pm launch refuses such a chain without
+    --resume (B7 round 17); the watchdog reports it once and submits
+    nothing, though a node failure would be resubmitted after a start."""
+    monkeypatch.setattr(watchdog, "ACCT_WAIT_S", 0.0)
+    _chain(tmp_path)
+    _pass()
+    if state is None:
+        wslurm.jobs.pop("5001")                      # gone, and sacct does not know it
+    else:
+        wslurm.finish("5001", state)
+    for _ in range(3):
+        _pass()
+    assert len(wslurm.sbatches()) == 1 and not _wd_submissions()
+    (p,) = _events("person")
+    assert p["job"] == "5001" and "never started" in p["reason"]
+    assert store.read_manifest(RID)["status"] == "planned"
+
+
 def test_a_node_failure_is_resubmitted_at_most_twice_without_progress(tmp_path, wslurm):
     batch = _chain(tmp_path)
     _pass()
@@ -1664,6 +1877,20 @@ def test_the_first_pass_acts_on_no_end_from_before_it(tmp_path, wslurm):
     assert len(_events("person")) == 1
 
 
+def test_the_first_pass_reports_no_run_a_person_stopped(tmp_path, wslurm):
+    """pm stop cancelled a planned training's pending link before any pass;
+    it stays planned. The first pass takes the end into its baseline and
+    reports no orphan: the stop was a person's decision."""
+    _chain(tmp_path)
+    assert _stop() == 0
+    assert store.read_manifest(RID)["status"] == "planned"
+    assert ["scancel", "5001"] in wslurm.actions()
+    w = _pass()
+    assert "first pass" in "\n".join(w.lines)
+    _pass()
+    assert not _events("person") and len(wslurm.sbatches()) == 1
+
+
 def test_nothing_is_decided_when_squeue_or_sacct_cannot_answer(tmp_path, wslurm):
     batch = _chain(tmp_path)
     # A first pass that squeue does not answer leaves no state, so the next
@@ -1767,15 +1994,22 @@ def test_the_watchdog_never_passes_beyond_limit_and_names_every_cause():
     assert "move_claim" not in src and "return_claim(" not in src
 
 
-def test_every_end_cause_maps_to_an_action():
-    assert set(watchdog.CAUSE_ACTIONS) == set(store.END_CAUSES)
+def test_every_end_cause_maps_to_an_action(tmp_path, wslurm):
+    """Every store.END_CAUSES value has an action, so a cause the store adds
+    fails here until it is mapped. ``stopped`` (B4/B5 round 15) is mapped
+    already, to a person: a stop is a person's decision."""
+    assert set(store.END_CAUSES) <= set(watchdog.CAUSE_ACTIONS)
+    assert set(watchdog.CAUSE_ACTIONS) - set(store.END_CAUSES) <= {launcher.STOPPED}
+    assert watchdog.CAUSE_ACTIONS[launcher.STOPPED] == ("person", "person")
     for training, protocol in watchdog.CAUSE_ACTIONS.values():
         assert training in ("classify", "person")
         assert protocol in ("classify", "person", "launcher")
     assert {c for c, (_t, p) in watchdog.CAUSE_ACTIONS.items() if p == "launcher"} == \
         set(launcher.PARENT_CAUSES)
-    # Until B7 round 16's pm stop, nothing is stopped.
-    assert watchdog.stopped(run_id=RID) is None and watchdog.stopped(tranche="x") is None
+    _chain(tmp_path)
+    assert watchdog.stopped(RID) is None and watchdog.stopped(None) is None
+    _stop_record_only()
+    assert "test: a person stops it" in watchdog.stopped(RID)
 
 
 def test_one_watchdog_at_a_time(wslurm):

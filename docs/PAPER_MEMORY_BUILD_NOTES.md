@@ -1125,7 +1125,7 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   `store.mark_resume` where a failed or killed training needs it.
 
 **Proposed §0.4 rows.** Each row is how the code stands on
-`pm-B8-watchdog-r3`; the coordinator decides.
+`pm-B8-watchdog-r4` (on B7 round 16, 313cbf4); the coordinator decides.
 
 1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
    status.json and cancels nothing. It cancels a training only when 4 or
@@ -1206,14 +1206,32 @@ then squeue once, then sacct for the jobs that left squeue. It writes
 11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
     `--widen-pi-evelina9`, off by default; a job started with it hands it to
     its successors.
-12. **pm stop (B7 round 16).** `watchdog.stopped(run_id, tranche)` returns
-    None until round 16. Every action path reads it first: the end of a
-    link (so also the end after a stall cancel), a resubmission under the
-    lock, a done/ run and its rerun, a worker's replacement, the return of
-    dead claims, and a pending job's widening and shortening. status.json
-    lists stopped runs. `CAUSE_ACTIONS` maps every `store.END_CAUSES` value
-    to what the watchdog does with a failed training and a failed protocol
-    run, and a test checks it covers every cause.
+12. **pm stop (B7 round 16).** `watchdog.stopped(run_id)` reads
+    `launcher.person_stop`. A stop record, or a link end or queue outcome
+    `stopped`, is a person's decision: the watchdog logs it and never
+    resubmits, reruns, widens or cancels anything of that run, and a
+    stopped run in todo/ is no reason to replace a worker. It reads the
+    stop before any end cause, because until B4/B5 adds `stopped` to
+    `store.END_CAUSES` a stopped run ends with cause signal; so the stop
+    wins after the watchdog's own stall cancel too. `submit_link`'s refusal
+    of a stopped run is the backstop. Dead claims of a stopped run still go
+    back to todo/: the next worker that claims one sends it to done/ with
+    outcome stopped, which is the launcher's own path. A first pass reports
+    no stopped run as an orphan (pm stop leaves a planned training
+    planned). status.json lists every stop record. pm stop names runs, not
+    tranches, so the round 4 hook's tranche argument is gone.
+    `CAUSE_ACTIONS` maps every `store.END_CAUSES` value, and `stopped`
+    already, to a person; a test fails while a store cause has no action.
+13. **A person's other decisions (B7 rounds 16 and 17).** A link the
+    launcher ended `unclear` with `wait_for: person` (SIGTERM before its
+    time limit with no stop record: a scancel without pm stop) is reported
+    once and left, whatever Slurm's end state, unless the watchdog sent that
+    scancel itself for a stall; then it resubmits as before. A chain whose
+    last event is the `submitted` of a job with no `link_start`, where the
+    job is no longer live and the watchdog did not cancel it, is reported
+    once and left: pm launch will refuse it without `--resume` (B7 round
+    17). Such a job that a node failure ended before its start was
+    resubmitted until now.
 
 ## Where code runs
 

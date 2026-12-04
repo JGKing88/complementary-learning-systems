@@ -83,7 +83,14 @@ lists the ``pm-`` names it left alone, and why.
      cause ``raised``).
    - End cause ``refused`` (a check, TOO_LONG, GPUMemoryError, start
      refusals), a cancel by a person, a time limit with no progress, a run
-     at a store limit and anything unclear wait for a person.
+     at a store limit and anything unclear wait for a person. So do a link
+     the launcher ended ``unclear`` with ``wait_for: person`` (a scancel
+     without pm stop) unless the watchdog sent that scancel, and a chain
+     whose last link never started (its ``submitted`` is the last event).
+   - A run a person stopped (``pm stop``: a record in queue/stops/, or an
+     end with outcome ``stopped``) is a person's decision: it is logged and
+     never resubmitted, rerun, widened or given a worker, whatever its end
+     cause (``stopped``).
    - ``parent_retired`` and ``parent_changed`` are the launcher's to plan
      again once the parent records the file, and ``signal`` and ``lost`` on
      a protocol run the worker's, within KILL_LIMIT: left alone.
@@ -699,7 +706,8 @@ class Decision:
     is left to do), ``resubmit`` (a link of a running run), ``resume`` (a
     failed or killed training: store.mark_resume, then a link),
     ``mark_failed`` (a code error the trainer could not record), ``person``
-    (a report; nothing is done) or ``wait`` (decide in a later pass)."""
+    (a report; nothing is done), ``stopped`` (a person's pm stop; logged,
+    nothing is done) or ``wait`` (decide in a later pass)."""
     action: str
     why: str
 
@@ -711,7 +719,10 @@ class Decision:
 # plans it again once the parent records the file. A test checks that every
 # cause is here. A killed training, whatever its cause, is resumed only after
 # the watchdog's own stall cancel or a node failure (NODE_STATES), and
-# reported otherwise.
+# reported otherwise. A person's stop record (``stopped``) wins over every
+# cause: until B4/B5 adds ``stopped`` to store.END_CAUSES a stopped run ends
+# with cause signal (``launcher.stop_cause``). ``stopped`` is mapped already,
+# so the cause reads as a person's case once the store has it.
 CAUSE_ACTIONS = {
     "signal": ("classify", "person"),
     "raised": ("classify", "classify"),
@@ -720,19 +731,53 @@ CAUSE_ACTIONS = {
     "parent_changed": ("person", "launcher"),
     "retired_rename": ("person", "person"),
     "lost": ("classify", "person"),
+    launcher.STOPPED: ("person", "person"),
 }
 
 
-def stopped(run_id: str | None = None, tranche: str | None = None) -> str | None:
-    """Why a person stopped run ``run_id`` or tranche ``tranche``, or None.
+def stopped(run_id: str | None) -> str | None:
+    """Why a person stopped run ``run_id`` (``pm stop``'s record in
+    queue/stops/, ``launcher.person_stop``), or None.
 
-    B7 round 16 adds ``pm stop``. Every path that acts on a run or a
-    tranche reads this first and leaves a stopped one alone: decide_link_end
-    (so also the end after a stall cancel), resubmit_link under the launch
-    lock, _done_run and rerun_protocol, replace_worker, _return_dead_claims,
-    and the pending job's widening and shortening. Until round 16 nothing is
-    stopped; adopting it means reading the stop here."""
-    return None
+    A stop is a person's decision, never a failure to act on. Every path
+    that acts on a run reads this first and leaves a stopped run alone: a
+    running link's stall rules, a pending link's widening and shortening,
+    decide_link_end (before any cause, so also the end after the watchdog's
+    own stall cancel), resubmit_link under the launch lock, _done_run and
+    rerun_protocol, and the runs that make a worker's replacement worth
+    submitting. Dead claims of a stopped run still go back to todo/: the
+    next worker that claims one sends it to done/ with outcome stopped (B7
+    round 16), which is the launcher's own path. ``submit_link`` refuses a
+    stopped run too; that is the backstop, not this check."""
+    if not run_id:
+        return None
+    stop = launcher.person_stop(run_id)
+    return None if stop is None else launcher.stop_reason(stop)
+
+
+def stopped_list() -> list[dict]:
+    """Every stop record in queue/stops/ (pm stop): run, shape, who, when
+    and why, by run id."""
+    d = launcher.stops_dir()
+    out = []
+    for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+        rec = launcher.person_stop(f.name[:-len(".json")])
+        if rec is not None:
+            out.append({k: rec.get(k) for k in ("run_id", "shape", "by", "time", "reason",
+                                                 "status_at_stop")})
+    return out
+
+
+def never_started(events: Sequence[Mapping], job: str) -> bool:
+    """Whether ``job`` is the chain's last link and never started: the last
+    chain event is its ``submitted`` and it has no ``link_start``. pm launch
+    refuses such a chain without --resume (B7 round 17), as a person's
+    case: a pending link cancelled by hand."""
+    if not events or events[-1].get("event") != "submitted" or \
+            str(events[-1].get("job")) != job:
+        return False
+    return not [e for e in events if e.get("event") == "link_start"
+                and str(e.get("job")) == job]
 
 
 def _successors(events: Sequence[Mapping], job: str) -> tuple[Mapping | None, list[Mapping]]:
@@ -762,11 +807,20 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
     outcome = None if end is None else end.get("outcome")
     if status == "complete":
         return Decision("none", "the training is complete")
-    stop = stopped(run_id=rid)
+    stop = stopped(rid)
     if stop:
-        return Decision("none", f"a person stopped the run ({stop})")
+        return Decision("stopped", f"a person stopped the run: {stop}")
+    if outcome == launcher.STOPPED:
+        return Decision("stopped", "the link ended stopped (a person's pm stop, lifted "
+                                   f"since): {str(end.get('note'))[:300]}")
     if live_link:
         return Decision("none", "another link of the run is live")
+    if cancelled is None and never_started(events, job):
+        return Decision("person", f"the chain's last link (job {job}) never started and no "
+                                  f"link of the run is live (Slurm: {state}); a person "
+                                  f"cancelled it or it died before its start. `pm launch "
+                                  f"--resume {rid}` continues it, `pm stop {rid} --reason "
+                                  "TEXT` records a stop")
     if outcome in ("link_done", "time_limit"):
         if after:
             return Decision("none", f"the link ended {outcome} and chained itself (job "
@@ -786,6 +840,14 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
         return Decision("none", "the trainer finished")
     if outcome == "refused":
         return Decision("person", f"the link refused to start: {str(end.get('note'))[:300]}")
+    if outcome == "unclear" and end.get("wait_for") == "person" and cancelled is None:
+        # A SIGTERM before the time limit with no pm stop record: a plain
+        # scancel. The launcher leaves it for a person; so does the watchdog
+        # unless it sent the scancel itself (a stall cancel, below).
+        return Decision("person", "the link got SIGTERM before its time limit with no pm stop "
+                                  f"recorded (a scancel without pm stop; Slurm: {state}). "
+                                  f"`pm launch --resume {rid}` continues it, `pm stop {rid} "
+                                  "--reason TEXT` records the stop")
     cause = store.end_cause(m)
     if status == "failed":
         if CAUSE_ACTIONS.get(cause, ("classify",))[0] == "person":
@@ -1161,10 +1223,10 @@ class Watchdog:
     def _pending(self, job: Job, owned: Owned, now: float) -> None:
         reason = job.reason or ""
         kw = {"job": job.job, "run_id": owned.run_id, "tranche": owned.tranche}
-        stop = stopped(run_id=owned.run_id, tranche=owned.tranche)
+        stop = stopped(owned.run_id)
         if stop:
-            self.note_once(f"stopped:{job.job}", "info", reason=f"a person stopped it ({stop})",
-                           action="left pending as it is", **kw)
+            self.note_once(f"stopped:{job.job}", "info", reason=f"a person stopped the run: "
+                           f"{stop}", action="left pending as it is; pm stop cancels it", **kw)
             return
         if reason == DEPENDENCY_NEVER:
             why = f"its dependency ({job.dependency}) can never be met"
@@ -1283,6 +1345,14 @@ class Watchdog:
     def _running(self, job: Job, owned: Owned, now: float) -> bool:
         hb = self._heartbeat(owned)
         samples = self._sample(job, hb, now)
+        stop = stopped(owned.run_id)
+        if stop:
+            # pm stop cancels the run's live links and says so when one is
+            # still in squeue; a stopped run's link is not the watchdog's.
+            self.note_once(f"stopped:{job.job}", "info", job=job.job, run_id=owned.run_id,
+                           reason=f"a person stopped the run: {stop}",
+                           action="its live link is left alone (pm stop cancels it)")
+            return False
         role = "worker" if owned.kind == "worker" else "train"
         progress_s = None
         if role == "train" and self.contract_kind(owned.run_id) not in PROGRESS_EXEMPT_KINDS:
@@ -1470,7 +1540,8 @@ class Watchdog:
         run when it is running or planned and no link of it is live, since
         no later pass will act on those ends."""
         status = store.read_manifest(rid)["status"]
-        if status not in ("running", "planned") or launcher.link_name(rid) in live_names:
+        if status not in ("running", "planned") or launcher.link_name(rid) in live_names \
+                or stopped(rid):
             return
         self.event("person", job=jobs[-1], run_id=rid, reason=(
             f"the first pass ({self.rebaseline}) took the end of job(s) {', '.join(jobs)} into "
@@ -1491,6 +1562,10 @@ class Watchdog:
         if d.action == "person":
             self.event("person", job=job, run_id=rid, reason=d.why,
                        action="left for a person; nothing resubmitted")
+            return True
+        if d.action == "stopped":
+            self.event("info", job=job, run_id=rid, reason=d.why,
+                       action="left alone: a person's decision; nothing resubmitted")
             return True
         if d.action == "mark_failed":
             return self._mark_failed(job, rid, d.why)
@@ -1575,10 +1650,10 @@ class Watchdog:
             if live:
                 self.out(f"ended        job={job} run={rid}: live link {live}; nothing to do")
                 return True
-            stop = stopped(run_id=rid)
+            stop = stopped(rid)
             if stop:
                 self.event("info", job=job, run_id=rid, reason=f"{why}; a person stopped the "
-                           f"run ({stop})", action="nothing resubmitted")
+                           f"run: {stop}", action="nothing resubmitted")
                 return True
             m = store.read_manifest(rid)
             if resume:
@@ -1619,17 +1694,16 @@ class Watchdog:
                 and d.name not in live and any(d.glob("*.json*"))]
         if not dead:
             return
+        # A stopped run's claim goes back too: the worker that claims it next
+        # sends it to done/ with outcome stopped (B7 round 16).
         held = sorted({f.name.split(".json")[0] for j in dead for f in (base / j).glob("*.json*")
-                       if stopped(run_id=f.name.split(".json")[0])})
-        if held:
-            self.note_once(f"stopped-claims:{','.join(held)}", "person", reason=(
-                f"claims of jobs no longer live hold runs a person stopped: {held}"),
-                action="no claim returned while they are there")
-            return
+                       if stopped(f.name.split(".json")[0])})
+        note = (f"; stopped runs among them go to done/ when a worker claims them: {held}"
+                if held else "")
         if self.dry_run:
             self.event("claims", reason=f"claim directories of jobs no longer live: {dead}",
                        action="would return them to the queue "
-                              "(launcher.return_dead_claims_staged)")
+                              f"(launcher.return_dead_claims_staged){note}")
             return
         lines: list[str] = []
         returned = launcher.return_dead_claims_staged("watchdog", out=lines.append)
@@ -1637,7 +1711,7 @@ class Watchdog:
             self.out(ln)
         if returned:
             self.event("claims", reason=f"claim directories of jobs no longer live: {dead}",
-                       action=f"returned {len(returned)} runs to todo: {returned[:20]}",
+                       action=f"returned {len(returned)} runs to todo: {returned[:20]}{note}",
                        runs=returned)
 
     def _worker_end(self, job: str, o: Owned, st: str | None, live: set[str]) -> bool:
@@ -1665,11 +1739,6 @@ class Watchdog:
         when runs of its tranche and profile wait and none of its tranche's
         workers of that code is live. At most WATCHDOG_RESUBMITS in a row."""
         tranche, pname, sha = o.tranche, entry.get("profile"), entry.get("sha")
-        stop = stopped(tranche=tranche)
-        if stop:
-            self.event("info", job=job, tranche=tranche, reason=f"{why}; a person stopped the "
-                       f"tranche ({stop})", action="no worker submitted")
-            return True
         depth, cur = 0, entry
         while cur and cur.get("replaces"):
             depth += 1
@@ -1688,8 +1757,9 @@ class Watchdog:
                 with contextlib.suppress(Exception):
                     rec = json.loads(f.read_text())
                     rid = rec.get("run_id")
+                    # A stopped run waits for nothing (pm stop).
                     if rid and rec.get("tranche") == tranche and rec.get("profile") == pname \
-                            and not stopped(run_id=rid):
+                            and not stopped(rid):
                         msha = (store.read_manifest(rid).get("code") or {}).get("sha")
                         if msha in (None, sha):
                             waiting.append(rid)
@@ -1788,10 +1858,11 @@ class Watchdog:
         kw = {"run_id": rid, "tranche": rec.get("tranche")}
         if outcome == "complete":
             return
-        stop = stopped(run_id=rid)
-        if stop:
-            self.event("info", reason=f"queue outcome {outcome}; a person stopped the run "
-                       f"({stop})", action="left alone", **kw)
+        stop = stopped(rid)
+        if stop or outcome == launcher.STOPPED:
+            self.event("info", reason=f"queue outcome {outcome}; a person stopped the run"
+                       + (f": {stop}" if stop else " (pm stop, lifted since)"),
+                       action="left alone: a person's decision", **kw)
             return
         try:
             m = store.read_manifest(rid)
@@ -1869,9 +1940,9 @@ class Watchdog:
 
     def rerun_protocol(self, rid: str, why: str, rec: Mapping) -> None:
         kw = {"run_id": rid, "tranche": rec.get("tranche")}
-        stop = stopped(run_id=rid, tranche=rec.get("tranche"))
+        stop = stopped(rid)
         if stop:
-            self.event("info", reason=f"{why}; a person stopped it ({stop})",
+            self.event("info", reason=f"{why}; a person stopped the run: {stop}",
                        action="not planned again", **kw)
             return
         if self.dry_run:
@@ -2020,8 +2091,8 @@ class Watchdog:
             # The last PERSON_KEEP person reports, newest last, so a new
             # session sees what waits without reading the log.
             "recent_person_reports": self.state.get("person", []),
-            # Runs and tranches a person stopped (pm stop, B7 round 16).
-            "stopped": self.stopped_list(),
+            # Runs a person stopped (pm stop, B7 round 16).
+            "stopped": stopped_list(),
             "exclude_nodes": self.exclude_nodes(),
             "rates": getattr(self, "rates", {}),
             "not_ours": getattr(self, "not_ours", []),
@@ -2046,11 +2117,6 @@ class Watchdog:
             self.state["last_pass"] = store.now_iso()
         self.first = False
         self.save_state()
-
-    def stopped_list(self) -> list[str]:
-        """The runs of this store's launcher jobs that a person stopped."""
-        runs = {o.run_id for _j, o in getattr(self, "ours", []) if o.run_id}
-        return sorted(r for r in runs if stopped(run_id=r))
 
 
 # ---------------------------------------------------------------------------
