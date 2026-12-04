@@ -1472,7 +1472,9 @@ def test_a_trainings_env_reaches_its_trainer_in_every_link(tmp_path, slurm, monk
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
     tp = _tranche(tmp_path, [_training(env={"PYTORCH_CUDA_ALLOC_CONF": ALLOC})])
     assert launcher.plan(tp, out=_quiet) == 0
-    assert launcher.read_training_spec(RID)["env"] == {"PYTORCH_CUDA_ALLOC_CONF": ALLOC}
+    rec = launcher.read_training_spec(RID)
+    assert rec["env"] == {"PYTORCH_CUDA_ALLOC_CONF": ALLOC}
+    assert launcher.spec_from_record(rec).training_record() == rec    # env round-trips
     rc, lines = _launch(tp, dry_run=True)
     assert rc == 0 and any(f"would run PYTORCH_CUDA_ALLOC_CONF={ALLOC} python -m" in ln
                            for ln in lines)
@@ -1506,6 +1508,7 @@ def test_a_training_without_env_keeps_the_record_it_had(tmp_path, slurm, monkeyp
     rec = launcher.read_training_spec(RID)
     assert set(rec) == {"run_id", "tranche", "profile", "entry", "args", "contract_kind",
                         "method", "note"}
+    assert launcher.spec_from_record(rec).training_record() == rec
     rc, _ = _launch(tp)
     capsys.readouterr()
     assert _link(slurm, monkeypatch, _only_batch()) == 0
