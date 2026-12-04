@@ -1339,7 +1339,9 @@ class Watchdog:
         pass: an infrastructure failure goes back through
         ``launcher.rerun`` (the store's limit applies); a code error, a
         refusal (TOO_LONG, a check, a store limit), a crash past the
-        worker's count and an end the worker could not record are reported."""
+        worker's count and an end two workers could not record are reported.
+        A file sent back to todo/ with its PENDING_END after one refusal is
+        the next worker's to record (B7 round 15), and the watchdog leaves it."""
         d = launcher.done_dir()
         if not d.exists():
             return
@@ -1370,8 +1372,21 @@ class Watchdog:
         cause = store.end_cause(m) if m else None
         why = str((m or {}).get("reason") or "")[:300]
         if outcome == launcher.END_NOT_RECORDED:
-            self.event("person", reason=f"the worker could not record the run's end: "
-                       f"{str(rec.get(launcher.END_NOT_RECORDED) or why)[:300]}",
+            # Since B7 round 15 the first refusal goes back to todo/ with the
+            # end the worker meant to record (PENDING_END) and the next
+            # worker records it; a file here was refused twice.
+            hist = [e for e in rec.get("history") or [] if isinstance(e, dict)]
+            last = hist[-1] if hist else {}
+            err = (last.get("why") if last.get("event") == launcher.END_NOT_RECORDED
+                   else None) or rec.get(launcher.END_NOT_RECORDED) or why
+            meant = next((e[launcher.PENDING_END] for e in reversed(hist)
+                          if e.get("event") == "ended"
+                          and isinstance(e.get(launcher.PENDING_END), dict)), None)
+            self.event("person", reason=f"the workers could not record the run's end: "
+                       f"{str(err)[:300]}" + (
+                           f"; the end to record: {meant.get('status')} (cause "
+                           f"{meant.get('cause')}): {str(meant.get('reason'))[:300]}"
+                           if meant else ""),
                        action="left for a person", **kw)
             return
         if outcome == "failed" and m is not None and m["status"] == "failed":
