@@ -135,6 +135,9 @@ PPO_FLAGS = {"lr": "--ppo-lr", "ppo_epochs": "--ppo-epochs", "clip_coef": "--ppo
 AGENTHASH_PPO = {"lr": 1e-4, "ppo_epochs": 10, "clip_coef": 0.15, "ent_coef": 0.005,
                  "vf_coef": 0.5, "n_minibatches": 8, "max_grad_norm": 1.0,
                  "target_kl": 0.1}
+#: The in-weights PPO grid (round 2) and the PPO knobs its configurations set.
+PPO_GRID_PATH = Path(__file__).resolve().parent / "grids" / "iw_ppo_grid_v1.json"
+PPO_GRID_KNOBS = ("lr", "ppo_epochs", "clip_coef", "ent_coef", "vf_coef")
 #: The learner record a run directory gets (``InWeightsAdapter.log``).
 LEARNER_LOG = "learner.jsonl"
 #: The motion summary's fields (``rollout/diagnostics.RegimeDiagnostics``).
@@ -309,47 +312,122 @@ def _clone_spec(token: str, opts, rid, protocol_seed: int, n_arenas: int) -> dic
                       "episode with a labelled step; none after an episode without one"}
 
 
+def load_ppo_grid(path: str | os.PathLike | None = None) -> dict:
+    """The in-weights PPO grid (``grids/iw_ppo_grid_v1.json``), checked: its
+    configs must be ``ppo_grid.ofat`` of its axes, as B16's grid is."""
+    from .ppo_grid import ofat
+
+    path = Path(path) if path is not None else PPO_GRID_PATH
+    grid = json.loads(path.read_text())
+    grid["_path"] = str(path.resolve())
+    if grid.get("configs") != ofat(grid["axes"]):
+        raise P.ProtocolError(f"{path}: its configs are not the one-at-a-time expansion "
+                              "of its axes")
+    return grid
+
+
+def ppo_grid_record(grid: dict, config_id: str) -> dict:
+    """What a PPO run records about its grid: name, version, file, sha256 and
+    the configuration id (``method_grid.grid_record``'s fields)."""
+    path = Path(grid["_path"])
+    return {"name": grid["name"], "version": int(grid["version"]),
+            "file": (str(path.relative_to(method_grid.REPO))
+                     if path.is_relative_to(method_grid.REPO) else str(path)),
+            "sha256": method_grid.file_sha256(path), "config_id": config_id}
+
+
+def _pick(configs: list, rid, opts, name: str) -> int:
+    """The configuration a run names: a tuning id's --gNN (its index), or
+    ``--grid-config`` (its id); both must agree when both are given."""
+    if rid.grid is not None:
+        idx = _grid_index(rid.grid, len(configs))
+        if opts.grid_config is not None and opts.grid_config != configs[idx]["id"]:
+            raise P.ProtocolError(f"--grid-config {opts.grid_config}, but --g{rid.grid} "
+                                  f"is {configs[idx]['id']}")
+        return idx
+    hits = [i for i, c in enumerate(configs) if c["id"] == opts.grid_config]
+    if len(hits) != 1:
+        raise P.ProtocolError(f"--grid-config {opts.grid_config}: {len(hits)} "
+                              f"configurations of {name} have that id")
+    return hits[0]
+
+
 def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
     from hopfield_nav.continual.base import build_method, parse_method_args
 
-    if rid.grid is not None:
-        raise P.ProtocolError(f"--g{rid.grid}: no PPO grid is registered")
-    if opts.grid is not None or opts.grid_config is not None:
-        raise P.ProtocolError("--grid and --grid-config are the cloning grid's; this is "
-                              "a PPO run")
     if not tc.freeze_store:
         raise P.ProtocolError("freeze_store is off in the parent's config; Agent-HaSH's "
                               "PPO update ran with the store head frozen")
-    ppo = {**dataclasses.asdict(tc.ppo), **AGENTHASH_PPO}
-    for field, flag in PPO_FLAGS.items():
-        v = getattr(opts, flag[2:].replace("-", "_"))
-        if v is not None:
-            ppo[field] = v
+    method = PPO_TOKENS[token]
+    ppo = {**dataclasses.asdict(tc.ppo), **AGENTHASH_PPO, "lr_warmup_updates": 0}
+    knob_flags = [flag for flag in PPO_FLAGS.values()
+                  if getattr(opts, flag[2:].replace("-", "_")) is not None]
+    named = rid.grid is not None or opts.grid_config is not None
+    grid_rec = idx = None
+    if named:
+        grid = load_ppo_grid(opts.grid)
+        idx = _pick(grid["configs"], rid, opts, grid["name"])
+        c = grid["configs"][idx]
+        given = knob_flags + [f for f, v in (
+            ("--method-args", opts.method_args), ("--epsilon", opts.epsilon),
+            ("--epsilon-anneal", opts.epsilon_anneal),
+            ("--init-log-kappa", opts.init_log_kappa),
+            ("--freeze-spread", opts.freeze_spread)) if v is not None]
+        if given:
+            raise P.ProtocolError(f"{' '.join(given)}: a run of {grid['name']} takes its "
+                                  f"knobs from its configuration ({c['id']})")
+        held = {k: h["value"] for k, h in grid["held"].items()}
+        v = c["values"]
+        ppo.update({k: v[k] for k in PPO_GRID_KNOBS})
+        ppo.update({k: held[k] for k in ("n_minibatches", "max_grad_norm", "target_kl",
+                                         "lr_warmup_updates", "adv_norm_real_steps")})
+        init_log_kappa, eps = v["init_log_kappa"], float(v["epsilon"])
+        anneal = int(held["epsilon_anneal_episodes"]) if eps > 0 else 0
+        args = dict(held["ppo_ewc_method_args"]) if method != "none" else {}
+        grid_rec = ppo_grid_record(grid, c["id"])
+    else:
+        if rid.kind not in store.NONPAPER_KINDS:
+            raise P.ProtocolError("a PPO run names its configuration of the PPO grid: a "
+                                  "tuning id's --gNN or --grid-config cNN")
+        if opts.grid is not None:
+            raise P.ProtocolError("--grid names a grid file; name the configuration too "
+                                  "(--grid-config)")
+        for field, flag in PPO_FLAGS.items():
+            val = getattr(opts, flag[2:].replace("-", "_"))
+            if val is not None:
+                ppo[field] = val
+        init_log_kappa = opts.init_log_kappa
+        eps = float(opts.epsilon or 0.0)
+        anneal = int(opts.epsilon_anneal or 0)
+        args = parse_method_args(opts.method_args)
+        if method == "none" and args:
+            raise P.ProtocolError("--method-args for ppo-naive")
     if ppo.get("adaptive_kl") is not None:
         raise P.ProtocolError("ppo.adaptive_kl is a trainer schedule this learner does "
                               "not run")
-    method = PPO_TOKENS[token]
-    args = parse_method_args(opts.method_args)
-    if method == "none" and args:
-        raise P.ProtocolError("--method-args for ppo-naive")
+    if not 0.0 <= eps <= 1.0:
+        raise P.ProtocolError(f"epsilon {eps}")
+    # train_navigate's meaning of freeze_log_std: the spread's global
+    # parameters stop learning; a state-dependent spread head always learns.
+    freeze_spread = bool(tc.agent.freeze_log_std)
+    if opts.freeze_spread is not None:
+        if tc.agent.state_dependent_std:
+            raise P.ProtocolError("--freeze-spread does nothing here: the parent's spread "
+                                  "is a head of the state (state_dependent_std), which "
+                                  "freeze_log_std leaves learning in train_navigate too")
+        freeze_spread = bool(opts.freeze_spread)
     typed = {}
     if method != "none":
         m = build_method(method, seed=int(protocol_seed), speed_weight=1.0, **args)
         names = [n for n in inspect.signature(type(m).__init__).parameters
                  if n not in ("self", "seed", "speed_weight")]
         typed = {n: getattr(m, n) for n in names}
-    eps = float(opts.epsilon or 0.0)
-    if not 0.0 <= eps <= 1.0:
-        raise P.ProtocolError(f"--epsilon {eps}")
     return {"learner": "ppo", "method_token": token, "method": method,
             "method_args": typed, "method_seed": int(protocol_seed), "speed_weight": 1.0,
-            "ppo": ppo, "freeze_store": True,
-            "freeze_spread": (bool(tc.agent.freeze_log_std) if opts.freeze_spread is None
-                              else bool(opts.freeze_spread)),
-            "init_log_kappa": (None if opts.init_log_kappa is None
-                               else float(opts.init_log_kappa)),
-            "epsilon": eps, "epsilon_anneal_episodes": int(opts.epsilon_anneal or 0),
-            "shaping": _shaping(tc), "grid": None, "grid_point": None,
+            "ppo": ppo, "freeze_store": True, "freeze_spread": freeze_spread,
+            "init_log_kappa": None if init_log_kappa is None else float(init_log_kappa),
+            "epsilon": eps, "epsilon_anneal_episodes": anneal,
+            "shaping": _shaping(tc), "grid": grid_rec, "grid_point": idx,
             "update": "updates.ppo.ppo_update on the store-allowed episode as one "
                       "trajectory, Adam over the trainable parameters with fresh moments "
                       "and a constant lr; EWC's penalty at every gradient step"}
@@ -721,13 +799,12 @@ class PPOLearner:
             polar.reset_spread(spec["init_log_kappa"])
         set_phase_freeze(self.policy, freeze_move=False, freeze_store=spec["freeze_store"],
                          freeze_value=False, freeze_rnn=False)
-        if spec["freeze_spread"]:
-            for m in (polar.log_kappa_head, getattr(polar, "speed_nu_head", None)):
-                if m is not None:
-                    m.requires_grad_(False)
-            for p in (polar.log_kappa, getattr(polar, "speed_nu", None)):
-                if isinstance(p, torch.nn.Parameter):
-                    p.requires_grad_(False)
+        # train_navigate's freeze_log_std: it stops the spread's global
+        # parameters (PolarHead._spread_param) and leaves a state-dependent
+        # spread head learning, as here.
+        for p in (polar.log_kappa, getattr(polar, "speed_nu", None)):
+            if isinstance(p, torch.nn.Parameter):
+                p.requires_grad_(not spec["freeze_spread"])
         self.policy.eval()
         self.ppo_cfg = PPOConfig(**spec["ppo"])
         self.optimizer = torch.optim.Adam(
