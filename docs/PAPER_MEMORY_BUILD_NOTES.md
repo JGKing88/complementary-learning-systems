@@ -482,17 +482,33 @@ decision for Jack):
   ppo, a schedule matching `lifetime:[1-9][0-9]*,envs=10,k=10` (the
   canonical form format_schedule writes, so no sup, lr, beta or iters
   override), steps_per_rollout 200, batch_envs 8, the gate (0.9 over 200
-  lifetimes from 2 arenas), and stop_at_env_steps null. The update count is
-  free; the budget ends the run. Tuning runs are a kind of their own,
-  `ictx-ppo-tune`: the same pins with stop_at_env_steps 16000000, and the
-  kind flag `"tuning": true`, which makes `ictx-protocol` refuse a test set
-  (or final not false) for its protocol runs. A config value may now be
+  lifetimes from 2 arenas), stop_at_env_steps null, and
+  `ppo.adv_norm_real_steps` true (B16's PPOConfig flag
+  `--adv_norm_real_steps`, the coordinator's decision of 12-03). Its arms
+  are noxi and xi only (runbook §4.4 step 4); grid-aided trains under
+  `ictx-train` alone. The update count is free; the budget ends the run.
+  Tuning runs are a kind of their own, `ictx-ppo-tune`: the same pins with
+  stop_at_env_steps 16000000, and the kind flag `"tuning": true`, which
+  makes `ictx-protocol` refuse a test set (or final not false) for its
+  protocol runs. protocol.py takes a protocol run's train_kind from its
+  training's manifest, so a tuning training's protocol runs carry
+  `ictx-ppo-tune` without a change. A config value may now be
   `{"pattern": "..."}`, a regular expression the whole string must match.
-  Every configuration of B16's grid (origin/pm-B16-ppo-r5, 11 points,
-  tuning and final, both sizes, both arms) passes its kind and fails the
-  other only on stop_at_env_steps. B16 must send its tuning runs under
-  `ictx-ppo-tune`, and its tuning and final runs need different training
-  ids (the model part), since a complete training is never planned again.
+  This branch's TrainConfig has neither stop_at_env_steps nor
+  adv_norm_real_steps, so until B16 lands a config must write both out
+  (the fixtures do); a config without them fails, as the contract's keys
+  text says. Every run `ppo_grid.runs` gives on origin/pm-B16-ppo-r6
+  (4cff3f1: the eleven tuning configurations, an extension, a stage 2
+  configuration and both final seeds, at both sizes and both arms, built by
+  `train_navigate.build_run`) passes its kind and fails the other only on
+  stop_at_env_steps; without `--adv_norm_real_steps` it fails only on
+  `ppo.adv_norm_real_steps`. B16's ids already tell the two apart
+  (`T4-ictx-gru{H}-ppo-{config}-{arm}-s42` for tuning,
+  `T4-ictx-gru{H}-ppo-{arm}-s{42,43}` for final); the store does not tie
+  the kind to the id's shape. B16 must have `ppo_grid.runs` return
+  `ictx-ppo-tune` for tuning runs and `ictx-ppo-train` for final runs (the
+  grid's single `contract_kind` becomes one per stage), and update the
+  tests that expect `ictx-ppo-train` for every run.
 
 ## Where code runs
 

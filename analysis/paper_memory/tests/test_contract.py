@@ -137,20 +137,23 @@ def test_every_models_config_passes_for_each_of_its_arms():
     cases = kind_cases()
     for kind, arm, cfg in cases:
         assert check(kind, arm, cfg), (kind, arm)
-    # iw and meta: noxi, xi; ictx-train, ictx-ppo-train and ictx-ppo-tune:
-    # noxi, xi, grid-aided; the decode pretraining and the aided lifetimes:
-    # xi-aided.
-    assert len(cases) == 2 + 2 + 3 + 3 + 3 + 1 + 1
+    # iw and meta: noxi, xi; ictx-train: noxi, xi, grid-aided; ictx-ppo-train
+    # and ictx-ppo-tune: noxi, xi (runbook 4.4 step 4); the decode
+    # pretraining and the aided lifetimes: xi-aided.
+    assert len(cases) == 2 + 2 + 3 + 2 + 2 + 1 + 1
     assert {(k, a) for k, a, _ in cases if a == "xi-aided"} == {
         ("ictx-decode-pretrain", "xi-aided"), ("ictx-aided-train", "xi-aided")}
+    assert {k for k, a, _ in cases if a == "grid-aided"} == {"ictx-train"}
 
 
 def test_xi_aided_trains_only_under_its_own_kinds():
     """The aided arm cannot skip its pretraining checks by naming ictx-train
     or ictx-ppo-train, and the aided kinds take no other arm."""
-    for kind in ("ictx-train", "ictx-ppo-train", "ictx-ppo-tune"):
-        cfg = kind_config(kind, "ictx", "xi-aided")
-        ms = contract.mismatches(kind, "xi-aided", cfg)
+    for kind, arm in (("ictx-train", "xi-aided"), ("ictx-ppo-train", "xi-aided"),
+                      ("ictx-ppo-tune", "xi-aided"), ("ictx-ppo-train", "grid-aided"),
+                      ("ictx-ppo-tune", "grid-aided")):
+        cfg = kind_config(kind, "ictx", arm)
+        ms = contract.mismatches(kind, arm, cfg)
         assert [(m.group, m.key) for m in ms][:1] == [(f"kind ({kind})", "arm")], kind
         assert "does not train as" in str(ms[0])
     for kind in ("ictx-aided-train", "ictx-decode-pretrain"):
@@ -1022,9 +1025,10 @@ def test_an_aided_protocol_run_reads_the_aided_lifetimes():
 def test_the_ppo_arm_trains_the_main_arms_lifetimes_by_ppo():
     """Item 7c: ictx-ppo-train pins one lifetime stage with envs=10 and k=10
     and no other override (no sup, so a DAgger schedule fails), PPO's
-    training mode, the 200-step trial cap, 8 rows per lifetime, the gate,
-    and no early stop. The update count is free."""
-    for arm in ("noxi", "xi", "grid-aided"):
+    training mode, the 200-step trial cap, 8 rows per lifetime, the gate, no
+    early stop, and the advantages normalised over the alive steps. The
+    update count is free. The arms are noxi and xi."""
+    for arm in ("noxi", "xi"):
         assert check("ictx-ppo-train", arm, ppo_config(arm))
     cfg = ppo_config()
     for ok in ("lifetime:3000,envs=10,k=10", PPO_SCHEDULE):
@@ -1051,9 +1055,17 @@ def test_the_ppo_arm_trains_the_main_arms_lifetimes_by_ppo():
                                                               cfg)] == [
             ("kind (ictx-ppo-train)", key)], (key, bad)
     cfg = ppo_config()
-    del cfg["stop_at_env_steps"]        # missing before B16; TrainConfig's None after
-    assert [m.key for m in contract.mismatches("ictx-ppo-train", "noxi", cfg)] == [
-        "stop_at_env_steps"]
+    cfg["ppo"]["adv_norm_real_steps"] = False      # B16's default
+    assert [(m.group, m.key) for m in contract.mismatches("ictx-ppo-train", "noxi",
+                                                          cfg)] == [
+        ("kind (ictx-ppo-train)", "ppo.adv_norm_real_steps")]
+    # Missing before B16 lands; TrainConfig's defaults (None, False) after.
+    for block, key in ((None, "stop_at_env_steps"), ("ppo", "adv_norm_real_steps")):
+        cfg = ppo_config()
+        del (cfg[block] if block else cfg)[key]
+        want = f"{block}.{key}" if block else key
+        assert [m.key for m in contract.mismatches("ictx-ppo-train", "noxi", cfg)] == [
+            want], want
 
 
 def test_tuning_and_final_ppo_runs_are_apart():

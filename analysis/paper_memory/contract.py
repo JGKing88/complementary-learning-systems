@@ -31,13 +31,15 @@ arms: the in-context agent's xi-aided arm trains only as
 ``ictx-decode-pretrain`` (B15's decode pretraining: its recipe, its seed and
 the streams it keeps clear of, no budget) and ``ictx-aided-train`` (the
 lifetimes, which name the pretraining's file by path and sha256 under the
-kind's ``pretraining`` entry). Every one is checked against the environment,
-reward-input, input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
-network groups, the kind's own entries (``lifetime_order`` for the in-context
-kinds; the PPO arm's schedule, trial cap, rows, gate and early stop for
-``ictx-ppo-train`` and its tuning runs, ``ictx-ppo-tune``), the arena source
-(``arena_stream``, ``place_region`` and the other generator flags; arena_stream must be the store's stream file for the config
-seed) and the budget (``ckpt_step_targets`` and ``stop_at_last_step_target``).
+kind's ``pretraining`` entry), and the PPO arm (``ictx-ppo-train`` and its
+tuning runs, ``ictx-ppo-tune``) takes noxi and xi only. Every one is checked
+against the environment, reward-input, input, arm, memory, auxiliary-loss,
+input-dropout, oracle, policy-head and network groups, the kind's own entries
+(``lifetime_order`` for the in-context kinds; for the PPO arm its schedule,
+trial cap, rows, gate, early stop and advantage normalisation), the arena
+source (``arena_stream``, ``place_region`` and the other generator flags;
+arena_stream must be the store's stream file for the config seed) and the
+budget (``ckpt_step_targets`` and ``stop_at_last_step_target``).
 Where the arm feeds
 xi, or the memory is
 Agent-HaSH's, the encoder must be E4 by path and by the file's sha256. Where
@@ -106,7 +108,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "4909bcd640bfa98bda615ff5acff5300e568807bc852fd0fc53d5f2410010191"
+CONTRACT_V1_SHA256 = "adc8c55835ec776576e50916cb6e2e603670674491eb768404377cbeb79acafd"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
