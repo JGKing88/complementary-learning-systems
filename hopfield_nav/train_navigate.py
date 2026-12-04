@@ -154,6 +154,62 @@ def _pm_link_done(cfg: TrainConfig) -> None:
                 "link-return path")
 
 
+def _missing_parent_message(path: str, pm_run_dir: str | None) -> str:
+    """Why --load_checkpoint names no file, for p.error instead of
+    torch.load's traceback. The results store renames a checkpoint it retires
+    to ``<path>.retired.<UTC>`` (a training started again over it). When a
+    store training beside the file (its run directory is the file's
+    directory or the one above, or any store run) recorded the retirement,
+    the message names that run, when and why it retired the file, where it
+    kept it, the run's status now, and how to run this fork again."""
+    import glob
+
+    real = os.path.realpath(path)
+    name = os.path.basename(real)
+    out = f"{path} does not exist"
+    aside = sorted(glob.glob(glob.escape(real) + ".retired.*"))
+    try:
+        from analysis.paper_memory.store import (StoreError, all_runs, read_manifest,
+                                                 recorded_checkpoint)
+    except ImportError:
+        return out + (f"; it was renamed aside as {aside[-1]}" if aside else "")
+    d = os.path.dirname(real)
+    dirs = [d, os.path.dirname(d)]
+    try:
+        dirs += [str(x) for x in all_runs()]
+    except (StoreError, OSError):
+        pass
+    for run in dirs:
+        if not os.path.isfile(os.path.join(run, "manifest.json")):
+            continue
+        try:
+            m = read_manifest(run)
+        except (StoreError, OSError, ValueError):
+            continue
+        hits = [e for e in m.get("retired_checkpoints") or []
+                if e.get("path") and os.path.realpath(e["path"]) == real]
+        if not hits:
+            continue
+        e, rid, status = hits[-1], m.get("run_id"), m.get("status")
+        kept = (f", kept at {e['retired_path']}" if e.get("retired_path")
+                else f", not kept ({e.get('retired_path_note')})"
+                if "retired_path" in e else "")
+        now = recorded_checkpoint(m, name)
+        again = (f" and records {name} again at {now[0]} (sha256 {now[1]})"
+                 if now is not None else "")
+        me = os.path.basename(os.path.normpath(pm_run_dir)) if pm_run_dir else None
+        plan = (f"plan this run again (`pm plan --rerun {me} --reason TEXT`) and "
+                if me else "")
+        return (f"{out}: the results store's training {rid} retired it at "
+                f"{e.get('retired')} ({e.get('why')}){kept}. {rid} is {status} "
+                f"now{again}. Once {rid} is complete, {plan}run this command "
+                f"again, so the fork loads the {name} it records then")
+    if aside:
+        return (f"{out}; it was renamed aside as {aside[-1]}, as the results store "
+                "retires a checkpoint, but no store training records the retirement")
+    return out
+
+
 def _decode_parent_problems(cfg: TrainConfig, parent_cfg: dict) -> list[str]:
     """B15: what is wrong with the decode pretraining a fork reads, judged as
     the results store judges a protocol run's parent (store._parent_problems).
@@ -2556,6 +2612,11 @@ def build_run(argv: list[str] | None = None):
         for k in (_CONTINUE_RECIPE | _CONTINUE_LINK) & explicit:
             setattr(cfg, k, getattr(args, k))
     elif args.load_checkpoint is not None:
+        if not os.path.isfile(args.load_checkpoint):
+            # A retired parent (the store renamed it aside) or a moved one:
+            # say so, and what to do, instead of torch.load's traceback.
+            p.error("--load_checkpoint "
+                    + _missing_parent_message(args.load_checkpoint, args.pm_run_dir))
         ck = torch.load(args.load_checkpoint, map_location="cpu",
                         weights_only=False)
         parent_cfg = ck["config"]
