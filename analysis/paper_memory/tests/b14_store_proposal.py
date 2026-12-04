@@ -14,7 +14,8 @@ Nothing else changes for numbered schedules.
 ``install(monkeypatch)`` applies CHANGES to the source of the store module the
 tests import and puts the two changed functions in its place, so the tests
 run the change exactly as written here. When B4/B5 have applied it, this
-module and the tests' xfail on the real store go.
+module and the tests' xfail on the real store go (until then ``install``
+is a no-op on a store that holds the change, and the xfail lapses).
 """
 from __future__ import annotations
 
@@ -107,7 +108,10 @@ def proposed_source() -> str:
 def install(monkeypatch) -> None:
     """Replace store.record_problems and store.record_dims with their
     versions under CHANGES (compiled from store.py's own source with the
-    change applied, in the store module's namespace)."""
+    change applied, in the store module's namespace). A no-op once store.py
+    holds the change, so the tests keep passing after B4/B5 apply it."""
+    if applied():
+        return
     ns = dict(vars(store))
     exec(compile(proposed_source(), store.__file__ + " (B14 proposal)", "exec"), ns)
     for name in ("record_problems", "record_dims"):

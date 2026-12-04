@@ -292,7 +292,7 @@ def test_a_k10pass_paper_run_completes_validates_and_scores_with_the_store_chang
     assert hb["update"] == 145
 
 
-@pytest.mark.xfail(strict=True, raises=store.StoreError,
+@pytest.mark.xfail(not b14_store_proposal.applied(), strict=True, raises=store.StoreError,
                    reason="store.py refuses a k10pass per_update record until B4/B5 "
                           "apply tests/b14_store_proposal.CHANGES")
 @pytest.mark.usefixtures("repo_contract")
