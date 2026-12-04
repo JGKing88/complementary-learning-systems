@@ -574,6 +574,49 @@ def test_pool_stats_count_the_padding_pad_common_adds():
 
 
 # ---------------------------------------------------------------------------
+# The GPU memory guard
+# ---------------------------------------------------------------------------
+
+class _Stage:
+    def __init__(self, kind, sup=None):
+        self.kind, self.sup = kind, sup
+
+
+def _guard_cfg(hidden, nmb):
+    from types import SimpleNamespace as NS
+    return NS(agent=NS(hidden_size=hidden), ppo=NS(n_minibatches=nmb))
+
+
+def test_gpu_memory_guard_refuses_a_device_below_the_measured_need():
+    need = lifetime_ppo.gpu_need_mib
+    assert need(2048, 2) == pytest.approx(66003 * 1.1)
+    assert need(2048, 16) == pytest.approx(17055 * 1.1)
+    assert need(512, 8) == pytest.approx(13781 * 1.1)
+    assert need(512, 2) == need(2048, 2)                 # width 2048's bound
+    assert need(2048, 1) is None and need(4096, 8) is None and need(64, 2) is None
+    check = lifetime_ppo.check_gpu_memory
+    ppo = [_Stage("lifetime")]
+    gib = 1024.0
+    with pytest.raises(lifetime_ppo.GPUMemoryError, match="needs 70.9 GiB.*has 40.0 GiB"):
+        check(_guard_cfg(2048, 2), ppo, "cuda", total_mib=40 * gib)
+    # An 80 GB card (torch reports about 79.2 GiB) takes every measured point.
+    for nmb in (2, 4, 8, 16):
+        line = check(_guard_cfg(2048, nmb), ppo, "cuda", total_mib=79.2 * gib)
+        assert line.startswith("GPU memory guard: hidden 2048") and "has 79.2 GiB" in line
+    # A 40 GB card is too small for 4 minibatches at 2048 (37.0 GiB plus the
+    # margin), and large enough for 8.
+    with pytest.raises(lifetime_ppo.GPUMemoryError, match="needs 40.7 GiB"):
+        check(_guard_cfg(2048, 4), ppo, "cuda", total_mib=40 * gib)
+    assert check(_guard_cfg(2048, 8), ppo, "cuda", total_mib=40 * gib)
+    # Not applicable: on a CPU, at an unmeasured point, or with no PPO
+    # lifetime stage (sup set, or another kind).
+    assert check(_guard_cfg(2048, 2), ppo, "cpu", total_mib=1.0) is None
+    assert check(_guard_cfg(64, 2), ppo, "cuda", total_mib=1.0) is None
+    for stages in ([_Stage("lifetime", sup=1.0)], [_Stage("task")]):
+        assert check(_guard_cfg(2048, 2), stages, "cuda", total_mib=1.0) is None
+
+
+# ---------------------------------------------------------------------------
 # The tuning grid
 # ---------------------------------------------------------------------------
 
@@ -820,11 +863,35 @@ def test_the_grid_s_arms_are_arms_of_the_ppo_kinds():
     g = ppo_grid.load()
     kinds = contract.load()["kinds"]
     for stage, kind in g["contract_kind"].items():
-        if kind not in kinds:
-            assert stage == "tuning", kind       # round 12's kind, not yet merged here
-            continue
-        assert set(g["arm_args"]) <= set(kinds[kind]["arms"])
+        assert set(g["arm_args"]) <= set(kinds[kind]["arms"]), (stage, kind)
+    assert kinds[g["contract_kind"]["tuning"]].get("tuning") is True
     assert set(g["arms"]) <= set(g["arm_args"])
+
+
+@pytest.mark.skipif(not E4.exists(), reason="E4 is not here")
+def test_train_navigate_runs_the_gpu_guard_before_it_claims_the_run(monkeypatch, tmp_path):
+    """train_navigate asks the GPU memory guard first: a refusal stops the
+    run before it claims a store run or loads the encoder."""
+    import hopfield_nav.train_navigate as tn
+    g = _grid()
+    argv = ppo_grid.train_args(g, "c05", hidden=2048, arm="xi", seed=44,
+                               save_dir=str(tmp_path / "s"))
+    cfg, stages = tn.build_run(argv)[:2]
+    seen = []
+
+    def guard(c, st, device):
+        seen.append((c.agent.hidden_size, c.ppo.n_minibatches,
+                     lifetime_ppo.is_ppo_lifetime(st)))
+        raise lifetime_ppo.GPUMemoryError("refused")
+
+    def boom(*a, **k):
+        raise AssertionError("reached past the guard")
+    monkeypatch.setattr(lifetime_ppo, "check_gpu_memory", guard)
+    monkeypatch.setattr(tn, "_pm_run", boom)
+    monkeypatch.setattr(tn, "load_encoder", boom)
+    with pytest.raises(lifetime_ppo.GPUMemoryError, match="refused"):
+        tn.train_navigate(cfg, stages)
+    assert seen == [(2048, 4, True)]
 
 
 # ---------------------------------------------------------------------------
@@ -1017,17 +1084,18 @@ def test_every_final_run_passes_the_ictx_ppo_train_check(hidden, arm):
 @pytest.mark.parametrize("arm", ["xi", "noxi"])
 def test_every_tuning_run_passes_the_ictx_ppo_tune_check(hidden, arm):
     """Every tuning run (the eleven, an extension, a stage 2 configuration)
-    passes the installed contract's check() under ictx-ppo-tune. The kind
-    comes with B4/B5 round 12's contract; on a tree whose contract does not
-    have it yet, this test skips."""
+    passes the installed contract's check() under ictx-ppo-tune (B4/B5
+    round 12's kind). A tuning run fails ictx-ppo-train, whose runs have no
+    budget, and a final run fails ictx-ppo-tune."""
     from analysis.paper_memory import contract
-    if "ictx-ppo-tune" not in contract.load()["kinds"]:
-        pytest.skip("this tree's contract has no ictx-ppo-tune kind (B4/B5 round 12)")
-    tun, _ = _every_run(hidden, arm)
+    tun, fin = _every_run(hidden, arm)
     for r in tun:
         assert r["kind"] == "ictx-ppo-tune"
         assert r["argv"].count("--adv_norm_real_steps") == 1, r["run_id"]
         assert ppo_grid.check_run(r) == contract.sha256(), r["run_id"]
+    for r, other in ((tun[0], "ictx-ppo-train"), (fin[0], "ictx-ppo-tune")):
+        with pytest.raises(contract.ContractError, match="stop_at_env_steps"):
+            ppo_grid.check_run(dict(r, kind=other))
 
 
 # ---------------------------------------------------------------------------
@@ -1057,10 +1125,15 @@ def test_the_selection_rule():
     # Within 0.02 of the best ACC (the margin itself included), P decides.
     assert sel(g, _scores(c00=(0.80, 0.5, 0.5, 0.1), c01=(0.82, 0.4, 0.9, 0.0))) == "c00"
     assert sel(g, _scores(c00=(0.79, 0.9, 0.5, 0.1), c01=(0.82, 0.4, 0.5, 0.0))) == "c01"
-    # Within 0.02 of the best P, training-time success decides, exactly,
-    # before wall pinning.
-    assert sel(g, _scores(c00=(0.8, 0.50, 0.40, 0.0), c03=(0.8, 0.51, 0.41, 0.9))) == "c03"
-    assert sel(g, _scores(c00=(0.8, 0.51, 0.41, 0.9), c03=(0.8, 0.50, 0.40, 0.0))) == "c00"
+    # Within 0.02 of the best P, training-time success decides when it is
+    # more than 0.02 apart, before wall pinning.
+    assert sel(g, _scores(c00=(0.8, 0.50, 0.40, 0.0), c03=(0.8, 0.51, 0.43, 0.9))) == "c03"
+    assert sel(g, _scores(c00=(0.8, 0.51, 0.43, 0.9), c03=(0.8, 0.50, 0.40, 0.0))) == "c00"
+    # A near tie in success (the margin itself included): the lower pinned
+    # share decides, compared exactly.
+    assert sel(g, _scores(c00=(0.8, 0.50, 0.40, 0.0), c03=(0.8, 0.51, 0.41, 0.9))) == "c00"
+    assert sel(g, _scores(c00=(0.8, 0.51, 0.42, 0.3), c03=(0.8, 0.50, 0.40, 0.2))) == "c03"
+    assert sel(g, _scores(c00=(0.8, 0.5, 0.4, 0.2), c03=(0.8, 0.5, 0.4, 0.2 - 1e-6))) == "c03"
     # Then the lowest pin, then the center, then the lowest id as a string.
     assert sel(g, _scores(c00=(0.8, 0.5, 0.4, 0.2), c03=(0.8, 0.51, 0.4, 0.1))) == "c03"
     assert sel(g, _scores(c00=(0.8, 0.5, 0.4, 0.1), c03=(0.8, 0.5, 0.4, 0.1))) == "c00"
