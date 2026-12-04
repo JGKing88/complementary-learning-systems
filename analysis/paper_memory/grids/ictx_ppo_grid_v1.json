@@ -8,7 +8,7 @@
   "runbook": "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 4.4 (runs, step 4) and 7.4",
   "base_commit": "1771f63",
   "before_results": "committed before any PPO run of the in-context agent, tuning or final, exists",
-  "revised": "2026-12-03, on base 4d51d35 and still before any PPO run of the in-context agent exists: both arms tuned, each selecting its own configuration; the pre-registered stage 2; a final run is its own fresh run; training links on any GPU; run ids and save directories (B16 round 6)"
+  "revised": "2026-12-03, on base 4d51d35 and still before any PPO run of the in-context agent exists: both arms tuned, each selecting its own configuration; the pre-registered stage 2; a final run is its own fresh run; training links on any GPU; run ids and save directories; advantages normalised over real steps (B16 round 6)"
  },
  "note": "The pre-registered tuning grid of the in-context agent's PPO arm (runbook 4.4 runs step 4: 'after a short PPO tuning run on the tuning sets (7.4), the chosen size, without and with xi, seeds 42 and 43, to the cap'). Runbook 7.4 lists the knobs a PPO arm may tune; this grid varies five of them one at a time around Agent-HaSH's own values (the center, c00), three levels each with the center in the middle, so a selected configuration other than the center always sits at an edge of its axis and the edge rule below applies to it. After that one-axis stage and any extension, stage 2 trains one configuration made of each axis's winner, if it is new. The other tunable knobs are held at Agent-HaSH's values, each with its reason under 'held'. Everything the comparison depends on (reward and shaping, discount and GAE lambda, inputs, the network, the lifetimes, the gate, trial caps, the budget's step targets) is in base_args and is the final runs' own setting; the contract kind ictx-ppo-train checks it. Each arm, noxi and xi, runs the whole grid on its own. analysis/paper_memory/ppo_grid.py expands the grid into train_navigate argument lists, names every run (ppo_grid.runs), applies the selection rule and stage 2 (ppo_grid.tuning_plan), and checks that 'configs' is exactly the one-at-a-time expansion of 'axes'.",
  "model": "ictx",
@@ -37,6 +37,22 @@
   ]
  },
  "seeds_reason": "Runbook 7.4's two tuning seeds per configuration are the two tuning protocol seeds, as in the in-weights grid; each configuration trains once, with seed 42 on stream 42, and is scored on stream 42's tuning sets (protocol seeds 9001 and 9002, held-out half, runbook D9). A final run is its own fresh run from step 0 at the selected configuration: it neither continues nor repeats a tuning run.",
+ "advantage_normalisation": {
+  "flag": "--adv_norm_real_steps",
+  "rule": "Every run of both arms, tuning and final, normalises PPO's advantages over the pool's alive steps only (PPOConfig.adv_norm_real_steps; base_args).",
+  "reason": "Packing pads every lifetime row to the update's longest with steps that are not alive, and ppo_update's default takes the advantages' mean and sd over the whole pool, padding included as zeros. Agent-HaSH's pools have no padding (no row ends early in either of its regimes), and without padding the real-step rule is Agent-HaSH's normalisation exactly. Lifetime pools reach 10 to 67 percent padding once rows end at found goals, so the whole-pool rule would bias the arm more the more it learns.",
+  "padding_measured": {
+   "agenthash_own_settings": "0.000 (160 rows x 100 steps, 2 updates)",
+   "lifetime_untrained_2_arenas": "0.037, 0.048",
+   "lifetime_untrained_10_arenas": "0.037",
+   "teacher_every_move_2_arenas": "0.44 to 0.67 over 9 updates",
+   "teacher_every_move_10_arenas": "0.28, 0.19",
+   "teacher_half_the_moves_2_arenas": "0.30 to 0.50 over 4 updates",
+   "teacher_half_the_moves_10_arenas": "0.10"
+  },
+  "source": "B16 measurement jobs 31542165 (lifetime pools: grid c00 at width 512, noxi, untrained PPO and the supervised teacher at beta 1 and 0.5, the gate held at 2 or 10 arenas) and 31543270 (Agent-HaSH's seed-42 argv from run.json, 2 updates of its own schedule), both on an A100 from commit 793eb27; lifetime_ppo.pool_stats, which every lifetime PPO update also logs.",
+  "decided": "2026-12-03, by the wave 1 coordinator, before any PPO run of the in-context agent"
+ },
  "gpu": "Training links ask for any GPU, with no A100 pin, on ou_bcs_normal and pi_fiete, which do not preempt (runbook 8.2). The same seed gives different numbers on an H100 and an A100 from the first update (B16 measured it), so no run is expected to match another bit for bit across GPU types.",
  "budget": {
   "env_steps": "16M",
@@ -209,6 +225,7 @@
   "0.15",
   "--vf_coef",
   "0.5",
+  "--adv_norm_real_steps",
   "--epsilon_anneal_updates",
   "50",
   "--eval_every",
