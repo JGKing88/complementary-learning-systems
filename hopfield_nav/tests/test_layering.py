@@ -142,6 +142,10 @@ DEFERRED_UPWARD_IMPORTS: set[tuple[str, str]] = {
     # paper memory results store (build B5). Only that flag loads it, so a run
     # without the flag never imports analysis/.
     ("hopfield_nav.train_navigate", "analysis.paper_memory.store"),
+    # train_navigate --meta_inner_config runs the meta-learned agents'
+    # meta-training (build B17), whose inner learner is a B10 grid
+    # configuration in analysis/. Only that flag loads it.
+    ("hopfield_nav.train_navigate", "analysis.paper_memory.meta"),
 }
 
 

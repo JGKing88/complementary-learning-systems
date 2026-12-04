@@ -635,6 +635,15 @@ def run_navigate(
         if (resume_state or {}).get("lifetime_gate") is not None:
             gate.load_state_dict(resume_state["lifetime_gate"])
         print(f"Lifetime gate: {gate.describe()}", flush=True)
+    # B17: first-order meta-training of the starting weights replaces the
+    # lifetime stage's supervised update (analysis/paper_memory/meta.py).
+    meta_trainer = None
+    if getattr(cfg, "meta_inner_config", ""):
+        from analysis.paper_memory.meta import MetaTrainer
+        meta_trainer = MetaTrainer(cfg, agent)
+        if (resume_state or {}).get("meta") is not None:
+            meta_trainer.load_state_dict(resume_state["meta"])
+        print(meta_trainer.describe(), flush=True)
     step_targets = [int(t) for t in (getattr(cfg, "ckpt_step_targets", None) or [])]
     step_targets_saved = [int(t) for t in
                           (resume_state or {}).get("step_targets_saved", [])]
@@ -897,7 +906,11 @@ def run_navigate(
                                 f"{arena_stream.line(update)})")
                         stream_picks.append(([w_idx * len(world.envs) + int(k)
                                               for k in pick], specs_hash(_got)))
-                    _rs, _order = lifetime.run_lifetime(
+                    # B17: the meta-training's lifetime adapts each row's own
+                    # weights after each trial in a new arena.
+                    _run = (lifetime.run_lifetime if meta_trainer is None
+                            else meta_trainer.run_lifetime)
+                    _rs, _order = _run(
                         collector, agent, [world.envs[k] for k in pick],
                         [world.offsets[k] for k in pick], n_envs=n_life,
                         iters=knobs.iters, epsilon=0.0 if is_sup else knobs.eps,
@@ -907,9 +920,10 @@ def run_navigate(
                     pre_flags.extend([False] * len(_rs))
                     # B9: --sup_value_targets ppo keeps a one-trial
                     # lifetime's bootstrap, as PPO's returns would.
-                    lifetime_packed.append(lifetime.pack(
-                        _rs, keep_bootstrap=is_sup and getattr(
-                            cfg, "sup_value_targets", "mc") == "ppo"))
+                    if meta_trainer is None:
+                        lifetime_packed.append(lifetime.pack(
+                            _rs, keep_bootstrap=is_sup and getattr(
+                                cfg, "sup_value_targets", "mc") == "ppo"))
                     lifetime_out.append(lifetime.trial_outcomes(_rs, _order))
             if arena_stream is not None:
                 print(f"  u{update} stream lifetimes: line={arena_stream.line(update)} "
@@ -1014,7 +1028,9 @@ def run_navigate(
                   f"{int(_fs['fisher_rows'])} rows / {int(_fs['fisher_steps'])} "
                   f"search steps (max {_fs['fisher_max']:.3e}, "
                   f"mean {_fs['fisher_mean']:.3e})", flush=True)
-        if is_lifetime:
+        if meta_trainer is not None:
+            ppo_rollouts = []
+        elif is_lifetime:
             ppo_rollouts = lifetime.pad_common(lifetime_packed)
         elif carry_state:
             # seq_of is in collection order, so each sequence's visits are
@@ -1025,7 +1041,9 @@ def run_navigate(
             ppo_rollouts = [merge_visits(v) for v in _seqs.values()]
         else:
             ppo_rollouts = rollouts
-        if is_sup:
+        if meta_trainer is not None:
+            losses = meta_trainer.outer_step(optimizer)
+        elif is_sup:
             losses = sup_update(agent, ppo_rollouts, cfg.ppo, optimizer,
                                 epochs=cfg.sup_epochs,
                                 n_minibatches=cfg.ppo.n_minibatches,
@@ -1293,6 +1311,8 @@ def run_navigate(
             }
             if gate is not None:
                 ckpt_payload["lifetime_gate"] = gate.state_dict()
+            if meta_trainer is not None:
+                ckpt_payload["meta"] = meta_trainer.state_dict()        # B17
             _stream_rec = inweights.stream_record(refresher, update)    # B9
             if _stream_rec is not None:
                 ckpt_payload["arena_stream"] = _stream_rec
@@ -1337,7 +1357,10 @@ def run_navigate(
                                   **({"lifetime_gate": gate.state_dict()}
                                      if gate is not None else {}),
                                   **({"step_targets_saved": list(step_targets_saved)}
-                                     if step_targets else {})})
+                                     if step_targets else {}),
+                                  # B17; absent without --meta_inner_config.
+                                  **({"meta": meta_trainer.state_dict()}
+                                     if meta_trainer is not None else {})})
         last_update = update
         if stop_now:
             print(f"  stopping at u{update}: cum_env_steps={cum_env_steps} "
@@ -1384,7 +1407,8 @@ def run_navigate(
         else:
             setattr(cfg.ppo, k, v)
     return {"status": "done", "reason": done_reason, "update": last_update,
-            "cum_env_steps": cum_env_steps}
+            "cum_env_steps": cum_env_steps,
+            "meta": None if meta_trainer is None else meta_trainer.state_dict()}
 
 
 def train_navigate(
@@ -1675,6 +1699,8 @@ def train_navigate(
         "agent_state_dict": agent.state_dict(),
         "config": asdict(cfg),
         "world_spec": ckpt_world,
+        # B17; absent without --meta_inner_config.
+        **({"meta": outcome["meta"]} if outcome.get("meta") is not None else {}),
     }, os.path.join(cfg.save_dir, "navigate_final.pt"))
     run_manifest.record_checkpoint(cfg.save_dir, "navigate_final.pt")
     run_manifest.finish(cfg.save_dir)
@@ -2617,7 +2643,25 @@ def build_parser() -> argparse.ArgumentParser:
     inweights.add_args(p)                      # B9 and B12
     decode_pretrain.add_args(p)                # B15
     _add_b16_args(p)
+    _add_b17_args(p)
     return p
+
+
+def _add_b17_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("paper memory B17: the meta-learned in-weights agents")
+    g.add_argument("--meta_inner_config", default=None, metavar="GRID_ID",
+                   help="Meta-train the starting weights (analysis/paper_memory/"
+                        "meta.py) with this B10 grid v2 configuration as the inner "
+                        "learner (R_none: plain cloning steps). The lifetime stage "
+                        "then takes one cloning step per row after each trial in a "
+                        "new arena, and its update is the first-order gradient of "
+                        "the cloning loss on every arena at the lifetime's end. "
+                        "Off by default.")
+    g.add_argument("--meta_per_weight_lr", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="With --meta_inner_config: meta-train a per-weight inner "
+                        "learning rate too (the plastic network's alpha). Off by "
+                        "default.")
 
 
 def _add_b16_args(p: argparse.ArgumentParser) -> None:
@@ -2657,6 +2701,11 @@ CFG_FIELDS.update(decode_pretrain.CFG_FIELDS)  # B15
 CFG_FIELDS.update({
     "stop_at_env_steps": ("stop_at_env_steps",),
     "adv_norm_real_steps": ("ppo.adv_norm_real_steps",),
+})
+# B17 (paper memory wave 1): the meta-learned in-weights agents.
+CFG_FIELDS.update({
+    "meta_inner_config": ("meta_inner_config",),
+    "meta_per_weight_lr": ("meta_per_weight_lr",),
 })
 
 
@@ -2858,6 +2907,7 @@ def build_run(argv: list[str] | None = None):
                     "displacement head carries the dense goal signal)")
     _check_b13(cfg, stages, p.error)
     _check_b16(cfg, p.error)
+    _check_b17(cfg, stages, p.error)
     inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
                     typed=explicit, continuing=args.continue_from is not None)
     decode_pretrain.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
@@ -3037,6 +3087,18 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
             fail(f"--stop_at_gate_n {cfg.stop_at_gate_n} must be between "
                  f"--lifetime_gate_start {cfg.lifetime_gate_start} and the "
                  f"largest lifetime stage's envs ({top})")
+
+
+def _check_b17(cfg: TrainConfig, stages: list[Stage], fail) -> None:
+    """Refuse a meta-training (--meta_inner_config) that cannot run as one
+    (analysis/paper_memory/meta.py's check), and --meta_per_weight_lr
+    without it. Without either flag nothing is imported."""
+    if not getattr(cfg, "meta_inner_config", ""):
+        if getattr(cfg, "meta_per_weight_lr", False):
+            fail("--meta_per_weight_lr needs --meta_inner_config")
+        return
+    from analysis.paper_memory import meta
+    meta.check(cfg, stages, fail)
 
 
 def _check_b16(cfg: TrainConfig, fail) -> None:

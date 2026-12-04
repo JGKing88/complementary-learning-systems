@@ -839,6 +839,18 @@ class TrainConfig:
     # contract's ictx-ppo-tune kind pins this at 16M and ictx-ppo-train at
     # None, so one config cannot pass both.
     stop_at_env_steps: int | None = None
+    # --- B17 (paper memory wave 1): the meta-learned in-weights agents ----
+    # The inner learner of a meta-training, a B10 grid v2 configuration id
+    # (analysis/paper_memory/meta.py). Set, the lifetime stage's supervised
+    # update is replaced by first-order meta-training of the starting
+    # weights: each row adapts its own copy by one cloning step after each
+    # trial in a new arena, and the cloning loss on every arena at the end
+    # of the lifetime updates the start. "" = off, every run so far.
+    meta_inner_config: str = ""
+    # Meta-train a per-weight inner learning rate (the plastic network's
+    # alpha) beside the starting weights. Off in the first runs; B11's
+    # learner cannot test such a start.
+    meta_per_weight_lr: bool = False
 
 
 @dataclass

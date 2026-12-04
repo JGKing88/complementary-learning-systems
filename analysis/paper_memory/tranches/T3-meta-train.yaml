@@ -1,0 +1,157 @@
+# T3's meta-trainings (runbook §4.3, plan §2.5; B17): the in-weights agent's
+# starting weights meta-trained by first-order MAML over T4's lifetimes,
+# without and with xi, seeds 42 and 43, contract kind meta-train, to the 160M
+# cap unless a person ends a run with `pm finish` once G3-style tuning-set
+# success at successive step targets stops rising ("until flat").
+#   T3-meta-pre-<arm>-s<seed>  named after its family, as every parent is
+#                              (store.py's naming rule), so its tests are
+#                              T3-meta-<method>-pre-<arm>-s<seed>@<ckpt>--...
+#
+# Flags: T2's pretraining flags (T2-iw-pretrain-s42.yaml, the same network,
+# inputs, head, environment and arena source; written from that file by
+# B17's make_tranche.py, so the two cannot drift) with T4's lifetimes in
+# place of B9's one-trial lifetimes:
+#   --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0   10 arenas at most,
+#       k = 10 trials in each new arena, then the pass; the teacher labels,
+#       the student drives. The step targets and the 160M stop end the run.
+#   --steps_per_rollout 200    T4's trial cap (the protocol's store cap).
+#   --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+#                              T4's curriculum, from 2 arenas to 10.
+#   --meta_inner_config R_none the inner learner: B10 grid v2's naive
+#                              reference, one cloning step per trial at lr
+#                              1.25e-4 with Adam moments kept across arenas;
+#                              a naive test runs the same learner.
+#   --eval_every 25 --print_every 1   updates take minutes, not seconds.
+#   no --sup_value_targets ppo and no --sup_epochs: the meta-training fits no
+#       value head and takes one outer step per update.
+# The launcher sets --device, --save_dir, --pm_run_dir, --resume_every and
+# --exit_before_slurm_end_min from the profile. --arena_stream is the store's
+# stream file for the run's seed; the store refuses any other.
+# Profile: train-ictx (5.5 h links, exit_min 32, resume_every 2). B17's
+# measured update at 10 arenas and 16 rows on an A100 is in the build notes
+# (PAPER_MEMORY_BUILD_NOTES.md, B17); it fits that profile's exit floor.
+# Not launched by B17: T3 starts after T2's best in-weights method is known
+# (runbook §1 order step 5).
+
+tranche: T3-meta-train
+profile: train-ictx
+note: T3 meta-trainings, without and with xi, seeds 42 and 43 (runbook 4.3)
+runs:
+  - training: T3-meta-pre-noxi-s42
+    contract_kind: meta-train
+    note: meta-training without xi, seed 42, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode continuous
+      --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05
+      --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --novelty_reward 0.3 --no-novelty_anneal
+      --novelty_scale_remaining --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1
+      --persistence_bonus 0.20 --no-persistence_realized --env_generator --place_region rect:0,0,858,1716
+      --wall_seeds 0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1
+      --refresh_wall 1 --refresh_goal 1 --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory --input_sensory --input_prev_reward --input_prev_action
+      --input_prev_displacement --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn
+      --rnn_nonlinearity relu --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5
+      --log_kappa_min -1.0 --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
+      --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
+      --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
+      --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
+      --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
+      --val_distractors 0 --seed 42 --print_every 1 --no-input_encoded_state
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+  - training: T3-meta-pre-xi-s42
+    contract_kind: meta-train
+    note: meta-training with xi, seed 42, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode continuous
+      --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05
+      --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --novelty_reward 0.3 --no-novelty_anneal
+      --novelty_scale_remaining --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1
+      --persistence_bonus 0.20 --no-persistence_realized --env_generator --place_region rect:0,0,858,1716
+      --wall_seeds 0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1
+      --refresh_wall 1 --refresh_goal 1 --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory --input_sensory --input_prev_reward --input_prev_action
+      --input_prev_displacement --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn
+      --rnn_nonlinearity relu --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5
+      --log_kappa_min -1.0 --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
+      --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
+      --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
+      --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
+      --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
+      --val_distractors 0 --seed 42 --print_every 1 --input_encoded_state
+      --encoded_state_unit_var --encoded_state_last --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M
+      --stop_at_last_step_target
+  - training: T3-meta-pre-noxi-s43
+    contract_kind: meta-train
+    note: meta-training without xi, seed 43, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode continuous
+      --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05
+      --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --novelty_reward 0.3 --no-novelty_anneal
+      --novelty_scale_remaining --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1
+      --persistence_bonus 0.20 --no-persistence_realized --env_generator --place_region rect:0,0,858,1716
+      --wall_seeds 0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1
+      --refresh_wall 1 --refresh_goal 1 --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_43.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory --input_sensory --input_prev_reward --input_prev_action
+      --input_prev_displacement --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn
+      --rnn_nonlinearity relu --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5
+      --log_kappa_min -1.0 --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
+      --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
+      --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
+      --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
+      --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
+      --val_distractors 0 --seed 43 --print_every 1 --no-input_encoded_state
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+  - training: T3-meta-pre-xi-s43
+    contract_kind: meta-train
+    note: meta-training with xi, seed 43, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode continuous
+      --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05
+      --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --novelty_reward 0.3 --no-novelty_anneal
+      --novelty_scale_remaining --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1
+      --persistence_bonus 0.20 --no-persistence_realized --env_generator --place_region rect:0,0,858,1716
+      --wall_seeds 0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1
+      --refresh_wall 1 --refresh_goal 1 --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_43.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_hopfield_raw
+      --no-input_goal_in_memory --input_sensory --input_prev_reward --input_prev_action
+      --input_prev_displacement --hidden_size 1024 --num_rnn_layers 1 --rnn_cell rnn
+      --rnn_nonlinearity relu --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5
+      --log_kappa_min -1.0 --log_std_min -2.5 --log_std_max 0.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
+      --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
+      --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
+      --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
+      --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
+      --val_distractors 0 --seed 43 --print_every 1 --input_encoded_state
+      --encoded_state_unit_var --encoded_state_last --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M
+      --stop_at_last_step_target
