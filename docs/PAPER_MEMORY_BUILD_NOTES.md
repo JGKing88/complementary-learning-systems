@@ -44,6 +44,7 @@ temporary directory so no test touches the real store.
 | `methods_smoke.py` | B10 | GPU smoke: every method for a few cloning updates on a B9 or B12 checkpoint, with time and memory per method |
 | `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
 | `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
+| `inweights_adapter.py`, `grids/iw_ppo_grid_v1.json` | B11 | the in-weights agent at test: `InWeightsAdapter` with `CloneLearner` (B10's grid) and `PPOLearner` (the PPO grid); `learner_spec(run_id, train_config, ...)`, `plan_fields(run_id, ...)` for the launcher, `iw_run(run_id, ...)` and the CLI; `load_ppo_grid()` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -98,6 +99,144 @@ block in `config.py` with a comment naming the build, and keep edits to
     listing every mismatch (`restore_arch_from_ckpt`), where the old code
     overrode it with a NOTE; an old command that relied on the override no
     longer runs. `run_wave_prev.sh` passes matching values.
+
+**B11: the in-weights agent at test.** `inweights_adapter.py`; run ids,
+learners and records are in its module docstring.
+
+- Run ids. The model part is `iw-<method>-<parent name>`. The method tokens
+  are B10's grid's (`clone_token`: naive, er, clear, derpp, ewc, si, lwf,
+  multihead, xdg, xdgsi) and ppo-naive, ppo-ewc. A tuning id's `--gNN` is the
+  configuration's 0-based index in the configs of its method's grid, two
+  digits; a final run names the configuration with `--grid-config <id>`. A
+  cloning token reads B10's `inweights_methods_grid_v2.json` (ids like
+  C_ewc_lam100, 58 configurations), a PPO token reads
+  `grids/iw_ppo_grid_v1.json` (c00 to c12), so an id of the other grid, an
+  index past the end and an index whose configuration is another method are
+  refused. A paper PPO run must name a configuration; knob flags work only
+  for smoke ids. The run-id table's g07-with-ewc example does not fit this
+  indexing (g07 is a naive configuration of v2).
+- The PPO grid, `iw_ppo_grid_v1.json`, registered before any PPO tuning
+  result. Its center is Agent-HaSH's PPO (s42 run.json: lr 1e-4, 10 epochs,
+  clip 0.15, entropy 0.005, value coefficient 0.5, gradient clip 1.0, target
+  KL 0.1). One knob moves at a time (`ppo_grid.ofat`, as B16's grid): lr
+  3e-5 and 3e-4, epochs 5 and 20, clip 0.1 and 0.2, entropy 0.00125 and
+  0.02, value coefficient 0.25 and 1.0, the initial spread reset to log kappa
+  1.85, and epsilon 0.1. That is 13 configurations, 208 tuning runs (2
+  methods, 2 arms, 2 schedules, 2 tuning seeds each). Selection is runbook
+  4.2 step 2's rule: success on the current arena at least 0.5, then the best
+  mean retention; ties go to the center, then the lower id. The edge rule is
+  per axis, once, as in B16's grid. Two choices wait for Jack at R2: ppo-ewc
+  runs every configuration with EWC lam 100 (the cloning grid's middle
+  value, since no cloning selection exists yet), and a scale-only advantage
+  normalisation config is proposed but not registered, since it needs a
+  shared-code switch (a `PPOConfig` field and a `scale_only` argument to
+  `updates/ppo.normalize_advantages`) that B11 does not own.
+- One-episode PPO. Each update is `ppo_update` on the store-allowed episode
+  as one trajectory with no padding, so the advantages are normalised over
+  that episode, `adv_norm_real_steps` is moot, and `n_minibatches` is inert:
+  `ppo_update` splits trajectories into minibatches, and one trajectory
+  makes one minibatch at any setting (the review's probe gave bit-identical
+  runs at 1 and 8). The grid holds it at Agent-HaSH's 8 and does not vary
+  it. Target KL fires: PPO-EWC updates ran 9.35 of 10 epochs on average (job
+  31536245, smoke--T2-iw-ppo-ewc-ahc-noxi-s42@final--10x200--p0).
+- Under PPO the store head is frozen and its action is recorded as 0.
+  Epsilon defaults to 0, the grid's center: the test-time agent acts from
+  its own policy. A configuration with epsilon above 0 (c12, Agent-HaSH's 0.1
+  annealed to 0 over 200 store-allowed episodes) takes a random unit heading
+  at speed 1, drawn from the episode's `obs.rng`, and leaves that step out
+  of the surrogate.
+- freeze_spread means what `train_navigate`'s freeze_log_std means: the
+  spread's global parameters (`PolarHead._spread_param`'s log kappa and
+  speed nu) stop learning, and a state-dependent spread head keeps
+  learning. The contract's parents have a state-dependent spread, where the
+  flag would do nothing, so `--freeze-spread` is refused for them and the
+  grid does not vary it. The initial-spread axis resets the head to zero
+  weight and bias 1.85 (`PolarHead.reset_spread`).
+- The lr is constant with fresh Adam moments per run. `train_navigate`'s lr
+  warmup is a trainer schedule that `ppo_update` does not run, and
+  Agent-HaSH's run had none (run.json ppo.lr_warmup_updates 0); the spec
+  records 0 and refuses any other value.
+- `end_episode` returns True exactly when the weights took an update, so
+  the driver's store_stored means "learned". A cloning episode with no
+  labelled step takes no update.
+- Randomness. Each update and block hook runs under torch generators seeded
+  from blake2b(tag, stream, protocol seed, what, n), with cuDNN's
+  deterministic mode on inside them. The method's own generators take
+  method_seed, which equals the protocol seed (B10's grid,
+  `fixed.method_seed`), for PPO-EWC too. A CPU run sets torch to
+  `CPU_THREADS` (1) intra-op threads for the run and records it in the
+  config (`adapter.cpu_threads`), since a reduction's rounding depends on the
+  thread count. On the GPU, runs are the same across processes: an EWC
+  (C_ewc_lam100) and a PPO-EWC (c00) 3 x 20 run, each in two processes with
+  global torch seeds 1 and 2 (smoke--T2-iw-ewc-ahc-noxi-s42@final--3x20--p0,
+  smoke--T2-iw-ppo-ewc-ahc-noxi-s42@final--3x20--p0), gave identical record
+  lines (123 each), manifest fields and final fingerprints, and each final
+  fingerprint equals a fresh StateDigest's (job 31587728, A100, snapshot
+  pm-build-B11-bf64092, `r2_31587728/xproc_compare.json` under
+  `smoke/pm_build/B11/`).
+- The labels (cloning) are B9's goal-mode teacher's whatever the parent's
+  teacher_mode was: the unit vector to the goal cell times lo + label_speed_frac
+  (hi - lo), all three read from the parent's config (0.95 cells at the
+  contract's 0.9 and Agent-HaSH's 0.5 to 1 step range). The arrival step is
+  unlabelled.
+- The given arena id. A configuration's `given_arena_id` (true for
+  multihead, XdG and XdG+SI, and the unported HNet) is recorded in the run's config
+  (`learner_config.config.given_arena_id`) and must equal whether the policy
+  B10 builds for it takes `set_task`; the adapter refuses a mismatch. Such a
+  policy gets the arena's index in the run's set at every store-allowed
+  episode and per row in batched evaluation.
+- The parent's bytes. `InWeightsModel.load` reads the file once, hashes
+  those bytes and loads from them; `check_iw_model_is_planned` compares that
+  sha256 with the parent's recorded one, and `protocol.execute` gets it as
+  `loaded_sha256`, so a parent written again after the load ends the run
+  with cause parent_changed. The adapter is checked against the store
+  manifest's planned config when the run is planned.
+- The fingerprint (`StateDigest`) keeps no copy of any tensor. Tensors
+  outside a replay store (weights, gradients, optimizer moments, method
+  statistics) are hashed in full at every call where they live: on the GPU
+  by `_word_hashes` (each 4-byte word mixed with its position and summed in
+  int64, twice, one sync per device; exact integer sums, so the same on any
+  device and in any process), on the CPU by sha256. A store (a list, tuple
+  or deque of 16 or more items: replay buffers, DER++'s targets) is the one
+  part that grows with the run, so an item's digest is reused while the
+  item, its tensors and their version counters are unchanged, and each call
+  rehashes 1 MiB of stored items in turn, failing the run if one no longer
+  matches its digest (a write through `.data` or a numpy view would bypass
+  the counter; no learner code writes a stored tensor). The digest always
+  equals a fresh StateDigest's. Its cost was measured in job 31587728 (A100,
+  `r2_31587728/fp_paper.json` under `smoke/pm_build/B11/`) with ER and an
+  unbounded buffer on the xi arm, the largest store in the grid. In
+  smoke--T2-iw-er-ahc-xi-s42@final--30x4--p0, 300 calls took 3.72 s of the
+  run's 330.2 s (1.1%; median 12.0 ms, max 55.2 ms). With the buffer filled
+  to 1505, 3005 and 6005 episodes of 201 steps (1.2, 2.5 and 4.9 GiB), a
+  call took 17.7, 20.9 and 30.1 ms after an update and 15.7, 19.9 and 28.4
+  ms with nothing changed; round 1's digest took 770.6 and 693.9 ms at 1505.
+  Interpolated over a 30 x 200 run (the buffer grows by one episode per
+  update), the calls come to 254 s of a modelled 7053 s, 3.6%. The process
+  peaked at 6.6 GiB resident with the 4.9 GiB buffer, so nothing is held
+  twice. Two limits: an H100 runs the model faster (3934 s modelled in job
+  31584756), and the GPU half of a call was not measured there; and at 6000
+  items about 16 ms of a call is the Python gate over the buffer (2.8 us per
+  item on the login node), which a batched gate could cut.
+- The learner record, `learner.jsonl`, is outside the store's validation:
+  the store neither reads nor hashes it. Each attempt's file starts with a
+  header line (Slurm job id, host, pid, start time), an earlier attempt's
+  file is renamed to `learner.jsonl.<UTC time>`, and every line is flushed
+  as it is written. Store lines hold the learner's stats, success and
+  motion; evaluation lines the number of rows that reached the goal and the
+  motion; motion has pin_frac (per episode) and pin_step_frac (per step). A
+  PPO block may not end until each of its store lines holds KL, clip
+  fraction, movement entropy, value loss, success and both pin shares, so a
+  PPO run without them ends failed.
+- For other builds (with the coordinator): the store's validator does not
+  check an iw run's method or grid point against its run id (B4/B5). B7's
+  launcher (5fa97dc) has no driver for model `iw` yet. The module already
+  takes its interface: `build_protocol_fields` planned an EWC run and a
+  `--g11` PPO-EWC run through `inweights_adapter.plan_fields` from snapshot
+  pm-build-B11-bf64092 (scratch store of job 31584756), and the CLI takes
+  `RunSpec.protocol_args()` plus `--log`. What is missing is an entry
+  `"iw": Driver("analysis.paper_memory.inweights_adapter", models=("iw",))`
+  in `DRIVERS` and `DEFAULT_DRIVER`.
 
 ## Run ids, parents and the store (B4, B5)
 
