@@ -3945,7 +3945,8 @@ def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch
     with the file pending; the next start renames it first and does not run
     if it cannot, so the new attempt never overwrites the file. A retirement
     from before files were renamed aside, whose file was written again, is
-    noted and not renamed."""
+    noted and not renamed as a retired file; since round 13 item 3 this
+    fresh start renames it aside as a file the store never recorded."""
     f, rid16, fields = _native_with_16m(tmp_path, resume=False)
     store.set_status(NATIVE, "killed", reason="KeyboardInterrupt: ", cause="signal")
     real = os.rename
@@ -3976,8 +3977,11 @@ def test_a_retired_file_that_cannot_be_renamed_blocks_the_next_start(monkeypatch
     m = store.set_status(NATIVE, "running", job="14")
     first, old = m["retired_checkpoints"]
     assert not f.exists() and Path(first["retired_path"]).exists()
-    assert old["retired_path"] is None and legacy.exists()
+    assert old["retired_path"] is None
     assert old["retired_path_note"].startswith(f"{legacy} had sha256 ")
+    moved = m["unrecorded_set_aside"]
+    assert [r["from"] for r in moved] == [str(legacy)] and not legacy.exists()
+    assert Path(moved[0]["to"]).read_bytes() == b"written again by the new attempt"
 
 
 # ---------------------------------------------------------------------------
@@ -4621,3 +4625,75 @@ def test_a_killed_protocol_run_is_planned_again_up_to_kill_limit():
     assert f"pm resume {tid} --reason TEXT --beyond-limit" in str(exc.value)
     with pytest.raises(store.StoreError, match="RESUBMIT_LIMIT allows at most 2"):
         store.mark_resume(tid, "test: resume")
+
+
+# ---------------------------------------------------------------------------
+# Round 13 item 3: a fresh start renames aside the files the store never
+# recorded
+# ---------------------------------------------------------------------------
+
+def test_a_fresh_start_renames_aside_the_files_the_store_never_recorded(monkeypatch,
+                                                                       tmp_path):
+    """A fresh start of a training that ran renames aside every *.pt at the
+    top of its save_dir that the store does not record (a step target
+    written before its record, a periodic navigate_u<N>.pt) to
+    <path>.retired.<UTC time>, as round 11 does recorded ones, and logs each
+    in the manifest's unrecorded_set_aside and the running entry. Nothing is
+    deleted. A first start and a continuation rename nothing; a rename that
+    fails refuses the start (RetiredFileBusy) and names the file kind."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    save.mkdir(parents=True)
+    foreign = save / "navigate_u10.pt"
+    foreign.write_bytes(b"there before the first start")
+    first = store.TrainingHook(d)
+    first.start(cfg)                                       # a first start: renames nothing
+    assert foreign.exists() and "unrecorded_set_aside" not in store.read_manifest(rid)
+    recorded = save / "navigate_s500K.pt"
+    recorded.write_bytes(b"500K at u1")
+    first.record_checkpoint(recorded, update=1)
+    stray = save / "navigate_s1M.pt"                       # written, never recorded
+    stray.write_bytes(b"1M at u2, not recorded")
+    log = save / "train.log"
+    log.write_text("not a checkpoint")
+    first.fail("RuntimeError: node lost", cause="lost")
+    m = store.plan_run(rid, "smoke", {"config": cfg}, reason="test: node lost")
+    assert [e["name"] for e in m["retired_checkpoints"]] == ["navigate_s500K.pt"]
+    assert stray.exists() and foreign.exists()             # the start renames them
+    real = os.rename
+
+    def failing(src, dst):
+        if store.RETIRED_SUFFIX in str(dst):
+            raise OSError(13, "Permission denied", str(src))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", failing)
+    with pytest.raises(store.RetiredFileBusy, match=re.escape(
+            "could not rename a checkpoint file it never recorded aside")):
+        store.TrainingHook(d).start(cfg)
+    assert stray.exists() and store.read_manifest(rid)["status"] == "planned"
+    monkeypatch.setattr(os, "rename", real)
+    nxt = store.TrainingHook(d)
+    nxt.start(cfg)                                         # fresh: renames them aside
+    m = store.read_manifest(rid)
+    moved = m["unrecorded_set_aside"]
+    assert [Path(r["from"]).name for r in moved] == ["navigate_s1M.pt", "navigate_u10.pt"]
+    for r, body in zip(moved, (b"1M at u2, not recorded", b"there before the first start")):
+        assert not Path(r["from"]).exists()
+        assert Path(r["to"]).name.startswith(Path(r["from"]).name + store.RETIRED_SUFFIX)
+        assert Path(r["to"]).read_bytes() == body
+    h = m["history"][-1]
+    assert h["status"] == "running" and h["unrecorded_set_aside"] == moved
+    assert h["reason"].endswith("checkpoint files it never recorded are renamed aside: "
+                                "['navigate_s1M.pt', 'navigate_u10.pt']")
+    assert log.read_text() == "not a checkpoint"
+    assert Path(m["retired_checkpoints"][0]["retired_path"]).read_bytes() == b"500K at u1"
+    # A continuation trains the same updates again from its resume point and
+    # renames nothing.
+    again = save / "navigate_s2M.pt"
+    again.write_bytes(b"2M at u4, not recorded")
+    resume = _resume_point(save, b"resume point at u3")
+    nxt.link_done()
+    store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
+    m = store.read_manifest(rid)
+    assert again.exists() and len(m["unrecorded_set_aside"]) == 2
+    assert "unrecorded_set_aside" not in m["history"][-1]

@@ -350,6 +350,23 @@ decision for Jack):
   resubmission nor the failure a resume mark answers. A file already gone or
   written again before this round gets `retired_path` None and a
   `retired_path_note`. The validator checks each kept file's sha256.
+- A fresh start renames aside the files the store never recorded (round 13
+  item 3). Before the move to running of a training that ran, started with
+  no resume point (after a fresh plan, a re-plan with no resume point, or a
+  link that takes over from update 0), the store renames every `*.pt` at
+  the top of each save_dir that it does not record to
+  `<path>.retired.<UTC time>` beside it, the same name round 11 gives a
+  retired file (`_set_aside_unrecorded`). That covers a step target written
+  before its record, a periodic `navigate_u<N>.pt`, and a retired file
+  written again before it was renamed. Each rename goes in the manifest's
+  `unrecorded_set_aside` (from, to, time), written after each, and the
+  running entry's `unrecorded_set_aside` and reason list this start's.
+  Nothing is deleted. A rename that fails is a refused start like a retired
+  file's (RetiredFileBusy, counted toward `RETIRED_RENAME_REFUSALS`, then
+  RetiredRenameFailed). The rename happens at the start, not at the
+  re-plan, so a launcher still sees the files after a re-plan. A first
+  start renames nothing (a non-paper save_dir may be shared), and neither
+  does a continuation, which writes the same updates again.
 - A protocol run is superseded when its parent retired the record it read:
   the same sha256 and the same parent record time, which the move to running
   now keeps in `parent_checkpoint_record_time`, so a file written again with

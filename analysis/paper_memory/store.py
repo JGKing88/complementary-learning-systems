@@ -74,7 +74,9 @@ again over an update a recorded checkpoint was written at (a fresh start, a
 start from update 0, a resume from a point before the file) retires the
 checkpoint: the record moves to ``retired_checkpoints`` and the file is
 renamed aside, never deleted (``_set_aside_retired``), so the new attempt
-never overwrites a file a protocol run read. A protocol run that read a
+never overwrites a file a protocol run read. A fresh start also renames
+aside the checkpoint files the store never recorded
+(``_set_aside_unrecorded``). A protocol run that read a
 retired file is superseded (``superseded``): the index marks it with the
 reason, the loader and the scorer leave it out, a running one ends failed at
 its move to complete, and any of them may be planned again on the new
@@ -177,8 +179,9 @@ class FreshStartRequired(RunBusy):
 
 class RetiredFileBusy(RunBusy):
     """A training's move to running could not rename a retired checkpoint
-    aside (``_set_aside_retired``), so it did not start: the new attempt
-    would overwrite a file a protocol run read. The store logs the refusal
+    aside (``_set_aside_retired``), or at a fresh start a checkpoint file it
+    never recorded (``_set_aside_unrecorded``), so it did not start: the new
+    attempt would overwrite the file. The store logs the refusal
     in a history entry at the current status (``retired_rename_refused``)
     and changes nothing else; as a RunBusy, train_navigate's main does not
     fail the run, and the next link tries again with no counted failure.
@@ -187,9 +190,9 @@ class RetiredFileBusy(RunBusy):
 
 
 class RetiredRenameFailed(StoreError):
-    """A training's start could not rename a retired checkpoint aside after
-    RETIRED_RENAME_REFUSALS starts in a row were refused for the same reason
-    (RetiredFileBusy). Nothing changed; it
+    """A training's start could not rename a retired checkpoint, or a
+    checkpoint file it never recorded, aside after RETIRED_RENAME_REFUSALS
+    starts in a row were refused for the same reason (RetiredFileBusy). Nothing changed; it
     is not a RunBusy, so train_navigate's main fails the run, and the end's
     cause is ``retired_rename`` (``end_cause_of``)."""
 
@@ -753,9 +756,9 @@ KILL_LIMIT = 6
 #                   load, a preflight's SystemExit with its message.
 #   parent_retired  its parent retired the checkpoint it read, or is itself
 #                   superseded (ParentRetired).
-#   retired_rename  a training's start could not rename a retired file
-#                   aside RETIRED_RENAME_REFUSALS times in a row
-#                   (RetiredRenameFailed).
+#   retired_rename  a training's start could not rename a retired file, or
+#                   a file it never recorded, aside RETIRED_RENAME_REFUSALS
+#                   times in a row (RetiredRenameFailed).
 #   lost            its process ended without recording an end, and another
 #                   process records it with no signal to name (a driver that
 #                   exited without an end, a node lost, a stale heartbeat).
@@ -1699,6 +1702,39 @@ def _set_aside_retired(d: Path, m: dict) -> list[dict]:
     return done
 
 
+def _set_aside_unrecorded(d: Path, m: dict) -> list[dict]:
+    """Before a fresh start of training ``m`` (run directory ``d``), rename
+    aside each checkpoint file the store does not record (``*.pt`` at the
+    top of each save_dir, ``_save_dirs``, other than a file the training
+    records now) to ``<path>.retired.<UTC time>`` beside it, as
+    ``_set_aside_retired`` does for retired ones, so the new attempt never
+    overwrites a file, recorded or not: an earlier attempt's step target
+    written before its record, a periodic navigate_u<N>.pt, or a retired
+    file written again before it was renamed. Nothing is deleted. Each
+    rename goes in the manifest's ``unrecorded_set_aside`` (from, to, time),
+    written after each, so a failure part way leaves every rename made
+    logged; returns this call's renames."""
+    current = [e.get("path") for e in (m.get("checkpoints") or {}).values()]
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    t = now_iso()
+    done = []
+    for sd in _save_dirs(m):
+        if not sd.is_dir():
+            continue
+        for src in sorted(sd.glob("*.pt")):
+            if not src.is_file() or any(_same_path(src, p) for p in current):
+                continue
+            dst, n = Path(f"{src}{RETIRED_SUFFIX}{stamp}"), 1
+            while dst.exists():
+                dst, n = Path(f"{src}{RETIRED_SUFFIX}{stamp}.{n}"), n + 1
+            os.rename(src, dst)
+            rec = {"from": str(src), "to": str(dst), "time": t}
+            m.setdefault("unrecorded_set_aside", []).append(rec)
+            done.append(rec)
+            atomic_write_json(Path(d) / MANIFEST, m)
+    return done
+
+
 def _record_entry(pm: Mapping, name: str) -> dict | None:
     """Training ``pm``'s record of checkpoint ``name``: sha256, path and the
     ``time`` it recorded it (None for a registered training), or None."""
@@ -2182,7 +2218,10 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     update N, which the continuation writes again. Both supersede the
     protocol runs that read those files and log them. Before a training's
     move to running every retired file not yet renamed aside is
-    (``_set_aside_retired``); the move is refused if one cannot be
+    (``_set_aside_retired``), and before a fresh start of a run that ran
+    (no ``resume_from``) so is every checkpoint file in its save_dirs that
+    the store never recorded (``_set_aside_unrecorded``, logged in
+    ``unrecorded_set_aside`` and the entry); the move is refused if one cannot be
     (RetiredFileBusy, logged and counted, and a StoreError once
     RETIRED_RENAME_REFUSALS refusals came in a row: ``_retired_rename_refused``).
 
@@ -2281,11 +2320,13 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         why = f"resumed from {where}{at}"
     elif status == "running" and _ran(m) and is_training:
         why = "started again from update 0 without a resume point"
+    unrecorded: list[dict] = []
     if status == "running" and is_training:
         # Retire what this start trains over again, then rename every
         # retired file aside, all before the move: a start that cannot set a
         # file aside does not run, so it never overwrites one a protocol run
-        # read.
+        # read. A fresh start of a run that ran also renames aside the
+        # checkpoint files the store never recorded (round 13 item 3).
         cks = m.get("checkpoints") or {}
         retire, retire_why = [], None
         if where is not None and resume_update is not None:
@@ -2306,8 +2347,13 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                     + _superseded_note(run_readers))
         try:
             _set_aside_retired(d, m)
+            if where is None and _ran(m):
+                unrecorded = _set_aside_unrecorded(d, m)
         except OSError as exc:
             _retired_rename_refused(d, m, exc, job)
+        if unrecorded:
+            why += (f"; checkpoint files it never recorded are renamed aside: "
+                    f"{[Path(r['from']).name for r in unrecorded]}")
     cleared = aside = None
     if replan:
         notes = []
@@ -2366,6 +2412,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if status == "running" and where is not None:
         entry["resumed_from"] = {"path": where, "update": (
             None if resume_update is None else int(resume_update))}
+    if unrecorded:
+        entry["unrecorded_set_aside"] = unrecorded
     if override is not None:
         entry["beyond_limit"] = override
     if sup is not None:
@@ -2412,7 +2460,8 @@ RETIRED_RENAME_REFUSALS = 3
 
 
 def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
-    """A training's move to running could not rename a retired file aside
+    """A training's move to running could not rename a retired file, or a
+    checkpoint file it never recorded (``_set_aside_unrecorded``), aside
     (``exc``): log the refusal in a history entry at the current status,
     counted among the refusals in a row at the end of the history, and raise
     RetiredFileBusy; once RETIRED_RENAME_REFUSALS came in a row, raise
@@ -2426,13 +2475,15 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
         n += 1
     pending = [e.get("name") for e in m.get("retired_checkpoints") or []
                if "retired_path" not in e]
+    what = (f"the retired checkpoints {pending}" if pending else
+            "a checkpoint file it never recorded")
     if n >= RETIRED_RENAME_REFUSALS:
         raise RetiredRenameFailed(
-            f"{rid}: this start could not rename the retired checkpoints {pending} aside "
+            f"{rid}: this start could not rename {what} aside "
             f"({exc}), after {n} starts in a row were refused for the same reason "
             f"(RETIRED_RENAME_REFUSALS = {RETIRED_RENAME_REFUSALS}); the run fails, since "
-            "the new attempt must not overwrite a file a protocol run read") from exc
-    why = (f"a start was refused: it could not rename the retired checkpoints {pending} "
+            "the new attempt must not overwrite an earlier attempt's file") from exc
+    why = (f"a start was refused: it could not rename {what} "
            f"aside ({exc}); the run is left {status} for the next link to try again "
            f"(refusal {n + 1} of {RETIRED_RENAME_REFUSALS} in a row before a start fails "
            "the run)")
