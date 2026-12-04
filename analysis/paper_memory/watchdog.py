@@ -2,8 +2,10 @@
 
     scripts/pm watchdog [--once] [--dry-run]       # one pass, from a login node or a job
     scripts/pm watchdog --loop [--every 600]       # inside its own job, every 10 minutes
-    scripts/pm watchdog --submit [--snapshot DIR]  # submit that job (pi_fiete, 1 CPU, 2 GB)
-        [--partition pi_fiete,ou_bcs_normal --time-min 1440]  # while pi_fiete drains
+    scripts/pm watchdog --submit [--snapshot DIR]  # submit that job (1 CPU, 2 GB, 6 h)
+        [--partition pi_fiete,ou_bcs_normal --time-min 360]   # the defaults
+        [--widen-pi-evelina9]                      # off by default: Jack decides
+    scancel --name=pm-watchdog -u $USER            # stop the job and its pending successor
     scripts/pm status                              # summary of status/status.json
     scripts/pm ledger                              # GPU-hours by thread against allocation
     scripts/pm_watchdog.py ...                     # the same as `scripts/pm watchdog ...`
@@ -25,10 +27,10 @@ lists the ``pm-`` names it left alone, and why.
 
 1. Pending jobs (``_pending``).
    - Pending over PENDING_WIDEN_S for Priority or Resources: the partitions
-     of the job's profile ``overflow`` and of OVERFLOW (pi_evelina9 for
-     both roles) that it does not list yet are added (``scontrol update
-     Partition``). The launcher's lists are kept and only added to: workers
-     already list ou_bcs_low, mit_preemptable and mit_normal_gpu.
+     of the job's profile ``overflow`` that it does not list yet are added
+     (``scontrol update Partition``), and pi_evelina9 only with
+     --widen-pi-evelina9. The launcher's lists are kept and only added to:
+     workers already list ou_bcs_low, mit_preemptable and mit_normal_gpu.
    - A job whose time limit, started now (or at its begin time), would
      cross the maintenance window is shortened with the launcher's
      ``fit_window`` (``scontrol update TimeLimit``). The check uses the
@@ -38,17 +40,30 @@ lists the ``pm-`` names it left alone, and why.
      the window.
    - QOS and association caps (QOSMaxGRESPerUser and the like) need nothing.
    - DependencyNeverSatisfied: cancelled and reported for a person.
-   - The exclude list (below) is added to each pending job's ExcNodeList.
-2. Running jobs (``stall_reason``). A job is stalled when its heartbeat (a
-   link's run heartbeat, a worker's job heartbeat, written by this job) is
-   older than HEARTBEAT_STALE_S, or it has written none that long after it
-   started; when its environment steps over the last RATE_WINDOW_S stay
-   under RATE_FRACTION of its type's rate (``status/rates.json``, from gate
-   G2; no rate, no rule); or when its GPU utilisation stays under
-   GPU_LOW_PCT for GPU_LOW_S (training links only: the protocol driver is
-   CPU-bound, B6 measured 97% of one CPU and 0.6 GB of GPU). A stalled job
-   is cancelled; its end is then handled as any other (3). A node where
-   NODE_STALLS jobs stalled goes on ``status/exclude_nodes.json``.
+   - The exclude list (below) is added to each pending job's ExcNodeList,
+     and a node lifted from the list leaves the ExcNodeList of every pending
+     job the watchdog put it in.
+2. Running jobs (``stall_reason``). A job is stalled when
+   - its heartbeat (a link's run heartbeat, a worker's job heartbeat,
+     written by this job) is older than HEARTBEAT_STALE_S, or it has written
+     none that long after it started;
+   - a training's update and environment steps stay the same across
+     heartbeats spanning more than ``progress_window_s`` (40 min for
+     train-ictx, 20 min for train-iw; not the decode pretraining, which
+     beats (0, 0) at every step);
+   - a training's environment steps over the last RATE_WINDOW_S stay under
+     RATE_FRACTION of its kind's rate (``status/rates.json`` from gate G2, by
+     contract kind and arena count; no file or no rate, no rule);
+   - a training's GPU utilisation stays under GPU_LOW_PCT across
+     GPU_CANCEL_READINGS readings or more spanning GPU_CANCEL_S, with its
+     update and steps the same across them. Under GPU_LOW_PCT for GPU_LOW_S
+     shows in status.json and cancels nothing (healthy rollout-bound links
+     read low). Workers have neither GPU rule (the protocol driver is
+     CPU-bound, B6 measured 97% of one CPU and 0.6 GB of GPU).
+   A stalled job is cancelled, except in a first pass; its end is then
+   handled as any other (3). A node where heartbeat or progress stalls of
+   NODE_STALLS different runs happened within a day goes on
+   ``status/exclude_nodes.json`` for two days, and a person is told.
 3. Ended jobs (``decide_link_end``, ``_worker_end``, ``_done_runs``). The
    launcher chains a training by itself: after LINK_DONE, after a Slurm
    time limit with an advanced resume point, and after a RetiredFileBusy
@@ -77,13 +92,18 @@ lists the ``pm-`` names it left alone, and why.
      cancelled, or one a node failure ended, is replaced by one worker of
      the same tranche and code when runs wait and none of its workers is
      live.
-4. Records: ``status/status.json`` (every launcher job: state, age,
-   heartbeat, throughput), ``status/events.log`` (one JSON line per action
-   or report, with the job, the run, the reason and what was done) and
-   ``status/ledger.csv`` (runbook §5.3: one row per finished job from
-   sacct). ``status/watchdog_state.json`` keeps what the watchdog needs
-   between passes; its first pass records the ends that came before it in
-   the ledger and acts on none of them.
+4. Records: ``status/status.json`` (written at every pass: every launcher
+   job's state, age, heartbeat, throughput and GPU reading), ``status/
+   events.log`` (one JSON line per action or report, with the job, the run,
+   the reason and what was done) and ``status/ledger.csv`` (runbook §5.3:
+   one row per finished job from sacct). ``status/watchdog_state.json``
+   keeps what the watchdog needs between passes, with this store's root and
+   the last pass's time. With no state file, one of another store, or one
+   whose last pass is over STATE_STALE_S old, the pass is a first pass: it
+   records the ends that came before it in the ledger, acts on none of
+   them, cancels nothing, and reports each run it leaves running or planned
+   with no live link. An error on one job is reported and the pass goes on;
+   the state is saved after every Slurm action.
 
 The watchdog never changes a run's config, never passes ``beyond_limit``
 and never resubmits past a store limit (RESUBMIT_LIMIT, KILL_LIMIT): the
@@ -121,27 +141,70 @@ WIDEN_REASONS = ("Priority", "Resources")
 # Reasons that are a cap of the user's or the group's: nothing to do.
 CAP_PREFIXES = ("QOS", "Assoc", "MaxGRES", "MaxCpu", "MaxJob")
 DEPENDENCY_NEVER = "DependencyNeverSatisfied"
-# Partitions a pending job may gain after PENDING_WIDEN_S, besides its
-# profile's ``overflow`` (launcher.Profile). pi_evelina9: 8 A100s of 80 GB,
-# non-preemptible, 7 days, no cap but most of its CPUs taken (runbook §8.1),
-# so a job lands there only when room is free. Not mit_normal_gpu for a
-# training: its L40S GPUs have 48 GB, under the 48.5 to 66 GB the in-context
-# trainings use (runbook §0.2). Not ou_bcs_normal or pi_fiete for a worker:
-# they carry the trainings (§8.2). A worker profile already lists the
-# preemptible partitions and mit_normal_gpu (launcher.WORKER_PARTITIONS).
-OVERFLOW = {"train": ("pi_evelina9",), "worker": ("pi_evelina9",)}
+# Partitions a pending job may gain after PENDING_WIDEN_S: its profile's
+# ``overflow`` (launcher.Profile), and HELD_OVERFLOW only with
+# --widen-pi-evelina9 (WIDEN_HELD, off by default): whether wave 1 uses
+# pi_evelina9 is Jack's decision (coordinator, B8 round 4). pi_evelina9: 8
+# A100s of 80 GB, non-preemptible, 7 days, no cap but most of its CPUs taken
+# (runbook §8.1). Not mit_normal_gpu for a training: its L40S GPUs have 48 GB,
+# under the 48.5 to 66 GB the in-context trainings use (runbook §0.2). Not
+# ou_bcs_normal or pi_fiete for a worker: they carry the trainings (§8.2). A
+# worker profile already lists the preemptible partitions and mit_normal_gpu
+# (launcher.WORKER_PARTITIONS).
+HELD_OVERFLOW = ("pi_evelina9",)
+WIDEN_HELD = False
 
 DEFAULT_HEARTBEAT_STALE_S = 20 * 60.0
 # A smoke test may shorten it (--heartbeat-stale-min); the watchdog's job and
 # its successor carry the value.
 HEARTBEAT_STALE_S = DEFAULT_HEARTBEAT_STALE_S
+# The throughput rule: a training's environment steps over the last
+# RATE_WINDOW_S under RATE_FRACTION of its kind's rate in status/rates.json
+# (RATES_JSON, from gate G2), keyed by the manifest's contract kind and, when
+# the heartbeat gives one, the arena count ("ictx-train@10"). No file, or no
+# rate for the kind, means no rule. Workers have no throughput rule: a
+# worker's heartbeat sums the steps of the runs it has open, so its rate
+# depends on how many it runs.
 RATE_WINDOW_S = 30 * 60.0
 RATE_FRACTION = 0.5
+# Runbook §9's GPU rule, narrowed by the coordinator (B8 round 4): GPU under
+# GPU_LOW_PCT for GPU_LOW_S shows in status.json (``gpu_low``) and cancels
+# nothing; it cancels a training only when the low run has GPU_CANCEL_READINGS
+# readings or more spanning GPU_CANCEL_S and the update and the environment
+# steps did not change across the run. Healthy rollout-bound links read low:
+# the 512 pilot had 4 of 32 readings under 10% (median 12), the in-weights
+# pretrainings medians of 17 and 18 (the B8 reviewer's samples, 12-04).
 GPU_LOW_PCT = 10.0
 GPU_LOW_S = 15 * 60.0
+GPU_CANCEL_S = 30 * 60.0
+GPU_CANCEL_READINGS = 4
 GPU_RULE_ROLES = ("train",)
+# The progress rule: a training whose update and environment steps stay the
+# same across heartbeats spanning more than progress_window_s (the larger of
+# PROGRESS_MIN_S and PROGRESS_UPDATES times its profile's update_min) is
+# stalled. The heartbeat's daemon thread writes every 120 s whatever the
+# trainer's main thread does, so a hung trainer shows a fresh heartbeat with
+# frozen numbers. The decode pretraining beats (0, 0) at every step
+# (train_navigate's decode pretraining loop), so the rule skips the kinds in
+# PROGRESS_EXEMPT_KINDS and any heartbeat at update 0 with 0 steps: that link
+# runs 2 to 3 h and its time limit bounds it.
+PROGRESS_MIN_S = 20 * 60.0
+PROGRESS_UPDATES = 3.0
+PROGRESS_EXEMPT_KINDS = ("ictx-decode-pretrain",)
+# A node goes on the exclude list when stalls of NODE_STALLS different runs
+# happened on it within NODE_STALL_WINDOW_S, counting only the stalls that say
+# the job stopped (NODE_STALL_KINDS: its heartbeat, its progress). The
+# watchdog lifts its own entry EXCLUDE_EXPIRE_S after adding it, and takes the
+# node back out of the ExcNodeList of every pending job it put it in.
 NODE_STALLS = 2
+NODE_STALL_KINDS = ("heartbeat", "progress")
+NODE_STALL_WINDOW_S = 24 * 3600.0
+EXCLUDE_EXPIRE_S = 48 * 3600.0
 SAMPLES_KEEP_S = 3 * 3600.0
+# A state file written for another store, or by a pass more than
+# STATE_STALE_S ago, is not trusted: the pass takes a new baseline (a first
+# pass) and reports the runs it leaves without a live link.
+STATE_STALE_S = 2 * 3600.0
 # The store does not count a dead link's takeover (runbook §0.4, 12-03), so
 # the watchdog counts its own resubmissions of a run since its resume point
 # last advanced, and stops at the store's limit.
@@ -160,20 +223,25 @@ REASON_PREFIX = "pm watchdog: "
 # Slurm job states (sacct) of an infrastructure end.
 NODE_STATES = ("NODE_FAIL", "BOOT_FAIL")
 
-# Its own job (runbook §9): 1 CPU and 2 GB on pi_fiete, a limit that ends
-# before the maintenance window, and a successor it submits itself before
-# its limit (held to 21:00 when that falls in the window). pi_fiete has one
-# node; while it drains (node3807, "Epilog error", from 2026-12-03 15:59)
-# no watchdog job starts, so --partition adds others, with a --time-min
-# that each of them allows. The successor keeps both.
+# Its own job (runbook §9, as the coordinator revised it in B8 round 4): 1 CPU
+# and 2 GB on pi_fiete or ou_bcs_normal, a limit of 6 h at most so backfill
+# can place it, fitted to end before the maintenance window, and a successor
+# it submits itself SUCCESSOR_MARGIN_S before its limit (held to 21:00 when
+# that falls in the window). pi_fiete has one node, which drained from
+# 2026-12-03 15:59 (node3807, "Epilog error"). The successor keeps the
+# partitions and the limit. A successor that starts while the job before it
+# still holds the lock (COMPLETING) waits for it: LOCK_RETRY_S between tries,
+# LOCK_WAIT_S in all.
 WATCHDOG_NAME = "pm-watchdog"
-WATCHDOG_PARTITION = "pi_fiete"
+WATCHDOG_PARTITION = "pi_fiete,ou_bcs_normal"
 PARTITION_LIST = re.compile(r"^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$")
 WATCHDOG_CPUS = 1
 WATCHDOG_MEM_GB = 2
-WATCHDOG_TIME_MIN = 7 * 24 * 60    # pi_fiete's limit
+WATCHDOG_TIME_MIN = 6 * 60
 WATCHDOG_MIN_TIME_MIN = 60
 SUCCESSOR_MARGIN_S = 20 * 60.0
+LOCK_RETRY_S = 30.0
+LOCK_WAIT_S = 30 * 60.0
 
 # Runbook §10's allocations, GPU-hours by thread, and §5.3's stop share.
 ALLOCATIONS = {"T0": 60, "T1": 100, "T2": 500, "T3": 550, "T4": 1400, "T5": 10}
@@ -203,6 +271,12 @@ SACCT_FIELDS = ("JobID", "JobName", "State", "ExitCode", "ElapsedRaw", "Partitio
 
 def status_path(name: str) -> Path:
     return paths.status_dir() / name
+
+
+def store_root() -> str:
+    """This store's root with symlinks resolved, as the state file records
+    it (a state file of another store is not trusted)."""
+    return os.path.realpath(paths.root())
 
 
 # ---------------------------------------------------------------------------
@@ -433,12 +507,25 @@ def own_heartbeat(hb: Mapping | None, job: Job) -> Mapping | None:
     return hb if restart == job.restarts else None
 
 
+def sample_update(s: Sequence) -> Any:
+    """A sample's update. A sample is [heartbeat time, environment steps, GPU
+    utilisation, state, update]; one from before the update was kept has
+    four fields and no update."""
+    return s[4] if len(s) > 4 else None
+
+
+def at_start(s: Sequence) -> bool:
+    """Whether sample ``s`` shows no progress number yet: update 0 with 0
+    steps (the decode pretraining beats (0, 0) at every step) or neither."""
+    return sample_update(s) in (0, None) and s[1] in (0, None)
+
+
 def observed_rate(samples: Sequence[Sequence], window_s: float = RATE_WINDOW_S
                   ) -> tuple[float, float] | None:
     """(environment steps per second, seconds) over the last ``window_s`` or
-    more of ``samples`` ([heartbeat time, env steps, gpu util, state], oldest
-    first), from the newest sample at least ``window_s`` before the last;
-    None if the samples do not span ``window_s``."""
+    more of ``samples`` (oldest first; see ``sample_update``), from the
+    newest sample at least ``window_s`` before the last; None if the samples
+    do not span ``window_s``."""
     pts = [s for s in samples if s[1] is not None]
     if len(pts) < 2:
         return None
@@ -450,38 +537,103 @@ def observed_rate(samples: Sequence[Sequence], window_s: float = RATE_WINDOW_S
     return (float(n1) - float(n0)) / (t1 - t0), t1 - t0
 
 
+def unchanged_run(samples: Sequence[Sequence]) -> list:
+    """The newest samples whose update and environment steps equal the
+    newest sample's, oldest first."""
+    if not samples:
+        return []
+    key = (sample_update(samples[-1]), samples[-1][1])
+    out = []
+    for s in reversed(samples):
+        if (sample_update(s), s[1]) != key:
+            break
+        out.append(s)
+    return out[::-1]
+
+
+def gpu_low_run(samples: Sequence[Sequence]) -> list:
+    """The newest samples whose GPU utilisation is under GPU_LOW_PCT, oldest
+    first."""
+    low = []
+    for s in reversed(samples):
+        if s[2] is None or s[2] >= GPU_LOW_PCT:
+            break
+        low.append(s)
+    return low[::-1]
+
+
+def gpu_low(samples: Sequence[Sequence]) -> dict | None:
+    """Runbook §9's GPU reading for status.json: utilisation under
+    GPU_LOW_PCT for GPU_LOW_S or more ({minutes, readings, unchanged}), or
+    None. Cancels nothing by itself (``stall_reason`` decides)."""
+    low = gpu_low_run([s for s in samples if s[3] == "running"])
+    if len(low) < 2 or low[-1][0] - low[0][0] < GPU_LOW_S:
+        return None
+    return {"minutes": round((low[-1][0] - low[0][0]) / 60, 1), "readings": len(low),
+            "progress_unchanged": len(unchanged_run(low)) == len(low)}
+
+
+@dataclass
+class Stall:
+    """Why a running job is stalled: ``kind`` is heartbeat, progress,
+    throughput or gpu; ``why`` the reason the events log gives."""
+    kind: str
+    why: str
+
+
+def progress_window_s(prof: launcher.Profile | None) -> float:
+    """How long a training's update and steps may stay the same: the larger
+    of PROGRESS_MIN_S and PROGRESS_UPDATES times its profile's update_min
+    (40 min for train-ictx, 20 min for train-iw)."""
+    upd = getattr(prof, "update_min", None)
+    return max(PROGRESS_MIN_S, PROGRESS_UPDATES * 60.0 * float(upd or 0.0))
+
+
 def stall_reason(job: Job, hb: Mapping | None, samples: Sequence[Sequence], *, role: str,
-                 rate: float | None, now: float) -> str | None:
+                 rate: float | None, now: float, progress_s: float | None = None
+                 ) -> Stall | None:
     """Why running launcher job ``job`` is stalled (runbook §9), or None.
     ``hb`` is the heartbeat it writes (a link's run heartbeat, a worker's
     job heartbeat), ``samples`` what the watchdog read of it in earlier
-    passes, ``rate`` its type's environment steps per second (None: no
-    throughput rule)."""
+    passes, ``rate`` its kind's environment steps per second (None: no
+    throughput rule) and ``progress_s`` how long its update and steps may
+    stay the same (None: no progress rule, as for a worker or the decode
+    pretraining)."""
     own = own_heartbeat(hb, job)
     if own is not None:
         age = now - float(own.get("unix") or 0.0)
         if age > HEARTBEAT_STALE_S:
-            return (f"its heartbeat is {age / 60:.1f} min old (over "
-                    f"{HEARTBEAT_STALE_S / 60:.0f} min; state {own.get('state')}, update "
-                    f"{own.get('update')})")
+            return Stall("heartbeat", (
+                f"its heartbeat is {age / 60:.1f} min old (over {HEARTBEAT_STALE_S / 60:.0f} "
+                f"min; state {own.get('state')}, update {own.get('update')})"))
     elif job.start is not None and now - job.start > HEARTBEAT_STALE_S:
-        return (f"it has written no heartbeat of its own {(now - job.start) / 60:.1f} min "
-                f"after it started (over {HEARTBEAT_STALE_S / 60:.0f} min)")
+        return Stall("heartbeat", (
+            f"it has written no heartbeat of its own {(now - job.start) / 60:.1f} min after "
+            f"it started (over {HEARTBEAT_STALE_S / 60:.0f} min)"))
     running = [s for s in samples if s[3] == "running"]
-    if rate:
-        got = observed_rate(running)
+    if role == "train" and progress_s is not None:
+        same = unchanged_run(running)
+        if len(same) >= 2 and not at_start(same[-1]) and same[-1][0] - same[0][0] > progress_s:
+            return Stall("progress", (
+                f"its update ({sample_update(same[-1])}) and environment steps ({same[-1][1]}) "
+                f"have not changed across {len(same)} heartbeats over "
+                f"{(same[-1][0] - same[0][0]) / 60:.0f} min (over {progress_s / 60:.0f} min), "
+                "while its heartbeat thread still writes"))
+    if role == "train" and rate:
+        got = observed_rate([s for s in running if not at_start(s)])
         if got is not None and got[0] < RATE_FRACTION * rate:
-            return (f"its throughput over the last {got[1] / 60:.0f} min is {got[0]:.1f} "
-                    f"steps/s, under {RATE_FRACTION:g} of its type's {rate:g}")
+            return Stall("throughput", (
+                f"its throughput over the last {got[1] / 60:.0f} min is {got[0]:.1f} steps/s, "
+                f"under {RATE_FRACTION:g} of its kind's {rate:g}"))
     if role in GPU_RULE_ROLES:
-        low = []
-        for s in reversed(running):
-            if s[2] is None or s[2] >= GPU_LOW_PCT:
-                break
-            low.append(s)
-        if len(low) >= 2 and low[0][0] - low[-1][0] >= GPU_LOW_S:
-            return (f"its GPU utilisation has stayed under {GPU_LOW_PCT:g}% for "
-                    f"{(low[0][0] - low[-1][0]) / 60:.0f} min ({len(low)} readings)")
+        low = gpu_low_run(running)
+        span = low[-1][0] - low[0][0] if low else 0.0
+        if len(low) >= GPU_CANCEL_READINGS and span >= GPU_CANCEL_S and \
+                len(unchanged_run(low)) == len(low):
+            return Stall("gpu", (
+                f"its GPU utilisation has stayed under {GPU_LOW_PCT:g}% for {span / 60:.0f} min "
+                f"({len(low)} readings), and its update ({sample_update(low[-1])}) and "
+                f"environment steps ({low[-1][1]}) did not change across them"))
     return None
 
 
@@ -552,6 +704,37 @@ class Decision:
     why: str
 
 
+# What the watchdog does with a failed run, by its store.END_CAUSES value: (a
+# failed training's link end, a failed protocol run in queue/done/).
+# ``classify``: an infrastructure fault is resumed or rerun, a code error
+# reported; ``person``: reported, nothing done; ``launcher``: the launcher
+# plans it again once the parent records the file. A test checks that every
+# cause is here. A killed training, whatever its cause, is resumed only after
+# the watchdog's own stall cancel or a node failure (NODE_STATES), and
+# reported otherwise.
+CAUSE_ACTIONS = {
+    "signal": ("classify", "person"),
+    "raised": ("classify", "classify"),
+    "refused": ("person", "person"),
+    "parent_retired": ("person", "launcher"),
+    "parent_changed": ("person", "launcher"),
+    "retired_rename": ("person", "person"),
+    "lost": ("classify", "person"),
+}
+
+
+def stopped(run_id: str | None = None, tranche: str | None = None) -> str | None:
+    """Why a person stopped run ``run_id`` or tranche ``tranche``, or None.
+
+    B7 round 16 adds ``pm stop``. Every path that acts on a run or a
+    tranche reads this first and leaves a stopped one alone: decide_link_end
+    (so also the end after a stall cancel), resubmit_link under the launch
+    lock, _done_run and rerun_protocol, replace_worker, _return_dead_claims,
+    and the pending job's widening and shortening. Until round 16 nothing is
+    stopped; adopting it means reading the stop here."""
+    return None
+
+
 def _successors(events: Sequence[Mapping], job: str) -> tuple[Mapping | None, list[Mapping]]:
     """(the ``link_end`` of ``job``, the ``submitted`` events after the last
     event of ``job``) in a chain log."""
@@ -579,6 +762,9 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
     outcome = None if end is None else end.get("outcome")
     if status == "complete":
         return Decision("none", "the training is complete")
+    stop = stopped(run_id=rid)
+    if stop:
+        return Decision("none", f"a person stopped the run ({stop})")
     if live_link:
         return Decision("none", "another link of the run is live")
     if outcome in ("link_done", "time_limit"):
@@ -602,7 +788,7 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
         return Decision("person", f"the link refused to start: {str(end.get('note'))[:300]}")
     cause = store.end_cause(m)
     if status == "failed":
-        if cause in ("refused", "retired_rename", "parent_retired", "parent_changed"):
+        if CAUSE_ACTIONS.get(cause, ("classify",))[0] == "person":
             return Decision("person", f"the training failed with cause {cause}: "
                                       f"{str(m.get('reason'))[:300]}")
         text = str(m.get("reason") or "")
@@ -669,6 +855,11 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
         # launcher's code), not the run's.
         return Decision("person", f"the trainer ended its link ({hb.get('state')}), and the "
                                   f"link died after it with {exc[:300]}; nothing is marked")
+    if not [e for e in events if e.get("event") == "trainer_start" and str(e.get("job")) == job]:
+        # run_link died before it started the trainer: the error is the
+        # launcher's (a queue file, a permission), not the training's.
+        return Decision("person", f"the link died before it started the trainer (no "
+                                  f"trainer_start for job {job}): {exc[:300]}; nothing is marked")
     return Decision("mark_failed", f"its trainer died before recording an end: {exc[:300]}")
 
 
@@ -724,19 +915,72 @@ class Watchdog:
         self.dry_run, self.out, self.clock, self.sleep = dry_run, out, clock, sleep
         self.settle_s = settle_s
         self.me = getpass.getuser()
-        sp = status_path(STATE_JSON)
-        loaded = _read_json(sp, None)
-        self.first = loaded is None
-        self.state: dict = loaded if isinstance(loaded, dict) else {}
+        self.root = store_root()
+        loaded = _read_json(status_path(STATE_JSON), None)
+        self.state, self.rebaseline = self._trusted_state(loaded, self.clock())
+        self.first = self.rebaseline is not None
         for k in ("samples", "cancelled", "handled", "gone_since", "done_seen", "noted",
-                  "node_stalls", "ledgered"):
+                  "node_stalls", "ledgered", "exc_applied"):
             self.state.setdefault(k, {})
         self.state.setdefault("started", store.now_iso())
         self.events: list[dict] = []
         self.needs_person: list[dict] = []
         self.ended_now: list[dict] = []
+        self.errors: list[dict] = []
         self.jobs: list[Job] = []
         self.book = Book()
+        self._exclude: dict | None = None
+        self._kinds: dict[str, str | None] = {}
+
+    def _trusted_state(self, loaded: Any, now: float) -> tuple[dict, str | None]:
+        """(the state to start from, why this pass takes a new baseline or
+        None). A missing or torn state file, one written for another store
+        and one whose last pass is over STATE_STALE_S old are not trusted:
+        the pass is a first pass. A stale state of this store keeps its
+        person reports, node stalls and the exclude entries it put on
+        pending jobs."""
+        if not isinstance(loaded, dict):
+            return {}, "no state file (or one that cannot be read)"
+        if loaded.get("root") != self.root:
+            return {}, (f"the state file was written for the store {loaded.get('root')!r}, "
+                        f"not {self.root}")
+        last = loaded.get("last_pass_unix")
+        try:
+            age = now - float(last)
+        except (TypeError, ValueError):
+            age = math.inf
+        if not age <= STATE_STALE_S:
+            kept = {k: loaded[k] for k in ("person", "node_stalls", "exc_applied") if k in loaded}
+            return kept, (f"its last pass was {age / 3600:.1f} h ago (over "
+                          f"{STATE_STALE_S / 3600:g} h)" if math.isfinite(age) else
+                          "the state file records no last pass")
+        return loaded, None
+
+    def save_state(self) -> None:
+        """Write the state now, as after each Slurm action, so an error later
+        in the pass does not lose what was done. Not in a dry run, and not in
+        a first pass: a first pass that stops halfway stays a first pass."""
+        if self.dry_run or self.first:
+            return
+        self.state["root"] = self.root
+        store.atomic_write_json(status_path(STATE_JSON), self.state)
+
+    def guarded(self, what: str, fn: Callable, *args, job: str | None = None,
+                run_id: str | None = None, tranche: str | None = None) -> Any:
+        """``fn(*args)``; an exception is reported for a person (once per
+        error) and the pass goes on with the next job."""
+        try:
+            return fn(*args)
+        except Exception as exc:          # noqa: BLE001 -- reported; the pass goes on
+            text = f"{type(exc).__name__}: {str(exc)[:500]}"
+            self.errors.append({"what": what, "job": job, "run_id": run_id,
+                                "tranche": tranche, "error": text})
+            self.note_once(f"error:{what}:{job or run_id or tranche or '-'}:{text}"[:600],
+                           "person", job=job, run_id=run_id, tranche=tranche,
+                           reason=f"{what} raised {text}",
+                           action="skipped this pass; the rest of the pass went on (reported "
+                                  "once per error)")
+            return None
 
     # -- records ----------------------------------------------------------
 
@@ -781,13 +1025,18 @@ class Watchdog:
         return r.returncode == 0, (r.stderr or r.stdout).strip()
 
     def cancel(self, job: Job, owned: Owned, why: str, what: str) -> bool:
+        # The record goes into the saved state before the scancel, so the end
+        # reads as the watchdog's own cancel even if this pass dies after it.
+        self.state["cancelled"][job.job] = {
+            "time": store.now_iso(), "for": what, "why": why, "kind": owned.kind,
+            "run_id": owned.run_id, "tranche": owned.tranche, "node": job.nodes}
+        self.save_state()
         ok, msg = self._slurm(["scancel", job.job])
         self.event("cancel", job=job.job, run_id=owned.run_id, tranche=owned.tranche,
                    reason=why, action=f"scancel {job.job}" + ("" if ok else f" failed: {msg}"))
-        if ok:
-            self.state["cancelled"][job.job] = {
-                "time": store.now_iso(), "for": what, "why": why, "kind": owned.kind,
-                "run_id": owned.run_id, "tranche": owned.tranche, "node": job.nodes}
+        if not ok:
+            self.state["cancelled"].pop(job.job, None)
+            self.save_state()
         return ok
 
     def update(self, job: Job, owned: Owned, setting: str, value: str, event: str,
@@ -796,21 +1045,55 @@ class Watchdog:
         self.event(event, job=job.job, run_id=owned.run_id, tranche=owned.tranche, reason=why,
                    action=f"scontrol update {setting}={value}" + ("" if ok else
                                                                   f" failed: {msg}"))
+        self.save_state()
         return ok
 
     # -- a pass -----------------------------------------------------------
 
     def cycle(self) -> dict:
-        """One pass: pending jobs, running jobs, ended jobs, records."""
+        """One pass: pending jobs, running jobs, ended jobs, records.
+        status.json is written whatever happens, an idle pass included."""
         now = self.clock()
-        self.events, self.needs_person, self.ended_now = [], [], []
-        jobs = squeue_jobs(self.me)
-        if jobs is None:
-            self.event("note", reason="squeue did not answer", action="nothing done this pass")
-            self.write_status(now, squeue_ok=False)
-            return self.summary()
-        self.jobs = jobs
-        self.book = read_book()
+        self.events, self.needs_person, self.ended_now, self.errors = [], [], [], []
+        self._exclude, self._kinds = None, {}
+        squeue_ok = complete = False
+        try:
+            # The book first: a job it lists was submitted before squeue
+            # answered, so one squeue does not list has left it (a link the
+            # launcher chains during the pass is in neither, until the next).
+            self.book = read_book()
+            jobs = squeue_jobs(self.me)
+            if jobs is None:
+                self.event("note", reason="squeue did not answer",
+                           action="nothing done this pass")
+                return self.summary()
+            squeue_ok = True
+            self.jobs = jobs
+            self._classify_jobs(jobs)
+            self.rates = self._rates()
+            if self.first:
+                self._first_pass_notes()
+            self.guarded("exclude list", self._expire_exclude, now)
+            for j, o in self.ours:
+                if j.state == "PENDING":
+                    self.guarded("pending job", self._pending, j, o, now, job=j.job,
+                                 run_id=o.run_id, tranche=o.tranche)
+            cancelled = []
+            for j, o in self.ours:
+                if j.state == "RUNNING" and self.guarded("running job", self._running, j, o, now,
+                                                         job=j.job, run_id=o.run_id,
+                                                         tranche=o.tranche):
+                    cancelled.append(j.job)
+            if cancelled and not self.dry_run:
+                self.guarded("settle", self._settle, cancelled)
+            self.guarded("ended jobs", self._ended, now)
+            self.guarded("done runs", self._done_runs)
+            complete = True
+        finally:
+            self.write_status(now, squeue_ok=squeue_ok, complete=complete)
+        return self.summary()
+
+    def _classify_jobs(self, jobs: Sequence[Job]) -> None:
         ours, not_ours = [], []
         for j in jobs:
             o, why = owner(j, self.book, self.me)
@@ -820,26 +1103,17 @@ class Watchdog:
                 not_ours.append({"job": j.job, "name": j.name, "state": j.state,
                                  "user": j.user, "why": why})
         self.ours, self.not_ours = ours, not_ours
-        self.rates = self._rates()
-        if self.first:
-            self.state["baseline"] = store.now_iso()
-            self.out("first pass: jobs and queue ends from before now go in the ledger and "
-                     "the baseline; none of them is acted on")
-        for j, o in ours:
-            if j.state == "PENDING":
-                self._pending(j, o, now)
-        cancelled = []
-        for j, o in ours:
-            if j.state == "RUNNING":
-                if self._running(j, o, now):
-                    cancelled.append(j.job)
-        if cancelled and not self.dry_run:
-            self._settle(cancelled)
-        self._ended(now)
-        self._done_runs()
-        self.write_status(now, squeue_ok=True)
-        self.first = False
-        return self.summary()
+
+    def _first_pass_notes(self) -> None:
+        self.state["baseline"] = store.now_iso()
+        self.state["baseline_why"] = self.rebaseline
+        self.out(f"first pass ({self.rebaseline}): jobs and queue ends from before now go in "
+                 "the ledger and the baseline, none of them is acted on, and no running job "
+                 "is cancelled")
+        if status_path(STATE_JSON).exists():
+            self.event("person", reason=f"a new baseline: {self.rebaseline}",
+                       action="ends before now are not acted on; runs left with no live "
+                              "link are reported one by one")
 
     def summary(self) -> dict:
         return {"events": list(self.events), "needs_person": list(self.needs_person)}
@@ -887,6 +1161,11 @@ class Watchdog:
     def _pending(self, job: Job, owned: Owned, now: float) -> None:
         reason = job.reason or ""
         kw = {"job": job.job, "run_id": owned.run_id, "tranche": owned.tranche}
+        stop = stopped(run_id=owned.run_id, tranche=owned.tranche)
+        if stop:
+            self.note_once(f"stopped:{job.job}", "info", reason=f"a person stopped it ({stop})",
+                           action="left pending as it is", **kw)
+            return
         if reason == DEPENDENCY_NEVER:
             why = f"its dependency ({job.dependency}) can never be met"
             self.cancel(job, owned, why, "dependency")
@@ -894,7 +1173,6 @@ class Watchdog:
                        **kw)
             return
         prof = self._profile(owned)
-        role = "worker" if owned.kind == "worker" else "train"
         # The maintenance window: the arithmetic decides, not the reason.
         fit = self.maintenance_fit(job, prof, now)
         if fit is not None:
@@ -913,7 +1191,8 @@ class Watchdog:
         since = job.eligible if job.eligible is not None and job.eligible <= now else job.submit
         if reason in WIDEN_REASONS and since is not None and now - since > PENDING_WIDEN_S:
             have = job.partitions
-            extra = list((prof.overflow if prof else ())) + list(OVERFLOW[role])
+            extra = list((prof.overflow if prof else ())) + list(HELD_OVERFLOW if WIDEN_HELD
+                                                                 else ())
             limit_min = (job.limit_s or 0) / 60
             add = []
             for p in extra:
@@ -960,64 +1239,150 @@ class Watchdog:
         return None
 
     def _sample(self, job: Job, hb: Mapping | None, now: float) -> list:
+        """The job's samples ([heartbeat time, environment steps, GPU
+        utilisation, state, update], oldest first) with this pass's
+        heartbeat added when it is new."""
         samples = self.state["samples"].setdefault(job.job, [])
         own = own_heartbeat(hb, job)
         if own is not None and own.get("unix") is not None:
             row = [float(own["unix"]), own.get("env_steps"), own.get("gpu_util"),
-                   own.get("state")]
+                   own.get("state"), own.get("update")]
             if not samples or samples[-1][0] != row[0]:
                 samples.append(row)
         samples[:] = [s for s in samples if now - s[0] <= SAMPLES_KEEP_S]
         return samples
 
-    def _rate(self, owned: Owned) -> float | None:
-        prof = self._profile(owned)
-        return self.rates.get(prof.name) if prof is not None else None
+    def contract_kind(self, rid: str | None) -> str | None:
+        """The run's contract kind from its manifest (ictx-train,
+        ictx-decode-pretrain, iw-pretrain, ...), read once per pass."""
+        if not rid:
+            return None
+        if rid not in self._kinds:
+            kind = None
+            with contextlib.suppress(store.StoreError, OSError, ValueError, KeyError, TypeError):
+                kind = (store.read_manifest(rid).get("contract") or {}).get("kind")
+            self._kinds[rid] = kind
+        return self._kinds[rid]
+
+    def _rate(self, owned: Owned, hb: Mapping | None) -> tuple[str, float] | None:
+        """(the key, the rate) status/rates.json gives this training: its
+        contract kind at the heartbeat's arena count ("ictx-train@10") when
+        the heartbeat gives one (``n_arenas``), else its contract kind; None
+        for a worker, or with no file or no such key."""
+        if owned.kind != "link" or not getattr(self, "rates", None):
+            return None
+        kind = self.contract_kind(owned.run_id)
+        if not kind:
+            return None
+        n = (hb or {}).get("n_arenas")
+        for key in ([f"{kind}@{n}"] if n is not None else []) + [kind]:
+            if key in self.rates:
+                return key, self.rates[key]
+        return None
 
     def _running(self, job: Job, owned: Owned, now: float) -> bool:
         hb = self._heartbeat(owned)
         samples = self._sample(job, hb, now)
         role = "worker" if owned.kind == "worker" else "train"
-        why = stall_reason(job, hb, samples, role=role, rate=self._rate(owned), now=now)
-        if why is None:
+        progress_s = None
+        if role == "train" and self.contract_kind(owned.run_id) not in PROGRESS_EXEMPT_KINDS:
+            progress_s = progress_window_s(self._profile(owned))
+        rate = self._rate(owned, own_heartbeat(hb, job))
+        stall = stall_reason(job, hb, samples, role=role, rate=rate[1] if rate else None,
+                             now=now, progress_s=progress_s)
+        if stall is None:
             return False
-        self.event("stall", job=job.job, run_id=owned.run_id, tranche=owned.tranche,
-                   reason=why, action="cancelling it; its end is handled as any other",
-                   node=job.nodes)
-        ok = self.cancel(job, owned, why, "stall")
-        if ok:
-            self._count_node_stall(job, why)
+        kw = {"job": job.job, "run_id": owned.run_id, "tranche": owned.tranche}
+        if self.first:
+            # A first pass acts on nothing: its baseline would take this
+            # cancel's end and leave the run with no link (B8 round 4).
+            self.event("stall", reason=stall.why, action="not cancelled in a first pass; the "
+                       "next pass decides", node=job.nodes, stall=stall.kind, **kw)
+            return False
+        self.event("stall", reason=stall.why, action="cancelling it; its end is handled as "
+                   "any other", node=job.nodes, stall=stall.kind, **kw)
+        ok = self.cancel(job, owned, stall.why, "stall")
+        if ok and stall.kind in NODE_STALL_KINDS:
+            self._count_node_stall(job, owned, stall, now)
         return ok
 
-    def _count_node_stall(self, job: Job, why: str) -> None:
+    def _count_node_stall(self, job: Job, owned: Owned, stall: Stall, now: float) -> None:
+        """Count a stall on each of the job's nodes; a node with stalls of
+        NODE_STALLS different runs within NODE_STALL_WINDOW_S goes on the
+        exclude list for EXCLUDE_EXPIRE_S, and a person is told."""
+        who = owned.run_id or f"worker job {job.job}"
         for node in expand_hostlist(job.nodes):
-            stalls = self.state["node_stalls"].setdefault(node, [])
-            stalls.append({"job": job.job, "time": store.now_iso(), "why": why})
+            stalls = [s for s in self.state["node_stalls"].get(node) or []
+                      if isinstance(s, dict) and isinstance(s.get("unix"), (int, float))
+                      and now - s["unix"] <= NODE_STALL_WINDOW_S]
+            stalls.append({"job": job.job, "run": who, "kind": stall.kind, "unix": now,
+                           "time": store.now_iso(), "why": stall.why})
+            self.state["node_stalls"][node] = stalls
+            runs = sorted({s.get("run") for s in stalls})
             excl = self.exclude_nodes()
-            if len(stalls) >= NODE_STALLS and node not in excl:
-                excl[node] = {"added": store.now_iso(), "stalls": list(stalls)}
-                if not self.dry_run:
-                    store.atomic_write_json(status_path(EXCLUDE_JSON), {"nodes": excl})
-                self.event("exclude", job=job.job, reason=f"{len(stalls)} jobs stalled on "
-                           f"{node}", action=f"added {node} to {EXCLUDE_JSON}; pending "
-                           "launcher jobs get it in ExcNodeList")
+            if len(runs) < NODE_STALLS or node in excl:
+                continue
+            until = now + EXCLUDE_EXPIRE_S
+            excl[node] = {"added": store.now_iso(), "added_unix": now, "expires_unix": until,
+                          "by": "pm watchdog", "stalls": stalls}
+            self._write_exclude()
+            self.event("exclude", job=job.job, run_id=owned.run_id, tranche=owned.tranche,
+                       reason=f"stalls of {len(runs)} runs on {node} within "
+                              f"{NODE_STALL_WINDOW_S / 3600:g} h: {', '.join(runs)}",
+                       action=f"added {node} to {EXCLUDE_JSON} until "
+                              f"{_now_dt(until):%Y-%m-%d %H:%M}; pending launcher jobs get it "
+                              "in ExcNodeList")
+            self.event("person", job=job.job, run_id=owned.run_id, tranche=owned.tranche,
+                       reason=f"{node} is on the exclude list for "
+                              f"{EXCLUDE_EXPIRE_S / 3600:g} h: stalls of {', '.join(runs)}",
+                       action=f"removing its entry from {EXCLUDE_JSON} lifts it, from pending "
+                              "jobs too")
 
     def exclude_nodes(self) -> dict:
-        d = _read_json(status_path(EXCLUDE_JSON), {})
-        nodes = d.get("nodes") if isinstance(d, dict) else None
-        if not hasattr(self, "_exclude"):
-            self._exclude = dict(nodes or {})
+        """The exclude list ({node: entry}), read once per pass."""
+        if self._exclude is None:
+            d = _read_json(status_path(EXCLUDE_JSON), {})
+            nodes = d.get("nodes") if isinstance(d, dict) else None
+            self._exclude = dict(nodes) if isinstance(nodes, dict) else {}
         return self._exclude
 
+    def _write_exclude(self) -> None:
+        if not self.dry_run:
+            store.atomic_write_json(status_path(EXCLUDE_JSON), {"nodes": self.exclude_nodes()})
+
+    def _expire_exclude(self, now: float) -> None:
+        """Lift the watchdog's own entries EXCLUDE_EXPIRE_S after it added
+        them; an entry a person wrote (no ``expires_unix``) stays."""
+        excl = self.exclude_nodes()
+        gone = [n for n, e in excl.items() if isinstance(e, dict)
+                and isinstance(e.get("expires_unix"), (int, float)) and e["expires_unix"] <= now]
+        if not gone:
+            return
+        for n in gone:
+            excl.pop(n)
+        self._write_exclude()
+        self.event("exclude", reason=f"{EXCLUDE_EXPIRE_S / 3600:g} h since it added "
+                   f"{', '.join(sorted(gone))}", action=f"lifted {', '.join(sorted(gone))} from "
+                   f"{EXCLUDE_JSON}; pending jobs lose them in this pass")
+
     def _apply_exclude(self, job: Job, owned: Owned) -> None:
+        """Make a pending job's ExcNodeList hold every listed node, and lose
+        the nodes the watchdog put there that the list no longer holds."""
         want = set(self.exclude_nodes())
-        if not want:
-            return
+        mine = set(self.state["exc_applied"].get(job.job) or [])
         have = set(expand_hostlist(job.exc_nodes))
-        if want <= have:
+        lift = (mine - want) & have
+        add = want - have
+        if not lift and not add:
             return
-        self.update(job, owned, "ExcNodeList", ",".join(sorted(have | want)), "exclude",
-                    f"nodes on the exclude list ({EXCLUDE_JSON}): {','.join(sorted(want - have))}")
+        new = sorted((have - lift) | want)
+        why = "; ".join(x for x in (
+            f"nodes on the exclude list ({EXCLUDE_JSON}): {','.join(sorted(add))}" if add else "",
+            f"nodes lifted from it: {','.join(sorted(lift))}" if lift else "") if x)
+        if self.update(job, owned, "ExcNodeList", ",".join(new), "exclude", why) and \
+                not self.dry_run:
+            self.state["exc_applied"][job.job] = sorted((mine & want) | add)
+            self.save_state()
 
     # -- 3. ended ---------------------------------------------------------
 
@@ -1040,7 +1405,7 @@ class Watchdog:
         if not self.first:
             # First, so a dead worker's runs count as waiting when its
             # replacement is weighed below.
-            self._return_dead_claims(live)
+            self.guarded("dead claims", self._return_dead_claims, live)
         recorded = self._recorded()
         gone = [job for job in recorded if job not in live]
         todo = [job for job in gone if job not in self.state["handled"]
@@ -1051,9 +1416,16 @@ class Watchdog:
                        action="ends and ledger rows wait for the next pass")
             todo, acct = [], {}
         rows = []
+        baselined: dict[str, list[str]] = {}
         for job in sorted(todo, key=lambda j: int(j) if j.isdigit() else 0):
             o = recorded[job]
             recs = acct.get(job)
+            st = acct_state(recs)
+            if st in store.SLURM_LIVE_STATES:
+                # Live by Slurm's accounting, though squeue did not list it
+                # (it answered before the job was submitted, or lagged):
+                # nothing ended. The next pass sees it in squeue.
+                continue
             since = self.state["gone_since"].setdefault(job, now)
             waited = now - float(since)
             if job not in self.state["ledgered"]:
@@ -1069,21 +1441,41 @@ class Watchdog:
                 continue
             if self.first:
                 self.state["handled"][job] = "baseline"
+                if o.kind == "link":
+                    baselined.setdefault(o.run_id, []).append(job)
                 continue
-            st = acct_state(recs)
             if st is None and job not in self.state["cancelled"] and waited < ACCT_WAIT_S:
                 continue
-            if o.kind == "link":
-                done = self._link_end(job, o, st, live_names)
-            else:
-                done = self._worker_end(job, o, st, live)
+            done = self.guarded("ended job", self._end_one, job, o, st, live, live_names,
+                                job=job, run_id=o.run_id, tranche=o.tranche)
             if done:
                 self.state["handled"][job] = store.now_iso()
                 self.state["samples"].pop(job, None)
                 if job in self.state["ledgered"]:
                     self.state["gone_since"].pop(job, None)
+                self.save_state()
         if rows:
             self.append_ledger(rows)
+        for rid, jobs in baselined.items():
+            self.guarded("baseline", self._report_orphan, rid, jobs, live_names, run_id=rid)
+
+    def _end_one(self, job: str, o: Owned, st: str | None, live: set[str],
+                 live_names: set[str]) -> bool:
+        if o.kind == "link":
+            return self._link_end(job, o, st, live_names)
+        return self._worker_end(job, o, st, live)
+
+    def _report_orphan(self, rid: str, jobs: Sequence[str], live_names: set[str]) -> None:
+        """A first pass took the ends of ``jobs`` into its baseline: report the
+        run when it is running or planned and no link of it is live, since
+        no later pass will act on those ends."""
+        status = store.read_manifest(rid)["status"]
+        if status not in ("running", "planned") or launcher.link_name(rid) in live_names:
+            return
+        self.event("person", job=jobs[-1], run_id=rid, reason=(
+            f"the first pass ({self.rebaseline}) took the end of job(s) {', '.join(jobs)} into "
+            f"its baseline; the run is {status} and no link of it is live"),
+            action="left for a person: the watchdog does not act on ends before its baseline")
 
     def _link_end(self, job: str, o: Owned, st: str | None, live_names: set[str]) -> bool:
         rid = o.run_id
@@ -1183,6 +1575,11 @@ class Watchdog:
             if live:
                 self.out(f"ended        job={job} run={rid}: live link {live}; nothing to do")
                 return True
+            stop = stopped(run_id=rid)
+            if stop:
+                self.event("info", job=job, run_id=rid, reason=f"{why}; a person stopped the "
+                           f"run ({stop})", action="nothing resubmitted")
+                return True
             m = store.read_manifest(rid)
             if resume:
                 if m["status"] not in store.STOPPED:
@@ -1221,6 +1618,13 @@ class Watchdog:
         dead = [d.name for d in base.iterdir() if d.is_dir() and launcher.is_job_id(d.name)
                 and d.name not in live and any(d.glob("*.json*"))]
         if not dead:
+            return
+        held = sorted({f.name.split(".json")[0] for j in dead for f in (base / j).glob("*.json*")
+                       if stopped(run_id=f.name.split(".json")[0])})
+        if held:
+            self.note_once(f"stopped-claims:{','.join(held)}", "person", reason=(
+                f"claims of jobs no longer live hold runs a person stopped: {held}"),
+                action="no claim returned while they are there")
             return
         if self.dry_run:
             self.event("claims", reason=f"claim directories of jobs no longer live: {dead}",
@@ -1261,6 +1665,11 @@ class Watchdog:
         when runs of its tranche and profile wait and none of its tranche's
         workers of that code is live. At most WATCHDOG_RESUBMITS in a row."""
         tranche, pname, sha = o.tranche, entry.get("profile"), entry.get("sha")
+        stop = stopped(tranche=tranche)
+        if stop:
+            self.event("info", job=job, tranche=tranche, reason=f"{why}; a person stopped the "
+                       f"tranche ({stop})", action="no worker submitted")
+            return True
         depth, cur = 0, entry
         while cur and cur.get("replaces"):
             depth += 1
@@ -1274,12 +1683,16 @@ class Watchdog:
         tdir = launcher.todo_dir()
         if tdir.exists():
             for f in sorted(tdir.glob("*.json")):
-                with contextlib.suppress(OSError, ValueError):
+                # A queue file that cannot be read, or has no run id, or whose
+                # manifest cannot be read, counts as no waiting run.
+                with contextlib.suppress(Exception):
                     rec = json.loads(f.read_text())
-                    if rec.get("tranche") == tranche and rec.get("profile") == pname:
-                        msha = (store.read_manifest(rec["run_id"]).get("code") or {}).get("sha")
+                    rid = rec.get("run_id")
+                    if rid and rec.get("tranche") == tranche and rec.get("profile") == pname \
+                            and not stopped(run_id=rid):
+                        msha = (store.read_manifest(rid).get("code") or {}).get("sha")
                         if msha in (None, sha):
-                            waiting.append(rec["run_id"])
+                            waiting.append(rid)
         live_workers = [j for j, e in self.book.workers.items()
                         if j in {x.job for x in self.jobs if x.live}
                         and e.get("tranche") == tranche and e.get("sha") == sha]
@@ -1327,9 +1740,13 @@ class Watchdog:
             store.atomic_write_json(path, rec)
         finally:
             launcher.drop_lock(lock_path, lock)
+        if self.exclude_nodes():
+            # Its --exclude came from the list: lifted from it like any other.
+            self.state["exc_applied"][str(new)] = sorted(self.exclude_nodes())
         self.event("replace", job=job, tranche=tranche, reason=why,
                    action=f"submitted {wname} as job {new} ({len(waiting)} runs wait)",
                    new_job=new)
+        self.save_state()
         return True
 
     # -- protocol runs that ended in done/ --------------------------------
@@ -1345,25 +1762,36 @@ class Watchdog:
         d = launcher.done_dir()
         if not d.exists():
             return
-        seen = self.state["done_seen"]
         for f in sorted(d.glob("*.json")):
-            try:
-                rec = json.loads(f.read_text())
-            except (OSError, ValueError):
-                continue
-            rid = rec.get("run_id") or f.name[:-len(".json")]
-            key = f"{len(rec.get('history') or [])}:{rec.get('outcome')}"
-            if seen.get(rid) == key:
-                continue
-            seen[rid] = key
-            if self.first:
-                continue
-            self._done_run(rid, rec)
+            self.guarded("done run", self._done_file, f, run_id=f.name[:-len(".json")])
+
+    def _done_file(self, f: Path) -> None:
+        seen = self.state["done_seen"]
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(rec, dict):
+            raise ValueError(f"{f} holds no queue record")
+        rid = rec.get("run_id") or f.name[:-len(".json")]
+        key = f"{len(rec.get('history') or [])}:{rec.get('outcome')}"
+        if seen.get(rid) == key:
+            return
+        seen[rid] = key
+        if self.first:
+            return
+        self._done_run(rid, rec)
+        self.save_state()
 
     def _done_run(self, rid: str, rec: Mapping) -> None:
         outcome = rec.get("outcome")
         kw = {"run_id": rid, "tranche": rec.get("tranche")}
         if outcome == "complete":
+            return
+        stop = stopped(run_id=rid)
+        if stop:
+            self.event("info", reason=f"queue outcome {outcome}; a person stopped the run "
+                       f"({stop})", action="left alone", **kw)
             return
         try:
             m = store.read_manifest(rid)
@@ -1390,9 +1818,10 @@ class Watchdog:
                        action="left for a person", **kw)
             return
         if outcome == "failed" and m is not None and m["status"] == "failed":
-            if cause in launcher.PARENT_CAUSES or store.superseded(m) is not None:
+            act = CAUSE_ACTIONS.get(cause, (None, "person"))[1]
+            if act == "launcher" or store.superseded(m) is not None:
                 return
-            if cause == "raised":
+            if act == "classify":
                 kind, what = classify_failure(str(m.get("reason") or ""),
                                               ran_before=self._sibling_ran(rec))
                 if kind == "infra":
@@ -1440,6 +1869,11 @@ class Watchdog:
 
     def rerun_protocol(self, rid: str, why: str, rec: Mapping) -> None:
         kw = {"run_id": rid, "tranche": rec.get("tranche")}
+        stop = stopped(run_id=rid, tranche=rec.get("tranche"))
+        if stop:
+            self.event("info", reason=f"{why}; a person stopped it ({stop})",
+                       action="not planned again", **kw)
+            return
         if self.dry_run:
             self.event("rerun", reason=why, action="would plan it again (launcher.rerun) "
                        "within the store's limit", **kw)
@@ -1457,10 +1891,12 @@ class Watchdog:
     # -- 4. records -------------------------------------------------------
 
     def _rates(self) -> dict[str, float]:
+        """status/rates.json's rates by run kind ({"kinds": {"ictx-train@10":
+        steps per second, ...}}), or {} with no file: no throughput rule."""
         d = _read_json(status_path(RATES_JSON), {})
-        prof = d.get("profiles", d) if isinstance(d, dict) else {}
+        kinds = d.get("kinds") if isinstance(d, dict) else None
         out = {}
-        for k, v in (prof or {}).items():
+        for k, v in (kinds if isinstance(kinds, dict) else {}).items():
             v = v.get("steps_per_s") if isinstance(v, dict) else v
             with contextlib.suppress(TypeError, ValueError):
                 if float(v) > 0 and math.isfinite(float(v)):
@@ -1531,11 +1967,12 @@ class Watchdog:
         samples = self.state["samples"].get(j.job) or []
         got = None
         if samples:
-            pts = [s for s in samples if s[1] is not None and s[3] == "running"]
+            pts = [s for s in samples if s[1] is not None and s[3] == "running"
+                   and not at_start(s)]
             if len(pts) >= 2:
                 win = min(RATE_WINDOW_S, pts[-1][0] - pts[0][0])
                 got = observed_rate(pts, win) if win > 0 else None
-        rate = self._rate(o)
+        rate = self._rate(o, own)
         return {
             "job": j.job, "name": j.name, "kind": o.kind, "run_id": o.run_id,
             "tranche": o.tranche, "state": j.state, "reason": j.reason,
@@ -1549,26 +1986,42 @@ class Watchdog:
                 "env_steps": own.get("env_steps"), "gpu_util": own.get("gpu_util")},
             "throughput": {"steps_per_s": None if got is None else round(got[0], 3),
                            "window_s": None if got is None else round(got[1]),
-                           "type_rate": rate},
+                           "rate_key": rate[0] if rate else None,
+                           "kind_rate": rate[1] if rate else None},
+            "gpu_low": gpu_low(samples) if o.kind == "link" else None,
             "cancelled": self.state["cancelled"].get(j.job)}
 
-    def write_status(self, now: float, *, squeue_ok: bool) -> None:
-        ours = [self._job_status(j, o, now) for j, o in getattr(self, "ours", [])]
+    def write_status(self, now: float, *, squeue_ok: bool, complete: bool = True) -> None:
+        """status/status.json, at every pass (an idle one, and one squeue did
+        not answer, included), then the state. The state is saved after a
+        pass squeue answered; a first pass saves it only when it completed
+        with no error, so a first pass cut short stays a first pass."""
+        ours = []
+        for j, o in getattr(self, "ours", []):
+            with contextlib.suppress(Exception):
+                ours.append(self._job_status(j, o, now))
         doc = {
             "updated": store.now_iso(), "unix": now, "squeue_ok": squeue_ok,
+            "pass_complete": complete,
             "watchdog": {"job": os.environ.get("SLURM_JOB_ID"), "host": socket.gethostname(),
                          "pid": os.getpid(), "dry_run": self.dry_run,
                          "started": self.state.get("started"),
-                         "baseline": self.state.get("baseline")},
+                         "baseline": self.state.get("baseline"),
+                         "baseline_why": self.state.get("baseline_why"),
+                         "first_pass": self.first, "store": self.root,
+                         "widens_to": list(HELD_OVERFLOW if WIDEN_HELD else ())},
             "counts": {s: sum(1 for x in ours if x["state"] == s)
                        for s in sorted({x["state"] for x in ours})},
             "jobs": ours,
             "ended_this_pass": self.ended_now,
             "events_this_pass": self.events,
             "needs_person": self.needs_person,
+            "errors_this_pass": self.errors,
             # The last PERSON_KEEP person reports, newest last, so a new
             # session sees what waits without reading the log.
             "recent_person_reports": self.state.get("person", []),
+            # Runs and tranches a person stopped (pm stop, B7 round 16).
+            "stopped": self.stopped_list(),
             "exclude_nodes": self.exclude_nodes(),
             "rates": getattr(self, "rates", {}),
             "not_ours": getattr(self, "not_ours", []),
@@ -1579,13 +2032,25 @@ class Watchdog:
             return
         status_path(STATUS_JSON).parent.mkdir(parents=True, exist_ok=True)
         store.atomic_write_json(status_path(STATUS_JSON), doc)
-        if squeue_ok:
-            # Not after a pass squeue did not answer: a first pass would
-            # leave a state file with no baseline behind it.
-            live = {j.job for j in self.jobs if j.live}
-            self.state["samples"] = {k: v for k, v in self.state["samples"].items()
+        if not squeue_ok or (self.first and (not complete or self.errors)):
+            # Not after a pass squeue did not answer, and not after a first
+            # pass cut short: a state file then would make the next pass act
+            # on ends this one never took into its baseline.
+            return
+        live = {j.job for j in self.jobs if j.live}
+        self.state["samples"] = {k: v for k, v in self.state["samples"].items() if k in live}
+        self.state["exc_applied"] = {k: v for k, v in self.state["exc_applied"].items()
                                      if k in live}
-            store.atomic_write_json(status_path(STATE_JSON), self.state)
+        if complete:
+            self.state["last_pass_unix"] = now
+            self.state["last_pass"] = store.now_iso()
+        self.first = False
+        self.save_state()
+
+    def stopped_list(self) -> list[str]:
+        """The runs of this store's launcher jobs that a person stopped."""
+        runs = {o.run_id for _j, o in getattr(self, "ours", []) if o.run_id}
+        return sorted(r for r in runs if stopped(run_id=r))
 
 
 # ---------------------------------------------------------------------------
@@ -1641,6 +2106,20 @@ def take_watchdog_lock() -> dict:
     raise launcher.LaunchError(f"could not take {p}")
 
 
+def wait_for_watchdog_lock(out: Callable[[str], None] = print) -> dict:
+    """take_watchdog_lock, tried every LOCK_RETRY_S while another watchdog
+    holds the lock, for up to LOCK_WAIT_S; then its LaunchError."""
+    deadline = time.time() + LOCK_WAIT_S
+    while True:
+        try:
+            return take_watchdog_lock()
+        except launcher.LaunchError as exc:
+            if time.time() + LOCK_RETRY_S > deadline:
+                raise
+            out(f"pm watchdog: {exc}; trying again in {LOCK_RETRY_S:g} s")
+            time.sleep(LOCK_RETRY_S)
+
+
 def drop_watchdog_lock(me: Mapping) -> None:
     p = status_path(LOCK)
     with contextlib.suppress(OSError, ValueError):
@@ -1651,7 +2130,7 @@ def drop_watchdog_lock(me: Mapping) -> None:
 def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
                   now: float | None = None, after: str | None = None,
                   partition: str = WATCHDOG_PARTITION) -> list[str]:
-    """The sbatch options of the watchdog's job: pi_fiete unless
+    """The sbatch options of the watchdog's job: WATCHDOG_PARTITION unless
     ``partition`` names others, 1 CPU, 2 GB, a limit fitted around the
     maintenance window with the launcher's fit_window (shortened to end
     before it, or held to its end). LaunchError for a partition list that
@@ -1680,7 +2159,8 @@ def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
     return args
 
 
-def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float = EVERY_S,
+def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
+                    every_s: float = EVERY_S,
                     after: str | None = None, dry_run: bool = False,
                     time_min: int = WATCHDOG_TIME_MIN, max_cycles: int | None = None,
                     partition: str = WATCHDOG_PARTITION,
@@ -1691,8 +2171,16 @@ def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float
     given ``max_cycles`` stops after that many passes and submits no
     successor (a smoke test's). A ``partition`` or ``time_min`` other than
     the default goes on the job's command line, so its successor asks for
-    the same."""
-    code = launcher.tree_code(code_dir)
+    the same, and so does --widen-pi-evelina9 (WIDEN_HELD). A dry run with no
+    ``code_dir`` makes no snapshot: it prints the sbatch it would make from
+    the snapshot a real submit would take."""
+    if code_dir is None:
+        if not dry_run:
+            raise launcher.LaunchError("no code snapshot given; the watchdog runs only from one")
+        out("would make a code snapshot (scripts/snapshot_code.sh) and submit from it")
+        code = {"sha": "<the snapshot's commit>", "snapshot": "<the snapshot>"}
+    else:
+        code = launcher.tree_code(code_dir)
     if not code.get("snapshot") or not code.get("sha"):
         raise launcher.LaunchError(f"{code_dir} is not a code snapshot (scripts/snapshot_code.sh); "
                                    "the watchdog runs only from one")
@@ -1712,6 +2200,8 @@ def submit_watchdog(*, code_dir: Path, name: str = WATCHDOG_NAME, every_s: float
         command += ["--time-min", str(int(time_min))]
     if HEARTBEAT_STALE_S != DEFAULT_HEARTBEAT_STALE_S:
         command += ["--heartbeat-stale-min", f"{HEARTBEAT_STALE_S / 60:g}"]
+    if WIDEN_HELD:
+        command += ["--widen-pi-evelina9"]
     if max_cycles is not None:
         command += ["--max-cycles", str(int(max_cycles))]
     script = launcher.job_script(batch, command, f"watchdog {name}")
@@ -1734,14 +2224,19 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     the loop with no successor, and so does ``max_cycles`` (a bounded run,
     such as a smoke test's job). Only a job named ``name`` chains a
     successor: a loop run by hand inside an interactive job (SLURM_JOB_ID
-    set, its name "bash") ends with that job and submits none."""
+    set, its name "bash") ends with that job and submits none.
+
+    The lock comes first, with no handler replaced yet. A lock another
+    watchdog holds is tried again every LOCK_RETRY_S for up to LOCK_WAIT_S:
+    a successor can start while the job before it is still COMPLETING.
+    ``scancel --name=pm-watchdog -u $USER`` stops the chain: it cancels the
+    running job and a successor pending on it."""
     stop: list[int] = []
 
     def on_signal(signum, frame):
         stop.append(signum)
 
-    # The lock first: a refused lock raises with no handler left replaced.
-    lock = None if dry_run else take_watchdog_lock()
+    lock = None if dry_run else wait_for_watchdog_lock(out)
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     end = launcher.job_end_time()
     n = 0
@@ -1848,13 +2343,14 @@ def _cmd_ledger(args) -> int:
 
 
 def _cmd_watchdog(args) -> int:
-    global HEARTBEAT_STALE_S
+    global HEARTBEAT_STALE_S, WIDEN_HELD
     if args.heartbeat_stale_min is not None:
         HEARTBEAT_STALE_S = 60.0 * float(args.heartbeat_stale_min)
+    WIDEN_HELD = bool(args.widen_pi_evelina9)
     try:
         if args.submit:
             code_dir = Path(args.snapshot) if args.snapshot else None
-            if code_dir is None:
+            if code_dir is None and not args.dry_run:
                 code = launcher.snapshot(f"pm-watchdog-{datetime.now():%Y%m%d-%H%M%S}")
                 code_dir = Path(code["snapshot"])
             submit_watchdog(code_dir=code_dir, name=args.job_name, every_s=args.every,
@@ -1900,8 +2396,11 @@ def register(subparsers) -> None:
                         "maintenance window); its successors ask for the same")
     w.add_argument("--partition", default=WATCHDOG_PARTITION,
                    help="with --submit: the job's partitions, comma-separated (default "
-                        f"{WATCHDOG_PARTITION}, one node; add others while it drains, with a "
-                        "--time-min each allows); its successors ask for the same")
+                        f"{WATCHDOG_PARTITION}), with a --time-min each allows; its successors "
+                        "ask for the same")
+    w.add_argument("--widen-pi-evelina9", action="store_true",
+                   help="also add pi_evelina9 to a launcher job pending an hour (off by "
+                        "default: Jack decides); the watchdog's successors keep it")
     w.add_argument("--heartbeat-stale-min", type=float, default=None,
                    help=f"minutes after which a heartbeat is stale (the runbook's rule: "
                         f"{DEFAULT_HEARTBEAT_STALE_S / 60:g}); only a smoke test shortens it")
