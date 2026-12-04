@@ -109,8 +109,10 @@ lists the ``pm-`` names it left alone, and why.
    whose last pass is over STATE_STALE_S old, the pass is a first pass: it
    records the ends that came before it in the ledger, acts on none of
    them, cancels nothing, and reports each run it leaves running or planned
-   with no live link. An error on one job is reported and the pass goes on;
-   the state is saved after every Slurm action.
+   with no live link. A first pass that cannot finish (sacct silent, the
+   ended-jobs or done-runs step raising as a whole) takes no baseline, and
+   the next pass is a first pass again. An error on one job is reported
+   once and the pass goes on; the state is saved after every Slurm action.
 
 The watchdog never changes a run's config, never passes ``beyond_limit``
 and never resubmits past a store limit (RESUBMIT_LIMIT, KILL_LIMIT): the
@@ -123,6 +125,7 @@ import argparse
 import contextlib
 import csv
 import getpass
+import hashlib
 import json
 import math
 import os
@@ -212,6 +215,22 @@ SAMPLES_KEEP_S = 3 * 3600.0
 # STATE_STALE_S ago, is not trusted: the pass takes a new baseline (a first
 # pass) and reports the runs it leaves without a live link.
 STATE_STALE_S = 2 * 3600.0
+# A first pass that cannot finish (sacct did not answer, or the ended-jobs or
+# done-runs step raised as a whole) saves no baseline, so the next pass is a
+# first pass again. After this many in a row a person hears of it, once.
+FIRST_UNFINISHED_REPORT = 3
+# A resubmission whose submit_link keeps failing is reported to a person
+# after this many passes or this long, once; the watchdog keeps trying.
+SUBMIT_FAIL_PASSES = 3
+SUBMIT_FAIL_S = 3600.0
+# A lock held by no watchdog job, on another host, whose holder has written
+# neither the lock nor status.json for this long, is stale (a killed --once
+# or --loop run by hand inside a live interactive job).
+LOCK_STALE_S = 30 * 60.0
+# The state keys an untrusted state file of this store keeps, and the key an
+# unfinished first pass leaves (with its count) instead of a baseline.
+CARRIED = ("person", "node_stalls", "exc_applied")
+UNFINISHED = "unfinished_first_passes"
 # The store does not count a dead link's takeover (runbook §0.4, 12-03), so
 # the watchdog counts its own resubmissions of a run since its resume point
 # last advanced, and stops at the store's limit.
@@ -981,14 +1000,19 @@ class Watchdog:
         loaded = _read_json(status_path(STATE_JSON), None)
         self.state, self.rebaseline = self._trusted_state(loaded, self.clock())
         self.first = self.rebaseline is not None
+        # A state file left by an unfinished first pass is no baseline of its
+        # own: the pass after it reports no new baseline.
+        self.carried = bool(self.state.get(UNFINISHED))
         for k in ("samples", "cancelled", "handled", "gone_since", "done_seen", "noted",
-                  "node_stalls", "ledgered", "exc_applied"):
+                  "node_stalls", "ledgered", "exc_applied", "submit_fail"):
             self.state.setdefault(k, {})
         self.state.setdefault("started", store.now_iso())
         self.events: list[dict] = []
         self.needs_person: list[dict] = []
         self.ended_now: list[dict] = []
         self.errors: list[dict] = []
+        self.acct_failed = False
+        self.submitted_now: set[str] = set()
         self.jobs: list[Job] = []
         self.book = Book()
         self._exclude: dict | None = None
@@ -1006,13 +1030,19 @@ class Watchdog:
         if loaded.get("root") != self.root:
             return {}, (f"the state file was written for the store {loaded.get('root')!r}, "
                         f"not {self.root}")
+        if loaded.get(UNFINISHED):
+            # The pass before was a first pass that could not finish: no
+            # baseline, but what it reported and how many such passes ran.
+            kept = {k: loaded[k] for k in CARRIED + ("noted", UNFINISHED) if k in loaded}
+            return kept, (f"the first pass before this one could not finish "
+                          f"({loaded.get('unfinished_why')})")
         last = loaded.get("last_pass_unix")
         try:
             age = now - float(last)
         except (TypeError, ValueError):
             age = math.inf
         if not age <= STATE_STALE_S:
-            kept = {k: loaded[k] for k in ("person", "node_stalls", "exc_applied") if k in loaded}
+            kept = {k: loaded[k] for k in CARRIED if k in loaded}
             return kept, (f"its last pass was {age / 3600:.1f} h ago (over "
                           f"{STATE_STALE_S / 3600:g} h)" if math.isfinite(age) else
                           "the state file records no last pass")
@@ -1117,12 +1147,15 @@ class Watchdog:
         status.json is written whatever happens, an idle pass included."""
         now = self.clock()
         self.events, self.needs_person, self.ended_now, self.errors = [], [], [], []
-        self._exclude, self._kinds = None, {}
+        self._exclude, self._kinds, self.acct_failed = None, {}, False
+        self.submitted_now: set[str] = set()
         squeue_ok = complete = False
         try:
             # The book first: a job it lists was submitted before squeue
-            # answered, so one squeue does not list has left it (a link the
-            # launcher chains during the pass is in neither, until the next).
+            # answered, so one squeue does not list has left it, unless sacct
+            # calls it live. A link the launcher submits after the book is
+            # read is in squeue only: this pass leaves it alone as a pm- job
+            # it did not create, and the next pass reads it in both.
             self.book = read_book()
             jobs = squeue_jobs(self.me)
             if jobs is None:
@@ -1172,7 +1205,7 @@ class Watchdog:
         self.out(f"first pass ({self.rebaseline}): jobs and queue ends from before now go in "
                  "the ledger and the baseline, none of them is acted on, and no running job "
                  "is cancelled")
-        if status_path(STATE_JSON).exists():
+        if status_path(STATE_JSON).exists() and not self.carried:
             self.event("person", reason=f"a new baseline: {self.rebaseline}",
                        action="ends before now are not acted on; runs left with no live "
                               "link are reported one by one")
@@ -1477,13 +1510,19 @@ class Watchdog:
             # replacement is weighed below.
             self.guarded("dead claims", self._return_dead_claims, live)
         recorded = self._recorded()
+        for job in [j for j in self.state["gone_since"] if j in live]:
+            self.state["gone_since"].pop(job)
         gone = [job for job in recorded if job not in live]
         todo = [job for job in gone if job not in self.state["handled"]
                 or job not in self.state["ledgered"]]
         acct = sacct_records(todo) if todo else {}
         if acct is None:
+            # A first pass that cannot read sacct takes no baseline: the
+            # ends it could not read would be acted on by the next pass.
+            self.acct_failed = True
             self.event("note", reason="sacct did not answer",
-                       action="ends and ledger rows wait for the next pass")
+                       action="ends and ledger rows wait for the next pass" + (
+                           "; this first pass saves no baseline" if self.first else ""))
             todo, acct = [], {}
         rows = []
         baselined: dict[str, list[str]] = {}
@@ -1491,13 +1530,22 @@ class Watchdog:
             o = recorded[job]
             recs = acct.get(job)
             st = acct_state(recs)
+            since = self.state["gone_since"].setdefault(job, now)
+            waited = now - float(since)
             if st in store.SLURM_LIVE_STATES:
                 # Live by Slurm's accounting, though squeue did not list it
                 # (it answered before the job was submitted, or lagged):
-                # nothing ended. The next pass sees it in squeue.
+                # nothing ended. The next pass sees it in squeue. One that
+                # sacct still calls live ACCT_WAIT_S later is a runaway
+                # accounting record: reported once, its end never decided.
+                if waited >= ACCT_WAIT_S:
+                    self.note_once(f"acct-live:{job}", "person", job=job, run_id=o.run_id,
+                                   tranche=o.tranche, reason=(
+                                       f"sacct calls job {job} {st} {waited / 60:.0f} min after "
+                                       "it left squeue (a runaway accounting record?)"),
+                                   action="its end is not acted on while sacct calls it live; "
+                                          f"a person checks it (sacct -j {job})")
                 continue
-            since = self.state["gone_since"].setdefault(job, now)
-            waited = now - float(since)
             if job not in self.state["ledgered"]:
                 if recs:
                     rows += self.ledger_rows(job, o, recs)
@@ -1673,16 +1721,46 @@ class Watchdog:
                 new = launcher.submit_link(rid, batch, link, reason=REASON_PREFIX + why,
                                            out=self.out)
             except (launcher.LaunchError, store.StoreError) as exc:
-                self.event("note", job=job, run_id=rid, reason=f"{why}; submit failed: {exc}",
-                           action="next pass tries again")
+                self._submit_failed(job, rid, why, exc)
                 return False
         finally:
             launcher.drop_lock(lock_path, lock)
+        self.state["submit_fail"].pop(rid, None)
         self.event("resubmit", job=job, run_id=rid, reason=why,
                    action=(("recorded pm resume, then " if resume else "")
                            + f"submitted link {link} as job {new} from batch {batch['batch']}"),
                    new_job=new)
+        self._exclude_new_link(new, rid)
         return True
+
+    def _submit_failed(self, job: str, rid: str, why: str, exc: Exception) -> None:
+        """A resubmission whose submit failed is tried again next pass; after
+        SUBMIT_FAIL_PASSES passes or SUBMIT_FAIL_S a person hears of it, once."""
+        now = self.clock()
+        f = self.state["submit_fail"].setdefault(rid, {"first_unix": now, "n": 0})
+        f["n"] = int(f.get("n", 0)) + 1
+        first = float(f.get("first_unix", now))
+        self.event("note", job=job, run_id=rid, reason=f"{why}; submit failed: {exc}",
+                   action="next pass tries again")
+        if f["n"] >= SUBMIT_FAIL_PASSES or now - first >= SUBMIT_FAIL_S:
+            self.note_once(f"submit-fail:{rid}:{job}", "person", job=job, run_id=rid, reason=(
+                f"{why}; the resubmission failed {f['n']} times over {(now - first) / 60:.0f} "
+                f"min: {str(exc)[:500]}"), action="the watchdog keeps trying each pass; a "
+                "person decides")
+        self.save_state()
+
+    def _exclude_new_link(self, new: str, rid: str) -> None:
+        """submit_link takes no exclude list: give the new link's job the
+        nodes on the list now, with scontrol, as a pending job gets them."""
+        nodes = sorted(self.exclude_nodes())
+        if not nodes or not launcher.is_job_id(str(new)):
+            return
+        j = Job(job=str(new), name=launcher.link_name(rid), state="PENDING")
+        if self.update(j, Owned("link", run_id=rid), "ExcNodeList", ",".join(nodes), "exclude",
+                       f"nodes on the exclude list ({EXCLUDE_JSON}): {','.join(nodes)}"):
+            self.state["exc_applied"][str(new)] = nodes
+            self.submitted_now.add(str(new))
+            self.save_state()
 
     # -- workers ----------------------------------------------------------
 
@@ -1813,6 +1891,7 @@ class Watchdog:
         if self.exclude_nodes():
             # Its --exclude came from the list: lifted from it like any other.
             self.state["exc_applied"][str(new)] = sorted(self.exclude_nodes())
+            self.submitted_now.add(str(new))
         self.event("replace", job=job, tranche=tranche, reason=why,
                    action=f"submitted {wname} as job {new} ({len(waiting)} runs wait)",
                    new_job=new)
@@ -1837,13 +1916,24 @@ class Watchdog:
 
     def _done_file(self, f: Path) -> None:
         seen = self.state["done_seen"]
+        name = f.name[:-len(".json")]
         try:
-            rec = json.loads(f.read_text())
-        except (OSError, ValueError):
-            return
+            raw = f.read_bytes()
+        except OSError:
+            return                        # moved or unreadable now: the next pass reads it
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            rec = None
         if not isinstance(rec, dict):
-            raise ValueError(f"{f} holds no queue record")
-        rid = rec.get("run_id") or f.name[:-len(".json")]
+            # Seen first, by its bytes, so the error is raised (and reported)
+            # once, not at every pass; a changed file is read again.
+            key = f"no record:{hashlib.sha256(raw).hexdigest()[:16]}"
+            if seen.get(name) == key:
+                return
+            seen[name] = key
+            raise ValueError(f"{f} holds no queue record (it is not a JSON object)")
+        rid = rec.get("run_id") or name
         key = f"{len(rec.get('history') or [])}:{rec.get('outcome')}"
         if seen.get(rid) == key:
             return
@@ -2062,11 +2152,39 @@ class Watchdog:
             "gpu_low": gpu_low(samples) if o.kind == "link" else None,
             "cancelled": self.state["cancelled"].get(j.job)}
 
+    def unfinished_first(self, complete: bool) -> str | None:
+        """Why this first pass cannot take its baseline, or None: it stopped
+        on an error, sacct did not answer, or the ended-jobs or done-runs step
+        raised as a whole. An error on one job or one file does not stop it."""
+        if not self.first:
+            return None
+        if not complete:
+            return "the pass stopped on an error"
+        if self.acct_failed:
+            return "sacct did not answer"
+        whole = sorted({e["what"] for e in self.errors} & {"ended jobs", "done runs"})
+        if whole:
+            return f"the {' and the '.join(whole)} step raised"
+        return None
+
     def write_status(self, now: float, *, squeue_ok: bool, complete: bool = True) -> None:
         """status/status.json, at every pass (an idle one, and one squeue did
         not answer, included), then the state. The state is saved after a
-        pass squeue answered; a first pass saves it only when it completed
-        with no error, so a first pass cut short stays a first pass."""
+        pass squeue answered. A first pass takes its baseline unless it could
+        not finish (``unfinished_first``); then the next pass is a first pass
+        again, and FIRST_UNFINISHED_REPORT such passes in a row are reported
+        to a person once. An error on one job or one file does not keep a
+        first pass from its baseline: it is reported once, and the file is
+        marked seen."""
+        unfinished = self.unfinished_first(complete) if squeue_ok else None
+        if unfinished:
+            n = int(self.state.get(UNFINISHED) or 0) + 1
+            self.state[UNFINISHED] = n
+            if n >= FIRST_UNFINISHED_REPORT:
+                self.note_once("first-unfinished", "person", reason=(
+                    f"{n} first passes in a row could not finish (now: {unfinished}), so no "
+                    "baseline is taken"), action="the watchdog acts on nothing until a first "
+                    "pass finishes; a person looks at the cause")
         ours = []
         for j, o in getattr(self, "ours", []):
             with contextlib.suppress(Exception):
@@ -2080,6 +2198,7 @@ class Watchdog:
                          "baseline": self.state.get("baseline"),
                          "baseline_why": self.state.get("baseline_why"),
                          "first_pass": self.first, "store": self.root,
+                         "first_pass_unfinished": unfinished,
                          "widens_to": list(HELD_OVERFLOW if WIDEN_HELD else ())},
             "counts": {s: sum(1 for x in ours if x["state"] == s)
                        for s in sorted({x["state"] for x in ours})},
@@ -2103,15 +2222,24 @@ class Watchdog:
             return
         status_path(STATUS_JSON).parent.mkdir(parents=True, exist_ok=True)
         store.atomic_write_json(status_path(STATUS_JSON), doc)
-        if not squeue_ok or (self.first and (not complete or self.errors)):
-            # Not after a pass squeue did not answer, and not after a first
-            # pass cut short: a state file then would make the next pass act
-            # on ends this one never took into its baseline.
+        if not squeue_ok:
+            return                        # nothing was read; the next pass starts over
+        if unfinished:
+            # A baseline now would let the next pass act on ends this one
+            # never read. The state file keeps only what this pass reported
+            # (once per error) and the count, and the next pass is a first
+            # pass again.
+            carry = {k: self.state[k] for k in CARRIED + ("noted",) if k in self.state}
+            carry.update({"root": self.root, UNFINISHED: self.state[UNFINISHED],
+                          "unfinished_why": unfinished, "unfinished_last": store.now_iso()})
+            store.atomic_write_json(status_path(STATE_JSON), carry)
             return
-        live = {j.job for j in self.jobs if j.live}
+        live = {j.job for j in self.jobs if j.live} | self.submitted_now
         self.state["samples"] = {k: v for k, v in self.state["samples"].items() if k in live}
         self.state["exc_applied"] = {k: v for k, v in self.state["exc_applied"].items()
                                      if k in live}
+        for k in (UNFINISHED, "unfinished_why", "unfinished_last"):
+            self.state.pop(k, None)
         if complete:
             self.state["last_pass_unix"] = now
             self.state["last_pass"] = store.now_iso()
@@ -2137,14 +2265,36 @@ def _pid_alive(pid: Any) -> bool:
     return True
 
 
+def lock_stale(held: Mapping, host: str, now: float | None = None) -> bool:
+    """Whether the lock ``held`` is stale. Its job's liveness is trusted
+    only when the lock names the watchdog's own job (SLURM_JOB_NAME
+    WATCHDOG_NAME): a --once or --loop run by hand inside an interactive
+    job records that job, which lives on after the run is killed. Otherwise
+    a holder on this host is judged by its pid, and one on another host by
+    the newest write of the lock or status.json (LOCK_STALE_S)."""
+    job = str(held.get("job") or "")
+    if launcher.is_job_id(job) and held.get("job_name") == WATCHDOG_NAME:
+        alive = launcher.job_states([job]).get(job)
+        return alive is None or (alive not in store.SLURM_LIVE_STATES
+                                 and alive != launcher.UNKNOWN_STATE)
+    if held.get("host") == host:
+        return not _pid_alive(held.get("pid"))
+    now = time.time() if now is None else now
+    newest = 0.0
+    for name in (LOCK, STATUS_JSON):
+        with contextlib.suppress(OSError):
+            newest = max(newest, status_path(name).stat().st_mtime)
+    return now - newest > LOCK_STALE_S
+
+
 def take_watchdog_lock() -> dict:
-    """status/watchdog.lock for this process, created with O_EXCL. A lock
-    whose Slurm job has ended, or whose process is gone on this host, is
-    stale and replaced; otherwise LaunchError names its holder."""
+    """status/watchdog.lock for this process, created with O_EXCL. A stale
+    lock (``lock_stale``) is replaced; otherwise LaunchError names its
+    holder."""
     p = status_path(LOCK)
     p.parent.mkdir(parents=True, exist_ok=True)
-    me = {"job": os.environ.get("SLURM_JOB_ID"), "host": socket.gethostname(),
-          "pid": os.getpid(), "time": store.now_iso()}
+    me = {"job": os.environ.get("SLURM_JOB_ID"), "job_name": os.environ.get("SLURM_JOB_NAME"),
+          "host": socket.gethostname(), "pid": os.getpid(), "time": store.now_iso()}
     for _ in range(3):
         try:
             fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -2154,14 +2304,9 @@ def take_watchdog_lock() -> dict:
                 raise launcher.LaunchError(f"{p} exists and cannot be read; remove it if no "
                                            "watchdog runs") from None
             job = str(held.get("job") or "")
-            if launcher.is_job_id(job):
-                alive = launcher.job_states([job]).get(job)
-                stale = alive is None or (alive not in store.SLURM_LIVE_STATES
-                                          and alive != launcher.UNKNOWN_STATE)
-            else:
-                stale = held.get("host") == me["host"] and not _pid_alive(held.get("pid"))
-            if not stale:
-                raise launcher.LaunchError(f"another watchdog holds {p} (job {job or '-'}, pid "
+            if not lock_stale(held, me["host"]):
+                raise launcher.LaunchError(f"another watchdog holds {p} (job {job or '-'} "
+                                           f"named {held.get('job_name') or '-'}, pid "
                                            f"{held.get('pid')} on {held.get('host')})")
             with contextlib.suppress(FileNotFoundError):
                 p.unlink()
@@ -2302,7 +2447,16 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     def on_signal(signum, frame):
         stop.append(signum)
 
-    lock = None if dry_run else wait_for_watchdog_lock(out)
+    try:
+        lock = None if dry_run else wait_for_watchdog_lock(out)
+    except launcher.LaunchError as exc:
+        # This job ends with no pass and no successor: the chain stops here.
+        with contextlib.suppress(Exception):
+            Watchdog(out=out).event("person", job=os.environ.get("SLURM_JOB_ID"), reason=(
+                f"the watchdog's job gave up waiting {LOCK_WAIT_S / 60:.0f} min for the lock: "
+                f"{exc}"), action="it exits with no successor; a person checks the lock's "
+                "holder and submits a watchdog (scripts/pm watchdog --submit)")
+        raise
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     end = launcher.job_end_time()
     n = 0
@@ -2408,6 +2562,28 @@ def _cmd_ledger(args) -> int:
     return 0
 
 
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def run_once(*, dry_run: bool = False, out: Callable[[str], None] = print) -> int:
+    """``pm watchdog --once``: one pass under the lock. A SIGTERM or SIGINT
+    (a scancel of the job it runs in, a Ctrl-C) raises SystemExit, so the
+    pass writes status.json and the lock is dropped on the way out."""
+    old = {s: signal.signal(s, _exit_on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        lock = None if dry_run else take_watchdog_lock()
+        try:
+            Watchdog(dry_run=dry_run, out=out).cycle()
+        finally:
+            if lock is not None:
+                drop_watchdog_lock(lock)
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    return 0
+
+
 def _cmd_watchdog(args) -> int:
     global HEARTBEAT_STALE_S, WIDEN_HELD
     if args.heartbeat_stale_min is not None:
@@ -2427,13 +2603,7 @@ def _cmd_watchdog(args) -> int:
             return run_loop(every_s=args.every, dry_run=args.dry_run, name=args.job_name,
                             max_cycles=args.max_cycles, partition=args.partition,
                             time_min=args.time_min)
-        lock = None if args.dry_run else take_watchdog_lock()
-        try:
-            Watchdog(dry_run=args.dry_run).cycle()
-        finally:
-            if lock is not None:
-                drop_watchdog_lock(lock)
-        return 0
+        return run_once(dry_run=args.dry_run)
     except (launcher.LaunchError, store.StoreError) as exc:
         print(f"pm watchdog: {exc}", file=sys.stderr)
         return 1

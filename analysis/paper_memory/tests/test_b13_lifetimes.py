@@ -706,8 +706,7 @@ def test_atomic_torch_save_writes_the_bytes_of_a_direct_save(tmp_path):
 
 @pytest.mark.parametrize("exc", [KeyboardInterrupt(), OSError(28, "No space left on device")],
                          ids=["interrupt", "disk_full"])
-def test_atomic_torch_save_keeps_the_old_file_and_no_temp_when_a_write_fails(
-        tmp_path, monkeypatch, exc):
+def test_atomic_torch_save_keeps_the_old_file_and_no_temp_when_a_write_fails(tmp_path, exc):
     d = tmp_path / "ck"
     d.mkdir()
     p = d / "a.pt"
@@ -717,10 +716,10 @@ def test_atomic_torch_save_keeps_the_old_file_and_no_temp_when_a_write_fails(
         with open(f, "wb") as fh:
             fh.write(b"torn")
         raise exc
-    monkeypatch.setattr(link.torch, "save", fails)
-    with pytest.raises(type(exc)) as got:
-        link.atomic_torch_save({"x": 2}, str(p))
-    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(link.torch, "save", fails)
+        with pytest.raises(type(exc)) as got:
+            link.atomic_torch_save({"x": 2}, str(p))
     assert got.value is exc                         # the original, raised again
     assert torch.load(p) == {"x": 1}
     assert not (d / ".a.pt.partial").exists()
