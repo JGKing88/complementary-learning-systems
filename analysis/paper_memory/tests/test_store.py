@@ -4332,7 +4332,8 @@ def test_runs_refuses_a_complete_row_whose_verdict_or_summary_changed(monkeypatc
     """Round 13 item 6: for a row the index says is complete, runs() compares
     the status, the validation verdict and the summary with the store now,
     so neither runs() nor table() returns a run that is no longer complete,
-    valid and scored. A row of another status is not checked again."""
+    valid and scored. Since round 14 item 9 a row of another status is
+    checked for whether the run is complete now."""
     rid = contract_protocol_run()
     score.score(rid)
     assert store.validate(rid).valid
@@ -4368,14 +4369,87 @@ def test_runs_refuses_a_complete_row_whose_verdict_or_summary_changed(monkeypatc
         results.runs(run_id=rid)
     store.write_index()
     assert results.table(model="iw")["run_id"].unique().tolist() == [rid]
-    # The index says `later` is planned; it completed since. Not checked again.
+    # The index says `later` is planned; it completed since (round 14 item 9).
     lr = store.parse_run_id(later)
     store.write_record(later, store.BLOCKEND, patterned_blockend(lr.n_arenas, 20))
     store.write_record(later, store.PER_UPDATE,
                        synthetic_per_update(lr.n_arenas, lr.schedule))
     store.set_status(later, "running", job="103")
     store.set_status(later, "complete")
-    assert results.runs(run_id=later)["status"].tolist() == ["planned"]
+    with pytest.raises(results.StaleIndex, match=re.escape(
+            f"{later}: the index says it is planned, and it is complete now, after "
+            "the index was written")):
+        results.runs(run_id=later)
+
+
+def test_runs_and_table_refuse_a_run_completed_after_the_index(monkeypatch):
+    """Round 14 item 9: runs() and table() filtered on the index's status
+    before the check against the store, so a run that completed after the
+    index was written was left out of runs(status="complete") and table().
+    The check now goes first, so both raise StaleIndex, for a row the index
+    says is running and for one it wrote as unreadable; a row still
+    unreadable, or one whose status changed among the others, is not a
+    difference."""
+    done = contract_protocol_run()
+    score.score(done)
+    assert store.validate(done).valid
+    late = contract_protocol_run(PAPER_RUN.replace("--p0", "--p1"), complete=False)
+    lost = contract_protocol_run(PAPER_RUN.replace("--p0", "--p2"), complete=False)
+    store.set_status(late, "running", job="103")
+    real = store.read_manifest
+
+    def unreadable(run):
+        if str(run).rsplit("/", 1)[-1] == lost:
+            raise store.StoreError(f"{lost}: manifest unreadable (test)")
+        return real(run)
+
+    monkeypatch.setattr(store, "read_manifest", unreadable)
+    store.write_index()
+    assert results.runs(kind="protocol", status="complete")["run_id"].tolist() == [done]
+    assert results.table(model="iw")["run_id"].unique().tolist() == [done]
+    monkeypatch.setattr(store, "read_manifest", real)
+    # A status change that adds no complete run: planned to failed.
+    store.set_status(lost, "failed", reason="test", cause="raised")
+    assert results.runs(kind="protocol", status="complete")["run_id"].tolist() == [done]
+
+    def complete(run_id, job):
+        r = store.parse_run_id(run_id)
+        store.write_record(run_id, store.BLOCKEND, patterned_blockend(r.n_arenas, 20))
+        store.write_record(run_id, store.PER_UPDATE,
+                           synthetic_per_update(r.n_arenas, r.schedule))
+        if store.read_manifest(run_id)["status"] != "running":
+            store.set_status(run_id, "running", job=job)
+        store.set_status(run_id, "complete")
+
+    complete(late, "103")
+    said = (f"{late}: the index says it is running, and it is complete now, after "
+            "the index was written")
+    for call in (lambda: results.runs(kind="protocol", status="complete"),
+                 lambda: results.runs(status="running"),
+                 lambda: results.runs(model="iw", valid=True),
+                 lambda: results.table(model="iw")):
+        with pytest.raises(results.StaleIndex, match=re.escape(said)):
+            call()
+    store.write_index()
+    assert results.runs(kind="protocol", status="complete")["run_id"].tolist() == [done, late]
+    # The index wrote `lost` as unreadable; it reads now and is complete.
+    monkeypatch.setattr(store, "read_manifest", unreadable)
+    store.write_index()
+    monkeypatch.setattr(store, "read_manifest", real)
+    assert results.runs(kind="protocol", status="complete")["run_id"].tolist() == [done, late]
+    store.set_status(lost, "planned", reason="test rerun")
+    complete(lost, "104")
+    # Its row has no kind or model to filter on, so every query checks it.
+    for call in (lambda: results.runs(kind="protocol", status="complete"),
+                 lambda: results.runs(run_id=done),
+                 lambda: results.table(model="iw")):
+        with pytest.raises(results.StaleIndex, match=re.escape(
+                f"{lost}: the index could not read its manifest, and it is complete "
+                "now, after the index was written")):
+            call()
+    store.write_index()
+    assert results.runs(kind="protocol", status="complete")["run_id"].tolist() == [
+        done, late, lost]
 
 
 def test_table_refuses_a_filter_that_would_override_its_selection():
