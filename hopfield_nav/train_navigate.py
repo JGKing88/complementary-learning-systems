@@ -2566,7 +2566,8 @@ def build_run(argv: list[str] | None = None):
         cfg.save_dir = args.save_dir
         cfg.pm_run_dir = args.pm_run_dir  # likewise the parent's store record
         # B15: a fork of a decode pretraining names it in its config, and
-        # reads a store-recorded pretraining only through its recorded file.
+        # reads a store-recorded pretraining only through its recorded file;
+        # a fork of anything else clears what the parent's config inherited.
         if decode_pretrain.note_parent(cfg, ck, args.load_checkpoint):
             problems = _decode_parent_problems(cfg, parent_cfg)
             if problems:

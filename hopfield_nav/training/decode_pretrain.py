@@ -223,12 +223,23 @@ def check(cfg, stages, fail, *, load_checkpoint=None, typed=(),
 
 
 def note_parent(cfg, parent_ck: dict, path: str) -> bool:
-    """On a fork: name the decode pretraining the parent checkpoint is in this
-    run's config, by the file the path resolves to (symlinks followed, as the
-    results store judges a parent_checkpoint) and that file's sha256. Returns
-    whether the parent is a decode pretraining run; one that is not leaves the
-    fields as inherited. train_navigate checks a store-recorded parent."""
+    """On every fork: say in this run's config which decode pretraining it
+    loaded. A parent that is a decode pretraining run is named by the file
+    the path resolves to (symlinks followed, as the results store judges a
+    parent_checkpoint) and that file's sha256. Any other parent clears both
+    fields, whatever its own config inherited: a run forked from trained
+    aided weights did not start from the pretraining its parent names, and
+    the contract and the store read these fields as what this run loaded.
+    Returns whether the parent is a decode pretraining run; train_navigate
+    then checks a store-recorded parent."""
     if RECORD_KEY not in parent_ck:
+        old = cfg.decode_pretrain_parent
+        cfg.decode_pretrain_parent = None
+        cfg.decode_pretrain_parent_sha256 = None
+        if old is not None:
+            print(f"  the parent {os.path.realpath(path)} is not a decode "
+                  f"pretraining, so decode_pretrain_parent is cleared (the "
+                  f"parent's config named {old})", flush=True)
         return False
     real = os.path.realpath(path)
     cfg.decode_pretrain_parent = real
