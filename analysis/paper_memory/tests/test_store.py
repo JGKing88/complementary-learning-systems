@@ -6398,20 +6398,30 @@ def test_a_finish_is_recorded_only_when_the_request_ended_the_run(monkeypatch, t
         store.set_status(prid, "complete", end_reason="schedule_end")
 
 
-def test_a_link_that_takes_over_from_update_0_keeps_a_finish_request(monkeypatch, tmp_path):
-    """Round 16 item 4: a finish request written while the first link ran
-    (before its first resume point) stays when the next link takes the run
-    over from update 0 (a running -> running move, the same attempt), and
-    that link ends the run complete on it. Only a start out of planned
-    removes a request (test_a_finish_request_waits_through_a_resume_and_goes
-    _at_a_start_from_update_0)."""
+def test_a_link_that_takes_over_from_update_0_trains_back_to_the_requested_count(
+        monkeypatch, tmp_path, capsys):
+    """Round 16 item 4 and round 17 S1 (the reviewer's probe): a finish
+    request written while the first link is at update 50 (5000 environment
+    steps, as its heartbeat says) with no resume point holds that count.
+    The link dies; the next link takes the run over from update 0 (running
+    -> running, the same attempt) and keeps the request, which acts only
+    once the run is back at 5000 steps: the run ends complete with the
+    finish at update 50, valid, with no warning. Before round 17 it ended at
+    update 1 with 100 steps. Only a start out of planned removes a request
+    (test_a_finish_request_waits_through_a_resume_and_goes_at_a_start_from
+    _update_0)."""
     rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
     first = store.TrainingHook(d)
     first.start(cfg)
-    first.beat(1, 100)
+    first.beat(50, 5000)
     first.heartbeat.beat(force=True)
     first.heartbeat.stop_thread()
-    req = store.request_finish(rid, who="jack", reason="flat from the start (test)")
+    assert store.read_manifest(rid)["env_steps"] is None        # what round 16 recorded
+    req = store.request_finish(rid, who="jack", reason="flat at 5000 steps (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (50, 5000)
+    assert req["heartbeat_at_request"]["job"] == "111"
+    assert req["heartbeat_at_request"]["state"] == "running"
+    assert first.finish_requested() == req                      # at the count already
     monkeypatch.setenv("SLURM_RESTART_COUNT", "1")          # Slurm requeued job 111
     again = store.TrainingHook(d)
     again.start(cfg)                                       # no resume point yet
@@ -6420,12 +6430,133 @@ def test_a_link_that_takes_over_from_update_0_keeps_a_finish_request(monkeypatch
     assert [h["status"] for h in m["history"]] == ["planned", "running", "running"]
     assert entry["reason"].endswith("started again from update 0 without a resume point")
     assert "finish_request_cleared" not in entry and "removed" not in entry["reason"]
-    assert store.finish_request(rid) == req and again.finish_requested() == req
-    again.beat(1, 100)
+    assert store.finish_request(rid) == req
+    capsys.readouterr()
+    for u in range(1, 50):
+        again.beat(u, 100 * u)
+        assert again.finish_requested() is None, u
+    err = capsys.readouterr().err
+    assert err.count("waits until the run is back at 5000 environment steps") == 1
+    again.beat(50, 5000)
+    assert again.finish_requested() == req
     again.finish(end_reason="finish_requested")
     m = store.read_manifest(rid)
     assert m["status"] == "complete" and m["finish"]["reason"] == req["reason"]
-    assert m["finish"]["update"] == 1
+    assert (m["finish"]["update"], m["finish"]["env_steps"]) == (50, 5000)
+    v = store.validate(rid, write=False)
+    assert v.valid and not any(store.FINISH_REQUEST in w or "finish record" in w
+                               for w in v.warnings), (v.problems, v.warnings)
+    # The validator warns when a finish record has fewer steps than its
+    # request saw (a request edited to a higher count here).
+    _writable_run(d)
+    store.atomic_write_json(d / store.FINISH_REQUEST, {**req, "env_steps_at_request": 6000})
+    v = store.validate(rid, write=False)
+    assert v.valid and [w for w in v.warnings if "finish record" in w] == [
+        f"its finish record has 5000 environment steps, fewer than the 6000 its run had "
+        f"reached when jack asked at {req['time']} ({store.FINISH_REQUEST}: "
+        "env_steps_at_request): it finished below the progress the person saw"]
+    store.atomic_write_json(d / store.FINISH_REQUEST, req)
+    store.make_readonly(d)
+
+
+def test_a_request_made_while_a_takeover_trains_back_holds_the_attempts_count(
+        monkeypatch, tmp_path):
+    """Round 17 S1: a link that takes over from update 0 carries the most
+    the attempt reached (from the heartbeat its start overwrites) into its
+    own heartbeat (``attempt_update``, ``attempt_env_steps``), so a request
+    made while it trains back holds 5000, not the 2000 it is at. A run that
+    then ends on its own first (the end of its schedule here) records no
+    finish, and the validator warns that the request is left over. A start
+    out of planned carries nothing, and a request then has no count even
+    when the manifest holds an earlier attempt's steps; a request with no
+    count acts at once."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(50, 5000)
+    first.heartbeat.beat(force=True)
+    first.heartbeat.stop_thread()
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    again = store.TrainingHook(d)
+    again.start(cfg)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["update"], hb["env_steps"]) == (None, None)
+    assert (hb["attempt_update"], hb["attempt_env_steps"]) == (50, 5000)
+    again.beat(20, 2000)
+    again.heartbeat.beat(force=True)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["env_steps"], hb["attempt_env_steps"]) == (2000, 5000)
+    assert store.heartbeat_reached(rid)["env_steps"] == 5000
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (50, 5000)
+    again.beat(30, 3000)
+    assert again.finish_requested() is None
+    again.finish(end_reason="schedule_end")
+    m = store.read_manifest(rid)
+    assert (m["status"], m["end_reason"], m.get("finish")) == ("complete", "schedule_end",
+                                                               None)
+    v = store.validate(rid, write=False)
+    assert v.valid and any("is left over: the run ended complete without it" in w
+                           for w in v.warnings), v.warnings
+
+    # A new attempt: planned again, then a start from update 0.
+    other = "smoke--T0-toy-noxi-s8"
+    store.plan_run(other, "smoke", {"config": {"anything": 2}})
+    od = store.run_path(other)
+    hook = store.TrainingHook(od)
+    hook.start({"anything": 2})
+    hook.beat(40, 4000)
+    hook.heartbeat.beat(force=True)
+    hook.fail("RuntimeError: out of memory (test)")
+    assert store.read_manifest(other)["env_steps"] == 4000
+    store.plan_run(other, "smoke", {"config": {"anything": 2}}, reason="again (test)")
+    hook = store.TrainingHook(od)
+    hook.start({"anything": 2})
+    hb = json.loads((od / store.HEARTBEAT).read_text())
+    assert "attempt_env_steps" not in hb and hb["env_steps"] is None
+    assert store.read_manifest(other)["env_steps"] == 4000      # the earlier attempt's
+    req = store.request_finish(other, who="jack", reason="flat (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (None, None)
+    hook.beat(1, 100)
+    assert hook.finish_requested() == req
+    # A count that is not a count makes the file no request.
+    store.atomic_write_json(od / store.FINISH_REQUEST, {**req, "env_steps_at_request": "5k"})
+    with pytest.raises(store.StoreError, match="is not a finish request: its "
+                       "env_steps_at_request '5k' is not a count"):
+        store.finish_request(other)
+
+
+def test_a_resumed_run_ends_at_its_resume_point_or_trains_back_to_the_count(
+        monkeypatch, tmp_path):
+    """Round 17 S1: a request on a failed training holds the count its dead
+    link's heartbeat showed. The continuation from a resume point below that
+    count trains back to it before it ends the run; one from a resume point
+    at the count (a link exit writes both at the same update) ends it at
+    once, as round 15 did."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(50, 5000)
+    hook.heartbeat.beat(force=True)
+    resume = _resume_point(save, b"update 30")
+    hook.fail("RuntimeError: CUDA error (test)")
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert (req["status_at_request"], req["env_steps_at_request"]) == ("failed", 5000)
+    store.mark_resume(rid, "transient (test)")
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=30, env_steps=3000)
+    assert hook.finish_requested() is None
+    hook.beat(49, 4900)
+    assert hook.finish_requested() is None
+    hook.beat(50, 5000)
+    assert hook.finish_requested() == req
+    hook.link_done()                                       # a link exit at u50
+    nxt = store.TrainingHook(d)
+    nxt.start(cfg, resume_from=resume, update=50, env_steps=5000)
+    assert nxt.finish_requested() == req                   # no further update
+    nxt.finish(end_reason="finish_requested")
+    m = store.read_manifest(rid)
+    assert (m["finish"]["update"], m["finish"]["env_steps"]) == (50, 5000)
     assert store.validate(rid, write=False).valid
 
 

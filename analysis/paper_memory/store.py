@@ -1018,7 +1018,11 @@ def parent_changed_streak(m: Mapping) -> int:
     from before round 13, which has none, included), a superseded re-plan
     (a new attempt of the parent), or a person's re-plan beyond
     PARENT_CHANGED_LIMIT, whichever comes first. Note entries
-    (NOTE_ENTRIES) are passed over."""
+    (NOTE_ENTRIES) are passed over. A person's stop is an end with another
+    cause (``stopped``), so it ends the count as well: three parent_changed
+    ends, a stop, then one more parent_changed end give 1. That is
+    intended (round 17 N2): the stop and the re-plan or resume after it are
+    a person's logged actions, as a --beyond-limit re-plan is."""
     n = 0
     for e in reversed(m.get("history") or []):
         if any(e.get(k) for k in NOTE_ENTRIES):
@@ -3264,10 +3268,50 @@ def finish_refusal(contract_kind: str | None) -> str | None:
     return None
 
 
+def _count(v) -> int | None:
+    """A non-negative integer count, or None for anything else."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def heartbeat_reached(run: str | os.PathLike) -> dict | None:
+    """The most a training's current attempt has reached, as its heartbeat
+    says, or None when the heartbeat is missing, unreadable or holds no
+    count: ``update`` and ``env_steps``, from the heartbeat's own counts or
+    from the counts an earlier link of the attempt reached
+    (``attempt_update``, ``attempt_env_steps``, which TrainingHook.start
+    carries over), whichever has more environment steps; and the
+    heartbeat's ``time``, ``job`` and ``state``. Round 17 S1: a finish
+    request holds this count, and the run does not finish below it.
+
+    How fresh: the hook writes the heartbeat at its start and then at most
+    every ``every_s`` (HEARTBEAT_EVERY_S, 120 s), from the update loop or
+    from its thread, so while the trainer lives the count is at most
+    ``every_s`` behind the live one, and never ahead of it. After the
+    trainer dies the file keeps its last count. The write is a rename, so
+    the file is never half written. A start out of planned (a new attempt)
+    writes a heartbeat with no count."""
+    try:
+        hb = json.loads((run_path(run) / HEARTBEAT).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(hb, dict):
+        return None
+    pairs = [(_count(hb.get(u)), _count(hb.get(s)))
+             for u, s in (("update", "env_steps"), ("attempt_update", "attempt_env_steps"))]
+    pairs = [p for p in pairs if p[1] is not None]
+    if not pairs:
+        return None
+    update, steps = max(pairs, key=lambda p: p[1])
+    return {"update": update, "env_steps": steps, "time": hb.get("time"),
+            "job": hb.get("job"), "state": hb.get("state")}
+
+
 def finish_request(run: str | os.PathLike) -> dict | None:
     """The finish request in run ``run``'s directory (``request_finish``),
-    or None. StoreError for a file that is not a request; an OSError other
-    than a missing file is the caller's."""
+    or None. StoreError for a file that is not a request (it needs
+    FINISH_FIELDS as text, and an ``env_steps_at_request`` that is a
+    non-negative integer when it is set); an OSError other than a missing
+    file is the caller's."""
     p = run_path(run) / FINISH_REQUEST
     try:
         text = p.read_text()
@@ -3281,6 +3325,10 @@ def finish_request(run: str | os.PathLike) -> dict | None:
             isinstance(rec.get(k), str) and rec[k].strip() for k in FINISH_FIELDS):
         raise StoreError(f"{p} is not a finish request: it needs {list(FINISH_FIELDS)} "
                          "as text")
+    steps = rec.get("env_steps_at_request")
+    if steps is not None and _count(steps) is None:
+        raise StoreError(f"{p} is not a finish request: its env_steps_at_request "
+                         f"{steps!r} is not a count of environment steps")
     return rec
 
 
@@ -3288,22 +3336,32 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     """A person decides that training ``run_id`` ends early, complete, with
     testable checkpoints (`pm finish RUN --reason TEXT`, B7 round 17); return
     the request. Writes FINISH_REQUEST into the run directory: who, why, when
-    (UTC), the account and host that wrote it, the Slurm job if any, and the
-    run's status and environment steps at the request.
+    (UTC), the account and host that wrote it, the Slurm job if any, the
+    run's status, and the most its current attempt has reached as its
+    heartbeat says (``heartbeat_reached``): ``update_at_request`` and
+    ``env_steps_at_request``, None when the heartbeat holds no count (the
+    trainer is at update 0, so no progress can be lost), and
+    ``heartbeat_at_request`` (the heartbeat's time, job and state).
 
-    A running training ends at its next update boundary: it writes its
-    resume point and navigate_final.pt and ends complete, as --stop_at_gate_n
-    ends it (train_navigate). On a training between links, or a failed or
-    killed one that is resumed later (``mark_resume``), the request waits:
-    the next link that continues the run from its resume point ends it at
-    once, with no further update. A start from update 0 out of planned (a
-    fresh plan, or a re-plan with no resume point) removes the request, and
-    its history entry keeps it (``finish_request_cleared``). A link that
-    takes over a running training from update 0 (its last link died before
-    a resume point) keeps it, and that link ends the run at its first update
-    boundary (round 16 item 4). A request ends the run only if the trainer
-    acts on it: a run that ends on its own records no finish (round 16
-    item 3).
+    The trainer ends the run at the first update boundary where its
+    environment steps reach ``env_steps_at_request`` (at once when it is
+    None): it writes its resume point and navigate_final.pt and ends
+    complete, as --stop_at_gate_n ends it (train_navigate). So the run never
+    finishes below the progress the person saw (round 17 S1). A running
+    training past the count ends at its next update boundary. On a training
+    between links, or a failed or killed one that is resumed later
+    (``mark_resume``), the request waits: the next link that continues the
+    run ends it as soon as it is at the count, with no further update if its
+    resume point is there already. A link that takes over a running
+    training from update 0 (its last link died before a resume point) keeps
+    the request (round 16 item 4) and trains back to the count before it
+    ends the run. A start from update 0 out of planned (a fresh plan, or a
+    re-plan with no resume point) is a new attempt: it removes the request,
+    and its history entry keeps it (``finish_request_cleared``). A request
+    ends the run only if the trainer acts on it: a run that ends on its own
+    first (its last step target, its budget, its gate, the end of its
+    schedule) records no finish (round 16 item 3), and the validator warns
+    that the request is left over.
 
     Refuses: a run that is not a training; an empty ``who`` or ``reason``; a
     planned training (nothing to finish) or a complete one; a training whose
@@ -3330,10 +3388,18 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     if old is not None:
         raise StoreError(f"{rid} already has a finish request, by {old['who']} at "
                          f"{old['time']}: {old['reason']}")
+    # Round 17 S1: the count comes from the heartbeat, not the manifest,
+    # which holds the count at the run's last status move (None after a
+    # start from update 0, and an earlier attempt's after a fresh start).
+    hb = heartbeat_reached(d)
     rec = {"run_id": rid, "who": who.strip(), "reason": reason.strip()[:2000],
            "time": now_iso(), "written_by": _who(),
            "job": os.environ.get("SLURM_JOB_ID") or None,
-           "status_at_request": m["status"], "env_steps_at_request": m.get("env_steps")}
+           "status_at_request": m["status"],
+           "update_at_request": None if hb is None else hb["update"],
+           "env_steps_at_request": None if hb is None else hb["env_steps"],
+           "heartbeat_at_request": None if hb is None else {
+               k: hb[k] for k in ("time", "job", "state")}}
     atomic_write_json(d / FINISH_REQUEST, rec)
     return rec
 
@@ -3400,17 +3466,29 @@ def _finish_problems(d: Path, m: Mapping) -> list[str]:
 
 def _finish_warnings(d: Path, m: Mapping) -> list[str]:
     """A finish request in a complete training that ended without it: it
-    ended on its own (or the request came after its last update)."""
-    if m.get("status") != "complete" or m.get("finish") is not None:
+    ended on its own (or the request came after its last update). A finish
+    record with fewer environment steps than its request's
+    ``env_steps_at_request``: the run finished below the progress the
+    person saw (round 17 S1)."""
+    if m.get("status") != "complete":
         return []
+    fin = m.get("finish")
     try:
         req = finish_request(d)
     except StoreError as exc:
-        return [str(exc)]
+        return [] if fin is not None else [str(exc)]       # a record: _finish_problems
     if req is None:
         return []
-    return [f"{FINISH_REQUEST} by {req['who']} at {req['time']} is left over: the run "
-            "ended complete without it"]
+    if fin is None:
+        return [f"{FINISH_REQUEST} by {req['who']} at {req['time']} is left over: the run "
+                "ended complete without it"]
+    want, got = req.get("env_steps_at_request"), _count(fin.get("env_steps"))
+    if want is not None and got is not None and got < want:
+        return [f"its finish record has {got} environment steps, fewer than the {want} its "
+                f"run had reached when {req['who']} asked at {req['time']} "
+                f"({FINISH_REQUEST}: env_steps_at_request): it finished below the progress "
+                "the person saw"]
+    return []
 
 
 def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
@@ -4447,6 +4525,8 @@ class TrainingHook:
         # the sha256 of each unreadable request file already recorded.
         self._finish: dict | None = None
         self._unreadable_seen: set[str] = set()
+        # Whether this hook said that a request waits for its count.
+        self._finish_wait_said = False
 
     @property
     def open(self) -> bool:
@@ -4774,6 +4854,16 @@ class TrainingHook:
             self.update = self.heartbeat.latest["update"] = int(update)
         if env_steps is not None:
             self.env_steps = self.heartbeat.latest["env_steps"] = int(env_steps)
+        # Round 17 S1: a start that is no new attempt (a continuation, a
+        # resume, a takeover from update 0) carries over the most the
+        # attempt's earlier links reached, read from the heartbeat this
+        # start overwrites, so a finish request made while this link trains
+        # back still holds that count (heartbeat_reached). A start out of
+        # planned is a new attempt and carries nothing.
+        reached = heartbeat_reached(self.run_dir) if m["status"] != "planned" else None
+        if reached is not None:
+            self.heartbeat.latest.update(attempt_update=reached["update"],
+                                         attempt_env_steps=reached["env_steps"])
         self.heartbeat.beat(force=True, state="running")
         self.heartbeat.start_thread()
 
@@ -4859,7 +4949,13 @@ class TrainingHook:
         entry at the current status, ``finish_request_unreadable``, with the
         error and the file's first 500 characters), and reads as no request.
         The next call reads the file again, so a person can write a good
-        request over it."""
+        request over it.
+
+        A request acts only once this run's environment steps (the last
+        ``beat``, or the counters ``start`` got) reach its
+        ``env_steps_at_request``, the most the attempt had reached when the
+        person asked (round 17 S1); until then this returns None, and says so
+        once. A request with no count acts at once."""
         if self._finish is None:
             try:
                 self._finish = finish_request(self.run_dir)
@@ -4868,7 +4964,18 @@ class TrainingHook:
                       "trying again at the next update", file=sys.stderr, flush=True)
             except StoreError as exc:
                 self._unreadable_request(exc)
-        return self._finish
+        if self._finish is None:
+            return None
+        want = self._finish.get("env_steps_at_request")
+        if want is None or (self.env_steps is not None and self.env_steps >= want):
+            return self._finish
+        if not self._finish_wait_said:
+            self._finish_wait_said = True
+            print(f"pm: a finish request (by {self._finish['who']} at "
+                  f"{self._finish['time']}) waits until the run is back at {want} "
+                  f"environment steps, where it was when the request was made; it is at "
+                  f"{self.env_steps}", file=sys.stderr, flush=True)
+        return None
 
     def _unreadable_request(self, exc: StoreError) -> None:
         """Print and record (once per content) a finish request file that is
@@ -4934,12 +5041,13 @@ class TrainingHook:
         req = self.finish_requested() if end_reason == FINISH_END_REASON else None
         if end_reason == FINISH_END_REASON and req is None:
             # The trainer reads the request through this hook, which keeps
-            # it once read, so this end reason came without one: the run
-            # ends complete with end reason finish_requested and no finish
-            # record, and the log says so.
+            # it once read and gives it only at its count, so this end
+            # reason came without one: the run ends complete with end reason
+            # finish_requested and no finish record, and the log says so.
             print(f"pm: {m['run_id']} ended on a finish request, but "
-                  f"{self.run_dir / FINISH_REQUEST} holds no request now; it ends "
-                  "complete without a finish record", file=sys.stderr, flush=True)
+                  f"{self.run_dir / FINISH_REQUEST} holds no request now, or none at "
+                  f"{self.env_steps} environment steps; it ends complete without a finish "
+                  "record", file=sys.stderr, flush=True)
         # No thread beat may land while the move makes the directory
         # read-only; the heartbeat says complete only once the run is.
         self.heartbeat.stop_thread()
