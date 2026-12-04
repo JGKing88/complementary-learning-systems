@@ -845,7 +845,8 @@ KILL_LIMIT = 6
 #                   the trainer stopped before its finish without one.
 #   refused         a check refused the run after it was planned: a store or
 #                   contract check, a preflight's SystemExit with its
-#                   message, or a
+#                   message, an error whose class declares end_cause =
+#                   "refused" (lifetime_ppo.GPUMemoryError), or a
 #                   protocol run's move to running refused START_REFUSALS
 #                   times in a row and once more (refuse_start).
 #   parent_retired  its parent retired the checkpoint it read, or is itself
@@ -888,12 +889,19 @@ def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
     ``retired_rename``; any other StoreError, a ContractError, and a
     SystemExit with a nonzero code or a message (a preflight's refusal)
     ``refused``; SystemExit 0 or None before the run finished, and any
-    other error, ``raised``. A caller with errors of its own (the protocol
-    driver's ProtocolError) maps those first."""
+    other error, ``raised``. An error whose class declares its cause, a
+    class attribute ``end_cause`` naming one of END_CAUSES, gets that cause
+    (round 14 item 13: B16's lifetime_ppo.GPUMemoryError, a preflight
+    refusal raised before the store claim, declares ``refused``; the store
+    imports nothing of hopfield_nav for it). A caller with errors of its
+    own (the protocol driver's ProtocolError) maps those first."""
     if exc is None:
         return "signal" if status == "killed" else "raised"
     if isinstance(exc, KeyboardInterrupt):
         return "signal"
+    declared = getattr(type(exc), "end_cause", None)
+    if isinstance(declared, str) and declared in END_CAUSES:
+        return declared
     if isinstance(exc, ParentRetired):
         return "parent_retired"
     if isinstance(exc, ParentChanged):

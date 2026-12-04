@@ -75,6 +75,11 @@ GPU_MARGIN = 0.10
 class GPUMemoryError(RuntimeError):
     """The GPU has less memory than the PPO run needs."""
 
+    # A preflight refusal, raised before the run's store claim: the paper
+    # memory store's end_cause_of reads this attribute and records the end as
+    # "refused", not "raised" (a code error).
+    end_cause = "refused"
+
 RECORD_NAME = "lifetime_ppo.jsonl"
 
 # PPO's own statistics (updates/ppo.py ``stats``) the record keeps.

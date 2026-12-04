@@ -4986,8 +4986,24 @@ def test_end_cause_of_maps_an_error_to_its_cause():
     parent_changed (round 14 item 10);
     RetiredRenameFailed retired_rename; any other StoreError, a
     ContractError and a SystemExit with a code or message refused; a
-    SystemExit 0 or None, and any other error, raised."""
+    SystemExit 0 or None, and any other error, raised. Round 14 item 13: an
+    error whose class declares ``end_cause`` (one of END_CAUSES) gets it, so
+    B16's lifetime_ppo.GPUMemoryError, a preflight refusal, is refused, in
+    the store and in B6's driver; a declared name outside END_CAUSES is
+    ignored."""
+    from hopfield_nav.training import lifetime_ppo
+
+    from analysis.paper_memory import protocol
+
+    class Declared(RuntimeError):
+        end_cause = "refused"
+
+    class Unknown(RuntimeError):
+        end_cause = "a cause the store does not know"
+
     cases = [(None, "killed", "signal"), (None, "failed", "raised"),
+             (lifetime_ppo.GPUMemoryError("guard"), "failed", "refused"),
+             (Declared("d"), "failed", "refused"), (Unknown("u"), "failed", "raised"),
              (KeyboardInterrupt(), "killed", "signal"),
              (store.ParentRetired("p"), "failed", "parent_retired"),
              (store.ParentChanged("p"), "failed", "parent_changed"),
@@ -5002,6 +5018,8 @@ def test_end_cause_of_maps_an_error_to_its_cause():
     for exc, status, want in cases:
         got = store.end_cause_of(exc, status)
         assert got == want and got in store.END_CAUSES, (exc, status, got)
+    assert protocol.end_cause_of(lifetime_ppo.GPUMemoryError("guard")) == "refused"
+    assert lifetime_ppo.GPUMemoryError.end_cause == "refused"
 
 
 def _replan_fields(run):
