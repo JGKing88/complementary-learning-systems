@@ -236,6 +236,17 @@ block in `config.py` with a comment naming the build, and keep edits to
   SIGTERM and SIGINT and `protocol.end_cause_of(exc)` otherwise (a
   ProtocolError is `refused`). The store's own ends: ParentRetired at the
   move to complete and at a fork's next link are `parent_retired`.
+- B6's driver ignores every SIGTERM after the first (round 13 item 4).
+  `protocol._sigterm_handler` replaces `_on_sigterm`: the first SIGTERM
+  raises `_Killed`, and any later one, or any signal once the driver has
+  begun writing the run's end (killed, failed or complete), is counted and
+  ignored, so the write finishes. The driver then exits 143 with the
+  manifest killed; a signal that lands after `execute` restored the old
+  handler kills the process with the record already written. Tested on the
+  real driver (`protocol.execute` in a subprocess): a second SIGTERM sent
+  while it writes "killed" (exit 1 and a running manifest before the fix),
+  and 8 trials of two SIGTERMs 0 to 50 ms apart (slow). B7's fake driver
+  should copy the new handler.
 - The limit binds automated resubmissions. Past it the run is reported, and
   a person who read the report may go on with an explicit override:
   `pm resume RUN --reason TEXT --beyond-limit`
