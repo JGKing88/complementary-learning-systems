@@ -537,6 +537,36 @@ learners and records are in its module docstring.
   The decode pretraining's beat passes `decode_step`, the Adam step just
   taken, at every step. Proposed §0.4 row: none (a record the watchdog
   reads; no decision).
+- One patchable Slurm call in the store (round 15 item 4). `store.slurm_run`
+  (cmd, input, timeout; the signature of `launcher.slurm_run`) runs every
+  Slurm command the store runs, which is squeue in `_squeue_states`. The
+  store does not import the launcher, so the two functions stay separate.
+  The tests' conftest replaces `store.slurm_run` with a stub that raises
+  `SlurmCalledInTest`, not an OSError, which `_squeue_states` would read as
+  "squeue failed". A test that needs an answer stubs `store.slurm_run` or
+  `store._squeue_states`. Child processes are not covered; their tests put
+  a fake squeue on PATH. B8 round 4 adds a stub for `launcher.slurm_run`
+  and a guard (`_store_stays_temporary`) to the same conftest; whichever
+  lands second merges the two by hand. Proposed §0.4 row: none.
+- The k10pass per-update record (round 15 item 7). B14's protocol schedule
+  k10pass (`--30xk10pass--p0`, `protocol.run_k10pass`) has no per-update
+  evaluation: each new arena gets `trials_per_new_arena` trials and then
+  `k` trials, and every row of the record is one trial. The store took
+  B14's three replacements (`CHANGES` in `b14_store_proposal.py` on
+  pm-B14-ictx-adapter at 5c83052) verbatim. `record_dims` gives such a run
+  `per_update_eval` False, `block_sizes` [trials_per_new_arena + k] per
+  arena and T their sum. `record_problems` takes `per_update_eval` and
+  `block_sizes`, checks that the blocks add up to T, and with no per-update
+  evaluation requires every eval entry to hold its fill (`arrived` is all
+  False). The record's shape is B14's, unchanged. With B14's files in a
+  scratch tree on this branch, test_b14_store.py gives 15 passed; before
+  the change its strict xfail held. test_store's
+  `test_a_k10pass_per_update_record_has_a_row_per_trial_and_no_evaluation`
+  fails with the change reverted. When B14 rebases, it drops
+  `b14_store_proposal.py` and the xfail, and adds its `ictx` line to the
+  launcher's DRIVERS by hand, since its launcher hunk does not apply to
+  B7 round 16's launcher. Proposed §0.4 row: none (B14's schedule; the
+  store only reads its record).
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time

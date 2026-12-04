@@ -1414,7 +1414,7 @@ def test_start_refuses_while_another_job_may_still_train_the_run(monkeypatch):
 
 
 class _Squeue:
-    """Stands in for subprocess.run(["squeue", ...]): each call takes the next
+    """Stands in for store.slurm_run(["squeue", ...]): each call takes the next
     answer, a (returncode, stdout, stderr) triple or an exception to raise."""
 
     def __init__(self, *answers):
@@ -1442,29 +1442,30 @@ def test_squeue_lists_an_ended_job_for_minutes_and_that_reads_as_gone(monkeypatc
     import subprocess
     monkeypatch.setattr(store, "SQUEUE_RETRY_S", 0.0)
     for state in ENDED:
-        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, f"111 {state}\n", "")))
+        monkeypatch.setattr(store, "slurm_run", _Squeue((0, f"111 {state}\n", "")))
         assert store._slurm_job_alive("111") is False, state
     for state in LIVE:
-        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, f"111 {state}\n", "")))
+        monkeypatch.setattr(store, "slurm_run", _Squeue((0, f"111 {state}\n", "")))
         assert store._slurm_job_alive("111") is True, state
     for answer in ((0, "", ""),
                    (1, "", "slurm_load_jobs error: Invalid job id specified\n")):
-        monkeypatch.setattr(store.subprocess, "run", _Squeue(answer))
+        monkeypatch.setattr(store, "slurm_run", _Squeue(answer))
         assert store._slurm_job_alive("111") is False, answer
     # squeue fails once, then answers: asked twice.
     sq = _Squeue(subprocess.TimeoutExpired("squeue", 30), (0, "111 RUNNING\n", ""))
-    monkeypatch.setattr(store.subprocess, "run", sq)
+    monkeypatch.setattr(store, "slurm_run", sq)
     assert store._slurm_job_alive("111") is True and sq.calls == 2
     # squeue fails twice: it cannot tell.
     sq = _Squeue((1, "", "slurm_load_jobs error: Socket timed out\n"), OSError("no squeue"))
-    monkeypatch.setattr(store.subprocess, "run", sq)
+    monkeypatch.setattr(store, "slurm_run", sq)
     assert store._slurm_job_alive("111") is None and sq.calls == 2
     assert store._slurm_job_alive(None) is None
 
 
 class _NoGPU:
     """Stands in for store._GPU, so a heartbeat on a GPU node does not call
-    nvidia-smi through the subprocess.run a test has stubbed for squeue."""
+    nvidia-smi in a test about squeue (squeue's answers come from a
+    stubbed store.slurm_run since round 15 item 4)."""
 
     def name(self):
         return None
@@ -1476,8 +1477,8 @@ class _NoGPU:
 def test_a_quick_resubmission_after_the_job_ended_starts(monkeypatch):
     """The watchdog's cancel-and-resubmit: the old job's heartbeat says
     running a minute ago, and squeue still lists the job as CANCELLED. The
-    GPU sampler is stubbed (round 13 item 5): on a GPU node it calls
-    nvidia-smi through the stubbed subprocess.run, which takes only squeue."""
+    GPU sampler is stubbed (round 13 item 5), so a GPU node runs no
+    nvidia-smi here."""
     import time
     monkeypatch.setattr(store, "_GPU", _NoGPU)
     contract.install()
@@ -1489,7 +1490,7 @@ def test_a_quick_resubmission_after_the_job_ended_starts(monkeypatch):
         "unix": time.time() - 60, "every_s": 120.0, "state": "running", "job": "111"})
     monkeypatch.setenv("SLURM_JOB_ID", "222")
     for state, busy in (("RUNNING", True), ("CANCELLED", False)):
-        monkeypatch.setattr(store.subprocess, "run", _Squeue((0, f"111 {state}\n", "")))
+        monkeypatch.setattr(store, "slurm_run", _Squeue((0, f"111 {state}\n", "")))
         hook = store.TrainingHook(d)
         if busy:
             with pytest.raises(store.RunBusy):
@@ -1533,13 +1534,13 @@ def test_an_array_tasks_squeue_line_is_its_own(monkeypatch):
     """Item 7: ``squeue -j`` with an array's base id lists every task; only
     the line whose %A is the job counts."""
     lines = "111 RUNNING\n112 COMPLETED\n113 PENDING\n"
-    monkeypatch.setattr(store.subprocess, "run", _Squeue((0, lines, "")))
+    monkeypatch.setattr(store, "slurm_run", _Squeue((0, lines, "")))
     assert store._squeue_states("112") == ["COMPLETED"]
-    monkeypatch.setattr(store.subprocess, "run", _Squeue((0, lines, "")))
+    monkeypatch.setattr(store, "slurm_run", _Squeue((0, lines, "")))
     assert store._slurm_job_alive("112") is False
-    monkeypatch.setattr(store.subprocess, "run", _Squeue((0, "111 COMPLETED\n112 RUNNING\n", "")))
+    monkeypatch.setattr(store, "slurm_run", _Squeue((0, "111 COMPLETED\n112 RUNNING\n", "")))
     assert store._slurm_job_alive("111") is False
-    monkeypatch.setattr(store.subprocess, "run", _Squeue((0, "1110 RUNNING\n", "")))
+    monkeypatch.setattr(store, "slurm_run", _Squeue((0, "1110 RUNNING\n", "")))
     assert store._squeue_states("111") == []
 
 
@@ -5396,6 +5397,39 @@ def test_the_teardown_walks_the_temporary_store_whatever_a_test_undoes(pm_root):
     del os.environ["PM_ROOT"]
     with pytest.raises(paths.RealStoreUnderTest):
         paths.root()
+
+
+def test_a_k10pass_per_update_record_has_a_row_per_trial_and_no_evaluation():
+    """Round 15 item 7 (B14's change, adopted as written): a k10pass run
+    (10 trials in each new arena, then one pass over the earlier ones)
+    writes one per_update row per trial, trials_per_new_arena + k in block
+    k, and has no per-update evaluation, so every eval entry holds its fill
+    value. record_dims says so and record_problems checks it; a numbered
+    schedule is unchanged."""
+    contract.install()
+    m = {"n_arenas": 3, "schedule": "k10pass", "config": {"trials_per_new_arena": 2}}
+    dims = store.record_dims(m)
+    assert (dims["T"], dims["block_sizes"], dims["per_update_eval"], dims["schedule"]) == (
+        9, [2, 3, 4], False, None)
+    rec = store.empty_record(store.PER_UPDATE, 3, T=9)
+    rec["block"][:] = np.repeat(np.arange(3), [2, 3, 4])
+    rec["store_reached"][:] = True
+    rec["store_steps"][:] = 50
+    rec["store_stored"][:] = True
+    rec["store_start_cell"][:] = [3, 4]
+    assert store.record_problems(store.PER_UPDATE, rec, **dims) == []
+    bad = {k: v.copy() for k, v in rec.items()}
+    bad["block"][:] = np.repeat(np.arange(3), 3)
+    assert any("blocks must hold [2, 3, 4] updates" in p
+               for p in store.record_problems(store.PER_UPDATE, bad, **dims))
+    bad = {k: v.copy() for k, v in rec.items()}
+    bad["eval_steps"][4, 0] = 12                    # an evaluation the schedule has not
+    assert any("eval_steps must hold -1" in p
+               for p in store.record_problems(store.PER_UPDATE, bad, **dims))
+    numbered = store.record_dims({"n_arenas": 3, "schedule": 2, "config": {}})
+    assert numbered["per_update_eval"] is True and numbered["block_sizes"] is None
+    assert store.record_problems(store.PER_UPDATE, synthetic_per_update(3, 2),
+                                 **numbered) == []
 
 
 def test_the_hook_records_the_cause_of_the_error_in_hand():
