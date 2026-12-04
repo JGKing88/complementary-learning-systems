@@ -16,7 +16,13 @@ before start; ``crash``, SIGKILL itself after start; ``parent-retired``, end
 failed as the store ends a paper run whose parent retired its file during the
 run, ``store.ParentRetired``, which a smoke run never meets), ``--fake-gpu`` (a small
 matrix product on the GPU every update, so a smoke shows the GPU is reached),
-``--fake-blockend`` (block-end episodes per arena, 4 by default).
+``--fake-blockend`` (block-end episodes per arena, 4 by default),
+``--fake-kill-delay`` (seconds it waits after SIGTERM before it writes its
+killed record, so a second SIGTERM can land while it does, as Slurm's and
+the worker's can), ``--fake-planned`` (a run already planned is run as its
+manifest stands, without planning it: B6's plan of a run the launcher
+planned with the same config is a no-op, and the fake cannot build a paper
+run's config, so this lets a test run a paper protocol run to its end).
 
     python -m analysis.paper_memory.tests.fake_driver --run-id smoke--T0-fake-noxi-s0@u0--2x3--p0 \\
         --checkpoint <file> --stream 0 --protocol-seed 0 --n-arenas 2 --episodes 3
@@ -53,6 +59,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--fake-mode", choices=("ok", "fail", "refuse", "crash", "parent-retired"), default="ok")
     p.add_argument("--fake-gpu", action="store_true")
     p.add_argument("--fake-blockend", type=int, default=4)
+    p.add_argument("--fake-kill-delay", type=float, default=0.0)
+    p.add_argument("--fake-planned", action="store_true")
     return p
 
 
@@ -130,7 +138,8 @@ def main(argv=None) -> int:
                          protocol_seed=a.protocol_seed, n_arenas=a.n_arenas,
                          episodes=a.episodes, driver_args=extra)
     rid = store.parse_run_id(a.run_id)
-    if store.manifest_path(a.run_id).exists():
+    planned = store.manifest_path(a.run_id).exists()
+    if planned:
         old = store.read_manifest(a.run_id)
         if old["status"] in store.STOPPED:
             # B6 (round 3): a failed or killed run is never planned again by
@@ -138,7 +147,8 @@ def main(argv=None) -> int:
             print(f"fake driver: {a.run_id} is {old['status']}; not planned again here",
                   file=sys.stderr)
             return 2
-    store.plan_run(a.run_id, rid.kind, fields)
+    if not (a.fake_planned and planned):
+        store.plan_run(a.run_id, rid.kind, fields)
     if a.fake_mode == "refuse":
         print("fake driver: refusing before start", file=sys.stderr)
         return 2
@@ -185,6 +195,8 @@ def main(argv=None) -> int:
             raise store.ParentRetired(f"{a.run_id} did not end complete: {why}")
         m = store.set_status(d, "complete", env_steps=steps)
     except _Killed as exc:
+        if a.fake_kill_delay:
+            time.sleep(a.fake_kill_delay)
         store.set_status(d, "killed", reason=str(exc), env_steps=steps)
         return 143
     except BaseException as exc:

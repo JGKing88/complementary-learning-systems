@@ -13,7 +13,13 @@ torch checkpoint. ``--link_after N`` ends each link after N updates;
 update U only the first time (a marker file in the save_dir remembers it);
 ``--die_at U`` writes the resume file at update U and then SIGKILLs itself,
 as a node failure would end a link; ``--bad_bytes 1`` prints a line that is
-not UTF-8.
+not UTF-8. As train_navigate, ``--resume_every N`` writes the resume file
+every N updates and ``--exit_before_slurm_end_min M`` ends the link (resume
+file, LINK_DONE) after the first update that finishes with less than M
+minutes before SLURM_JOB_END_TIME (off when that is unset); ``--update_s S``
+makes each update take S seconds. With PM_FAKE_TRAINER_BUSY=1 in its
+environment the store's start refuses it (RunBusy), as when another job
+holds the run.
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ import json
 import os
 import signal
 import sys
+import time
 from dataclasses import dataclass
 
 from analysis.paper_memory import store
@@ -37,6 +44,7 @@ class FakeConfig:
     transient_fail_at: int = 0
     die_at: int = 0
     bad_bytes: int = 0
+    update_s: float = 0.0
     save_dir: str | None = None
     pm_run_dir: str | None = None
     device: str = "cpu"
@@ -52,7 +60,8 @@ def _parser() -> argparse.ArgumentParser:
     for f in dataclasses.fields(FakeConfig):
         typ = {"seed": int, "updates": int, "link_after": int, "fail_at": int, "bad_bytes": int,
                "transient_fail_at": int, "die_at": int,
-               "resume_every": int, "exit_before_slurm_end_min": float}.get(f.name, str)
+               "resume_every": int, "exit_before_slurm_end_min": float,
+               "update_s": float}.get(f.name, str)
         p.add_argument(f"--{f.name}", type=typ, default=None)
     p.add_argument("--continue_from", default=None)
     return p
@@ -76,16 +85,35 @@ def build_run(argv):
 
 
 def _write_resume(cfg: FakeConfig, u: int) -> None:
+    # Atomically, as hopfield_nav/training/resume.py's save: a new file
+    # renamed over the old.
     rdir = os.path.join(cfg.save_dir, "resume")
     os.makedirs(rdir, exist_ok=True)
-    with open(os.path.join(rdir, "latest.pt"), "w") as f:
+    tmp = os.path.join(rdir, f".latest.pt.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
         f.write(json.dumps({"config": dataclasses.asdict(cfg), "update": u}))
+    os.replace(tmp, os.path.join(rdir, "latest.pt"))
+
+
+def _link_end(cfg: FakeConfig) -> float | None:
+    """SLURM_JOB_END_TIME when --exit_before_slurm_end_min is given and the
+    time is in the future; None otherwise (the link exit is off)."""
+    if cfg.exit_before_slurm_end_min is None:
+        return None
+    try:
+        t = float(os.environ.get("SLURM_JOB_END_TIME") or "nan")
+    except ValueError:
+        return None
+    return t if t == t and t > time.time() else None
 
 
 def main(argv=None) -> int:
     cfg, _, args, resume = build_run(argv)
     hook = store.TrainingHook.for_dir(cfg.pm_run_dir)
+    link_end = _link_end(cfg)
     try:
+        if os.environ.get("PM_FAKE_TRAINER_BUSY") == "1":
+            raise store.RunBusy("fake trainer: another job holds the run (test)")
         start = resume["update"] if resume else 0
         hook.start(dataclasses.asdict(cfg), resume_from=args.continue_from,
                    update=start if resume else None,
@@ -97,6 +125,8 @@ def main(argv=None) -> int:
             sys.stdout.buffer.write(b"fake trainer: bytes that are not UTF-8: \xff\xfe\x80\n")
             sys.stdout.buffer.flush()
         for u in range(start + 1, cfg.updates + 1):
+            if cfg.update_s:
+                time.sleep(cfg.update_s)
             hook.beat(u, 100 * u)
             print(f"  u{u}", flush=True)
             if cfg.fail_at == u:
@@ -116,12 +146,16 @@ def main(argv=None) -> int:
                 hook.finish()
                 print(f"TRAINING_DONE reason=schedule_end u={u}", flush=True)
                 return 0
-            if u - start >= cfg.link_after:
+            timed = (link_end is not None
+                     and link_end - time.time() < 60.0 * cfg.exit_before_slurm_end_min)
+            if u - start >= cfg.link_after or timed:
                 _write_resume(cfg, u)
                 hook.mark_link_exit()
                 hook.link_done()
                 print(f"LINK_DONE u={u}", flush=True)
                 return 0
+            if cfg.resume_every and u % cfg.resume_every == 0:
+                _write_resume(cfg, u)
     except BaseException as exc:
         # As train_navigate's main: RunBusy (ResumeRequired included) leaves
         # the manifest as it is.
