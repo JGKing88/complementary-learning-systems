@@ -785,8 +785,9 @@ def k10pass_store_problems(fields: dict) -> list[str]:
     (``k10pass_trials``) and every eval entry at its fill value. The store
     checks it as ``store.write_record`` checks the real record, with
     ``store.record_problems`` under ``store.record_dims`` of the fields. A
-    driver's plan calls this so that a store without the k10pass change
-    (tests/b14_store_proposal.py) refuses the run before its GPU time."""
+    driver's plan calls this so that a record the store would refuse at the
+    run's end (a store without B4/B5 round 15's k10pass change, or a later
+    change to either side) refuses the run before its GPU time."""
     K = int(fields["n_arenas"])
     k = int((fields.get("config") or {}).get("trials_per_new_arena",
                                              K10PASS_TRIALS_PER_NEW_ARENA))

@@ -96,11 +96,10 @@ from typing import Any
 import numpy as np
 import torch
 
-from . import contract, paths, store, testsets
+from . import contract, paths, store, testsets, xi_tables
 from . import protocol as P
 from .agenthash_adapter import sample_actions
-from .inweights_adapter import (StateDigest, _end_if_parent_changed_since_plan,
-                                _state_items_policy, flatten_rnns)
+from .inweights_adapter import StateDigest, flatten_rnns, state_items_policy
 from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
 
 ADAPTER_VERSION = 1
@@ -344,26 +343,6 @@ def weights_digest(module: torch.nn.Module) -> str:
     return h.hexdigest()
 
 
-def check_xi_scaffold(cfg, tables) -> None:
-    """The xi tables were built from the scaffold the checkpoint's config
-    names: ``xi_tables._scaffold_of(cfg)`` equals the tables'
-    ``meta["scaffold"]`` on every ``xi_tables.SCAFFOLD_KEYS`` key (round 2,
-    S1). Raises ``protocol.ProtocolError`` naming every difference."""
-    from . import xi_tables
-
-    want = xi_tables._scaffold_of(cfg)
-    have = (getattr(tables, "meta", None) or {}).get("scaffold")
-    if not isinstance(have, dict):
-        raise P.ProtocolError("the xi tables record no scaffold settings (meta['scaffold']), "
-                              "so nothing shows they fit the checkpoint")
-    diff = {k: (have.get(k), want[k]) for k in xi_tables.SCAFFOLD_KEYS
-            if store.canonical_json(have.get(k)) != store.canonical_json(want[k])}
-    if diff:
-        raise P.ProtocolError("the xi tables were built from other scaffold settings than "
-                              "the checkpoint's config names, as (tables, checkpoint): "
-                              f"{diff}")
-
-
 def _module_scalars(module: torch.nn.Module) -> list:
     """The plain scalar attributes of every submodule (the polar head's
     spread clamps and speed range live there, outside the state dict)."""
@@ -437,7 +416,7 @@ class InContextAdapter(Adapter):
 
     def fingerprint(self) -> str:
         tensors, scalars = [], []
-        _state_items_policy(self.policy, tensors, scalars)
+        state_items_policy(self.policy, tensors, scalars)
         tensors.append(("state.h", self.h))
         scalars += _module_scalars(self.policy)
         scalars.append(("adapter", self.block, self.n_store, self.n_state_steps))
@@ -632,9 +611,8 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
             raise P.ProtocolError(
                 f"{run_id}: the store refuses the per_update record a {P.K10PASS} run "
                 "writes (one row per trial, no per-update evaluation), so the run would "
-                "fail at its end, after its GPU time. It needs the store change in "
-                "analysis/paper_memory/tests/b14_store_proposal.py (B4/B5). The store "
-                "says:\n  " + "\n  ".join(problems))
+                "fail at its end, after its GPU time. The store says:\n  "
+                + "\n  ".join(problems))
     return fields, parent
 
 
@@ -698,15 +676,19 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
         model = InContextModel.load(parent.path, device=opts.device)
     kind = testsets.kind_of(protocol_seed)
     if reads_xi(model.cfg) and xi is None:
-        from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
     if reads_xi(model.cfg):
-        check_xi_scaffold(model.cfg, xi)
+        xi_tables.check_xi_scaffold(model.cfg, xi)
     adapter = InContextAdapter(model, xi=xi)
     d = paths.run_dir(run_id)
     m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
     planned = m0.get("config") if m0 is not None else None
-    _end_if_parent_changed_since_plan(run_id, m0, cfg, parent)
+    # P.execute runs the same check before it plans (round 15 item 6d); this
+    # runs it earlier, because check_ictx_model_is_planned compares the loaded
+    # file's config with the planned one and would refuse a parent written
+    # again with another config before execute could end the run
+    # parent_changed.
+    P.end_if_parent_changed_since_plan(run_id, cfg, parent=parent.training)
     check_ictx_model_is_planned(model, planned if planned is not None else cfg, parent,
                                 adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)

@@ -93,10 +93,14 @@ def model():
 
 
 def fake_xi(n: int, seed: int = 3):
-    from analysis.paper_memory.xi_tables import XiTables
+    """Hand-built xi tables that record the small xi model's scaffold
+    settings, as ``iw_run``'s scaffold check needs (B14 round 3)."""
+    from analysis.paper_memory import xi_tables
     rng = np.random.RandomState(seed)
-    return XiTables(xi=np.abs(rng.randn(n, SIZE, SIZE, EMBED)).astype(np.float32),
-                    arenas=tuple(fake_specs(n)), meta={"fake": True})
+    return xi_tables.XiTables(
+        xi=np.abs(rng.randn(n, SIZE, SIZE, EMBED)).astype(np.float32),
+        arenas=tuple(fake_specs(n)),
+        meta={"fake": True, "scaffold": xi_tables._scaffold_of(small_cfg("xi"))})
 
 
 def arenas_for(cfg, n: int = 3):
@@ -141,7 +145,7 @@ def learner_state(ad) -> str:
     """The fingerprint without the adapter's and learner's episode counters:
     the weights, gradients, optimizer and method state."""
     tensors, scalars = [], []
-    IW._state_items_policy(ad.policy, tensors, scalars)
+    IW.state_items_policy(ad.policy, tensors, scalars)
     ad.learner.state(tensors, scalars, {id(ad.policy): "policy"})
     scalars = [s for s in scalars if s[0] != "learner"]
     return IW.StateDigest()(tensors, scalars)
@@ -1329,6 +1333,33 @@ def test_iw_run_loads_the_recorded_checkpoint_file(arm):
     assert header["attempt"]["earlier_record"] is None
     assert sum(x["phase"] == P.PHASE_STORE for x in log) == 6 and len(log) == 15
     assert store.validate(rid).valid
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_iw_run_refuses_xi_tables_of_another_scaffold():
+    """B14 round 3, S1: iw_run checks the xi tables, passed in or loaded,
+    against the checkpoint config's scaffold settings
+    (``xi_tables.check_xi_scaffold``) and refuses before it plans anything:
+    tables of another scaffold, and tables that record none."""
+    from analysis.paper_memory import xi_tables
+
+    _registered_fake_set()
+    parent = "smoke--T2-iw-pre-xi-s42"
+    smoke_parent(parent, small_cfg("xi"), embed=EMBED)
+    rid = "smoke--T2-iw-er-pre-xi-s42@final--3x2--p0"
+    args = dict(pretraining=f"{parent}@final", stream=42, protocol_seed=0, n_arenas=3,
+                episodes=2, driver_args=["--grid-config", "B_er_buf10_rb1", "--device", "cpu"])
+    other = fake_xi(3)
+    other.meta["scaffold"] = dict(other.meta["scaffold"],
+                                  encoder_gain=other.meta["scaffold"]["encoder_gain"] + 1)
+    with pytest.raises(P.ProtocolError, match="other scaffold settings.*encoder_gain"):
+        IW.iw_run(rid, xi=other, **args)
+    bare = fake_xi(3)
+    del bare.meta["scaffold"]
+    with pytest.raises(P.ProtocolError, match="record no scaffold"):
+        IW.iw_run(rid, xi=bare, **args)
+    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+    xi_tables.check_xi_scaffold(small_cfg("xi"), fake_xi(3))
 
 
 def _rewrite_parent(parent: str, f: str, seed: int) -> str:

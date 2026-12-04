@@ -590,7 +590,8 @@ round 16). Both DRIVERS lines stay (iw and ictx).
 - S1, the exact change for B11 (`inweights_adapter.iw_run`, after line 1936,
   `xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)`), with the
   import inside the function as `incontext_adapter` imports from
-  `inweights_adapter` at module level:
+  `inweights_adapter` at module level (superseded in round 3: the check moved
+  to `xi_tables` and B14 applied it to `iw_run`, below):
 
   ```python
       if cfg["arm"] == "xi":
@@ -702,8 +703,10 @@ is ("recognition", True): design (a) with (b) as its control.
   for a recognition episode, its first input. The same classifier (λ = D,
   the same split, no permutations) decodes the arena from the control. The
   gain is, for each of the 64 scored lifetimes (8 per set), the state's
-  accuracy minus the control's (over its 30 block ends, or its 40 recognition
-  episodes), averaged over lifetimes with equal weight. The test is a
+  accuracy minus the control's (over its 30 block ends, or its 38 recognition
+  revisits: round 3 leaves out the two echo episodes in the block-end arena,
+  as `acc_revisits` does), averaged over lifetimes with equal weight. The
+  test is a
   one-sided paired sign-flip test: 10,000 sign vectors from PCG64 seeded by
   blake2b of ("pm.ictx.probe.gain.v1", readout, stream), p = (1 + the number
   of flipped means at or above the observed mean) / 10,001. The gain is
@@ -754,6 +757,99 @@ scratch stores were empty afterwards.
 | 12-04 | the GPU equivalence verdict feeds the collector the xi tables when the field differs from them, and reports the difference on its own | a one-ulp field difference on another GPU (job 31622740) made the verdict depend on hardware while every output matched | none |
 | 12-04 | a paper probe runs as eight parts (one test set each) and a pool that checks and concatenates them before any analysis | one 8-set probe can exceed the 6 h job limit; a part takes about 1.1 to 1.4 h at worst | none |
 | 12-04 | the probe's primary readout and test are switchable (`PRIMARY_READOUT`, `PRIMARY_GAIN_TEST`), pre-registered above, defaults unchanged until Jack decides at R2 | round 1's block-end readout cannot fail; (a) and (b) need a decision, and the statistics must be fixed before any real probe | one constant each, before the first paper probe |
+
+**B14 round 3** (branch `pm-B14-ictx-adapter-r3`, rebased onto 40387f7, B4/B5
+round 15). G2 stays Jack's at R2: nothing new is built for it, and the
+registered default and the refusal of other values by paper parts are
+unchanged.
+
+- Layering. `incontext_adapter` imports no private name from
+  `inweights_adapter`. `ictx_run` calls round 15's public
+  `protocol.end_if_parent_changed_since_plan` instead of B11's private copy.
+  It keeps the call, although `protocol.execute` runs the same check before
+  it plans, because `check_ictx_model_is_planned` runs first and compares
+  the loaded file's config with the planned one. A parent written again
+  after the plan with another config would be refused there (the run left
+  planned, no end cause) before execute could end it parent_changed. A new
+  test writes the parent again with `batch_envs` changed and checks the
+  parent_changed end. B11's `_state_items_policy` is now `state_items_policy`
+  in its own module, public; B11's test calls the new name. test_layering
+  on the rebased tree: 4 failed, 29 passed, with the same violations line
+  for line as 40387f7 alone (encoder_training, analysis/hopfield_probe,
+  analysis/idea4, analysis/tuning_viewer, cosyne2027, paper/embedding), none
+  in paper_memory.
+- S1 in B11, from `xi_tables`. `check_xi_scaffold` moved to `xi_tables`, so
+  neither adapter imports the other for it. It now compares values as
+  sorted JSON (True is not 1). `iw_run` calls it for the xi arm after its
+  load block (after round 15's line 1928), so tables passed in are checked
+  too. B11's `fake_xi` records the small xi model's scaffold. A new B11
+  test, `test_iw_run_refuses_xi_tables_of_another_scaffold`, fails with the
+  call removed.
+- The store proposal is gone. Round 15 took it verbatim, so
+  `tests/b14_store_proposal.py`, its xfail and the test of the store
+  without it are removed (git history keeps them; the last copy is at
+  8559b67). `test_the_store_accepts_the_k10pass_record` checks that the
+  store accepts the record a k10pass run writes, for (K, k) = (3, 2),
+  (3, 10), (10, 10) and (30, 10). The plan's guard stays: it costs nothing
+  and follows any later change on either side. Its test makes the store
+  refuse by monkeypatching and checks that ictx_run loads no model.
+- The probe (`PROBE_VERSION` 3).
+  - A paper pool runs from its parts' own commit (item 4, the first
+    option), so the pooled `analyse` is the code the parts ran.
+  - `ictx_probe.pool_problems(run)` compares a complete pool's recorded
+    states sha256 with each part's current `probe_states.npz` and checks
+    that each part is still complete (item 5). `--check-pool --run-id POOL`
+    prints the result and exits 1 if the pool is stale. The store does not
+    call it yet; the exact change for B4/B5, in `store.validate` after the
+    protocol summary block:
+
+    ```python
+        if shape == "probe" and complete and (m.get("config") or {}).get("pooled"):
+            from . import ictx_probe
+            problems += ictx_probe.pool_problems(d, m)
+    ```
+
+    Only pooled probes import `ictx_probe`, which imports torch.
+  - The recognition gain counts revisits only (item 6), as `acc_revisits`
+    does: `revisit_runs` keeps each set's scored episodes in an arena other
+    than the block-end arena, for the state, the control and the input
+    alone. The registered default does not use the gain test; the
+    pre-registration above now says revisits.
+  - A part's `probe.json` says "part analysis of test set P alone, not the
+    pre-registered statistic, which is the pool's (pool id)", and its
+    verdict is `part_verdict` (item 8). The pool's says "pool of every
+    part: the pre-registered statistic" and holds `verdict`.
+- The reviewer's six surviving round-2 mutants each have a test now: R13
+  (the gain p one-sided), R16 (paper parts from different commits), R17 (a
+  failed part), R23 (states that change after the pool recorded them end
+  the pool failed), R27 (an older probe version), R28 (recognition's null
+  shuffles within each lifetime and block).
+- Round 2's GPU smoke of parts and pool (job 31631241, A100, 3 min 2 s, B13's
+  512 smoke checkpoint, 10 arenas, 10 episodes per arena, 24 lifetimes):
+  part p9001 took 80.8 s and p9002 85.9 s (2,400 store episodes and about
+  400,000 environment steps each, 0.07 GB of GPU memory), the pool 1.1 s.
+  Its readouts mean nothing at this design, but they show what the reviewer
+  found: the controls decode the arena by themselves. Block end: accuracy
+  1.00, zero-state control 0.994, input alone 1.00, gain 0.006 (p 0.50).
+  Recognition: accuracy 0.95 against an echo bound of 0.155, control 1.00,
+  gain -0.05 (p 1.0).
+
+**B14 round 3: tests.** B14 has 121 tests (63 in `test_b14_incontext.py`,
+21 in `test_b14_store.py`, 37 in `test_b14_probe.py`); B11's file has one
+more (100). On the login node, with PM_ROOT and CLS_RUNS exported to
+scratch, the B14 files, B11's, test_launcher and test_xi_tables: 442 passed,
+1 skipped (needs a GPU), and the scratch store was empty afterwards. The GPU
+job and the mutation run are below.
+
+**B14 round 3: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | `ictx_run` calls `protocol.end_if_parent_changed_since_plan` before its model check, as well as execute | the model check compares the loaded file's config with the planned one and would refuse a parent written again with another config before execute could end it parent_changed | one line |
+| 12-04 | `check_xi_scaffold` lives in `xi_tables`, and B11's `iw_run` calls it for every xi run | neither adapter imports the other; tables passed in are checked too | none |
+| 12-04 | a paper pool runs from its parts' commit | the pooled analysis must be the code the parts ran; the alternative (a probe version bump for every change to `analyse`) relies on people remembering | none |
+| 12-04 | a pool is stale when a part's states change after it; `pool_problems` says so, and `store.validate` should call it (exact change above, B4/B5's) | a part rerun after its pool would otherwise leave a statistic that no longer matches its parts | none |
+| 12-04 | the recognition gain counts revisits only | the echo of the block-end arena would otherwise carry part of the gain | one function, before the first paper probe |
 
 ## Run ids, parents and the store (B4, B5)
 

@@ -1441,7 +1441,7 @@ class InWeightsAdapter(Adapter):
     def fingerprint(self) -> str:
         tensors, scalars = [], []
         seen = {id(self.policy): "policy"}
-        _state_items_policy(self.policy, tensors, scalars)
+        state_items_policy(self.policy, tensors, scalars)
         self.learner.state(tensors, scalars, seen)
         scalars.append(("adapter", self.block, self.n_store))
         scalars.append(("spec", json.dumps(self.spec, sort_keys=True, default=str)))
@@ -1739,7 +1739,10 @@ class InWeightsAdapter(Adapter):
                     "motion": b["motion"].summary()})
 
 
-def _state_items_policy(policy, tensors: list, scalars: list) -> None:
+def state_items_policy(policy, tensors: list, scalars: list) -> None:
+    """Append a policy's fingerprint items: every state-dict entry, every
+    parameter's gradient, and the requires_grad and training flags. Public
+    because B14's in-context adapter fingerprints its policy the same way."""
     for n, t in policy.state_dict(keep_vars=True).items():
         tensors.append((f"policy.{n}", t))
     params = list(policy.named_parameters())
@@ -1926,6 +1929,10 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
     if cfg["arm"] == "xi" and xi is None:
         from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
+    if cfg["arm"] == "xi":
+        # Tables passed in are checked too (B14 round 3, S1).
+        from . import xi_tables
+        xi_tables.check_xi_scaffold(model.cfg, xi)
     adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
                                protocol_seed=protocol_seed, xi=xi,
                                log_path=paths.run_dir(run_id) / LEARNER_LOG)
