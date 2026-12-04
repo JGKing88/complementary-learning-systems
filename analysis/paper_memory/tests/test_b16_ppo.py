@@ -32,7 +32,8 @@ from hopfield_nav.rollout import lifetime
 from hopfield_nav.rollout.diagnostics import RegimeDiagnostics, merge
 from hopfield_nav.rollout.types import RolloutBatch
 from hopfield_nav.training import lifetime_ppo
-from hopfield_nav.updates.ppo import _pool_rollouts, compute_gae, ppo_update
+from hopfield_nav.updates.ppo import (_pool_rollouts, compute_gae, normalize_advantages,
+                                      ppo_update)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GAMMA, LAM = 0.99, 0.95
@@ -248,6 +249,93 @@ def test_no_teacher_label_is_computed_or_read(monkeypatch):
         assert torch.equal(params[0][k], params[1][k]), k
 
 
+# ---------------------------------------------------------------------------
+# Advantages normalised over real steps (PPOConfig.adv_norm_real_steps)
+# ---------------------------------------------------------------------------
+
+def test_normalize_advantages_over_real_steps_only():
+    """The flag takes the mean and sd over the alive steps and leaves the
+    padding at 0; the default takes them over the whole pool, padding
+    included. With no padding, and with no alive mask, the two agree."""
+    pool = _pool_rollouts(lifetime.pad_common([lifetime.pack(_trials())]), GAMMA, LAM)
+    a, alive = pool["advantages"], pool["alive_mask"]
+    keep = alive > 0
+    assert not keep.all()
+    real = a[keep]
+    got = normalize_advantages(a, alive, real_steps_only=True)
+    assert torch.equal(got[keep], (real - real.mean()) / real.std())
+    assert torch.all(got[~keep] == 0)
+    dflt = normalize_advantages(a, alive)
+    assert torch.equal(dflt, (a - a.mean()) / a.std())
+    assert not torch.allclose(dflt[keep], got[keep])
+    ones = torch.ones_like(alive)
+    assert torch.equal(normalize_advantages(a, ones, real_steps_only=True),
+                       normalize_advantages(a, ones))
+    assert torch.equal(normalize_advantages(a, None, real_steps_only=True),
+                       normalize_advantages(a, None))
+
+
+def _update(agent, init, cfg, batches, real_steps_only):
+    agent.load_state_dict(init)
+    agent.train()
+    opt = torch.optim.Adam(agent.parameters(), lr=1e-3)
+    ppo_cfg = copy.deepcopy(cfg.ppo)
+    ppo_cfg.adv_norm_real_steps = real_steps_only
+    torch.manual_seed(3)
+    losses = ppo_update(agent, batches, ppo_cfg, opt)
+    return losses, {k: v.detach().clone() for k, v in agent.named_parameters()}
+
+
+def _same_losses(a, b):
+    assert a.keys() == b.keys()
+    for k in a:
+        assert a[k] == b[k] or (a[k] != a[k] and b[k] != b[k]), (k, a[k], b[k])
+
+
+def _padded(b, n):
+    """``b`` with ``n`` more steps of padding on every row (pad_common pads
+    each batch to the longest one it is given)."""
+    longer = copy.copy(b)
+    longer.obs = torch.cat([b.obs, b.obs.new_zeros(b.obs.shape[0], n, b.obs.shape[2])], 1)
+    return lifetime.pad_common([b, longer])[0]
+
+
+def test_real_step_normalisation_takes_the_same_update_without_padding():
+    """A pool with no padding (every step alive, or no alive mask at all):
+    the flag changes nothing, bit for bit, in the losses or the weights."""
+    cfg, agent, rs, _ = _run_lifetime(seed=2)
+    packed = lifetime.pack(rs)
+    full = copy.copy(packed)
+    full.alive_mask = torch.ones_like(packed.alive_mask)
+    no_mask = copy.copy(packed)
+    no_mask.alive_mask = None
+    init = copy.deepcopy(agent.state_dict())
+    for batch in (full, no_mask):
+        l0, p0 = _update(agent, init, cfg, [batch], False)
+        l1, p1 = _update(agent, init, cfg, [batch], True)
+        _same_losses(l0, l1)
+        for k in p0:
+            assert torch.equal(p0[k], p1[k]), k
+
+
+def test_real_step_normalisation_makes_the_update_independent_of_padding():
+    """More padding moves the default update (its advantage sd shrinks) and,
+    with the flag, leaves it where it was up to float rounding."""
+    cfg, agent, rs, _ = _run_lifetime(seed=2)
+    packed = lifetime.pack(rs)
+    assert not bool((packed.alive_mask > 0).all())
+    more = _padded(packed, 3 * packed.obs.shape[1])
+    init = copy.deepcopy(agent.state_dict())
+
+    def gap(flag):
+        _, a = _update(agent, init, cfg, [packed], flag)
+        _, b = _update(agent, init, cfg, [more], flag)
+        return max(float((a[k] - b[k]).abs().max()) for k in a)
+    # Measured: 3e-7 with the flag, 2e-2 without.
+    assert gap(True) < 1e-5
+    assert gap(False) > 1e-3
+
+
 def test_a_lifetime_stage_without_sup_trains_by_ppo_with_no_teacher():
     """The trainer's switch: no sup= in the stage means no teacher beta, so
     the collector runs no teacher and the update is ppo_update."""
@@ -397,6 +485,13 @@ def test_grid_loads_and_expands_one_knob_at_a_time():
     for name, h in g["held"].items():
         assert h["reason"], name
     assert g["counts"]["configs"] == 11 and g["budget"]["env_steps"] == "16M"
+    # Both arms are tuned, each up to 11 + an extension + stage 2's.
+    assert g["arms"] == ["noxi", "xi"]
+    assert g["counts"]["trainings_per_arm_at_most"] == 13
+    assert g["counts"]["trainings_at_most"] == 26
+    assert "repeats its tuning run" not in g["seeds_reason"]
+    assert "fresh run" in g["seeds_reason"]
+    assert "overrides" in g["not_knobs"]["freeze_log_std"]
 
 
 @pytest.mark.skipif(not AGENTHASH_RUN.exists(), reason="Agent-HaSH's run.json is not here")
@@ -443,6 +538,13 @@ def test_grid_refuses_a_file_whose_parts_disagree(tmp_path):
     p.write_text(json.dumps(bad))
     with pytest.raises(ppo_grid.GridError, match="also in base_args"):
         ppo_grid.load(p)
+    for key, value, match in (("stage_2", dict(g["stage_2"], id="c03x"), "stage 2"),
+                              ("arms", ["xi", "xi-aided"], "arms")):
+        bad = copy.deepcopy(g)
+        bad[key] = value
+        p.write_text(json.dumps(bad))
+        with pytest.raises(ppo_grid.GridError, match=match):
+            ppo_grid.load(p)
 
 
 def _validated_cfg(args, monkeypatch):
@@ -491,6 +593,10 @@ def test_grid_arguments_pass_the_validator_and_set_every_knob(arm, monkeypatch, 
                                 save_dir=str(tmp_path / "final"), tuning=False)
     cfg, _ = _validated_cfg(final, monkeypatch)
     assert cfg.stop_at_env_steps is None and cfg.agent.hidden_size == 2048 and cfg.seed == 43
+    # The advantage rule: over the whole pool unless the flag is given.
+    assert cfg.ppo.adv_norm_real_steps is False
+    cfg, _ = _validated_cfg(final + ["--adv_norm_real_steps"], monkeypatch)
+    assert cfg.ppo.adv_norm_real_steps is True
 
 
 def test_the_budget_must_be_a_step_target(monkeypatch, tmp_path):
@@ -512,25 +618,178 @@ def test_the_grid_s_arms_are_arms_of_the_ppo_kind():
     assert set(g["arm_args"]) <= set(kind_arms) and set(g["arms"]) <= set(g["arm_args"])
 
 
+def _stage2_configs(g):
+    """An extension and a stage 2 configuration, as tuning_plan makes them."""
+    ext = ppo_grid.extension(g, "c02")
+    cmb = {"id": g["stage_2"]["id"], "axis": None, "stage": 2,
+           "values": dict(g["center"], lr=3e-4, ent_coef=0.02)}
+    return ext, cmb
+
+
+def test_runs_name_every_tuning_and_final_training():
+    """Each run's id is a T4 ictx training of its arm and seed, distinct from
+    every other; tuning ids name the configuration, final ids do not, and no
+    model part ends in another's name or in the main arm's (store._ends_in),
+    so no id can be read as a method test of another training. Each run
+    saves to its run directory's ckpts and passes --pm_run_dir."""
+    from analysis.paper_memory import paths, store
+    g = ppo_grid.load()
+    ext, cmb = _stage2_configs(g)
+    tun = ppo_grid.runs(g, hidden=512, configs=g["configs"] + [ext, cmb])
+    sel = {"noxi": "c00", "xi": cmb}
+    fin = ppo_grid.runs(g, hidden=512, stage="final", selected=sel)
+    assert len(tun) == 2 * 13 and len(fin) == 4
+    ids = [r["run_id"] for r in tun + fin]
+    assert len(set(ids)) == len(ids)
+    for r in tun + fin:
+        rid = store.validate_run_id(r["run_id"], "training")
+        assert (rid.thread, store.model_family(rid.model)) == ("T4", "ictx")
+        assert (rid.arm, rid.seed) == (r["arm"], r["seed"])
+        assert r["kind"] == "ictx-ppo-train"
+        a = r["argv"]
+        assert a[-2:] == ["--pm_run_dir", str(paths.run_dir(r["run_id"]))]
+        assert a[a.index("--save_dir") + 1] == str(paths.run_dir(r["run_id"]) / "ckpts")
+        assert ("--stop_at_env_steps" in a) == (r in tun)
+        assert a[a.index("--seed") + 1] == str(r["seed"])
+        assert a[a.index("--hidden_size") + 1] == "512"
+        assert ppo_grid.knob_args(g, r["values"]) == a[a.index("--lr"):a.index("--lr") + 10]
+    assert {r["run_id"] for r in fin} == {f"T4-ictx-gru512-ppo-{arm}-s{s}"
+                                          for arm in ("noxi", "xi") for s in (42, 43)}
+    assert "T4-ictx-gru512-ppo-c02x-xi-s42" in ids and "T4-ictx-gru512-ppo-cmb-noxi-s42" in ids
+    assert all(r["values"] == cmb["values"] for r in fin if r["arm"] == "xi")
+    models = {store.parse_run_id(i).model for i in ids} | {"ictx-gru512"}
+    for i in ids:
+        rid = store.parse_run_id(i)
+        for other in models - {rid.model}:
+            assert not store._ends_in(rid, store._name_after_family(other)), (i, other)
+    with pytest.raises(ppo_grid.GridError, match="selected configuration"):
+        ppo_grid.runs(g, hidden=512, stage="final", selected={"xi": "c00"})
+    # The tuning protocol runs read the budget's checkpoint.
+    pids = ppo_grid.tuning_protocol_ids(g, tun[0]["run_id"])
+    assert len(pids) == 4
+    for pid in pids:
+        rid = store.validate_run_id(pid, "protocol")
+        assert rid.training_id == tun[0]["run_id"] and rid.n_arenas == 10
+        assert store.checkpoint_file(rid.checkpoint, rid.thread) == g["budget"]["checkpoint"]
+    assert {(store.parse_run_id(x).schedule, store.parse_run_id(x).protocol_seed)
+            for x in pids} == {(100, 9001), (100, 9002), (200, 9001), (200, 9002)}
+
+
 @pytest.mark.skipif(not E4.exists(), reason="E4 is not here")
 @pytest.mark.parametrize("hidden", [512, 2048])
 @pytest.mark.parametrize("arm", ["xi", "noxi"])
-def test_every_grid_configuration_passes_the_ictx_ppo_train_check(hidden, arm, monkeypatch,
-                                                                  tmp_path):
-    """Tuning and final arguments of every configuration, at both sizes and
-    both arms, pass contract v1's check() under ictx-ppo-train, for a run
-    whose id names the ictx model. The stream path is the store's for the
-    seed (paths.root(), PM_ROOT in tests), as the contract requires."""
+def test_every_run_passes_the_ictx_ppo_train_check(hidden, arm):
+    """Every tuning run (the eleven, an extension, a stage 2 configuration)
+    and both final runs, at both sizes and both arms, as ppo_grid.runs gives
+    them: the config train_navigate builds from the arguments passes
+    contract v1's check() under the run's kind, for its id's model. The
+    stream path is the store's for the seed (paths.root(), PM_ROOT in
+    tests), as the contract requires."""
     from analysis.paper_memory import contract
     g = ppo_grid.load()
-    for c in g["configs"]:
-        for tuning in (True, False):
-            args = ppo_grid.train_args(g, c["id"], hidden=hidden, arm=arm, seed=42,
-                                       save_dir=str(tmp_path / c["id"]), tuning=tuning)
-            cfg, _ = _validated_cfg(args, monkeypatch)
-            bad = contract.mismatches("ictx-ppo-train", arm, cfg)
-            assert not bad, (c["id"], tuning, [str(m) for m in bad])
-            assert contract.check("ictx-ppo-train", arm, cfg, "ictx") == contract.sha256()
+    ext, cmb = _stage2_configs(g)
+    rs = (ppo_grid.runs(g, hidden=hidden, arms=[arm], configs=g["configs"] + [ext, cmb])
+          + ppo_grid.runs(g, hidden=hidden, arms=[arm], stage="final", selected={arm: cmb}))
+    assert len(rs) == 15
+    for r in rs:
+        assert r["kind"] == "ictx-ppo-train"
+        assert ppo_grid.check_run(r) == contract.sha256(), r["run_id"]
+
+
+def _scores(**kw):
+    """Scores by id: each value an (acc, p, pin) triple."""
+    return {i: {"acc": a, "p": p, "pin": pin} for i, (a, p, pin) in kw.items()}
+
+
+def test_the_selection_rule():
+    g = ppo_grid.load()
+    sel = ppo_grid.select
+    assert sel(g, _scores(c00=(0.5, 0.5, 0.1), c01=(0.6, 0.1, 0.9))) == "c01"
+    # Within 0.02 of the best ACC (the margin itself included), P decides.
+    assert sel(g, _scores(c00=(0.80, 0.5, 0.1), c01=(0.82, 0.4, 0.0))) == "c00"
+    assert sel(g, _scores(c00=(0.79, 0.9, 0.1), c01=(0.82, 0.4, 0.0))) == "c01"
+    # Then the lowest pin, then the center, then the lowest id as a string.
+    assert sel(g, _scores(c00=(0.8, 0.5, 0.2), c03=(0.8, 0.51, 0.1))) == "c03"
+    assert sel(g, _scores(c00=(0.8, 0.5, 0.1), c03=(0.8, 0.5, 0.1))) == "c00"
+    assert sel(g, _scores(c02x=(0.8, 0.5, 0.1), cmb=(0.8, 0.5, 0.1),
+                          c02=(0.8, 0.5, 0.1))) == "c02"
+    assert sel(g, _scores(c02x=(0.8, 0.5, 0.1), cmb=(0.8, 0.5, 0.1))) == "c02x"
+    # Restricted to ids; missing or non-finite scores are refused.
+    assert sel(g, _scores(c00=(0.5, 0.5, 0.1), c01=(0.9, 0.9, 0.0)), ["c00"]) == "c00"
+    with pytest.raises(ppo_grid.GridError, match="no score"):
+        sel(g, _scores(c00=(0.5, 0.5, 0.1)), ["c00", "c01"])
+    with pytest.raises(ppo_grid.GridError, match="finite"):
+        sel(g, _scores(c00=(float("nan"), 0.5, 0.1)))
+
+
+def test_pin_score_is_the_mean_over_the_last_tenth_of_updates():
+    recs = [{"update": u, "pin_step_frac": u / 100} for u in range(20, 0, -1)]
+    assert ppo_grid.pin_score(recs) == pytest.approx((0.19 + 0.20) / 2)
+    assert ppo_grid.pin_score(recs[:5]) == pytest.approx(0.20)    # at least one
+    with pytest.raises(ppo_grid.GridError):
+        ppo_grid.pin_score([])
+
+
+def _stage1(**override):
+    """Stage 1 scores: every configuration at (0.5, 0.5, 0.1), but the ones
+    given."""
+    base = {f"c{i:02d}": (0.5, 0.5, 0.1) for i in range(11)}
+    base.update(override)
+    return _scores(**base)
+
+
+def test_tuning_plan_runs_stage_1_the_extension_and_stage_2():
+    g = ppo_grid.load()
+    plan = ppo_grid.tuning_plan
+    assert [c["id"] for c in plan(g, {})["run"]] == [f"c{i:02d}" for i in range(11)]
+    assert plan(g, _scores(c00=(0.5, 0.5, 0.1)))["selected"] is None
+    # c02 (lr 3e-4, an edge) wins: its axis extends to 1e-3 first.
+    s = _stage1(c02=(0.7, 0.5, 0.1), c04=(0.6, 0.5, 0.1))
+    p1 = plan(g, s)
+    assert [c["id"] for c in p1["run"]] == ["c02x"]
+    assert p1["run"][0]["values"] == dict(g["center"], lr=1e-3)
+    # The extension loses; stage 2 combines lr 3e-4 with ent_coef 0.02 (c04
+    # beat the center on its axis), a configuration not yet run.
+    s.update(_scores(c02x=(0.3, 0.5, 0.1)))
+    p2 = plan(g, s)
+    assert p2["stage_1"]["id"] == "c02" and p2["extension"]["id"] == "c02x"
+    assert [c["id"] for c in p2["run"]] == ["cmb"]
+    assert p2["run"][0]["values"] == dict(g["center"], lr=3e-4, ent_coef=0.02)
+    assert p2["run"][0]["winners"] == {"lr": "c02", "ent_coef": "c04", "n_minibatches": "c00",
+                                       "epsilon": "c00", "init_log_kappa": "c00"}
+    # Stage 2 picks between cmb and the one-axis selection, and stops.
+    s.update(_scores(cmb=(0.75, 0.5, 0.1)))
+    p3 = plan(g, s)
+    assert p3["run"] == [] and p3["selected"]["id"] == "cmb"
+    s.update(_scores(cmb=(0.71, 0.5, 0.1)))             # tied on ACC and P: lower id
+    assert plan(g, s)["selected"]["id"] == "c02"
+    # Another arm where the extension wins: it is the axis's winner, in
+    # stage 1 and stage 2.
+    s = _stage1(c02=(0.7, 0.5, 0.1), c04=(0.6, 0.5, 0.1))
+    s.update(_scores(c02x=(0.9, 0.5, 0.1)))
+    p4 = plan(g, s)
+    assert p4["stage_1"]["id"] == "c02x"
+    assert p4["combined"]["values"] == dict(g["center"], lr=1e-3, ent_coef=0.02)
+    assert [c["id"] for c in p4["run"]] == ["cmb"]       # those values are new
+
+
+def test_tuning_plan_skips_what_has_already_run():
+    g = ppo_grid.load()
+    plan = ppo_grid.tuning_plan
+    # The center wins: no extension, every axis's winner is the center, so
+    # stage 2's configuration is c00 and is not run.
+    p = plan(g, _stage1(c00=(0.9, 0.5, 0.1)))
+    assert p["run"] == [] and p["extension"] is None and p["combined"] is None
+    assert p["selected"]["id"] == "c00"
+    # An edge with no extension (16 minibatches) wins and no other axis
+    # moves: stage 2 would be c06 itself.
+    p = plan(g, _stage1(c06=(0.9, 0.5, 0.1)))
+    assert p["extension"] is None and p["combined"] is None
+    assert p["run"] == [] and p["selected"]["id"] == "c06"
+    # The same edge with a second axis off the center: stage 2 runs.
+    p = plan(g, _stage1(c06=(0.9, 0.5, 0.1), c09=(0.6, 0.5, 0.1)))
+    assert p["extension"] is None and [c["id"] for c in p["run"]] == ["cmb"]
+    assert p["run"][0]["values"] == dict(g["center"], n_minibatches=16, init_log_kappa=1.25)
 
 
 # ---------------------------------------------------------------------------
