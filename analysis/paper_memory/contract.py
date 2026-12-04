@@ -21,7 +21,7 @@ Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
 Agent-HaSH has ``noxi`` only.
 
 Trainer kinds (``iw-pretrain``, ``iw-transplant``, ``meta-train``,
-``ictx-train``, ``ictx-ppo-train``, ``ictx-decode-pretrain``,
+``ictx-train``, ``ictx-ppo-train``, ``ictx-ppo-tune``, ``ictx-decode-pretrain``,
 ``ictx-aided-train``) take a TrainConfig, as the dataclass or as the mapping
 ``asdict`` makes. ``iw-transplant`` (Agent-HaSH's controller in the in-weights
 layout, no training) has no learner, and is read below with the differences
@@ -34,15 +34,18 @@ lifetimes, which name the pretraining's file by path and sha256 under the
 kind's ``pretraining`` entry). Every one is checked against the environment,
 reward-input, input, arm, memory, auxiliary-loss, input-dropout, oracle, policy-head and
 network groups, the kind's own entries (``lifetime_order`` for the in-context
-kinds), the arena source (``arena_stream``, ``place_region`` and the other
-generator flags; arena_stream must be the store's stream file for the config
+kinds; the PPO arm's schedule, trial cap, rows, gate and early stop for
+``ictx-ppo-train`` and its tuning runs, ``ictx-ppo-tune``), the arena source
+(``arena_stream``, ``place_region`` and the other generator flags; arena_stream must be the store's stream file for the config
 seed) and the budget (``ckpt_step_targets`` and ``stop_at_last_step_target``).
 Where the arm feeds
 xi, or the memory is
 Agent-HaSH's, the encoder must be E4 by path and by the file's sha256. Where
 the kind's learner is not PPO (cloning, DAgger) the head's initial spread and
 the label speed are checked too; where its ``returns`` flag is set
-(``iw-pretrain``, ``ictx-ppo-train``) the PPO-return group is. The kind's
+(``iw-pretrain``, ``ictx-ppo-train``, ``ictx-ppo-tune``) the PPO-return
+group is. A frozen value ``{"pattern": "..."}`` accepts a string the regular
+expression matches whole (the PPO arm's canonical schedule). The kind's
 model must be ``run_model``, the model the run id names. The store ties the
 rest of the run id (seed, stream, protocol seed, arena count, schedule, grid
 point) to the config (``store._id_problems``).
@@ -67,8 +70,10 @@ Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
     final              True for a test set, False for a tuning set
     train_config       the TrainConfig of the model under test
     train_kind         iw, meta and ictx: the training kind that made the model
-                       (ictx: "ictx-train" or "ictx-ppo-train"); train_config
-                       must pass that kind's whole check
+                       (ictx: "ictx-train", "ictx-ppo-train", "ictx-ppo-tune"
+                       or "ictx-aided-train"); train_config must pass that
+                       kind's whole check, and a tuning kind's model (its
+                       ``tuning`` flag, ictx-ppo-tune) reads a tuning set only
     learner            "cloning" or "ppo" (iw and meta); "ppo" adds the
                        PPO-return group, checked on train_config
     oracle_store_at_goal, lock_store_after_goal   True (agenthash-protocol only)
@@ -101,7 +106,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "94f9d2faaa407bd56b67e1c4cf951101c146d2d9ee89ba79a36b127e37baf5af"
+CONTRACT_V1_SHA256 = "4909bcd640bfa98bda615ff5acff5300e568807bc852fd0fc53d5f2410010191"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -484,16 +489,27 @@ class _OneOf(tuple):
         return f"one of {list(self)!r}"
 
 
+class _Pattern(str):
+    def __repr__(self) -> str:
+        return f"a string matching {str(self)!r}"
+
+
 def _frozen(want: Any) -> Any:
-    """A contract value, with {"one_of": [...]} read as the set of values it allows."""
+    """A contract value, with {"one_of": [...]} read as the set of values it
+    allows and {"pattern": "..."} as the strings the regular expression
+    matches whole."""
     if isinstance(want, Mapping) and set(want) == {"one_of"}:
         return _OneOf(want["one_of"])
+    if isinstance(want, Mapping) and set(want) == {"pattern"}:
+        return _Pattern(want["pattern"])
     return want
 
 
 def _matches(want: Any, got: Any) -> bool:
     if isinstance(want, _OneOf):
         return any(_same(w, got) for w in want)
+    if isinstance(want, _Pattern):
+        return isinstance(got, str) and re.fullmatch(want, got) is not None
     return _same(want, got)
 
 
@@ -880,6 +896,12 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
     elif tk in train_kinds:
         out += _training_mismatches(c, tk, arm, tc, kept)
         tspec = c["kinds"][tk]
+        if tspec.get("tuning") and entry is not None and (
+                entry["kind"] == "test" or not _same(False, cfg.get("final", _MISSING))):
+            out.append(Mismatch("protocol", "testset_hash", "a tuning set", sha, note=(
+                f"train_kind {tk} is a tuning run, so its protocol runs read a tuning "
+                f"set with final False, not the {entry['kind']} set {entry['file']} "
+                f"with final {cfg.get('final', _MISSING)!r}")))
         if learner == "ppo" and not tspec["returns"]:
             out += _check_fields("ppo_returns", c["ppo_returns"]["config"],
                                  _with_defaults(tc))

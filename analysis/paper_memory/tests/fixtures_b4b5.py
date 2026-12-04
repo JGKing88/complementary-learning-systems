@@ -54,9 +54,10 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
     lifetime_order "stream". grid-aided uses what it is allowed (the
     auxiliary losses and the grid code). xi-aided is an aided lifetimes
     config (contract kind ictx-aided-train): the displacement loss at 2.0, the
-    goal loss off, and the stand-in decode pretraining file ``dpre_file()`` by
-    path and sha256; a store test that ties it to a real pretraining
-    overrides those two fields (``aided_parent``)."""
+    goal loss off, Adam at lr 3e-4 (ppo.lr, round 12 item 7b), and the
+    stand-in decode pretraining file ``dpre_file()`` by path and sha256; a
+    store test that ties it to a real pretraining overrides those two fields
+    (``aided_parent``). The PPO arm's kinds take ``ppo_config``."""
     cfg = copy.deepcopy(agenthash_config())
     ag = cfg["agent"]
     xi = arm in ("xi", "xi-aided")
@@ -71,6 +72,7 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
         ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0, input_grid_code=True)
     if arm == "xi-aided":
         ag.update(aux_goal_weight=0.0, aux_disp_weight=2.0)
+        cfg["ppo"]["lr"] = 3e-4
         f = dpre_file()
         cfg.update(decode_pretrain_steps=0, decode_pretrain_parent=str(f),
                    decode_pretrain_parent_sha256=contract.file_sha256(f))
@@ -82,6 +84,32 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
 
 def iw_config(arm: str = "noxi") -> dict:
     return train_config("iw", arm)
+
+
+PPO_SCHEDULE = "lifetime:20000,envs=10,k=10"
+TUNING_BUDGET = 16_000_000
+
+
+def ppo_config(arm: str = "noxi", tuning: bool = False) -> dict:
+    """An in-context PPO arm config (ictx-ppo-train; ictx-ppo-tune with
+    ``tuning``): train_config("ictx", arm) with B16's lifetimes (one lifetime
+    stage, envs=10, k=10, no sup; 200-step trials; 8 rows per lifetime; the
+    gate at 0.9 over 200 lifetimes from 2 arenas) and, for a tuning run, the
+    stop at 16M. stop_at_env_steps is written out because this branch's
+    TrainConfig predates B16's field."""
+    cfg = train_config("ictx", arm)
+    cfg.update(training_mode="ppo", schedule=PPO_SCHEDULE, steps_per_rollout=200,
+               batch_envs=8, lifetime_gate=0.9, lifetime_gate_window=200,
+               lifetime_gate_start=2,
+               stop_at_env_steps=TUNING_BUDGET if tuning else None)
+    return cfg
+
+
+def kind_config(kind: str, model: str, arm: str = "noxi") -> dict:
+    """A config that passes training kind ``kind`` of ``model`` for ``arm``."""
+    if kind in ("ictx-ppo-train", "ictx-ppo-tune"):
+        return ppo_config(arm, tuning=kind == "ictx-ppo-tune")
+    return train_config(model, arm)
 
 
 DPRE_ID = "T4-ictx-gru512-dpre-xi-aided-s42"
@@ -107,13 +135,14 @@ def dpre_config(seed: int = 42) -> dict:
         cfg.pop(k)
     cfg.update(seed=seed, arena_stream=stream_file(seed), decode_pretrain_steps=20000,
                decode_pretrain_batch=256, decode_pretrain_seq=400,
-               decode_pretrain_lr=1e-3,
+               decode_pretrain_visit=200, decode_pretrain_lr=1e-3,
                decode_pretrain_exclude_streams=[stream_file(43)],
                ckpt_step_targets=[], stop_at_last_step_target=False)
     return cfg
 
 
-DPRE_RECORD = {"steps": 20000, "batch": 256, "seq": 400, "lr": 1e-3, "grad_clip": 1.0,
+DPRE_RECORD = {"steps": 20000, "batch": 256, "seq": 400, "visit": 200, "lr": 1e-3,
+               "grad_clip": 1.0,
                "view_columns_zeroed": [40, 72]}
 
 

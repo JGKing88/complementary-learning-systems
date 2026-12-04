@@ -14,7 +14,7 @@
       "docs/PAPER_MEMORY_SECTION_PLAN.md 1, 2.4, 2.5, 2.6, 2.7"
     ]
   },
-  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A dotted name (hopfield.alpha) names one block's field only. A value {\"one_of\": [...]} accepts any of the listed values. Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
+  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A dotted name (hopfield.alpha) names one block's field only. A value {\"one_of\": [...]} accepts any of the listed values, and a value {\"pattern\": \"...\"} accepts a string the regular expression matches whole (Python re.fullmatch). Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
   "environment": {
     "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
     "config": {
@@ -241,7 +241,25 @@
     "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
     "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
     "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
-    "ictx-ppo-train": {"model": "ictx", "stage": "train", "learner": "ppo", "returns": true, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
+    "ictx-ppo-train": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "ppo",
+      "returns": true,
+      "arms": ["noxi", "xi", "grid-aided"],
+      "about": "The in-context agent's PPO arm (runbook 4.4 runs step 4; B16): lifetime PPO, train_navigate's lifetime stage without sup=1 (training_mode ppo), on the main arm's lifetimes: one lifetime stage in the schedule, 10 arenas per lifetime (envs=10) with k = 10 consecutive trials in each new arena (plan 2.5), 8 rows per lifetime (batch_envs, plan 2.5), trials capped at 200 steps (steps_per_rollout, runbook 4.4 build), and the curriculum gate at 0.9 revisit success over the last 200 lifetimes, from 2 arenas (runbook 4.4 build, plan 2.5). The schedule is train_navigate's canonical form (format_schedule), so the pattern admits one lifetime stage with envs=10 and k=10 and no other override: no sup, lr, beta, iters, novelty or epsilon. Its update count is not pinned; the budget (step targets, the stop at 160M) ends the run. A final run has no early stop (stop_at_env_steps null) and trains to the 160M cap; a tuning run is ictx-ppo-tune.",
+      "config": {"lifetime_order": "stream", "training_mode": "ppo", "schedule": {"pattern": "lifetime:[1-9][0-9]*,envs=10,k=10"}, "steps_per_rollout": 200, "batch_envs": 8, "lifetime_gate": 0.9, "lifetime_gate_window": 200, "lifetime_gate_start": 2, "stop_at_env_steps": null}
+    },
+    "ictx-ppo-tune": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "ppo",
+      "returns": true,
+      "arms": ["noxi", "xi", "grid-aided"],
+      "tuning": true,
+      "about": "A tuning run of the PPO arm (runbook 4.4 runs step 4, 7.4; B16's grid grids/ictx_ppo_grid_v1.json): ictx-ppo-train's whole check, and it stops at exactly 16M environment steps (stop_at_env_steps, B16's budget, one of the step targets, so its last checkpoint is navigate_s16M.pt). It keeps the final runs' step targets and stop_at_last_step_target. 'tuning' true: a protocol run of it reads a tuning set (final false), never a test set. A separate kind, so a final run cannot carry the tuning budget and a tuning run cannot be scored on the test sets.",
+      "config": {"lifetime_order": "stream", "training_mode": "ppo", "schedule": {"pattern": "lifetime:[1-9][0-9]*,envs=10,k=10"}, "steps_per_rollout": 200, "batch_envs": 8, "lifetime_gate": 0.9, "lifetime_gate_window": 200, "lifetime_gate_start": 2, "stop_at_env_steps": 16000000}
+    },
     "ictx-decode-pretrain": {
       "model": "ictx",
       "stage": "train",
@@ -250,11 +268,12 @@
       "arms": ["xi-aided"],
       "budget": false,
       "env_steps": 0,
-      "about": "The aided arm's decode pretraining (runbook 4.4 step 3, D6; B15): train_navigate --decode_pretrain_steps with the aided lifetimes' own flags trains the trunk and the displacement head on synthetic single-arena sequences (GRID_MLP_NAV_PLAN 7.6) and writes a zero-update navigate_final.pt (update 0, 0 environment steps, a decode_pretrain record). Its recipe: 20000 Adam steps of 256 sequences x 400 steps at lr 1e-3, xi as the position code, views zero, gradient clip 1.0. The clip and the zero views are B15's module constants, not config fields, so check() cannot read them; the store reads them from the run's decode_pretrain.json ('record'). One pretraining, at seed 'seed', serves the aided lifetimes of every seed in 'serves_seeds', so its synthetic arenas keep clear of all their streams' validation arenas: its own stream through its split, the others through decode_pretrain_exclude_streams, which must name exactly the store's stream files of the other served seeds. It has no step targets and no budget check ('budget' false), and it ends complete at 0 environment steps ('env_steps' 0). Whether its synthetic steps count in the 160M budget is 'synthetic_steps_in_budget', a runbook 0.4 decision for Jack; the draft says they do not.",
+      "about": "The aided arm's decode pretraining (runbook 4.4 step 3, D6; B15): train_navigate --decode_pretrain_steps with the aided lifetimes' own flags trains the trunk and the displacement head on synthetic single-arena sequences (GRID_MLP_NAV_PLAN 7.6) and writes a zero-update navigate_final.pt (update 0, 0 environment steps, a decode_pretrain record). Its recipe: 20000 Adam steps of 256 sequences x 400 steps at lr 1e-3, a new visit every 200 steps (decode_pretrain_visit; synth_decode.SynthDecode's visit, which analysis/idea3/pretrain_decode.py uses), xi as the position code, views zero, gradient clip 1.0. The clip and the zero views are B15's module constants, not config fields, so check() cannot read them; the store reads them from the run's decode_pretrain.json ('record'). One pretraining, at seed 'seed', serves the aided lifetimes of every seed in 'serves_seeds', so its synthetic arenas keep clear of all their streams' validation arenas: its own stream through its split, the others through decode_pretrain_exclude_streams, which must name exactly the store's stream files of the other served seeds. It has no step targets and no budget check ('budget' false), and it ends complete at 0 environment steps ('env_steps' 0). Whether its synthetic steps count in the 160M budget is 'synthetic_steps_in_budget', a runbook 0.4 decision for Jack; the draft says they do not.",
       "config": {
         "decode_pretrain_steps": 20000,
         "decode_pretrain_batch": 256,
         "decode_pretrain_seq": 400,
+        "decode_pretrain_visit": 200,
         "decode_pretrain_lr": 0.001,
         "aux_disp_weight": 2.0,
         "aux_goal_weight": 0.0,
@@ -264,7 +283,7 @@
       },
       "record": {
         "file": "decode_pretrain.json",
-        "values": {"steps": 20000, "batch": 256, "seq": 400, "lr": 0.001, "grad_clip": 1.0},
+        "values": {"steps": 20000, "batch": 256, "seq": 400, "visit": 200, "lr": 0.001, "grad_clip": 1.0},
         "views_zeroed_key": "view_columns_zeroed"
       },
       "seed": 42,
@@ -278,12 +297,16 @@
       "learner": "dagger",
       "returns": false,
       "arms": ["xi-aided"],
-      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0. Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
+      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0 and Adam at lr 3e-4 (GRID_MLP_NAV_PLAN 7.6 stage 2; runbook 0.4, 12-03): ppo.lr is 3e-4, no warmup (ppo.lr_warmup_updates 0) or KL-adaptive multiplier (ppo.adaptive_kl null) changes it, and no stage of the schedule overrides it (no lr= in the canonical schedule). Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
       "config": {
         "lifetime_order": "stream",
         "aux_disp_weight": 2.0,
         "aux_goal_weight": 0.0,
-        "decode_pretrain_steps": 0
+        "decode_pretrain_steps": 0,
+        "ppo.lr": 0.0003,
+        "ppo.lr_warmup_updates": 0,
+        "ppo.adaptive_kl": null,
+        "schedule": {"pattern": "(?:(?!lr=).)*"}
       },
       "pretraining": {
         "kind": "ictx-decode-pretrain",
@@ -293,7 +316,7 @@
         "sha256_key": "decode_pretrain_parent_sha256"
       }
     },
-    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train", "ictx-aided-train"]}
+    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train", "ictx-ppo-tune", "ictx-aided-train"]}
   },
   "evaluation": {
     "about": "Sampled actions; one store-allowed episode per update with a 200-step cap, then one evaluation episode per seen arena with a 100-step cap; 20 block-end episodes per seen arena; trials end on arrival; every start cell from testsets.start_cell. Schedules are store-allowed episodes per arena. A protocol run of iw, meta or ictx names its model's training kind as train_kind, and its train_config passes that kind's training check.",
