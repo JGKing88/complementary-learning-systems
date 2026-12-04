@@ -257,6 +257,15 @@ block in `config.py` with a comment naming the build, and keep edits to
   aided fork cannot take the pretraining's id), and only iw-transplant ends
   in -ahc, which it must. {H} may carry a new lineage's suffix (gru512r2).
   Smoke and regression ids are not checked.
+- A superseded fork comes back as a new lineage (round 13 item 14, for
+  runbook §0.4). It is never planned again under its id. The new lineage
+  takes a new model token for both the pretraining and the trainings that
+  fork it: the GRU token gains r<N>, counted from 2
+  (`store.new_lineage_model`: ictx-gru512 -> ictx-gru512r2). So the new
+  decode pretraining is `T4-ictx-gru512r2-dpre-xi-aided-s42`, the aided
+  lifetimes `T4-ictx-gru512r2-xi-aided-s43`, and their protocol runs take
+  the new training ids. The refusal to plan the old id again names the new
+  one. The old lineage stays in the store, superseded.
 - A refused protocol start is logged and counted (round 13 item 8). When a
   check refuses a planned protocol run's move to running (a StoreError
   other than RunBusy, or a ContractError, from set_status: the parent file

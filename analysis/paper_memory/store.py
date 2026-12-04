@@ -1640,18 +1640,61 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     return m
 
 
+# Round 13 item 14 (runbook §0.4): a superseded fork is not planned again
+# under its id (``_refuse_superseded_training``). A new lineage takes a new
+# model token for both the pretraining and the trainings that fork it: the
+# GRU token gets the suffix r<N>, the lineage's number counted from 2
+# (``new_lineage_model``: ictx-gru512 -> ictx-gru512r2). So after
+# T4-ictx-gru512-dpre-xi-aided-s42 retired the file its forks read, the new
+# decode pretraining is T4-ictx-gru512r2-dpre-xi-aided-s42 and the lifetimes
+# that fork it T4-ictx-gru512r2-xi-aided-s43 (``decode_parent_id`` finds the
+# one from the other), and their protocol runs take the new training ids.
+# The store accepts the token wherever it accepts gru{H} (GRU_TOKEN); the old
+# lineage's runs stay in the store, superseded, and are never counted.
+_LINEAGE_TOKEN = re.compile(r"(gru[0-9]+)(?:r([0-9]+))?")
+
+
+def new_lineage_model(model: str) -> str:
+    """The model part of the next lineage after ``model``'s: its GRU token
+    gains r2, or its r<N> becomes r<N+1> (``ictx-gru512-dpre`` ->
+    ``ictx-gru512r2-dpre``, ``ictx-gru512r2`` -> ``ictx-gru512r3``).
+    StoreError for a model part with no GRU token."""
+    tokens = model.split("-")
+    for i, tok in enumerate(tokens):
+        m = _LINEAGE_TOKEN.fullmatch(tok)
+        if m:
+            tokens[i] = f"{m.group(1)}r{int(m.group(2) or 1) + 1}"
+            return "-".join(tokens)
+    raise StoreError(f"model part {model!r} has no GRU token (gru{{H}}) to number a new "
+                     "lineage by")
+
+
 def _refuse_superseded_training(m: Mapping) -> None:
     """A superseded training (a fork whose parent retired the file it read,
     or whose parent is itself superseded) is not planned again under its id:
     its config names the file it forked by path and sha256, a different
     config needs a different id, and the same config names the file of the
-    abandoned attempt."""
+    abandoned attempt. A new lineage takes new ids (``new_lineage_model``)."""
     sup = superseded(m)
     if sup is not None:
         raise StoreError(
             f"{m['run_id']} is superseded ({sup['reason']}); a training is not planned "
             "again under its id once its parent's file is retired, since its config names "
-            "that file by path and sha256 and a different config needs a different id")
+            "that file by path and sha256 and a different config needs a different id. "
+            + _new_lineage_hint(m["run_id"]))
+
+
+def _new_lineage_hint(run_id: str) -> str:
+    """The new lineage's ids for training ``run_id`` and its pretraining, as
+    a sentence for a refusal (``new_lineage_model``)."""
+    rid = parse_run_id(run_id)
+    try:
+        model = new_lineage_model(rid.model)
+    except StoreError:
+        return ("A new lineage takes a new model token for both the pretraining and "
+                "the trainings that fork it")
+    return (f"A new lineage takes a new model token for both the pretraining and the "
+            f"trainings that fork it, such as {training_id(rid.thread, model, rid.arm, rid.seed)}")
 
 
 def _refuse_superseded_parent(rid: RunId) -> None:
@@ -4051,7 +4094,8 @@ class TrainingHook:
             f"{m['run_id']} did not start: {why}. "
             + ("It ended failed. " if ended else f"It is left {m['status']}. ")
             + "Its results are superseded, and the runs that read its checkpoints with "
-            "them; it is not planned again under its id")
+            "them; it is not planned again under its id. "
+            + _new_lineage_hint(m["run_id"]))
 
     def record_checkpoint(self, path: str | os.PathLike, update: int | None = None,
                           if_named: bool = False) -> dict | None:
