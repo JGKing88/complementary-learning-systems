@@ -247,6 +247,16 @@ block in `config.py` with a comment naming the build, and keep edits to
   while it writes "killed" (exit 1 and a running manifest before the fix),
   and 8 trials of two SIGTERMs 0 to 50 ms apart (slow). B7's fake driver
   should copy the new handler.
+- A training's model part names its kind where two could be mixed up (round
+  13 item 13, `store._kind_id_problems`, run by `_paper_problems` at plan_run
+  and validate). ictx-ppo-tune trains only B16's tuning ids,
+  `ictx-gru{H}-ppo-{config}` with the config c00 to c10, an axis's
+  extension c<NN>x, or cmb (`T4-ictx-gru512-ppo-c03-xi-s44`); ictx-ppo-train
+  only its final ids, `ictx-gru{H}-ppo` (`T4-ictx-gru512-ppo-xi-s42`); no
+  other kind has a ppo token. Only ictx-decode-pretrain ends in -dpre (so the
+  aided fork cannot take the pretraining's id), and only iw-transplant ends
+  in -ahc, which it must. {H} may carry a new lineage's suffix (gru512r2).
+  Smoke and regression ids are not checked.
 - A refused protocol start is logged and counted (round 13 item 8). When a
   check refuses a planned protocol run's move to running (a StoreError
   other than RunBusy, or a ContractError, from set_status: the parent file
