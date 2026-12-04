@@ -324,6 +324,9 @@ def test_a_training_without_a_contract_kind_reads_the_stores_stream_file(tmp_pat
 
 
 NATIVE = "T2-iw-pre-noxi-s42"          # the native pretraining (B9)
+# Round 12 item 3e: a history entry's list of superseded readers is as of the scan.
+NOTE = ("(listed as of the scan for readers, so one that started during the scan is not "
+        "listed)")
 TRANSPLANT = "T2-iw-ahc-noxi-s42"      # from Agent-HaSH's trained controller (B12)
 FROM_TRANSPLANT = "T2-iw-ewc-ahc-noxi-s42@final--10x100--p0"
 SAME = "same"
@@ -3258,7 +3261,7 @@ def test_a_fresh_rerun_retires_the_checkpoints_while_it_waits(tmp_path):
     assert entry["retired_checkpoints"] == ["navigate_s16M.pt"]
     assert entry["reason"] == ("set aside for a fresh start; its recorded checkpoints "
                                "['navigate_s16M.pt'] are retired; that supersedes the "
-                               f"protocol runs that read them: ['{rid16}']: the bug "
+                               f"protocol runs that read them {NOTE}: ['{rid16}']: the bug "
                                "corrupted the run")
     assert m["retired_checkpoints"][-1]["why"] == (
         "set aside for a fresh start: the bug corrupted the run")
@@ -3292,7 +3295,7 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
     assert m["checkpoints"] == {} and m["history"][-1]["reason"].endswith(
         "Ctrl-C by mistake; it has no resume point, so it starts from update 0 and its "
         "recorded checkpoints ['navigate_s16M.pt'] are retired; that supersedes the "
-        f"protocol runs that read them: ['{rid16}']")
+        f"protocol runs that read them {NOTE}: ['{rid16}']")
     assert m["history"][-1]["supersede_dependents"]["by"] == \
         m["retired_checkpoints"][-1]["readers_acknowledged"]["by"]
     assert m["retired_checkpoints"][-1]["why"] == (
@@ -3843,8 +3846,8 @@ def test_a_resume_from_before_a_recorded_step_target_retires_it(tmp_path):
                         "written at, so the continuation writes it again")
     assert m["history"][-1]["reason"] == (
         f"resumed from {r} at u40; its recorded checkpoints ['navigate_s16M.pt'] are "
-        f"retired, written after u40; that supersedes the protocol runs that read them: "
-        f"['{rid16}']")
+        f"retired, written after u40; that supersedes the protocol runs that read them "
+        f"{NOTE}: ['{rid16}']")
     assert Path(e["retired_path"]).read_bytes() == body and not f.exists()
     with pytest.raises(store.ParentRetired):
         store.set_status(rid16, "complete")
