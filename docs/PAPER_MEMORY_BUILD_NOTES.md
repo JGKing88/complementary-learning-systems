@@ -1091,7 +1091,45 @@ this block are from earlier rounds; where they say otherwise, these hold.
   `finish_requested`; train_navigate's `end_reason`; the planned-only
   clearing; the hook's catch of a malformed request; writable as a warning
   in validate; `pm index`'s writable list; ppo_grid's `store.flatten`.
-  Suite results are below.
+- Suite results. The fast suite (`-m "not slow" analysis/paper_memory/tests`)
+  in job 31667696, from snapshot `pm-B45-r16-a` (code 50e4705): 1,401
+  passed, 3 failed, 5 skipped. Two of the failures need a git checkout and
+  the snapshot has no `.git` ("git could not compare 9ff3b74 with
+  b024b0b2e2b7"): `test_code_has_reads_the_commit_graph` and
+  `test_pm_finish_refuses_what_never_reads_a_request` pass from the
+  worktree. The third,
+  `test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced`,
+  is timing-dependent and not caused by this round: link 2's start was
+  refused because "squeue could not say whether Slurm job 5001 is alive
+  (asked twice)". The fake trainer runs in a subprocess, which conftest's
+  `_store_runs_no_slurm` stub does not reach, so the hook's claim check
+  (`store._squeue_states`) runs the real squeue for the fake job 5001. The
+  real squeue answers "Invalid job id" (not alive) in under a second, but a
+  busy Slurm controller fails it twice and the claim is refused. It failed
+  once on the login node too, then passed 5 times of 5 alone at both
+  ba977ae and 50e4705. It is B7's test; giving the trainer subprocess a fake
+  squeue on PATH would remove the real Slurm call. test_store's fast tests
+  on the login node: 243 passed. Job 31667696 ran on 4 CPUs in 14 min.
+- GPU and slow tests in job 31667697 on an A100 (same snapshot, code
+  50e4705): the golden Agent-HaSH test passed, all 28 of
+  `test_continue.py` passed, and the paper_memory slow tests gave 74
+  passed, 1 failed, 3 skipped. The failure was this round's:
+  `test_a_link_killed_inside_finish_is_finished_by_the_next_link` replaces
+  `TrainingHook.finish` with a stub that took only `env_steps`, and
+  train_navigate now passes `end_reason`, so the stub raised TypeError
+  instead of the SIGKILL the test waits for. The stub now takes
+  `end_reason` too (the commit after 50e4705); the test then passed on the
+  login node (CPU, 18 s). Nothing outside the tests replaces or wraps
+  `TrainingHook.finish`.
+- The real store, read only. `store.validate(run, write=False)` on each of
+  its 10 runs (12-04, about 17:00 EST), with ba977ae's code and with
+  50e4705's: the same verdicts but for the six writable complete runs
+  (T1-agenthash-noxi-s42, -s43, -s44, T2-iw-ahc-noxi-s42, T2-iw-ahc-xi-s42,
+  T4-ictx-gru512-dpre-xi-aided-s42). ba977ae finds each invalid with one
+  problem, "complete but writable"; 50e4705 finds each valid with that
+  warning. No run gains a problem. Their stored verdicts still say valid,
+  written before the 14:44 chmod, so `pm validate` on ba977ae's code would
+  have turned them invalid in the index until Jack restores the modes.
 
 - Naming rule: every training that parents method tests has a name after
   its family (`pre`, `ahc`, a meta-training's own name), and a test's model
