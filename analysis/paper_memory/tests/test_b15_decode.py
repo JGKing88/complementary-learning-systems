@@ -560,6 +560,38 @@ def test_a_retired_parent_fails_through_the_parser_naming_the_store_state(
     assert tn._missing_parent_message(str(gone), None) == f"{gone} does not exist"
 
 
+def test_a_store_fork_of_a_retired_pretraining_is_told_to_take_a_new_run_id(
+        pm_root, tmp_path):
+    """The store refuses `pm plan --rerun` for an aided fork whose parent
+    pretraining was retired: its config names the old file's sha256, and a
+    new one changes its config hash. The message says so and names a new
+    model token for the new lineage; outside the store it says to run the
+    command again."""
+    from analysis.paper_memory import store
+    import hopfield_nav.train_navigate as tn
+    run = store.run_path("T4-ictx-gru512-dpre-xi-aided-s42")
+    final = run / "ckpts" / "navigate_final.pt"
+    final.parent.mkdir(parents=True)
+    (run / store.MANIFEST).write_text(json.dumps({
+        "run_id": run.name, "status": "running", "checkpoints": {},
+        "contract": {"kind": "ictx-decode-pretrain"},
+        "retired_checkpoints": [{
+            "name": "navigate_final.pt", "path": str(final), "sha256": "a" * 64,
+            "update": 0, "retired": "2026-12-03T12:00:00+00:00",
+            "why": "a fresh start writes it again", "retired_path": None,
+            "retired_path_note": "test"}]}))
+    me = "T4-ictx-gru512-xi-aided-s43"
+    msg = tn._missing_parent_message(str(final), str(tmp_path / me))
+    assert msg.startswith(f"{final} does not exist: the results store's training "
+                          f"{run.name} retired it")
+    assert (f"{me} cannot run again under its run id: its config names the retired "
+            "file's sha256") in msg
+    assert f"the store refuses `pm plan --rerun {me}`" in msg
+    assert "for example T4-ictx-gru512r2-dpre-xi-aided-s42" in msg
+    assert "--reason TEXT" not in msg
+    assert "run this command again" in tn._missing_parent_message(str(final), None)
+
+
 def test_a_pretraining_fork_loads_the_bytes_it_hashed(pm_root, tmp_path):
     """The recorded sha256 is the sha256 of the weights that train: with
     decode_pretrain_parent_sha256 set, the fork reads the parent once,
