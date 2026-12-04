@@ -295,8 +295,12 @@ block in `config.py` with a comment naming the build, and keep edits to
   `store._contract_problems`, which validate runs too): the config under
   the run's kind, a decode pretraining's record (values such as grad_clip
   that the config does not hold), a fork's pretraining and a complete run's
-  environment steps and records; a registered T1 training also against its
-  model's groups. One that
+  environment steps and records. A paper Agent-HaSH training with no kind,
+  registered or not, is also checked against its model's groups (round 14
+  item 4, `store.config_check_of` "model"); any other run with no kind (a
+  smoke run, a probe) has no config check, and if the rest passes it is
+  re-stamped but reported as `unchecked`, its history entry saying its
+  config was not compared. One that
   passes is re-stamped: `manifest.contract.sha256` becomes the new one and a
   history entry at its current status records `contract_restamped` (from,
   to, reason, who, when, where the old contract went); a T1 training keeps
