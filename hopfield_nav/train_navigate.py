@@ -2404,6 +2404,12 @@ def _add_b16_args(p: argparse.ArgumentParser) -> None:
                         "that reaches this many environment steps (e.g. 16M). It "
                         "must be one of --ckpt_step_targets, so the step-target "
                         "checkpoint there is the run's last. Off by default.")
+    g.add_argument("--adv_norm_real_steps", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="Normalise PPO's advantages over the alive steps only. "
+                        "Off (the default), the mean and sd run over the whole "
+                        "pool, where packed lifetimes count their padding as "
+                        "zeros. Without padding both give the same numbers.")
 
 
 # B13 (paper memory wave 1): the in-context agent's lifetimes, xi at unit
@@ -2425,6 +2431,7 @@ CFG_FIELDS.update(inweights.CFG_FIELDS)        # B9 and B12
 # B16 (paper memory wave 1): the in-context agent's PPO arm.
 CFG_FIELDS.update({
     "stop_at_env_steps": ("stop_at_env_steps",),
+    "adv_norm_real_steps": ("ppo.adv_norm_real_steps",),
 })
 
 
