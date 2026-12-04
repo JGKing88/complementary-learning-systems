@@ -142,6 +142,16 @@ class WatchSlurm(FakeSlurm):
         return [c for c, _ in self.calls if c[0] in ("scancel", "scontrol", "sbatch")]
 
 
+@pytest.fixture(autouse=True)
+def _store_stays_temporary(pm_root):
+    """Fail a test that leaves conftest's temporary store. ``monkeypatch.undo()``
+    also undoes conftest's PM_ROOT and SLURM_* changes, and the rest of the test
+    then runs against the real store and the real Slurm: on 2026-12-04 a draft
+    of a test here wrote status/status.json into the real store that way."""
+    yield
+    assert os.environ.get("PM_ROOT") == str(pm_root), "PM_ROOT left the test's store"
+
+
 @pytest.fixture
 def wslurm(monkeypatch):
     fake = WatchSlurm()
@@ -944,9 +954,11 @@ def test_a_stalled_worker_is_cancelled_its_claim_returned_and_it_is_replaced(tmp
 def test_refusals_in_done_wait_for_a_person(tmp_path, ckpt, wslurm, monkeypatch):
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B8-ref")
     _pass()
-    # A run stopped at a worker's limit more than MAX_CRASHES times (TOO_LONG).
-    _to_done(ids[0], "timed_out", "failed", f"{launcher.TOO_LONG}: stopped 3 times", "signal")
-    # A check refused it after it was planned (round 15: TOO_LONG's cause).
+    # A run stopped at a worker's limit more than MAX_CRASHES times (TOO_LONG,
+    # cause refused since B7 round 15).
+    _to_done(ids[0], "timed_out", "failed", f"{launcher.TOO_LONG}: its driver reached the "
+             "time limit of a worker job 3 times (test)", "refused")
+    # A check refused it after it was planned.
     _to_done(ids[1], "failed", "failed", "ContractError: the stream changed (test)", "refused")
     called = []
     monkeypatch.setattr(launcher, "rerun", lambda *a, **k: called.append(a))
@@ -955,8 +967,51 @@ def test_refusals_in_done_wait_for_a_person(tmp_path, ckpt, wslurm, monkeypatch)
     assert called == []
     reasons = {e["run_id"]: e["reason"] for e in _events("person")}
     assert set(reasons) == set(ids)
-    assert "queue outcome timed_out" in reasons[ids[0]]
+    assert "queue outcome timed_out" in reasons[ids[0]] and "cause refused" in reasons[ids[0]]
     assert "cause refused" in reasons[ids[1]]
+
+
+def test_an_end_a_worker_could_not_record_is_the_next_workers(tmp_path, ckpt, wslurm,
+                                                               monkeypatch):
+    """B7 round 15: a worker whose set_stopped was refused sends the queue
+    file back to todo/ with the end it meant to record (PENDING_END), and
+    the next worker records it. The watchdog leaves such a file alone; only
+    a second refusal (the file in done/ as END_NOT_RECORDED) goes to a
+    person, which test_protocol_runs_in_done_rerun_only_on_infrastructure
+    covers."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B8-pend")
+    _pass()
+    store.set_status(rid, "running", job="31")
+    q = launcher.todo_dir() / f"{rid}.json"
+    rec = json.loads(q.read_text())
+    rec["outcome"] = launcher.END_NOT_RECORDED
+    rec[launcher.END_NOT_RECORDED] = "OSError: [Errno 116] Stale file handle (test)"
+    rec.setdefault("history", []).append({
+        "event": "ended", "outcome": launcher.END_NOT_RECORDED,
+        launcher.PENDING_END: {"status": "failed", "cause": "lost", "job": "31", "to": "done",
+                               "reason": "the driver exited 1 without recording an end",
+                               "outcome": "failed"}})
+    q.write_text(json.dumps(rec))
+    assert launcher._pending_end(rec)["cause"] == "lost"    # the launcher reads it so
+    called = []
+    monkeypatch.setattr(launcher, "rerun", lambda *a, **k: called.append(a))
+    _pass()
+    _pass()
+    assert called == [] and wslurm.actions() == []
+    assert not _events("person") and not _events("rerun")
+    assert store.read_manifest(rid)["status"] == "running" and q.exists()
+    # The next worker is refused too: the file goes to done/, and a person
+    # learns both the refusal and the end to record.
+    rec["history"].append({"event": launcher.END_NOT_RECORDED, "job": "32",
+                           "why": "OSError: [Errno 5] Input/output error (test)"})
+    q.unlink()
+    launcher.done_dir().mkdir(parents=True, exist_ok=True)
+    (launcher.done_dir() / f"{rid}.json").write_text(json.dumps(rec))
+    _pass()
+    (p,) = _events("person")
+    assert p["run_id"] == rid and "Input/output error" in p["reason"]
+    assert "the end to record: failed (cause lost)" in p["reason"]
+    assert called == [] and wslurm.actions() == []
 
 
 def _to_done(rid: str, outcome: str, status: str | None = None, reason: str = "",
