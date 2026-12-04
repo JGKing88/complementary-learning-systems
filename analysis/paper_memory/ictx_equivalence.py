@@ -258,9 +258,14 @@ def replay(adapter, arenas, life: Lifetime, row: int, *, stream: int = 42,
 # Comparing
 # ---------------------------------------------------------------------------
 
+def _host(a) -> torch.Tensor:
+    """``a`` as a CPU tensor: the collector records some tensors on the host
+    and the adapter keeps its state on the model's device."""
+    return a.detach().cpu() if torch.is_tensor(a) else torch.as_tensor(np.asarray(a))
+
+
 def _maxdiff(a, b) -> float:
-    a = a.double() if torch.is_tensor(a) else torch.as_tensor(np.asarray(a, np.float64))
-    b = b.double() if torch.is_tensor(b) else torch.as_tensor(np.asarray(b, np.float64))
+    a, b = _host(a).double(), _host(b).double()
     if a.shape != b.shape:
         return float("inf")
     return float((a - b).abs().max()) if a.numel() else 0.0
@@ -269,8 +274,7 @@ def _maxdiff(a, b) -> float:
 def _same_bits(a, b) -> bool:
     if a is None or b is None:
         return a is None and b is None
-    a = a if torch.is_tensor(a) else torch.as_tensor(np.asarray(a))
-    b = b if torch.is_tensor(b) else torch.as_tensor(np.asarray(b))
+    a, b = _host(a), _host(b)
     return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a, b)
 
 
@@ -326,7 +330,7 @@ def compare(adapter, life: Lifetime, row: int, replayed) -> dict:
                          if ch in sl)
                 want_h = prev_final
                 carried = (c.h is None and want_h is None) or (
-                    c.h is not None and want_h is not None and torch.equal(c.h[:, 0], want_h))
+                    c.h is not None and want_h is not None and _same_bits(c.h[:, 0], want_h))
                 if not ok:
                     problems.append(f"trial {i}: a previous-step input is not zero at "
                                     "its first step")
