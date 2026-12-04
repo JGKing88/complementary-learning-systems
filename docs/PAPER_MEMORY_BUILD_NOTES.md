@@ -299,8 +299,13 @@ block in `config.py` with a comment naming the build, and keep edits to
   the write only. A run that fails is left as it is and listed for a rerun
   under the new contract (runbook §0.4, 12-02). The contract compares every
   pinned value a config holds, so passing means each value the run used is
-  still allowed. (c) It rebuilds the index, with the smoke runs if the old
-  index had them. Running it again after a part-way apply finishes the job.
+  still allowed. (c) It validates every ended run it checked again and
+  writes the verdict (round 14 item 1), so a run listed for a rerun is
+  invalid and the loader drops it; so is an ended run re-stamped by an
+  earlier pass whose verdict names another contract. The CLI prints each
+  verdict. (d) It rebuilds the index after the verdicts, with the smoke
+  runs if the old index had them. Running it again after a part-way apply
+  finishes the job.
 - A refused protocol start is logged and counted (round 13 item 8). When a
   check refuses a planned protocol run's move to running (a StoreError
   other than RunBusy, or a ContractError, from set_status: the parent file
