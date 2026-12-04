@@ -17,7 +17,10 @@ store-allowed episode it takes one learning update:
   ``OnlineEWC.penalty`` added at every gradient step through ``ppo_update``'s
   ``prior`` hook and the method's block hooks at the boundaries. The reward is
   the contract's shaped reward (``ppo_returns``), computed here as
-  ``rollout/collector.py`` computes it, from the parent's config.
+  ``rollout/collector.py`` computes it, from the parent's config. The knobs
+  runbook §7.4 lets the tuner move start at Agent-HaSH's run
+  (``AGENTHASH_PPO``) and change only by driver flags; the discount and GAE
+  lambda are the parent's, which the contract pins.
 
 At each block boundary the method's block hooks run (``CloneRunner.block_end``
 or ``ContinualMethod.on_block_end``). Evaluation episodes never learn.
@@ -57,6 +60,16 @@ snapshot, numpy and torch generator states, counters; ``_state_items``), the
 learner's counters and the run's spec. ``StateDigest`` keeps a copy of each
 tensor and rehashes only the tensors whose bytes changed, so a large replay
 buffer costs one comparison per call, and a copy, not a rehash.
+
+**The learner record** (``learner.jsonl`` in the run directory, written as
+the run goes, since the directory goes read-only when the run completes).
+One line per store-allowed episode: whether the weights took an update and
+the learner's stats (PPO: ``ppo_update``'s, among them approx_kl, clip_frac,
+move_entropy, value_loss and epochs_run; cloning: ``CloneRunner.learn``'s).
+One line per evaluation batch (per episode when evaluation runs unbatched).
+Every line carries the motion of its episodes (``_Motion``): runbook D7's
+wall-pinning measure with ``train_navigate``'s definitions. The store does
+not read the record; the run's results are the driver's records.
 
     python -m analysis.paper_memory.inweights_adapter \\
         --run-id T2-iw-ewc-pre-noxi-s42@final--10x200--p3 \\
@@ -114,6 +127,17 @@ PPO_FLAGS = {"lr": "--ppo-lr", "ppo_epochs": "--ppo-epochs", "clip_coef": "--ppo
              "ent_coef": "--ppo-ent", "vf_coef": "--ppo-vf",
              "n_minibatches": "--ppo-minibatches", "max_grad_norm": "--ppo-max-grad-norm",
              "target_kl": "--ppo-target-kl"}
+#: Those knobs' values when no flag sets them: Agent-HaSH's run, the starting
+#: point runbook §7.4 names (``agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/
+#: run.json``, ``config.ppo``; ``run_nav_p2.sh``). A parent's own ``ppo`` block
+#: holds its pretraining's optimizer (B9 and B12: lr 3e-4, clip 0.2, 4 epochs).
+AGENTHASH_PPO = {"lr": 1e-4, "ppo_epochs": 10, "clip_coef": 0.15, "ent_coef": 0.005,
+                 "vf_coef": 0.5, "n_minibatches": 8, "max_grad_norm": 1.0,
+                 "target_kl": 0.1}
+#: The learner record a run directory gets (``InWeightsAdapter.log``).
+LEARNER_LOG = "learner.jsonl"
+#: The motion summary's fields (``rollout/diagnostics.RegimeDiagnostics``).
+MOTION_FIELDS = ("steps", "edge_frac", "clip_frac", "pin_frac", "cmd_mag", "realized_mag")
 
 LABEL_RULE = (
     "store-allowed episodes only: at a step taken from outside the goal radius the "
@@ -295,7 +319,7 @@ def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
     if not tc.freeze_store:
         raise P.ProtocolError("freeze_store is off in the parent's config; Agent-HaSH's "
                               "PPO update ran with the store head frozen")
-    ppo = dataclasses.asdict(tc.ppo)
+    ppo = {**dataclasses.asdict(tc.ppo), **AGENTHASH_PPO}
     for field, flag in PPO_FLAGS.items():
         v = getattr(opts, flag[2:].replace("-", "_"))
         if v is not None:
@@ -734,13 +758,75 @@ class PPOLearner:
 # The adapter
 # ---------------------------------------------------------------------------
 
+class _Motion:
+    """The moves of one episode or one evaluation batch, summarised by
+    ``rollout/diagnostics.RegimeDiagnostics``, the statistics
+    ``train_navigate`` logs: ``clip_frac`` is the share of moves the env made
+    shorter than 0.9 of the commanded move, ``pin_frac`` the share of
+    episodes with runbook D7's wall-pin signature (EXPERIMENTS_NAV_P2 §18.7:
+    clip_frac above 0.5 and a mean realized move below 0.5), ``edge_frac``
+    the share of moves that end on a perimeter cell. The commanded move is
+    the action the adapter returned, before the env's step bounds."""
+
+    def __init__(self, n_rows: int):
+        from hopfield_nav.rollout.diagnostics import RegimeDiagnostics
+
+        self.n = int(n_rows)
+        self.diag = RegimeDiagnostics(self.n)
+
+    def moves(self, rows, commanded, realized, envs) -> None:
+        """One move for each of ``rows``: the action returned, the move the
+        env made and the env after it."""
+        from hopfield_nav.rollout.diagnostics import on_perimeter
+
+        if not len(rows):
+            return
+        B, rows = self.n, np.asarray(rows, dtype=np.int64)
+        a, r = np.zeros((B, 2)), np.zeros((B, 2))
+        edge, alive = np.zeros(B, dtype=bool), np.zeros(B, dtype=bool)
+        a[rows] = np.asarray(commanded, dtype=np.float64).reshape(-1, 2)
+        r[rows] = np.asarray(realized, dtype=np.float64).reshape(-1, 2)
+        for i, env in zip(rows, envs):
+            edge[i] = on_perimeter(np.array([env.current_location]), int(env.size))[0]
+        alive[rows] = True
+        self.diag.observe(q=np.zeros((B, 2)), action=a, realized=r, at_edge=edge,
+                          alive=alive)
+
+    def final(self, rows, results, last_actions, envs) -> None:
+        """The last move of each row that ran out of steps, which no later
+        step reports (an arrival's last move came in with the arrival)."""
+        out = [(i, last_actions[i], envs[i]) for i in rows
+               if not results[i].reached and results[i].steps > 0]
+        for i, a, env in out:
+            disp = getattr(env, "_last_displacement", None)
+            if disp is None:
+                raise P.ProtocolError("the env keeps no last displacement; the motion "
+                                      "record reads the move the env made from it")
+            self.moves([i], [a], [disp], [env])
+
+    def summary(self) -> dict:
+        s = self.diag.summary()
+        return {k: float(s[k]) for k in MOTION_FIELDS}
+
+
+def _finite(stats: dict) -> dict:
+    """A learner's stats as strict JSON: floats, non-finite ones as None."""
+    out = {}
+    for k, v in sorted(stats.items()):
+        v = float(v)
+        out[k] = v if np.isfinite(v) else None
+    return out
+
+
 @dataclasses.dataclass
 class _Episode:
     arena: Arena
     mode: str
     h: torch.Tensor
+    motion: _Motion
     env: Any = None
     last: Any = None
+    last_action: Any = None
     xs: list = dataclasses.field(default_factory=list)
     actions: list = dataclasses.field(default_factory=list)
     at_goal: list = dataclasses.field(default_factory=list)
@@ -762,10 +848,13 @@ class InWeightsAdapter(Adapter):
     name = "inweights"
 
     def __init__(self, model: InWeightsModel, spec: dict, *, stream: int,
-                 protocol_seed: int, xi=None):
+                 protocol_seed: int, xi=None, log_path: str | os.PathLike | None = None):
         from hopfield_nav.policy import channels
 
         self.model = model
+        self.log: list[dict] = []
+        self.log_path = None if log_path is None else Path(log_path)
+        self._log_file = None
         self.cfg = model.cfg
         self.spec = spec
         self.stream, self.protocol_seed = int(stream), int(protocol_seed)
@@ -810,6 +899,23 @@ class InWeightsAdapter(Adapter):
             meta.pop("arenas", None)
             out["xi_tables"] = meta
         return out
+
+    def _emit(self, rec: dict) -> None:
+        """One line of the learner record: kept in ``log`` and, given a
+        ``log_path``, written there as it happens (the run directory goes
+        read-only when the run completes). The first line truncates a file
+        an earlier attempt left."""
+        self.log.append(rec)
+        if self.log_path is None:
+            return
+        if self._log_file is None:
+            self._log_file = open(self.log_path, "w", buffering=1)
+        self._log_file.write(json.dumps(rec, sort_keys=True, allow_nan=False) + "\n")
+
+    def close(self) -> None:
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None
 
     def fingerprint(self) -> str:
         tensors, scalars = [], []
@@ -876,7 +982,7 @@ class InWeightsAdapter(Adapter):
                                   f"during block {self.block}")
         if self.learner.needs_task:
             self.learner.set_task(int(arena.index))
-        self._ep = _Episode(arena=arena, mode=mode, h=self._zeros(1))
+        self._ep = _Episode(arena=arena, mode=mode, h=self._zeros(1), motion=_Motion(1))
 
     def _epsilon(self) -> float:
         eps = float(self.spec.get("epsilon") or 0.0)
@@ -896,7 +1002,11 @@ class InWeightsAdapter(Adapter):
         move, store_dist, value, h_next = self.policy(x, ep.h)
         a = sample_actions(move, [obs.rng])[0]
         ep.h = h_next
+        if obs.t > 0:
+            ep.motion.moves([0], [obs.prev_action], [obs.prev_displacement], [obs.env])
+        ep.env, ep.last = obs.env, obs
         if ep.mode != STORE:
+            ep.last_action = a
             return a
         chosen = not obs.at_goal
         if self.spec["learner"] == "ppo":
@@ -910,7 +1020,7 @@ class InWeightsAdapter(Adapter):
             ep.values.append(value.reshape(()))
             ep.store_lps.append(store_dist.log_prob(
                 torch.zeros_like(store_dist.logits)).reshape(()))
-        ep.env, ep.last = obs.env, obs
+        ep.last_action = a
         ep.xs.append(x)
         ep.actions.append(a)
         ep.at_goal.append(bool(obs.at_goal))
@@ -984,7 +1094,10 @@ class InWeightsAdapter(Adapter):
         ep, self._ep = self._ep, None
         if ep is None or ep.mode != mode:
             raise P.ProtocolError("end_episode without its episode")
+        ep.motion.final([0], [result], [ep.last_action], [ep.env])
         if mode != STORE:
+            self._emit({"phase": result.phase, "update": int(result.update),
+                        "block": self.block, "rows": 1, "motion": ep.motion.summary()})
             return False
         n = int(result.steps) + (1 if result.reached else 0)
         if len(ep.actions) != n or (n and ep.at_goal[-1] != bool(result.reached)):
@@ -999,6 +1112,11 @@ class InWeightsAdapter(Adapter):
                                        self.n_store), self.device):
             learned = self.learner.learn(batch, k)
         self.n_store += 1
+        self._emit({"phase": result.phase, "update": int(result.update), "block": k,
+                    "rows": 1, "reached": bool(result.reached), "steps": int(result.steps),
+                    "learned": bool(learned), "learner": self.spec["learner"],
+                    "stats": _finite(self.learner.last_stats) if learned else {},
+                    "motion": ep.motion.summary()})
         return bool(learned)
 
     def _clone_batch(self, ep: _Episode):
@@ -1051,8 +1169,9 @@ class InWeightsAdapter(Adapter):
     # -- batched evaluation -----------------------------------------------
 
     def begin_eval_batch(self, arenas, starts) -> None:
-        self._batch = {"h": self._zeros(len(arenas)),
-                       "tasks": [int(a.index) for a in arenas]}
+        n = len(arenas)
+        self._batch = {"h": self._zeros(n), "tasks": [int(a.index) for a in arenas],
+                       "motion": _Motion(n), "envs": [None] * n, "last": [None] * n}
 
     @torch.no_grad()
     def act_batch(self, obs: list, rows: np.ndarray) -> np.ndarray:
@@ -1065,10 +1184,22 @@ class InWeightsAdapter(Adapter):
         move, _s, _v, h_next = self.policy(self.policy_input(obs), h)
         acts = sample_actions(move, [o.rng for o in obs])
         self._batch["h"][:, idx] = h_next
+        b = self._batch
+        moved = [n for n, o in enumerate(obs) if o.t > 0]
+        b["motion"].moves([int(rows[n]) for n in moved], [obs[n].prev_action for n in moved],
+                          [obs[n].prev_displacement for n in moved],
+                          [obs[n].env for n in moved])
+        for n, r in enumerate(rows):
+            b["envs"][int(r)] = obs[n].env
+            b["last"][int(r)] = np.array(acts[n], dtype=np.float32)
         return acts
 
     def end_eval_batch(self, results) -> None:
-        self._batch = None
+        b, self._batch = self._batch, None
+        b["motion"].final(range(len(results)), results, b["last"], b["envs"])
+        r0 = results[0]
+        self._emit({"phase": r0.phase, "update": int(r0.update), "block": self.block,
+                    "rows": len(results), "motion": b["motion"].summary()})
 
 
 def _state_items_policy(policy, tensors: list, scalars: list) -> None:
@@ -1229,15 +1360,19 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
         from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
     adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
-                               protocol_seed=protocol_seed, xi=xi)
+                               protocol_seed=protocol_seed, xi=xi,
+                               log_path=paths.run_dir(run_id) / LEARNER_LOG)
     check_iw_model_is_planned(model, cfg, parent, adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                             cfg["goal_radius"])
-    return P.execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
-                     model=fields["model"], method=fields["method"], note=fields["note"],
-                     parent_checkpoint=fields["parent_checkpoint"],
-                     batched=not opts.unbatched, log=log)
+    try:
+        return P.execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
+                         model=fields["model"], method=fields["method"], note=fields["note"],
+                         parent_checkpoint=fields["parent_checkpoint"],
+                         batched=not opts.unbatched, log=log)
+    finally:
+        adapter.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1288,9 +1423,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["ADAPTER_VERSION", "CLONE_TOKENS", "CloneLearner", "INPUT_CHANNELS",
-           "InWeightsAdapter", "InWeightsModel", "LABEL_RULE", "LEARNER_SEED_TAG",
-           "PPOLearner", "PPO_TOKENS", "StateDigest", "check_iw_model_is_planned",
+__all__ = ["ADAPTER_VERSION", "AGENTHASH_PPO", "CLONE_TOKENS", "CloneLearner",
+           "INPUT_CHANNELS", "InWeightsAdapter", "InWeightsModel", "LABEL_RULE",
+           "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner", "PPO_TOKENS",
+           "StateDigest", "check_iw_model_is_planned",
            "check_supported", "clone_token", "derived_seed", "describe_model", "iw_run",
            "learner_spec", "main", "plan_fields", "seeded_torch"]
 
