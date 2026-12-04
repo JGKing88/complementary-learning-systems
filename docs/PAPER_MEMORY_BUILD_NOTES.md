@@ -308,9 +308,15 @@ decision for Jack):
   `include_superseded=True`, `results.blockend`, `per_update` and `summary`
   refuse one (`store.Superseded`) unless called so, and `results.table()`
   always leaves it out. Since a complete run can become superseded after the
-  index was written, `table()` re-checks each run against its parent and
-  raises `results.StaleIndex` when the index missed one; `runs()` raises it
-  for an index without the column. `score.score` refuses a superseded run
+  index was written, `runs()` reads the manifest of each row that matches
+  its filters and re-checks the `superseded` column against the parent's
+  manifest now (round 12); `table()` also checks that each run it counts is
+  still complete, validated valid and with a summary.json (a superseded run
+  planned again has moved its summary into `superseded.<UTC>/`). Either
+  raises `results.StaleIndex`, naming `pm index` and every run that
+  differs, before it loads anything, so a figure fails at its first call and
+  never silently loses or gains a run. `runs()` also raises it for an index
+  without the column. `score.score` refuses a superseded run
   (`store.Superseded`), and `pm score --all` lists it as left out. The validator gives a warning
   (`superseded: ...`), not a problem, and checks the kept file the run read.
 - Each superseded run, complete, failed or killed, may be planned again on
