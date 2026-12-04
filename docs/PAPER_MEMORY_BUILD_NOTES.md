@@ -264,7 +264,9 @@ block in `config.py` with a comment naming the build, and keep edits to
   them), at a move to running without a resume point (all of them: a first
   link that died before its first resume point), and at a move to running
   from a resume point at u<N> (those recorded with an update above N: a link
-  that died between a step-target file and its next resume point). A
+  that died between a step-target file and its next resume point; since
+  round 12 train_navigate writes a resume point in the same update as each
+  step-target file, so only a crash between the two retires one). A
   protocol run then cannot plan on a file the new attempt will write again,
   and the new attempt records the file again when it writes it. Every
   "recorded no sha256" or "does not exist" refusal names when the parent

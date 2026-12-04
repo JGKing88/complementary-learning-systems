@@ -1045,7 +1045,11 @@ def run_navigate(
         # checkpoints off (a positive cadence fires exactly as before), and
         # --resume_every sets the resume point's own cadence (unset: with each
         # periodic checkpoint, as before). A stop or a link exit always
-        # writes the resume point.
+        # writes the resume point, and so does an update that wrote a step
+        # target: a continuation then never re-crosses a recorded target, and
+        # the store retires one at a resume only after a crash between the
+        # target's file and this resume point (paper memory round 12). The
+        # resume point reads the training state and changes none of it.
         stop_gate = (gate is not None and stop_gate_n is not None
                      and gate.held(stop_gate_n))
         final_stop = stop_now or stop_gate
@@ -1054,7 +1058,7 @@ def run_navigate(
                      and update < n_updates_total
                      and link_end - time.time() < link_margin_s)
         resume_now = ((link.due(update, resume_every) if resume_every else periodic)
-                      or final_stop or link_exit)
+                      or final_stop or link_exit or bool(crossed))
         if periodic or crossed or resume_now:
             # Rewrite `world.json` first, so the summary this checkpoint carries
             # names the file as it now stands. The `used` union grows with every
@@ -2418,6 +2422,8 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--resume_every", type=int, default=None,
                    help="Write the resume point every N updates, independent of "
                         "--ckpt_every. Default: with each periodic checkpoint. "
+                        "A stop, a link exit and an update that writes a "
+                        "--ckpt_step_targets file always write it too. "
                         "Required with --ckpt_every 0. May change on "
                         "--continue_from.")
     g.add_argument("--exit_before_slurm_end_min", type=float, default=None,
