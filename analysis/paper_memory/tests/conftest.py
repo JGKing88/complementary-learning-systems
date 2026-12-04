@@ -19,9 +19,11 @@ test_store's teardown.
   store root stay there too, and fails a test whose runs root leaves it.
   Its one opt-out, ``@pytest.mark.reads_real_store("VAR")``, lets the slow
   xi parity test read a built store and the real runs root. An audit hook
-  fails it at any write there (an open for writing, a rename, unlink,
-  rmdir, mkdir, link, chmod, utime or truncate), whatever function makes
-  it; its child processes are not covered.
+  fails it at any write there through Python's I/O and os calls (an open
+  for writing, a rename, unlink, rmdir, mkdir, link, chmod, utime or
+  truncate). C extensions that write by themselves (torch.save's zip
+  writer, sqlite3) raise no audit event, and child processes are not
+  covered either.
 - ``_slurm_stays_fake`` puts a stub in place of ``launcher.slurm_run`` that
   runs nothing and records the call, which fails the test at teardown. A
   test's fake Slurm goes on top of it, so ``monkeypatch.undo()`` lands on the
@@ -40,6 +42,7 @@ ends a change inside a test.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -124,13 +127,18 @@ def _store_stays_temporary(tmp_path, request):
 
 
 # The write guard of a reads_real_store test is a Python audit hook
-# (sys.addaudithook), so it sees every write this process makes, whatever
-# function makes it. Python cannot remove an audit hook: conftest adds one
-# at the first marked test, and it acts only while _AUDIT["on"] holds that
-# test's roots. _WRITE_EVENTS maps each audit event that writes to the
-# arguments that name a written path, each with the dir_fd argument that a
-# relative path is read against.
-_AUDIT: dict = {"on": None, "added": False, "busy": False}
+# (sys.addaudithook), so it sees the writes this process makes through
+# Python's I/O and os calls, whichever Python function makes them. A C
+# extension that writes by itself (torch.save's zip writer, sqlite3) raises
+# no audit event. Python cannot remove an audit hook: conftest adds one at
+# the first marked test, and it acts only while _AUDIT["on"] holds that
+# test's roots. _BUSY marks a thread inside the hook's own check, per
+# thread, so a write from another thread meanwhile is still checked.
+# _WRITE_EVENTS maps each audit event that writes to the arguments that
+# name a written path, each with the dir_fd argument that a relative path
+# is read against.
+_AUDIT: dict = {"on": None, "added": False}
+_BUSY = threading.local()
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _WRITE_EVENTS = {
     "os.rename": ((0, 2), (1, 3)),       # os.replace raises os.rename too
@@ -178,9 +186,9 @@ def _real_write(p: str, real: list[Path], own: Path) -> str | None:
     """Where a write to ``p`` lands under one of the real roots, or None:
     by its path as given or with links resolved, the nearest root that
     holds it is a real one, not the test's own ``tmp_path``. A write to
-    Python's bytecode cache (``__pycache__``) goes through: the import
-    system makes it, not the test."""
-    if "__pycache__" in Path(p).parts:
+    Python's bytecode cache goes through, as given and with links resolved
+    (``__pycache__`` in both): the import system makes it, not the test."""
+    if all("__pycache__" in Path(q).parts for q in (p, os.path.realpath(p))):
         return None
     roots = [(Path(form), kind) for kind, rs in (("own", [own]), ("real", real)) for r in rs
              for form in {os.path.abspath(r), os.path.realpath(r)}]
@@ -193,15 +201,16 @@ def _real_write(p: str, real: list[Path], own: Path) -> str | None:
 
 def _audit(event: str, args: tuple) -> None:
     on = _AUDIT["on"]
-    if on is None or _AUDIT["busy"] or (event != "open" and event not in _WRITE_EVENTS):
+    if on is None or getattr(_BUSY, "on", False) or \
+            (event != "open" and event not in _WRITE_EVENTS):
         return
-    _AUDIT["busy"] = True
+    _BUSY.on = True
     try:
         real = on["real"]()
         hits = [(p, _real_write(p, real, on["own"])) for p in _written(event, args)]
         bad = [where for _p, where in hits if where]
     finally:
-        _AUDIT["busy"] = False
+        _BUSY.on = False
     if bad:
         on["refused"].extend(Path(p) for p, where in hits if where)
         pytest.fail(f"a reads_real_store test tried {event} on {', '.join(bad)}, a write "
@@ -210,15 +219,16 @@ def _audit(event: str, args: tuple) -> None:
 
 def _refuse_writes(real, own: Path, refused: list[Path]) -> None:
     """For a ``reads_real_store`` test: every write this process makes
-    under one of the roots ``real()`` returns fails the test before it
-    happens (``pytest.fail``, which an ``except OSError`` or ``except
+    through Python's I/O and os calls under one of the roots ``real()``
+    returns fails the test before it happens (``pytest.fail``, which an ``except OSError`` or ``except
     Exception`` cannot swallow), and the path goes in ``refused``, which
     fails the test at teardown even if something caught the failure. A
     write is an open for writing (open, os.open, an append), os.rename and
     os.replace, os.remove and os.unlink, os.rmdir, a mkdir that would create
     a directory, os.symlink, os.link, os.chmod, os.chown, os.utime,
     os.truncate and shutil.rmtree. Its own ``tmp_path`` stays writable.
-    The hook does not see child processes."""
+    The hook does not see a C extension that writes by itself (torch.save's
+    zip writer, sqlite3) or a child process."""
     if not _AUDIT["added"]:
         import sys
         sys.addaudithook(_audit)

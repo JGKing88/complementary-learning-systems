@@ -18,6 +18,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -3146,6 +3147,110 @@ def test_the_opt_out_refuses_every_kind_of_write_under_a_real_root(
     assert _tree(built) == before
     assert _store_stays_temporary == [kept]
     _store_stays_temporary.clear()
+
+
+def _conftest():
+    """This package's conftest module, which holds the audit hook's flag."""
+    (mod,) = [m for n, m in sys.modules.items()
+              if n.endswith("paper_memory.tests.conftest") and hasattr(m, "_AUDIT")]
+    return mod
+
+
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_the_opt_out_judges_a_bytecode_cache_by_where_it_resolves(
+        tmp_path, tmp_path_factory, monkeypatch, _store_stays_temporary):
+    """The review's g3: a directory named __pycache__ that links elsewhere
+    in the store passed a write to that place, as the allowance read the
+    path before its links. It now needs __pycache__ in the resolved path
+    too: the write is refused, and a real bytecode cache still goes
+    through."""
+    built = tmp_path_factory.mktemp("built_store")
+    (built / "status").mkdir()
+    (built / "x").mkdir()
+    (built / "x" / "__pycache__").symlink_to(built / "status")
+    (built / "pkg" / "__pycache__").mkdir(parents=True)
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(built))
+    before = _tree(built)
+    via = built / "x" / "__pycache__" / "status.json"
+    with pytest.raises(pytest.fail.Exception,
+                       match=rf"tried open on {re.escape(str(via))}, a write"):
+        via.write_text("{}")
+    assert _tree(built) == before
+    assert _store_stays_temporary == [via]
+    _store_stays_temporary.clear()
+    (built / "pkg" / "__pycache__" / "m.cpython.pyc").write_bytes(b"")
+    (built / "pkg" / "__pycache__" / "m.cpython.pyc").unlink()
+    assert not _store_stays_temporary
+
+
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_the_opt_out_checks_a_write_from_another_thread_during_a_check(
+        tmp_path, tmp_path_factory, monkeypatch, _store_stays_temporary):
+    """The hook marks a thread inside its own check per thread: while the
+    first thread is inside the check, a write from a second thread is
+    checked and refused too. With one flag for all threads it went through."""
+    built = tmp_path_factory.mktemp("built_store")
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(built))
+    cf = _conftest()
+    real_check, seen, started = cf._real_write, {}, []
+
+    def other_thread_writes():
+        try:
+            (built / "b.txt").write_text("x")
+            seen["b"] = "written"
+        except BaseException as exc:            # pytest.fail's Failed
+            seen["b"] = type(exc).__name__
+
+    def check_with_a_second_writer(p, real, own):
+        if not started:                          # the first check only
+            started.append(p)
+            t = threading.Thread(target=other_thread_writes)
+            t.start()
+            t.join(30)
+        return real_check(p, real, own)
+
+    monkeypatch.setattr(cf, "_real_write", check_with_a_second_writer)
+    with pytest.raises(pytest.fail.Exception, match="tried open on"):
+        (built / "a.txt").write_text("x")
+    assert seen == {"b": "Failed"} and sorted(built.iterdir()) == []
+    assert sorted(p.name for p in _store_stays_temporary) == ["a.txt", "b.txt"]
+    _store_stays_temporary.clear()
+
+
+# The next four run in this order: a marked test that ends early (an error
+# in setup, a skip in its body), then an unmarked one that finds the audit
+# flag cleared. A flag left set would put every later test under the
+# finished test's roots, the whole real runs root among them.
+
+@pytest.fixture
+def _setup_fails():
+    raise RuntimeError("a fixture that fails in setup (the review's k2a)")
+
+
+@pytest.mark.xfail(raises=RuntimeError, strict=True, reason="its setup fails on purpose")
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_a_marked_test_whose_setup_fails(tmp_path, _setup_fails):
+    """Its setup fails after conftest set the audit flag (the review's k2a)."""
+
+
+def test_the_audit_flag_is_clear_after_a_marked_test_whose_setup_failed(tmp_path):
+    """The review's k2b: the run after test_a_marked_test_whose_setup_fails."""
+    assert _conftest()._AUDIT["on"] is None
+    (tmp_path / "w.txt").write_text("an unmarked test writes freely")
+
+
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_a_marked_test_that_skips_in_its_body(tmp_path, tmp_path_factory, monkeypatch):
+    """It skips with the audit flag set, as the parity test does without a
+    GPU (the review's k3a)."""
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(tmp_path_factory.mktemp("built_store")))
+    assert _conftest()._AUDIT["on"] is not None
+    pytest.skip("skips with the audit flag set, on purpose")
+
+
+def test_the_audit_flag_is_clear_after_a_marked_test_skipped(tmp_path):
+    """The review's k3b: the run after test_a_marked_test_that_skips_in_its_body."""
+    assert _conftest()._AUDIT["on"] is None
 
 
 def test_the_loop_runs_passes_under_its_lock(tmp_path, wslurm):
