@@ -2430,10 +2430,15 @@ def test_a_fresh_start_of_a_run_with_a_resume_point_is_refused(monkeypatch, tmp_
     assert m["history"][-1]["resumed_from"] == {"path": str(resume), "update": 5}
 
 
-def _dead_claim(claim, token="dead"):
+def _dead_claim(claim, token="dead", role="start"):
+    """Slurm job 111's start claim: a link's (``role`` "start") unless said;
+    ``role`` None writes a claim from before round 13, with no role."""
     import time
-    claim.write_text(json.dumps({"job": "111", "restart": 0, "host": "node1", "pid": 7,
-                                 "unix": time.time(), "every_s": 120.0, "token": token}))
+    rec = {"job": "111", "restart": 0, "host": "node1", "pid": 7,
+           "unix": time.time(), "every_s": 120.0, "token": token}
+    if role is not None:
+        rec["role"] = role
+    claim.write_text(json.dumps(rec))
 
 
 @pytest.mark.parametrize("stall_at", [2, 3])
@@ -4121,6 +4126,82 @@ def test_a_set_aside_refuses_when_its_claim_was_taken(monkeypatch, tmp_path):
         store.plan_run(rid, "smoke", {"config": cfg}, reason="start over", fresh=True)
     assert store.read_manifest(rid) == before and resume.exists()
     assert json.loads((d / store.CLAIM).read_text())["token"] == "another"
+
+
+def test_a_set_aside_checks_its_claim_again_just_before_the_first_write(monkeypatch,
+                                                                        tmp_path):
+    """Round 13 item 9: a takeover after the backstop and before the first
+    write (here while the checkpoints are retired) is RunBusy, and nothing
+    changed."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    before = store.read_manifest(rid)
+    real = store._retire_checkpoints
+
+    def claim_taken(*a, **k):
+        (d / store.CLAIM).unlink()
+        _dead_claim(d / store.CLAIM, token="another")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "_retire_checkpoints", claim_taken)
+    with pytest.raises(store.RunBusy, match=re.escape(
+            "is no longer this process's (taken over just before the set-aside's first "
+            "write). Nothing changed")):
+        store.set_aside_resume(rid, "start over")
+    assert store.read_manifest(rid) == before and resume.exists()
+    assert json.loads((d / store.CLAIM).read_text())["token"] == "another"
+
+
+def test_a_set_aside_keeps_a_write_made_during_its_scan(monkeypatch, tmp_path):
+    """Round 13 item 9: the set-aside writes from the manifest it reads after
+    the scan, so a write made meanwhile that adds no history entry (here a
+    verdict) is kept, not overwritten by the manifest read before."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    real = store.readers_of
+    verdict = {"verdict": "valid", "time": "2026-12-03T00:00:00+00:00"}
+
+    def writes_a_verdict(*a, **k):
+        m = store.read_manifest(rid)
+        m["validation"] = verdict
+        store.atomic_write_json(d / store.MANIFEST, m)
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "readers_of", writes_a_verdict)
+    m = store.set_aside_resume(rid, "start over")
+    assert not resume.exists() and len(m["history"][-1]["set_aside"]) == 1
+    assert store.read_manifest(rid)["validation"] == verdict
+
+
+@pytest.mark.parametrize("role, text", [
+    ("plan", "held the start claim for a fresh plan and ended before it let the claim go"),
+    ("start", "held the start claim and stopped before its first heartbeat"),
+    (None, "held the start claim and ended without letting it go")])
+def test_a_taken_claim_is_described_by_what_its_holder_was_doing(monkeypatch, tmp_path,
+                                                                  role, text):
+    """Round 13 item 9: the claim file records its holder's role (a link's
+    start, or a fresh plan), and the takeover's note says which; a claim
+    from before round 13 has no role and a neutral note."""
+    rid, d, cfg, save, resume = _failed_with_target(monkeypatch, tmp_path)
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="rerun")
+    seen = {}
+    real = store.readers_of
+
+    def look(*a, **k):
+        seen.update(json.loads((d / store.CLAIM).read_text()))
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "readers_of", look)
+    _dead_claim(d / store.CLAIM, role=role)
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])         # 111 ended
+    m = store.set_aside_resume(rid, "start over")
+    assert seen["role"] == "plan"                       # the set-aside's own claim
+    assert m["history"][-1]["start_claim_taken_over"] == (
+        f"Slurm job 111 (host node1, pid 7) {text} (Slurm job 111 has ended)")
+    hook = store.TrainingHook(d)
+    hook.claim()
+    assert json.loads((d / store.CLAIM).read_text())["role"] == "start"
+    hook._release_claim()
 
 
 def test_the_loader_refuses_an_index_the_store_has_moved_past(tmp_path):

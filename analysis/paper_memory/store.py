@@ -2092,6 +2092,7 @@ def _start_claim(d: Path, what: str):
     taken over. Yields the hook (its ``_claim_why`` says whose claim it took
     over, if any) and releases the claim after."""
     hook = TrainingHook(d)
+    hook.claim_role = "plan"
     try:
         hook.claim()
     except RunBusy as exc:
@@ -2121,11 +2122,14 @@ def set_aside_resume(run_id: str, reason: str, supersede_dependents: bool = Fals
     queued link that starts meanwhile is RunBusy and changes nothing. It is
     refused (RunBusy) while a live writer holds the claim; a dead writer's
     claim is taken over, and the entry's ``start_claim_taken_over`` says
-    whose. As a backstop, the manifest is read again after the scan for
-    readers and before the first write: if its status or history length
+    whose and what it was doing (the claim's ``role``: a link's start or a
+    fresh plan). As a backstop, the manifest is read again after the scan
+    for readers: if its status, history length or recorded checkpoints
     changed, or the claim is no longer this call's, it is RunBusy and
-    nothing changed. Until a start follows, the run moves to running only
-    from update 0 (``FreshStartRequired``).
+    nothing changed. Otherwise the set-aside writes from that read, so a
+    write made meanwhile (a verdict) is kept, and it checks the claim once
+    more just before its first write. Until a start follows, the run moves
+    to running only from update 0 (``FreshStartRequired``).
     """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError(f"{run_id}: setting the resume point aside needs a reason")
@@ -2151,19 +2155,24 @@ def _set_aside_resume(run_id: str, d: Path, reason: str, supersede_dependents: b
     readers, ack = _supersede_check(m, names, supersede_dependents, "a fresh plan",
                                     runs_dir=d.parent)
     # The scan reads every protocol manifest. A writer that moved the run
-    # meanwhile without the claim owns it now: write nothing.
+    # meanwhile without the claim owns it now: write nothing. Any other
+    # write since (a verdict) is kept: the set-aside writes from this read.
     now = read_manifest(d)
     before_n, now_n = len(m.get("history") or []), len(now.get("history") or [])
     changes = ([f"its status went from {m['status']} to {now['status']}"]
                if now["status"] != m["status"] else [])
     if now_n != before_n:
         changes.append(f"its history went from {before_n} to {now_n} entries")
+    if sorted(now.get("checkpoints") or {}) != names:
+        changes.append(f"its recorded checkpoints went from {names} to "
+                       f"{sorted(now.get('checkpoints') or {})}")
     if not hook._holds_claim():
         changes.append(f"the start claim {hook.claim_path} is no longer this process's")
     if changes:
         raise RunBusy(f"{run_id}: while the store looked for protocol runs that read its "
                       f"checkpoints, {'; '.join(changes)}. Nothing changed; plan it fresh "
                       "again once no link is starting")
+    m = now
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     todo = [sd / RESUME_POINT[0] for sd in _save_dirs(m) if (sd / RESUME_POINT[0]).exists()]
     t = now_iso()
@@ -2181,6 +2190,10 @@ def _set_aside_resume(run_id: str, d: Path, reason: str, supersede_dependents: b
     if hook._claim_why:
         entry["start_claim_taken_over"] = hook._claim_why
     m["history"].append(entry)
+    if not hook._holds_claim():
+        raise RunBusy(f"{run_id}: the start claim {hook.claim_path} is no longer this "
+                      "process's (taken over just before the set-aside's first write). "
+                      "Nothing changed; plan it fresh again once no link is starting")
     atomic_write_json(d / MANIFEST, m)
     for src in todo:
         dst, n = src.parent / f"{RESUME_POINT[0]}.set_aside.{stamp}", 1
@@ -3400,6 +3413,26 @@ def _describe(rec: Mapping) -> str:
     return f"a process outside Slurm (host {rec.get('host')}, pid {rec.get('pid')})"
 
 
+# What a start claim's holder was doing (the claim file's ``role``): a link
+# starting a training (``TrainingHook.claim``), or a fresh plan setting the
+# resume point aside (``_start_claim``). A claim written before round 13 has
+# no role.
+CLAIM_ROLES = ("start", "plan")
+
+
+def _claim_taken_why(rec: Mapping, why: str) -> str:
+    """The history's ``start_claim_taken_over`` text for the ended writer's
+    claim ``rec``, by what it was doing."""
+    role = rec.get("role")
+    if role == "start":
+        return (f"{_describe(rec)} held the start claim and stopped before its first "
+                f"heartbeat ({why})")
+    if role == "plan":
+        return (f"{_describe(rec)} held the start claim for a fresh plan and ended "
+                f"before it let the claim go ({why})")
+    return f"{_describe(rec)} held the start claim and ended without letting it go ({why})"
+
+
 def _pid_alive(pid: Any) -> bool:
     """Whether a process with this pid exists on this host."""
     pid = int(pid)
@@ -3583,9 +3616,12 @@ class TrainingHook:
         # start records the interruption.
         self._ended_writer: tuple | None = None
         self._ended_why: str | None = None
-        # A start claim this hook took over from a writer that died before
-        # its first heartbeat, and why.
+        # A start claim this hook took over from a writer that ended without
+        # letting it go, and why.
         self._claim_why: str | None = None
+        # What this hook's claim is for, written into the claim file
+        # (CLAIM_ROLES): a link's start, or a fresh plan (``_start_claim``).
+        self.claim_role = "start"
 
     @property
     def open(self) -> bool:
@@ -3644,7 +3680,7 @@ class TrainingHook:
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump({**self.me, "unix": time.time(), "every_s": HEARTBEAT_EVERY_S,
-                           "token": token}, f)
+                           "token": token, "role": self.claim_role}, f)
         except BaseException:
             with contextlib.suppress(OSError):
                 self.claim_path.unlink()
@@ -3759,8 +3795,7 @@ class TrainingHook:
                       file=sys.stderr, flush=True)
                 self._take_over(rec)
                 if not _same_writer(rec, self.me):
-                    self._claim_why = (f"{_describe(rec)} held the start claim and "
-                                       f"stopped before its first heartbeat ({why})")
+                    self._claim_why = _claim_taken_why(rec, why)
             except FileNotFoundError:
                 continue                                 # the holder just let go
             except RunBusy:
