@@ -49,6 +49,8 @@ temporary directory so no test touches the real store.
 | `ictx_equivalence.py` | B14 | the acceptance test against B13's lifetimes: `record_lifetime`, `replay`, `compare`, `run_checkpoint` and a CLI for real checkpoints on a GPU |
 | `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` (one part per test set), `pool_run(run_id)` (pools the parts) and a CLI (`--pool`; `--analyse` reads a states file again) |
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
+| `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
+| `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -70,6 +72,7 @@ block in `config.py` with a comment naming the build, and keep edits to
 | `--encoded_state_last` (puts xi after the other input channels, so xi's columns at zero leave a transplanted controller's outputs unchanged; refused with `--input_grid_code` and an auxiliary goal or displacement loss, which read the grid code as the last columns) | B9 |
 | `--warm_start_controller <ckpt>` (copies Agent-HaSH's controller into the in-weights agent, dropping its memory-readout columns; writes `controller_transplant.json`, with the source's absolute path and sha256) | B12 |
 | `--warm_start_only` (with `--warm_start_controller`: the run's `navigate_final.pt` is the transplant as a zero-update checkpoint, update 0 and 0 env steps, no `step_target` key; the run ends before its first update and refuses `--ckpt_step_targets` and `--stop_at_last_step_target`. Run ids T2-iw-ahc-<arm>-s42) | B12 |
+| `--meta_inner_config <grid id>` (meta-trains the starting weights with that B10 grid v2 configuration as the inner learner; R_none in T3), `--meta_per_weight_lr` (meta-trains a per-weight inner lr too; off in T3) | B17 |
 
 **B10: the in-weights methods.**
 

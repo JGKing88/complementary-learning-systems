@@ -3099,8 +3099,8 @@ def _check_b17(cfg: TrainConfig, stages: list[Stage], fail) -> None:
         if getattr(cfg, "meta_per_weight_lr", False):
             fail("--meta_per_weight_lr needs --meta_inner_config")
         return
-    from analysis.paper_memory import meta
-    meta.check(cfg, stages, fail)
+    from analysis.paper_memory.meta import check as meta_check
+    meta_check(cfg, stages, fail)
 
 
 def _check_b16(cfg: TrainConfig, fail) -> None:
