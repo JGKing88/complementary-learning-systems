@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import stat
 
 import numpy as np
@@ -769,6 +770,9 @@ def test_agenthash_run_end_to_end_from_the_launchers_plan(tmp_path, model, monke
     stand_in = copy.copy(model)
     stand_in.checkpoint = final
     stand_in.raw_config = json.loads((src / "run.json").read_text())["config"]
+    with pytest.raises(P.ProtocolError, match="the model records no sha256 of the bytes"):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    stand_in.checkpoint_sha256 = store.file_sha256(final)  # as AgentHashModel.load sets it
     dirty = {"sha": "0123456789abcdef", "snapshot": None, "dirty": True}
     monkeypatch.setattr(P, "_git_code", lambda: dict(dirty))
     with pytest.raises(P.ProtocolError, match="a paper protocol run runs from a clean commit"):
@@ -791,7 +795,7 @@ def test_agenthash_run_end_to_end_from_the_launchers_plan(tmp_path, model, monke
 def _paper_stand_in(tmp_path, model, monkeypatch):
     """The end-to-end test's setup: seed 42's training registered, PAPER
     planned by the launcher, a clean commit, and the fake model standing in
-    for navigate_final.pt."""
+    for navigate_final.pt with that file's sha256."""
     contract.install()
     src = finished_agenthash_run(tmp_path / "agent_ckpts")
     store.register_finished_training(src)
@@ -803,6 +807,7 @@ def _paper_stand_in(tmp_path, model, monkeypatch):
     stand_in = copy.copy(model)
     stand_in.checkpoint = final
     stand_in.raw_config = json.loads((src / "run.json").read_text())["config"]
+    stand_in.checkpoint_sha256 = store.file_sha256(final)
     clean = {"sha": "0123456789abcdef", "snapshot": "/snapshots/x", "dirty": False}
     monkeypatch.setattr(P, "_git_code", lambda: dict(clean))
     return args, final, stand_in
@@ -834,6 +839,55 @@ def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monke
     m = store.read_manifest(PAPER)
     assert m["status"] == "planned" and m["history"] == before["history"]
     assert store._resubmissions(m) == []
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_run_whose_parent_file_changed_after_the_load_ends_failed(tmp_path, model,
+                                                                     monkeypatch):
+    """Round 12 item 4b: execute compares the sha256 of the bytes the model's
+    weights came from with the file its move to running records; when the
+    file was written again after the load, the run ends failed and says
+    why, rather than run weights the store no longer records."""
+    args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
+    stand_in.checkpoint_sha256 = "0" * 64              # loaded from other bytes
+    with pytest.raises(P.ProtocolError, match=re.escape(
+            f"the model's weights came from {final} with sha256 {'0' * 64}, but at the move "
+            f"to running that file has sha256 {store.file_sha256(final)}, which the store "
+            "records now: it was written again after the load")):
+        P.agenthash_run(PAPER, model=stand_in, **args)
+    m = store.read_manifest(PAPER)
+    assert m["status"] == "failed" and m["parent_checkpoint_sha256"] == store.file_sha256(final)
+    assert m["reason"].startswith("ProtocolError: ") and "written again after the load" in \
+        m["reason"]
+    assert not (paths.run_dir(PAPER) / store.BLOCKEND).exists()
+
+
+def test_agenthash_model_load_hashes_the_bytes_it_loads(tmp_path, monkeypatch):
+    """Round 12 item 4b: AgentHashModel.load reads the file once and records
+    the sha256 of exactly those bytes; the weights are the saved ones. The
+    scaffold cache is stubbed (the real one is 12 GB)."""
+    import dataclasses
+
+    import analysis.continual.agenthash as continual_agenthash
+    from analysis.paper_memory import agenthash_adapter
+    from analysis.paper_memory.agenthash_adapter import AgentHashModel
+
+    src = fake_model(seed=3)
+    path = tmp_path / "navigate_final.pt"
+    torch.save({"config": dataclasses.asdict(src.cfg),
+                "agent_state_dict": src.agent.state_dict()}, path)
+
+    def fake_cache(vh, cache, cfg, mmap):
+        vh.encoded_Phi = src.vh.encoded_Phi
+
+    monkeypatch.setattr(continual_agenthash, "load_scaffold_cache", fake_cache)
+    monkeypatch.setattr(agenthash_adapter, "scaffold_cache_meta", lambda cache, cfg: {})
+    loaded = AgentHashModel.load(str(path), device="cpu", scaffold_cache=str(tmp_path))
+    assert loaded.checkpoint_sha256 == contract.file_sha256(path)
+    assert loaded.checkpoint == str(path)
+    for k, v in src.agent.state_dict().items():
+        assert torch.equal(loaded.agent.state_dict()[k], v), k
+    assert src.checkpoint_sha256 is None                # built, not loaded
 
 
 def test_execute_takes_only_protocol_shaped_ids(model, tmp_path):

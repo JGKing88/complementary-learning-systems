@@ -41,6 +41,7 @@ zeroes the carried ones at every episode start.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -170,18 +171,25 @@ class AgentHashModel:
         self.device = torch.device(device)
         self.raw_config = raw_config
         self.checkpoint = str(checkpoint)
+        # The sha256 of the bytes the weights came from (``load`` sets it);
+        # the driver compares it with the file the run's move to running
+        # records (protocol.execute's ``loaded_sha256``).
+        self.checkpoint_sha256: str | None = None
         self.embed_dim = int(vh.encoded_Phi.shape[2])
 
     @classmethod
     def load(cls, checkpoint, device: str = "cuda", scaffold_cache=None) -> "AgentHashModel":
         """The checkpoint as ``analysis/continual/agenthash.py`` loads it, with
-        the scaffold from the prep_scaffold cache, memory-mapped."""
+        the scaffold from the prep_scaffold cache, memory-mapped. The file is
+        read once, and ``checkpoint_sha256`` is the sha256 of exactly the
+        bytes the weights came from."""
         from analysis.continual.agenthash import load_scaffold_cache
         from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint, load_agent
         from hopfield_nav.world.scaffold import VectorHash
 
         dev = torch.device(device if torch.cuda.is_available() else "cpu")
-        ck = torch.load(checkpoint, map_location=dev, weights_only=False)
+        data = Path(checkpoint).read_bytes()
+        ck = torch.load(io.BytesIO(data), map_location=dev, weights_only=False)
         cfg = cfg_from_checkpoint(ck["config"])
         cfg.vectorhash.static_vectorhash = True
         cache = Path(scaffold_cache) if scaffold_cache else scaffold_cache_dir(cfg)
@@ -198,6 +206,7 @@ class AgentHashModel:
                     checkpoint=checkpoint)
         model.scaffold_cache = str(cache)
         model.scaffold_meta = meta
+        model.checkpoint_sha256 = hashlib.sha256(data).hexdigest()
         return model
 
 

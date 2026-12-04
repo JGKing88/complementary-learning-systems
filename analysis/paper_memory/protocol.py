@@ -1048,7 +1048,8 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
             contract_kind: str | None, model: str, method: str | None = None,
             note: str | None = None, parent_checkpoint: str | None = None,
             batched: bool = True, log: str | None = None,
-            action_log: ActionLog | None = None) -> dict:
+            action_log: ActionLog | None = None,
+            loaded_sha256: str | None = None) -> dict:
     """Run one protocol run into the store and return its manifest.
 
     Before the store hears of it: the config records this process's numerics
@@ -1066,6 +1067,13 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     error marks it failed, and SIGTERM or SIGINT marks it killed, with the
     reason; a run whose move to running itself raised stays planned
     (``_stop``).
+
+    ``loaded_sha256`` is the sha256 of the parent file the adapter's weights
+    came from (``AgentHashModel.checkpoint_sha256``). After the move to
+    running it must equal the manifest's ``parent_checkpoint_sha256``, the
+    file the store checked against the parent's record; otherwise the file
+    was written again after the load, and the run ends failed rather than
+    run weights the store no longer records.
     """
     numerics = set_numerics()
     wrong = {k: (config.get(k, "missing"), v) for k, v in numerics.items()
@@ -1110,8 +1118,17 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     t0 = time.time()
     state = {"env_steps": 0}
     try:
-        store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
-                         host=socket.gethostname(), gpu=store.GPU().name())
+        started = store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
+                                   host=socket.gethostname(), gpu=store.GPU().name())
+        if (loaded_sha256 is not None
+                and started.get("parent_checkpoint_sha256") != loaded_sha256):
+            raise ProtocolError(
+                f"{run_id}: the model's weights came from {parent_checkpoint} with sha256 "
+                f"{loaded_sha256}, but at the move to running that file has sha256 "
+                f"{started.get('parent_checkpoint_sha256')}, which the store records now: "
+                "it was written again after the load, so this run would run weights the "
+                "store no longer records. It ends failed; load the model again and rerun "
+                f"it (`pm plan --rerun {run_id} --reason TEXT`)")
         hb.beat(update=0, env_steps=0, force=True, phase="start")
         store.atomic_write_json(d / "arenas.json", {
             "run_id": run_id, "arenas": [a.record() for a in arenas]})
@@ -1191,7 +1208,10 @@ def agenthash_run(run_id: str, *, checkpoint: str | None = None,
     The checkpoint is the one the parent training recorded (``resolve_parent``;
     ``checkpoint``, if given, must be it). ``model`` reuses a loaded
     ``AgentHashModel`` (its scaffold and weights) across runs in one process;
-    each run gets a fresh memory.
+    each run gets a fresh memory. The model must carry the sha256 of the
+    bytes its weights came from (``checkpoint_sha256``, which
+    ``AgentHashModel.load`` sets); ``execute`` compares it with the file the
+    run's move to running records.
     """
     from .agenthash_adapter import AgentHashAdapter, AgentHashModel
 
@@ -1205,6 +1225,9 @@ def agenthash_run(run_id: str, *, checkpoint: str | None = None,
     if model is None:
         model = AgentHashModel.load(parent.path, device=device, scaffold_cache=scaffold_cache)
     check_model_is_planned(model, cfg, parent)
+    if getattr(model, "checkpoint_sha256", None) is None:
+        raise ProtocolError(f"{run_id}: the model records no sha256 of the bytes its weights "
+                            "came from; load it with AgentHashModel.load")
     adapter = AgentHashAdapter(model)
     if regression == "fig3":
         specs = fig3_arena_specs(model.cfg, protocol_seed, n_arenas)
@@ -1215,7 +1238,8 @@ def agenthash_run(run_id: str, *, checkpoint: str | None = None,
                           cfg["goal_radius"])
     return execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
                    model=fields["model"], method=fields["method"], note=fields["note"],
-                   parent_checkpoint=fields["parent_checkpoint"], batched=batched, log=log)
+                   parent_checkpoint=fields["parent_checkpoint"], batched=batched, log=log,
+                   loaded_sha256=model.checkpoint_sha256)
 
 
 def build_parser() -> argparse.ArgumentParser:
