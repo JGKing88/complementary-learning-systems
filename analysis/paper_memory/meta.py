@@ -282,8 +282,8 @@ class StackedPolicy:
         sl = getattr(self.agent, "_xi_slice", None)
         if sl is not None:
             a, b = sl
-            x = torch.cat([x[..., :a], x[..., a:b] * self.agent.encoded_state_scale.to(x.device, dtype),
-                           x[..., b:]], dim=-1)
+            scale = self.agent.encoded_state_scale.to(x.device, dtype)
+            x = torch.cat([x[..., :a], x[..., a:b] * scale, x[..., b:]], dim=-1)
         return x
 
     def trunk(self, params: dict, x: torch.Tensor, h0: torch.Tensor | None = None):
@@ -697,12 +697,13 @@ class MetaTrainer:
             self.acc[n] += acc[n].double().sum(0)
         if self.per_weight:
             if self.alpha_acc is None:
-                self.alpha_acc = {n: torch.zeros_like(t[0], dtype=torch.float64)
-                                  for n, t in theta.items()}
+                # log alpha's own shape, (1, ...): one alpha shared by the rows
+                self.alpha_acc = {n: torch.zeros_like(self.log_alpha[n], dtype=torch.float64)
+                                  for n in ADAPTED}
             alpha = self.alpha()
             for n in ADAPTED:
                 ga = -(acc[n] * alpha[n].to(dt) * opt.dir_sum[n])
-                self.alpha_acc[n] += ga.double().sum(0)
+                self.alpha_acc[n] += ga.double().sum(0, keepdim=True)
         self.rows += R
         n_arenas = len(set(int(j) for j in order))
         return {"loss": loss, "loss_last": loss_last, "n_arenas": n_arenas}
