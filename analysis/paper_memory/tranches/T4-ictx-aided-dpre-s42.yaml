@@ -1,0 +1,58 @@
+# The aided arm's decode pretraining (runbook §4.4 runs step 3, D6; B15),
+# contract kind ictx-decode-pretrain: 20,000 Adam steps of 256 sequences x
+# 400 steps at lr 1e-3, a new visit every 200 steps, xi as the position code,
+# at hidden 512. It trains no lifetimes, writes a zero-update
+# navigate_final.pt and ends complete at 0 env steps, in one link (B15's run
+# of the same recipe took 6,307 s on an A100, job 31502150). One pretraining
+# at seed 42 serves the aided lifetimes of seeds 42 and 43
+# (T4-ictx-gru512-xi-aided-s42 and -s43, planned in a later tranche once this
+# run is complete), so --decode_pretrain_exclude_streams names exactly the
+# store's stream file for seed 43, as the contract requires; B15's smoke
+# command also named seed 44's, which the contract refuses.
+#
+# Flags: B15's common_flags.sh and job_pre512.sh (smoke/pm_build/B15/), the
+# aided lifetimes' own flags plus the recipe, without the flags the launcher
+# sets for every link (--device, --save_dir, --pm_run_dir, --resume_every,
+# --exit_before_slurm_end_min), which come from the profile train-ictx, and
+# without --stop_at_gate_n 10, a pilot flag: the aided lifetimes train to the
+# cap like the main arms, and a pretraining runs no lifetimes.
+tranche: T4-ictx-aided-dpre-s42
+profile: train-ictx
+note: T4 aided arm's decode pretraining at hidden 512, serving seeds 42 and 43
+runs:
+  - training: T4-ictx-gru512-dpre-xi-aided-s42
+    contract_kind: ictx-decode-pretrain
+    note: decode pretraining, 20000 x 256 x 400 at lr 1e-3, visit 200
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --input_encoded_state --encoded_state_unit_var
+      --num_rnn_layers 3 --rnn_cell gru
+      --aux_disp_weight 2.0
+      --batch_envs 8 --n_minibatches 1 --sup_epochs 2 --steps_per_rollout 200 --lr 3e-4
+      --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --schedule lifetime:5000,envs=10,k=10,sup=1,beta=0
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --ckpt_every 0
+      --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 1
+      --hidden_size 512 --sup_accum_chunks 1
+      --decode_pretrain_batch 256 --decode_pretrain_seq 400 --decode_pretrain_visit 200
+      --decode_pretrain_lr 1e-3 --decode_pretrain_eval_every 500
+      --decode_pretrain_resume_every 1000
+      --decode_pretrain_exclude_streams /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_43.jsonl.gz
+      --decode_pretrain_steps 20000
