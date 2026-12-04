@@ -481,10 +481,13 @@ def test_a_seeded_run_repeats_exactly_whatever_the_global_torch_state(model, tok
         np.random.seed(global_seed)
         ad = adapter_for(model, spec_for(token, args=args))
         rec = P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=3, keys=P.Keys(42, 0))
-        out.append((rec, ad.fingerprint(), weights(ad.policy)))
+        out.append((rec, ad.fingerprint(), weights(ad.policy), ad.log))
     records_equal(out[0][0], out[1][0])
     assert out[0][1] == out[1][1]
     assert not changed(out[0][2], out[1][2])
+    # the learner record too: a second run in the same process (B10's stats
+    # carry the process's running trunk-step totals) records the same lines
+    assert out[0][3] == out[1][3]
 
 
 def test_another_protocol_seed_gives_another_run(model):
