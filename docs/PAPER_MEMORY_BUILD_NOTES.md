@@ -966,6 +966,16 @@ decision for Jack):
 - New tests: `analysis/paper_memory/tests/`, fast and on CPU where possible.
   A test that needs the scaffold or a GPU is marked `@pytest.mark.slow` and
   run in a job.
+- Never call `monkeypatch.undo()` in a test. It also undoes conftest's
+  `PM_ROOT` and `SLURM_*` changes, and the rest of the test, its fixtures'
+  teardowns included, runs against the real store and the real Slurm. On
+  12-04 a B8 draft test wrote two files into the real store that way,
+  `status/status.json` and `status/watchdog_state.json`; the second would
+  have kept the real watchdog's first pass from taking its baseline. The
+  orchestrator moved both to `status/retired_b8_test_20261204T110319Z/`.
+  Use `pytest.MonkeyPatch.context()` for a change that must end inside the
+  test. `test_watchdog.py`'s `_store_stays_temporary` fails a test the
+  moment `paths.root()` resolves outside its temporary directory.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
