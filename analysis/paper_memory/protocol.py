@@ -156,6 +156,13 @@ class FingerprintChanged(ProtocolError):
     """An adapter's fingerprint changed across an evaluation batch."""
 
 
+class ParentChanged(ProtocolError):
+    """The parent file was written again between the model's load and the
+    move to running (round 12 item 4b): a parent-side race, so the run ends
+    failed with cause ``parent_changed``, as a ParentRetired end is
+    ``parent_retired``."""
+
+
 NUMERICS_KEYS = ("cudnn_allow_tf32", "cuda_matmul_allow_tf32", "cudnn_benchmark",
                  "torch_version", "cudnn_version")
 
@@ -1044,10 +1051,12 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
 
 
 def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
-    """The store's END_CAUSES entry for a protocol run that ``exc`` ended: a
-    ProtocolError (a check refused the run, such as the parent file written
-    again after the load) is ``refused``; anything else as
-    ``store.end_cause_of`` reads it."""
+    """The store's END_CAUSES entry for a protocol run that ``exc`` ended:
+    ParentChanged (the parent file written again after the load) is
+    ``parent_changed``; any other ProtocolError (a check refused the run) is
+    ``refused``; anything else as ``store.end_cause_of`` reads it."""
+    if isinstance(exc, ParentChanged):
+        return "parent_changed"
     if isinstance(exc, ProtocolError):
         return "refused"
     return store.end_cause_of(exc, status)
@@ -1168,7 +1177,7 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
                                    host=socket.gethostname(), gpu=store.GPU().name())
         if (loaded_sha256 is not None
                 and started.get("parent_checkpoint_sha256") != loaded_sha256):
-            raise ProtocolError(
+            raise ParentChanged(
                 f"{run_id}: the model's weights came from {parent_checkpoint} with sha256 "
                 f"{loaded_sha256}, but at the move to running that file has sha256 "
                 f"{started.get('parent_checkpoint_sha256')}, which the store records now: "

@@ -815,19 +815,24 @@ KILL_LIMIT = 6
 #   raised          the run's own code raised an error (a code error), or
 #                   the trainer stopped before its finish without one.
 #   refused         a check refused the run after it was planned: a store or
-#                   contract check, the parent file written again after the
-#                   load, a preflight's SystemExit with its message, or a
+#                   contract check, a preflight's SystemExit with its
+#                   message, or a
 #                   protocol run's move to running refused START_REFUSALS
 #                   times in a row and once more (refuse_start).
 #   parent_retired  its parent retired the checkpoint it read, or is itself
 #                   superseded (ParentRetired).
+#   parent_changed  its parent file was written again between the model's
+#                   load and the move to running (B6's driver,
+#                   protocol.ParentChanged): a parent-side race, as
+#                   parent_retired is.
 #   retired_rename  a training's start could not rename a retired file, or
 #                   a file it never recorded, aside RETIRED_RENAME_REFUSALS
 #                   times in a row (RetiredRenameFailed).
 #   lost            its process ended without recording an end, and another
 #                   process records it with no signal to name (a driver that
 #                   exited without an end, a node lost, a stale heartbeat).
-END_CAUSES = ("signal", "raised", "refused", "parent_retired", "retired_rename", "lost")
+END_CAUSES = ("signal", "raised", "refused", "parent_retired", "parent_changed",
+              "retired_rename", "lost")
 
 
 def end_cause(m: Mapping | str | os.PathLike) -> str | None:

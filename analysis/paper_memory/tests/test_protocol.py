@@ -692,6 +692,7 @@ def test_a_driver_records_why_the_run_ended(model, tmp_path):
         "failed", "raised", "raised")
     assert P.end_cause_of(P.ProtocolError("x")) == "refused"
     assert P.end_cause_of(P.FingerprintChanged("x")) == "refused"
+    assert P.end_cause_of(P.ParentChanged("x")) == "parent_changed"     # round 13 item 17
     assert P.end_cause_of(store.ParentRetired("x")) == "parent_retired"
     assert P.end_cause_of(RuntimeError("x")) == "raised"
 
@@ -928,16 +929,16 @@ def test_a_run_whose_parent_file_changed_after_the_load_ends_failed(tmp_path, mo
     why, rather than run weights the store no longer records."""
     args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
     stand_in.checkpoint_sha256 = "0" * 64              # loaded from other bytes
-    with pytest.raises(P.ProtocolError, match=re.escape(
+    with pytest.raises(P.ParentChanged, match=re.escape(
             f"the model's weights came from {final} with sha256 {'0' * 64}, but at the move "
             f"to running that file has sha256 {store.file_sha256(final)}, which the store "
             "records now: it was written again after the load")):
         P.agenthash_run(PAPER, model=stand_in, **args)
     m = store.read_manifest(PAPER)
     assert m["status"] == "failed" and m["parent_checkpoint_sha256"] == store.file_sha256(final)
-    assert m["reason"].startswith("ProtocolError: ") and "written again after the load" in \
+    assert m["reason"].startswith("ParentChanged: ") and "written again after the load" in \
         m["reason"]
-    assert store.end_cause(m) == "refused"                     # round 13 item 1
+    assert store.end_cause(m) == "parent_changed"              # round 13 items 1 and 17
     assert not (paths.run_dir(PAPER) / store.BLOCKEND).exists()
 
 
