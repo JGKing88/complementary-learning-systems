@@ -287,7 +287,8 @@ learners and records are in its module docstring.
   PPO run without them ends failed.
 - For other builds (with the coordinator): the store's validator does not
   check an iw run's method or grid point against its run id (B4/B5). B7's
-  launcher (5fa97dc) has no driver for model `iw` yet. The module already
+  launcher (5fa97dc) has no driver for model `iw` yet (B7 round 16 adds
+  it, see "The launcher (B7)" below). The module already
   takes its interface: `build_protocol_fields` planned an EWC run and a
   `--g11` PPO-EWC run through `inweights_adapter.plan_fields` from snapshot
   pm-build-B11-bf64092 (scratch store of job 31584756), and the CLI takes
@@ -933,6 +934,151 @@ decision for Jack):
   `ictx-ppo-tune` for tuning runs and `ictx-ppo-train` for final runs (the
   grid's single `contract_kind` becomes one per stage), and update the
   tests that expect `ictx-ppo-train` for every run.
+
+## The launcher (B7)
+
+Round 16 (branch `pm-B7-launcher-r16`, from 9ff3b74). Each item has a test
+in `tests/test_launcher.py` that fails when the change is reverted; the
+mutant script `smoke/pm_build/B7/tools/mutants_r16.py` reverts each one in
+turn (its output is `mutants_r16.out` next to it).
+
+- A pending end lands only on the attempt it is for (review item 1). A
+  pending end now names that attempt: the time and job of the run's move to
+  running that the worker read when it reaped the driver (`attempt`). The
+  next worker applies it only when the store's last move to running is that
+  one (`_pending_attempt`); a pending end written before round 16 is
+  matched on its job alone. Otherwise the worker records the plain "found
+  running" end and logs the pending end it dropped (event
+  `pending_end_dropped`, which also stops `_pending_end` from returning it).
+  The heartbeat is not the key, since a driver run by hand may leave it
+  without a job. The review's probe is the test: worker 900's pending end,
+  a person's re-plan and a hand run under job 777, and worker 901 records
+  777's own end and reruns the run.
+- A parent whose job is gone (review item 2). When a parent training is
+  running in the store and its file differs from its record, `parent_wait`
+  now asks whether the parent's heartbeat job is alive (`holding(job_states
+  (...))`, as `_runnable` does; a heartbeat with no job counts as alive for
+  three of its intervals). Alive: the old reason, it is writing the file
+  again. Gone: the reason says the parent's job is gone and it wrote the
+  file without recording it. Decision: the child keeps waiting in todo/ in
+  both cases, with no resubmission spent. Nothing else is useful. The store
+  refuses to plan the child on a file that differs from the parent's
+  record, and failing it would hand a person a run that has done nothing
+  wrong. The parent's own continuation (`pm launch --resume`, or the
+  watchdog's resubmit of its dead link) writes and records the file again,
+  after which the child plans itself. The reason names that command.
+- The trainer env (nit 4). The copy of the environment a link's trainer
+  gets, and a worker's driver too, drops every `TRAINER_ENV` name before the
+  record's env goes in (`_without_trainer_env`), so a value in the
+  submitting shell (sbatch exports it) never reaches a run whose record
+  sets none.
+- A write that went through (nit 5). When the store already shows the
+  pending end (its last move, note entries skipped, has the pending end's
+  status, cause and reason, after the attempt it is for:
+  `_pending_in_store`), the next worker records that the end is in, and the
+  file goes where the pending end says. A last allowed crash goes to done/
+  and is not planned again.
+- TOO_LONG's count (nit 6) counts the time-limit stops whose end the store
+  refused: an `end_not_recorded` entry whose pending end has outcome
+  timed_out (`_timed_out_end`).
+- m20 (nit 7). The `skip.add` in `_finish`'s refused-end branch is kept and
+  tested: without it the same worker claims the file again at once, meets
+  the refusal again, and sends the file to done/ for a person.
+- `pm stop RUN --reason TEXT` (addition A). The record is the launcher's:
+  `queue/stops/<run>.json` (who, when, why, the status at the stop), written
+  first. While it exists nothing the launcher does continues the run: a
+  link refuses to start (link_end outcome `stopped`, exit 3) and never
+  chains at its end, `submit_link` raises `LaunchError` (whoever calls it,
+  the watchdog included), pm launch skips the run, and a worker sends its
+  queue file to done/ with outcome `stopped`. A training: pm stop scancels
+  its live links (chain events `stopped` and `scancel`), waits up to 90 s
+  for them to leave squeue, then marks a running run killed with the stop's
+  reason ("stopped by a person (pm stop, WHO at TIME): TEXT"). A link that
+  ends first (Slurm's SIGTERM) marks it the same way. A planned training
+  stays planned, and a failed or killed one keeps its end. A protocol run:
+  its file in todo/ goes to done/; a worker running its driver sends it
+  SIGTERM within its poll interval, and the file goes to done/ without a
+  crash counted. The driver records its own killed end (cause signal, its
+  own reason), since the store has no move from killed to killed; the stop
+  record says it was a person's decision. pm stop cancels no worker job,
+  since a worker runs other runs too.
+- Lifting a stop. `pm launch TRANCHE --resume RUN` lifts it: the record
+  moves to `queue/stops/lifted/<run>.<time>.json` with who lifted it and
+  why. A killed training gets a `pm resume` mark that says so
+  (`store.mark_resume`), then its next link; a stopped protocol run goes
+  back to todo/, and the worker that claims it plans it again, which counts
+  toward KILL_LIMIT like any killed rerun. `--resume` refuses a run whose
+  cancelled link is still in squeue, and a dry run says what it would do.
+  `pm plan --rerun` lifts a stop too, once the store has planned the run
+  again (a refused rerun lifts nothing). A second pm stop keeps the first
+  record.
+- A scancel without pm stop. A link that gets SIGTERM before its time limit
+  with no stop recorded ends `unclear` as before, now with `"wait_for":
+  "person"` in its link_end and a note naming both ways out (`pm launch
+  --resume RUN`, `pm stop RUN --reason TEXT`). A scancel of a link that has
+  not started leaves no link_end: the chain shows a `submitted` event with
+  no `link_start`, and sacct says CANCELLED. A person's pm launch then
+  resumes that chain as a broken one (heartbeat link_done); pm stop is the
+  way to stop a training for good.
+- The stop's cause. The store's END_CAUSES has no `stopped` (store.py is
+  B4/B5's), so the end records cause `signal`, a scancel's cause, and the
+  stop record says it was a person's (`stop_cause`). Once B4/B5 add
+  `stopped`, the launcher records it with no change (tested by patching
+  END_CAUSES).
+- For B8: read `launcher.person_stop(run)` first; a record means a person's
+  decision (wait for a person, never resubmit), whatever the store's cause.
+  A link_end with outcome `stopped` is that decision, and one with
+  `wait_for: person` is a scancel without pm stop. `submit_link` raises
+  `LaunchError` for a stopped run.
+- The in-weights driver (addition B). `DRIVERS["iw"]` is
+  `analysis.paper_memory.inweights_adapter` (models `iw`), the default
+  driver for model `iw`. Its CLI is B6's command line and its `plan_fields`
+  has `protocol.plan_fields`' signature. A method token may now have parts
+  joined by single hyphens (`METHOD_RE`), for B11's `ppo-naive` and
+  `ppo-ewc`; the adapter reads the token as the model part between `iw-` and
+  the parent's name, and a grid point `--gNN` as the two-digit index in that
+  method's grid file. A scratch-store dry run planned iw protocol runs on a
+  `T2-iw-pre-noxi-s42@16M` checkpoint (see the round's report for the
+  ids and fields).
+- PPO trainings and GPU memory (addition C). PPO trainings are ictx
+  trainings and take profile `train-ictx` (no other ictx training profile
+  exists): partitions ou_bcs_normal and pi_fiete, `--gres=gpu:1`, no
+  overflow. sinfo (2026-12-04) lists only `gpu:a100` and `gpu:h100` there,
+  and Slurm cannot tell GPU memory apart on this cluster: gres types are
+  a100 and h100 only, node features are node names, `rocky8` and
+  `numa_node`, and gres.conf is `AutoDetect=nvml`. Every node in service was
+  checked against a job that ran on it and printed its GPU: chain
+  link_start events of the real store and of builders' scratch stores
+  (A100 80GB PCIe on node3804, 3806, 3807, 3808, 3810, 3906, 3907, 3908,
+  3909, 3910; A100-SXM4-80GB on node4001; H100 80GB HBM3 on node1803,
+  2702) and builder logs (`logs/pm_build_<job>.out`: node3809 in 31514384,
+  31536245, 31550084, 31553758 and 31563714, node3811 in 31578626 and
+  node2802 in 31590281, all 80 GB; node2703 in `i4store_28950779.out`, H100
+  80GB HBM3). Two nodes have no such record: node1802, an H100 node with
+  the same Slurm definition as the four verified H100 nodes, and node4000,
+  drained since 2026-11-23 for a dead GPU tray, with the same definition as
+  node3804. No partition can hand out a GPU under 80 GB, so the profile is
+  not pinned. The only pins this cluster could express are node lists
+  (`--exclude` or a `--constraint` of node names), which would also shut
+  out new 80 GB nodes. `lifetime_ppo.check_gpu_memory` refuses a small GPU
+  at start in any case, with cause refused.
+- The allocator variable (addition D). The cls env's torch (2.9.1+cu128)
+  prints "PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF
+  instead" (c10 AllocatorConfig.cpp:28), but its CUDA caching allocator
+  reads only `PYTORCH_CUDA_ALLOC_CONF`: the header
+  `c10/cuda/CUDAAllocatorConfig.h` builds its config from that variable
+  alone. Job 31602697 (`smoke/pm_build/B7/r16/allocconf/`, an A100-SXM4-80GB
+  on node2001) made one allocation per setting and read
+  `torch.cuda.memory._snapshot()`: expandable segments were on with
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, with or without
+  `PYTORCH_ALLOC_CONF=expandable_segments:False`, and off with
+  `PYTORCH_ALLOC_CONF=expandable_segments:True` alone or beside
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`. The warning comes
+  only when `PYTORCH_ALLOC_CONF` is unset. So the 2048 pilot's setting takes
+  effect under `PYTORCH_CUDA_ALLOC_CONF`, the name its record holds, and a
+  `PYTORCH_ALLOC_CONF` in the submitting shell changes nothing there.
+  TRAINER_ENV is unchanged; switching it to the new name would turn the
+  setting off.
 
 ## Where code runs
 

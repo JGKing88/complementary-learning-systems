@@ -11,6 +11,7 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import re
 import shutil
 import signal
 import socket
@@ -137,6 +138,22 @@ class FakeSlurm:
                 return subprocess.CompletedProcess(cmd, 0, f"{self.start}|{self.limit}\n", "")
             out = "".join(f"{j}|{self.jobs[j][1]}\n" for j in known)
             return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd[0] == "scancel":
+            # pm stop (B7 round 16): a pending job leaves squeue at once; a
+            # running one is COMPLETING until its link ends (the test's
+            # _link drops it then), with EndTime the cancel (``scancel``).
+            jid = cmd[1]
+            if jid not in self.jobs:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", f"scancel: error: Kill job error on job id {jid}: Invalid "
+                    "job id specified")
+            name, state = self.jobs[jid]
+            if state == "PENDING":
+                del self.jobs[jid]
+            else:
+                self.jobs[jid] = (name, "COMPLETING")
+                self.scancel()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         raise AssertionError(f"unexpected Slurm call {cmd}")
 
     def sbatches(self) -> list[tuple[list[str], str]]:
@@ -337,6 +354,38 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
                                       / "navigate_s16M.pt")
 
 
+def test_in_weights_runs_go_to_b11s_driver_with_its_method_tokens():
+    """B7 round 16, addition B: an iw protocol run takes B11's driver by
+    default, with B6's command line, and a PPO method token (ppo-naive,
+    ppo-ewc) keeps its hyphen in the id's model part, between the family and
+    the parent's name, where the adapter reads it (``learner_spec``)."""
+    from analysis.paper_memory import inweights_adapter as iwa
+    t = {"tranche": "T2-iw-test", "profile": "worker", "runs": [
+        {"pretraining": "T2-iw-pre-noxi-s42@16M", "method": "ewc", "schedules": [200],
+         "n_arenas": 10, "protocol_seeds": [3], "driver_args": ["--grid-config",
+                                                                "C_ewc_lam100"]},
+        {"pretraining": "T2-iw-pre-noxi-s42@16M", "method": "ppo-naive", "schedules": [200],
+         "n_arenas": 10, "protocol_seeds": [0], "grid_points": {"07": []}},
+    ]}
+    specs = launcher.expand(t)
+    assert [s.run_id for s in specs] == [
+        "T2-iw-ewc-pre-noxi-s42@16M--10x200--p3",
+        "T2-iw-ppo-naive-pre-noxi-s42@16M--10x200--p0--g07"]
+    assert {(s.driver, s.module) for s in specs} == {
+        ("iw", "analysis.paper_memory.inweights_adapter")}
+    assert launcher.DRIVERS["iw"].module == iwa.__name__
+    assert callable(getattr(iwa, launcher.PLAN_FUNCTION)) and callable(iwa.main)
+    assert all(re.fullmatch(launcher.METHOD_RE, m) for m in iwa.PPO_TOKENS)
+    assert specs[0].protocol_args()[-2:] == ["--grid-config", "C_ewc_lam100"]
+    # The adapter's own split of the model part gives the token back.
+    for s, token in zip(specs, ("ewc", "ppo-naive")):
+        parts = store.parse_run_id(s.run_id).model.split("-")
+        assert "-".join(parts[1:-1]) == token
+    # B6's driver still refuses an in-weights model.
+    with pytest.raises(launcher.LaunchError, match="runs \\['agenthash'\\], not 'iw'"):
+        launcher.expand({**t, "runs": [dict(t["runs"][0], driver="agenthash")]})
+
+
 @pytest.mark.parametrize("run, match", [
     ({"training": "T4-ictx-gru512-xi-s42", "args": ["--save_dir", "/x"]}, "launcher's"),
     ({"training": "T4-ictx-gru512-xi-s42", "args": ["--device=cuda"]}, "launcher's"),
@@ -364,10 +413,18 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
      "neither final nor a step target"),
     ({"pretraining": "T1-agenthash-noxi-s42@final", "checkpoint_path": "rel/navigate_final.pt",
       "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]}, "must be absolute"),
-    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ewc", "schedules": [10],
-      "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'iw'"),
-    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e-wc", "schedules": [10],
+    ({"pretraining": "T2-ictx-pre-noxi-s42@final", "method": "ewc", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'ictx'"),
+    # B7 round 16: single hyphens join a method's parts (ppo-naive); no other.
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e--wc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ppo-", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e_wc", "schedules": [10],
+      "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ewc", "driver": "agenthash",
+      "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]},
+     r"driver 'agenthash' runs \['agenthash'\], not 'iw'"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "driver": "fake", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "smoke runs only"),
     ({"pretraining": "T1-agenthash-noxi-s42", "schedules": [10], "n_arenas": 10,
@@ -1558,7 +1615,9 @@ def test_a_trainings_env_reaches_its_trainer_in_every_link(tmp_path, slurm, monk
 
 def test_a_training_without_env_keeps_the_record_it_had(tmp_path, slurm, monkeypatch,
                                                          capsys):
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    # B7 round 16: a value in the submitting shell (sbatch exports it to the
+    # job) does not reach a trainer whose record sets none.
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "from the submitting shell (test)")
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
     rec = launcher.read_training_spec(RID)
@@ -1992,9 +2051,11 @@ def test_planning_from_another_copy_of_the_tranche_changes_nothing(tmp_path, ckp
 def test_cli_routes_plan_launch_and_worker():
     parser = cli.build_parser()
     for argv in (["plan", "x.yaml"], ["launch", "x", "--dry-run"],
-                 ["worker", "--return-dead"]):
+                 ["worker", "--return-dead"], ["stop", "x", "--reason", "y"]):
         args = parser.parse_args(argv)
         assert args.func.__module__ == "analysis.paper_memory.launcher"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["stop", "x"])                 # a stop needs its reason
 
 
 # ---------------------------------------------------------------------------
@@ -2245,6 +2306,12 @@ def test_a_run_waits_while_its_running_parent_writes_its_file_again(tmp_path, sl
                        f"[0-9a-f]+, which its training {NATIVE} recorded"):
         store.plan_run(PAPER16, "protocol", launcher.replan_fields(m),
                        reason="planned again in the window (test)")
+    # The parent's link is alive (its heartbeat's job is in squeue): it is
+    # writing the file and records it after the write (B7 round 16 checks).
+    slurm.jobs["4242"] = (launcher.link_name(NATIVE), "RUNNING")
+    store.atomic_write_json(paths.run_dir(NATIVE) / store.HEARTBEAT,
+                            {"job": "4242", "unix": time.time(), "every_s": 120.0,
+                             "state": "running"})
     wait = launcher._cannot_start(PAPER16)
     assert wait and wait.startswith(f"its parent training {NATIVE} is running and "
                                     "navigate_s16M.pt has sha256 ")
@@ -2256,6 +2323,30 @@ def test_a_run_waits_while_its_running_parent_writes_its_file_again(tmp_path, sl
     rec = json.loads((launcher.todo_dir() / f"{PAPER16}.json").read_text())
     assert "outcome" not in rec and not (launcher.done_dir() / f"{PAPER16}.json").exists()
     assert store.read_manifest(PAPER16)["status"] == "failed"
+    # B7 round 16 (round 15 review): the parent's link died between the
+    # write and the record. The run still waits (the store refuses it on
+    # that file), and the reason says the job is gone and the file is
+    # unrecorded, where before it said the parent was writing it.
+    del slurm.jobs["4242"]
+    wait = launcher._cannot_start(PAPER16)
+    assert wait.startswith(f"its parent training {NATIVE} is running in the store, but its "
+                           "job 4242 is gone, and navigate_s16M.pt has sha256 ")
+    assert "it wrote the file without recording it" in wait
+    assert f"`pm launch --resume {NATIVE}`" in wait
+    w = _worker("B7-paper", job="931")
+    assert w.run() == 0 and w.records == []
+    assert (launcher.todo_dir() / f"{PAPER16}.json").exists()
+    assert store.read_manifest(PAPER16)["status"] == "failed"
+    # No job in the heartbeat (a run outside Slurm): judged by its age.
+    store.atomic_write_json(paths.run_dir(NATIVE) / store.HEARTBEAT,
+                            {"job": None, "unix": time.time(), "every_s": 120.0})
+    assert launcher._cannot_start(PAPER16).endswith(
+        "it is writing the file again and records it after the write")
+    store.atomic_write_json(paths.run_dir(NATIVE) / store.HEARTBEAT,
+                            {"job": None, "unix": time.time() - 400.0, "every_s": 120.0})
+    wait = launcher._cannot_start(PAPER16)
+    assert "but its heartbeat names no job and is 40" in wait
+    assert "s old (over three of its 120 s intervals)" in wait
     # The parent records the file: nothing to wait for, and the store plans it.
     store.record_checkpoint(NATIVE, f)
     assert launcher._cannot_start(PAPER16) is None
@@ -3205,7 +3296,10 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
     assert [e["outcome"] for e in ends] == ["time_limit", "unclear", "unclear", "time_limit"]
     assert all(e["sigterm"] and e["rc"] == -signal.SIGTERM for e in ends)
     assert "the resume point advanced" in ends[0]["note"] and "not a failure" in ends[0]["note"]
-    assert "did not advance" in ends[1]["note"] and "note" not in ends[2]
+    assert "did not advance" in ends[1]["note"] and "wait_for" not in ends[1]
+    # B7 round 16: a scancel without pm stop says so and waits for a person.
+    assert ends[2]["wait_for"] == "person" and "a scancel without pm stop" in ends[2]["note"]
+    assert f"`pm launch --resume {RID}`" in ends[2]["note"]
     def left_at_end(e):                   # seconds from the link's end to its job end
         return e["job_end"] - datetime.fromisoformat(e["time"]).timestamp()
 
@@ -3530,3 +3624,403 @@ def test_too_longs_reason_counts_the_time_limit_stops_alone(tmp_path, ckpt, slur
         f"{launcher.TOO_LONG}: its driver reached the time limit of a worker job 2 times "
         f"(the last 930), and a run is rerun at most {launcher.MAX_CRASHES} times after "
         "time-limit stops and crashes together (2 before this stop)")
+
+
+# ---------------------------------------------------------------------------
+# B7 round 16: a pending end lands only on its own attempt, a write that went
+# through, TOO_LONG's count, m20, the trainer env, and pm stop
+# ---------------------------------------------------------------------------
+
+def _pending_queue(rid: str, job: str, pending: dict, crashes: int | None = None) -> None:
+    """The queue file as a worker leaves it after the store refused its
+    driver's end: back in todo/ with the end it meant to record."""
+    path = launcher.todo_dir() / f"{rid}.json"
+    rec = json.loads(path.read_text())
+    if crashes is not None:
+        rec["crashes"] = crashes
+    rec["history"] += [
+        {"event": "claimed", "time": store.now_iso(), "job": job},
+        {"event": "ended", "time": store.now_iso(), "job": job, "rc": -9,
+         "outcome": launcher.END_NOT_RECORDED, launcher.END_NOT_RECORDED: "refused (test)",
+         launcher.PENDING_END: pending}]
+    path.write_text(json.dumps(rec))
+
+
+def test_a_pending_end_never_lands_on_a_later_attempt_run_outside_the_queue(tmp_path, ckpt,
+                                                                           slurm):
+    """Item 1, the round 15 review's probe: worker 900 could not record its
+    driver's end (its last allowed crash, so to done/). A person then marks
+    the run killed, plans it again and runs its driver by hand under job
+    777, which dies without an end. Worker 901 records the plain "found
+    running" end for 777, not 900's, and reruns the run; before the fix it
+    recorded 900's crash on 777's attempt and sent the file to done/."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-probe")
+    store.set_status(rid, "running", job="900")
+    _pending_queue(rid, "900", {
+        "status": "killed", "cause": "signal", "job": "900", "to": "done",
+        "reason": "the driver died with exit -9 under worker job 900", "outcome": "crashed"},
+        crashes=launcher.MAX_CRASHES)
+    store.set_status(rid, "killed", reason="by hand (test)", cause="lost")
+    m = store.read_manifest(rid)
+    store.plan_run(rid, m["kind"], launcher.replan_fields(m), reason="by hand (test)")
+    store.set_status(rid, "running", job="777")
+    w = _worker("B7-probe", job="901", k=1)
+    assert w.run() == 0
+    assert [(r["run_id"], r["outcome"], r["to"]) for r in w.records] == [
+        (rid, "complete", "done")]
+    m = store.read_manifest(rid)
+    assert m["status"] == "complete"
+    killed = [h for h in m["history"] if h["status"] == "killed"]
+    assert (killed[-1]["cause"], killed[-1]["reason"]) == (
+        "lost", "found running in the queue; its job ? is gone")
+    assert not [h for h in m["history"] if "worker 900" in (h.get("reason") or "")]
+    rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+    (dropped,) = [e for e in rec["history"] if e["event"] == launcher.PENDING_DROPPED]
+    assert dropped["job"] == "901" and dropped["pending"]["job"] == "900"
+    assert "is for an earlier attempt" in dropped["why"] and "names job 777" in dropped["why"]
+
+
+def test_a_pending_end_names_the_attempt_it_is_for():
+    """The attempt key: a pending end written since round 16 names the move
+    to running it ends (time and job); an older one is matched on the job."""
+    run = {"status": "running", "time": "2026-12-04T10:00:00+00:00", "job": "920"}
+    m = {"history": [{"status": "planned", "time": "t0", "job": None}, run]}
+    new = {"job": "920", "attempt": {"time": run["time"], "job": "920"}}
+    assert launcher._pending_attempt(m, new)
+    assert not launcher._pending_attempt(m, dict(new, attempt={"time": "later", "job": "920"}))
+    assert not launcher._pending_attempt(m, dict(new, attempt={"time": run["time"],
+                                                               "job": "777"}))
+    assert launcher._pending_attempt(m, {"job": "920"})                 # before round 16
+    assert not launcher._pending_attempt(m, {"job": "900"})
+    assert not launcher._pending_attempt({"history": [dict(run, job=None)]}, {"job": "920"})
+    assert not launcher._pending_attempt({"history": m["history"][:1]}, new)
+    # In the store already: the last move (notes skipped) is the pending end.
+    end = {"status": "killed", "cause": "signal", "reason": "r", **new}
+    moved = {"history": [*m["history"], {"status": "killed", "cause": "signal",
+                                         "reason": "r", "time": "t2", "job": None},
+                         {"status": "killed", "contract_restamped": {}, "time": "t3"}]}
+    assert launcher._pending_in_store(moved, end)
+    assert not launcher._pending_in_store(moved, dict(end, reason="other"))
+    assert not launcher._pending_in_store(moved, dict(end, cause="lost"))
+    assert not launcher._pending_in_store(m, end)
+
+
+def test_a_refused_end_that_went_through_is_not_rerun_again(tmp_path, ckpt, slurm,
+                                                           monkeypatch):
+    """Item 5: the store wrote worker 920's killed end and then answered with
+    an error (an NFS reply lost after the write), on the run's last allowed
+    crash. The next worker finds the end in the store and sends the file to
+    done/ as the crash would have, without planning the run again; before
+    the fix it planned it again and ran one more driver."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-thru",
+                            driver_args=["--fake-mode", "crash"])
+    path = launcher.todo_dir() / f"{rid}.json"
+    rec = json.loads(path.read_text())
+    rec["crashes"] = launcher.MAX_CRASHES                    # this crash is the last allowed
+    path.write_text(json.dumps(rec))
+    real = store.set_status
+
+    def write_then_fail(run, status, *a, **k):
+        out = real(run, status, *a, **k)
+        if status in ("failed", "killed"):
+            raise OSError("the reply was lost after the write (test)")
+        return out
+
+    monkeypatch.setattr(store, "set_status", write_then_fail)
+    w = _worker("B7-thru", job="920", k=1)
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == [(launcher.END_NOT_RECORDED, "todo")]
+    monkeypatch.setattr(store, "set_status", real)
+    m = store.read_manifest(rid)
+    assert m["status"] == "killed" and store.end_cause(m) == "signal"
+    planned = [h for h in m["history"] if h["status"] == "planned"]
+    w = _worker("B7-thru", job="921", k=1)
+    assert w.run() == 0 and w.records == []                  # no driver started
+    m = store.read_manifest(rid)
+    assert m["status"] == "killed" and [h for h in m["history"]
+                                        if h["status"] == "planned"] == planned
+    rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+    assert rec["outcome"] == "crashed" and rec["crashes"] == launcher.MAX_CRASHES + 1
+    last = rec["history"][-1]
+    assert last["event"] == launcher.END_RECORDED and last["job"] == "921"
+    assert "worker 920's write went through" in last["found"]
+
+
+def test_too_longs_count_holds_a_time_limit_stop_whose_end_was_refused(tmp_path, ckpt,
+                                                                       slurm):
+    """Item 6: a time-limit stop whose end the store refused is in the file
+    as end_not_recorded with a timed_out pending end; it counts as a
+    time-limit stop, and a refused crash does not."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-too2")
+    store.set_status(rid, "running", job="1")
+    refused = {"event": "ended", "outcome": launcher.END_NOT_RECORDED}
+    rec = {"crashes": 3, "history": [
+        {"event": "ended", "outcome": "timed_out"},
+        dict(refused, **{launcher.PENDING_END: {"outcome": "timed_out"}}),
+        dict(refused, **{launcher.PENDING_END: {"outcome": "crashed"}})]}
+    w = _worker("B7-too2", job="931")
+    w._mark_too_long(launcher._Child(rid, None, None, Path("x"), rec, time.time()))
+    m = store.read_manifest(rid)
+    assert m["reason"] == (
+        f"{launcher.TOO_LONG}: its driver reached the time limit of a worker job 3 times "
+        f"(the last 931), and a run is rerun at most {launcher.MAX_CRASHES} times after "
+        "time-limit stops and crashes together (3 before this stop)")
+
+
+def test_a_worker_never_claims_again_a_run_whose_end_it_could_not_record(tmp_path, ckpt,
+                                                                         slurm,
+                                                                         monkeypatch):
+    """Item 7 (m20): after the store refused a driver's failed end, the
+    worker skips the run, so the file waits in todo/ for another worker (or
+    a person) instead of this worker meeting the refusal again at once and
+    sending the file to done/."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-m20")
+    w = _worker("B7-m20", job="940", k=1)
+    w.dir.mkdir(parents=True)                                # as Worker.run does
+    w.wdir.mkdir(parents=True)
+    mine, rec = w._claim_next()
+    n = len(store.read_manifest(rid)["history"])
+    store.set_status(rid, "running", job="940")              # the driver's start
+    real = store.set_status
+
+    def refuse(run, status, *a, **k):
+        if status in ("failed", "killed"):
+            raise store.StoreError(f"{run}: refused (test)")
+        return real(run, status, *a, **k)
+
+    monkeypatch.setattr(store, "set_status", refuse)
+    log = open(tmp_path / "m20.log", "w")
+    w.running[rid] = launcher._Child(rid, None, log, mine, rec, time.time(), n)
+    w._finish(w.running[rid], 1)                    # exited 1 with the run still running
+    assert [(r["outcome"], r["to"]) for r in w.records] == [(launcher.END_NOT_RECORDED, "todo")]
+    assert rid in w.skip
+    assert w._claim_next() is None
+    assert (launcher.todo_dir() / f"{rid}.json").exists()
+    assert not (launcher.done_dir() / f"{rid}.json").exists()
+    assert store.read_manifest(rid)["status"] == "running"
+
+
+def test_a_workers_driver_gets_no_trainer_env_from_the_workers_shell(tmp_path, ckpt, slurm,
+                                                                     monkeypatch):
+    """Item 4: a TRAINER_ENV name set where the worker runs (sbatch exports
+    the submitting shell) does not reach a protocol driver, whose queue
+    record sets none."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "from the worker's shell (test)")
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-env")
+    w = _worker("B7-env", job="945", k=1)
+    assert w.run() == 0 and [r["outcome"] for r in w.records] == ["complete"]
+    log = (launcher.worker_log_dir("945") / f"{rid}.log").read_text()
+    assert "fake driver: PYTORCH_CUDA_ALLOC_CONF=None" in log
+
+
+def test_pm_stop_records_a_persons_stop_and_nothing_continues_the_training(tmp_path, slurm,
+                                                                           monkeypatch):
+    """Addition A: pm stop between two links. The stop is recorded first,
+    the pending link is cancelled, and the run ends killed with the stop's
+    reason. pm launch, a stray link and the watchdog's submit_link all
+    leave it alone; pm launch --resume lifts the stop (the store records the
+    person's resume) and the chain goes on."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    with pytest.raises(launcher.LaunchError, match="needs --reason"):
+        launcher.stop_run(RID, "  ", out=_quiet)
+    assert launcher.person_stop(RID) is None
+    assert launcher.stop_run(RID, "the loss diverged (test)", out=_quiet, poll_s=0.05) == 0
+    stop = launcher.person_stop(RID)
+    assert {k: stop[k] for k in ("run_id", "shape", "reason", "status_at_stop")} == {
+        "run_id": RID, "shape": "training", "reason": "the loss diverged (test)",
+        "status_at_stop": "running"}
+    assert job2 not in slurm.jobs and ["scancel", job2] in [c for c, _ in slurm.calls]
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and m["reason"] == launcher.stop_reason(stop)
+    assert "stopped by a person (pm stop" in m["reason"]
+    assert store.end_cause(m) == launcher.stop_cause() == "signal"
+    ev = launcher.chain_events(RID)
+    assert [e["event"] for e in ev[-2:]] == [launcher.STOPPED, "scancel"]
+    assert ev[-1]["job"] == job2 and ev[-1]["ok"] is True
+    # Nothing continues it.
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n
+    assert any("stopped by a person (pm stop" in ln and f"pm launch --resume {RID}" in ln
+               for ln in lines), lines
+    assert _link(slurm, monkeypatch, batch) == 3             # a stray link
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == launcher.STOPPED and "the loss diverged (test)" in end["note"]
+    with pytest.raises(launcher.LaunchError, match="stopped by a person"):
+        launcher.submit_link(RID, launcher.read_batch(batch), 3, reason="watchdog (test)",
+                             out=_quiet)
+    assert len(slurm.sbatches()) == n and launcher._cannot_start(RID).startswith(
+        "stopped by a person")
+    # A second stop keeps the first record.
+    assert launcher.stop_run(RID, "again (test)", out=_quiet) == 0
+    assert launcher.person_stop(RID) == stop
+    # --resume: a dry run says what it would do and changes nothing; a link
+    # still in squeue keeps the stop; then it lifts it and submits.
+    rc, lines = _launch(tp, resume=[RID], dry_run=True)
+    assert any("--resume would record its pm resume mark, lift its pm stop" in ln
+               for ln in lines), lines
+    assert launcher.person_stop(RID) == stop and launcher.resume_mark(RID) is None
+    slurm.jobs["5999"] = (launcher.link_name(RID), "COMPLETING")
+    rc, lines = _launch(tp, resume=[RID])
+    assert any("its pm stop stays until the cancelled link has left squeue" in ln
+               for ln in lines), lines
+    assert launcher.person_stop(RID) == stop and launcher.resume_mark(RID) is None
+    del slurm.jobs["5999"]
+    rc, lines = _launch(tp, resume=[RID])
+    assert len(slurm.sbatches()) == n + 1, lines
+    assert launcher.person_stop(RID) is None
+    (lifted,) = list((launcher.stops_dir() / "lifted").glob("*.json"))
+    rec = json.loads(lifted.read_text())
+    assert rec["reason"] == "the loss diverged (test)" and \
+        rec["lifted"]["why"] == "pm launch --resume"
+    assert launcher.resume_mark(RID)["reason"].startswith("pm launch --resume by ")
+    ev = launcher.chain_events(RID)
+    assert [e["event"] for e in ev[-2:]] == ["stop_lifted", "submitted"]
+    assert "lifted the pm stop of" in ev[-1]["reason"]
+    assert _link(slurm, monkeypatch, batch) == 0             # continues: u3, u4
+    assert store.read_manifest(RID)["status"] == "complete"
+
+
+def test_pm_stop_of_a_running_link_ends_it_stopped_and_nothing_chains(tmp_path, slurm,
+                                                                      monkeypatch):
+    """Addition A: pm stop while a link runs. Its scancel leaves the job
+    COMPLETING, so pm stop returns 1 at once (wait_s 0); Slurm's SIGTERM
+    reaches the link, whose end is outcome stopped (not unclear), with the
+    run killed and no next link."""
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "30", "--link_after", "1000",
+                                              "--update_s", "1"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    slurm.limit_ends_in(3000)
+    errors, rcs = [], []
+
+    def stop_once_it_runs():
+        if launcher.resume_identity(RID) is None:
+            return False
+        rcs.append(launcher.stop_run(RID, "the wrong config (test)", out=_quiet, wait_s=0))
+        return True
+
+    original = signal.signal(signal.SIGTERM, lambda s, f: None)   # never pytest's end
+    try:
+        th = _sigterm_link_when(stop_once_it_runs, errors)
+        assert _link(slurm, monkeypatch, batch) == -signal.SIGTERM
+        th.join(10)
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    assert errors == [] and rcs == [1]
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == launcher.STOPPED and "wait_for" not in end
+    assert "the wrong config (test)" in end["note"] and end["status"] == "killed"
+    stop = launcher.person_stop(RID)
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and m["reason"] == launcher.stop_reason(stop)
+    assert len(slurm.sbatches()) == 1                        # nothing chained
+
+
+def test_pm_stop_of_a_queued_protocol_run(tmp_path, ckpt, slurm):
+    """Addition A for a protocol run in todo/: its file goes to done/ with
+    outcome stopped, pm plan leaves it there, no worker runs it, and pm
+    launch --resume requeues it. A worker that meets a stop on a run still
+    running with its job gone ends it killed with the stop's reason."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B7-stopq")
+    assert launcher.stop_run(ids[0], "not needed (test)", out=_quiet) == 0
+    rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
+    assert rec["outcome"] == launcher.STOPPED and rec["history"][-1]["event"] == launcher.STOPPED
+    assert "not needed (test)" in rec["history"][-1]["why"]
+    assert not list(launcher.claimed_dir().iterdir())       # pm stop's own claim is gone
+    assert store.read_manifest(ids[0])["status"] == "planned"
+    lines = []
+    tp = tmp_path / "B7-stopq.yaml"
+    assert launcher.plan(tp, out=lines.append) == 0
+    assert (launcher.done_dir() / f"{ids[0]}.json").exists()
+    assert any(ln.startswith(f"left       {ids[0]}: stopped by a person") for ln in lines)
+    # ids[2]: running with its job gone and stopped while a claim held it
+    # (the file is back in todo/ with the stop recorded).
+    store.set_status(ids[2], "running", job="555")
+    launcher.stops_dir().mkdir(parents=True, exist_ok=True)
+    launcher._write_json(launcher.stop_path(ids[2]), {
+        "run_id": ids[2], "shape": "protocol", "reason": "a bad seed (test)", "by": "test",
+        "time": store.now_iso(), "status_at_stop": "running"})
+    w = _worker("B7-stopq", job="960", k=1)
+    assert w.run() == 0
+    assert [r["run_id"] for r in w.records] == [ids[1]]
+    m = store.read_manifest(ids[2])
+    assert m["status"] == "killed" and "a bad seed (test)" in m["reason"]
+    rec = json.loads((launcher.done_dir() / f"{ids[2]}.json").read_text())
+    assert rec["outcome"] == launcher.STOPPED and rec["history"][-1]["job"] == "960"
+    # --resume names only trainings and stopped protocol runs.
+    with pytest.raises(launcher.LaunchError, match="nor protocol runs of it a person stopped"):
+        _launch(tp, resume=[ids[1]])
+    rc, lines = _launch(tp, resume=[ids[0]])
+    assert any(ln.startswith(f"requeued   {ids[0]}") for ln in lines), lines
+    assert launcher.person_stop(ids[0]) is None
+    rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
+    assert "outcome" not in rec and rec["history"][-1]["event"] == "requeued"
+    w = _worker("B7-stopq", job="961", k=1)
+    assert w.run() == 0
+    assert [(r["run_id"], r["outcome"]) for r in w.records] == [(ids[0], "complete")]
+
+
+def test_pm_stop_of_a_running_protocol_run_stops_its_driver(tmp_path, ckpt, slurm):
+    """Addition A: the worker running the driver sends it SIGTERM within its
+    poll interval; the queue file goes to done/ as stopped, no crash
+    counted, and the run is killed."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-stopr",
+                            driver_args=["--fake-seconds", "30"])
+    errors, rcs = [], []
+
+    def stop_when_running():
+        if _wait_for(lambda: store.read_manifest(rid)["status"] == "running",
+                     "the driver to start", errors):
+            rcs.append(launcher.stop_run(rid, "a bad grid point (test)", out=_quiet))
+
+    th = threading.Thread(target=stop_when_running, daemon=True)
+    th.start()
+    w = _worker("B7-stopr", job="970", k=1)
+    t0 = time.time()
+    assert w.run() == 0
+    th.join(10)
+    assert errors == [] and rcs == [0]
+    assert time.time() - t0 < 25                             # not the driver's 30 s
+    assert [(r["outcome"], r["to"]) for r in w.records] == [(launcher.STOPPED, "done")]
+    rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+    assert rec["outcome"] == launcher.STOPPED and rec.get("crashes", 0) == 0
+    assert "a bad grid point (test)" in rec["history"][-1]["stopped"]
+    assert store.read_manifest(rid)["status"] == "killed"
+
+
+def test_a_stop_records_cause_stopped_once_the_store_has_it(monkeypatch):
+    assert launcher.stop_cause() == "signal"
+    monkeypatch.setattr(store, "END_CAUSES", (*store.END_CAUSES, "stopped"))
+    assert launcher.stop_cause() == "stopped"
+
+
+def test_a_persons_rerun_lifts_a_stop_once_the_store_plans_it_again(tmp_path, ckpt, slurm,
+                                                                   monkeypatch):
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-stoprr")
+    store.set_status(rid, "running", job="1")
+    store.set_status(rid, "killed", reason="preempted (test)", cause="signal")
+    assert launcher.stop_run(rid, "hold it (test)", out=_quiet) == 0
+    real = store.plan_run
+
+    def refuse(*a, **k):
+        raise store.StoreError("refused (test)")
+
+    monkeypatch.setattr(store, "plan_run", refuse)
+    with pytest.raises(store.StoreError):
+        launcher.rerun(rid, "go on (test)", out=_quiet)
+    assert launcher.person_stop(rid) is not None              # a refused rerun lifts nothing
+    monkeypatch.setattr(store, "plan_run", real)
+    lines = []
+    launcher.rerun(rid, "go on (test)", out=lines.append)
+    assert launcher.person_stop(rid) is None and any(ln.startswith("lifted") for ln in lines)
+    (lifted,) = list((launcher.stops_dir() / "lifted").glob("*.json"))
+    assert json.loads(lifted.read_text())["lifted"]["why"] == "pm plan --rerun: go on (test)"
+    assert store.read_manifest(rid)["status"] == "planned"
+    assert (launcher.todo_dir() / f"{rid}.json").exists()

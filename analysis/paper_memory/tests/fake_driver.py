@@ -160,6 +160,10 @@ def _records(K: int, E: int, schedule: int, seed: int) -> tuple[dict, dict]:
 
 def main(argv=None) -> int:
     a = _parser().parse_args(argv)
+    # What the launcher let through of the allocator's settings (B7 round 16:
+    # a value from the submitting shell never reaches a driver).
+    print(f"fake driver: PYTORCH_CUDA_ALLOC_CONF={os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}",
+          flush=True)
     extra = [f"--fake-seconds={a.fake_seconds}", f"--fake-mode={a.fake_mode}",
              f"--fake-blockend={a.fake_blockend}"] + (["--fake-gpu"] if a.fake_gpu else [])
     fields = plan_fields(a.run_id, checkpoint=a.checkpoint, pretraining=a.pretraining,
