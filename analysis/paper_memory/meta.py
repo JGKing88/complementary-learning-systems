@@ -248,7 +248,6 @@ class StackedPolicy:
     from a zero state."""
 
     def __init__(self, agent):
-        named = dict(agent.named_parameters())
         trainable = [n for n, p in agent.named_parameters() if p.requires_grad]
         # train_navigate freezes the store head (--freeze_store); B11's learner
         # leaves it trainable. Neither gives it a gradient.
@@ -870,16 +869,20 @@ def b11_adapted(agent, inner: dict, batches: list, *, theta0_row: dict,
 
 def compare_weights(a: dict, b: dict, lr: float) -> dict:
     """Largest absolute difference over the adapted weights, its ratio to
-    one step's size (the lr), and the share of entries that differ at all."""
-    worst, n_diff, n_all = 0.0, 0, 0
+    one step's size (the lr), the share of entries that differ at all and by
+    more than 1% of the lr, and the difference's L2 norm over all of them."""
+    worst, n_diff, n_pct, n_all, sq = 0.0, 0, 0, 0, 0.0
     for n in ADAPTED:
         x, y = a[n].detach().double().cpu(), b[n].detach().double().cpu()
         d = (x - y).abs()
         worst = max(worst, float(d.max()))
         n_diff += int((d > 0).sum())
+        n_pct += int((d > 0.01 * float(lr)).sum())
         n_all += d.numel()
+        sq += float((d * d).sum())
     return {"max_abs": worst, "max_over_lr": worst / float(lr),
-            "frac_differing": n_diff / max(n_all, 1)}
+            "frac_differing": n_diff / max(n_all, 1),
+            "frac_over_pct_lr": n_pct / max(n_all, 1), "l2": sq ** 0.5}
 
 
 def g1_rows(trainer: MetaTrainer, record: dict, *, dtype=torch.float64,
