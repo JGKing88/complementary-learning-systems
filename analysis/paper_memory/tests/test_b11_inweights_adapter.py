@@ -1,0 +1,758 @@
+"""B11: the in-weights adapter and its test-time learners (CPU).
+
+The agent is a small in-weights NavAgent (memory off, polar head, one-layer
+ReLU RNN of width 16) on the fake 8 x 8 arenas of the B6 tests, built from
+the contract-passing iw config with the arena size, view and width shrunk.
+Every cloning method is built from its configuration in B10's committed
+grid, the path a run takes.
+"""
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from analysis.paper_memory import contract, paths, protocol as P, score, store
+from analysis.paper_memory import inweights_adapter as IW
+from analysis.paper_memory.tests.fake_agenthash import OBS, SIZE, fake_specs
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    iw_config, mint_fake_testset, parent_checkpoint, parent_config, pretraining,
+    repo_contract)
+
+HIDDEN = 16
+EMBED = 8
+GRID_ARGS = {
+    "none": "R_none",
+    "naive_reset_ep4": "A_lr1e-3_rst1_ep4",
+    "er": "B_er_bufinf_rb4",
+    "er_reservoir": "B_er_buf10_rb1",
+    "online_ewc": "C_ewc_lam100",
+    "si": "F_si_lam10",
+    "clear": "D_clear_cc1.0",
+    "derpp": "E_derpp_a1",
+    "lwf": "G_lwf_a1",
+    "multihead": "M_multihead",
+    "xdg": "N_xdg_g0.5",
+    "xdg_si": "N2_xdgsi_g0.5_lam100",
+}
+TOKENS = {"none": "naive", "naive_reset_ep4": "naive", "er": "er", "er_reservoir": "er",
+          "online_ewc": "ewc", "si": "si", "clear": "clear", "derpp": "derpp",
+          "lwf": "lwf", "multihead": "multihead", "xdg": "xdg", "xdg_si": "xdgsi"}
+
+
+# ---------------------------------------------------------------------------
+# A small in-weights model
+# ---------------------------------------------------------------------------
+
+def small_cfg(arm: str = "noxi"):
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    cfg = cfg_from_checkpoint(iw_config(arm))
+    cfg.env = dataclasses.replace(cfg.env, size=SIZE, observation_size=OBS)
+    cfg.agent = dataclasses.replace(cfg.agent, hidden_size=HIDDEN)
+    if arm == "xi":
+        cfg.agent = dataclasses.replace(cfg.agent, encoded_state_dim=EMBED,
+                                        encoded_state_last=True)
+    cfg.device = "cpu"
+    return cfg
+
+
+def small_model(arm: str = "noxi", seed: int = 0, raw_config=None,
+                checkpoint: str = "fake") -> IW.InWeightsModel:
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    cfg = small_cfg(arm)
+    embed = EMBED if arm == "xi" else 0
+    torch.manual_seed(seed)
+    agent = load_agent(cfg, None, embed, torch.device("cpu"))
+    if arm == "xi":
+        with torch.no_grad():
+            agent.encoded_state_scale.copy_(torch.linspace(0.5, 2.0, EMBED))
+    return IW.InWeightsModel(cfg=cfg, agent=agent, device="cpu",
+                             raw_config=(raw_config if raw_config is not None
+                                         else dataclasses.asdict(cfg)),
+                             checkpoint=checkpoint, embed_dim=embed)
+
+
+@pytest.fixture(scope="module")
+def model():
+    return small_model()
+
+
+def fake_xi(n: int, seed: int = 3):
+    from analysis.paper_memory.xi_tables import XiTables
+    rng = np.random.RandomState(seed)
+    return XiTables(xi=np.abs(rng.randn(n, SIZE, SIZE, EMBED)).astype(np.float32),
+                    arenas=tuple(fake_specs(n)), meta={"fake": True})
+
+
+def arenas_for(cfg, n: int = 3):
+    return P.build_arenas(fake_specs(n), cfg.env, "continuous", 1.0)
+
+
+def spec_for(token: str, *, args=(), arm: str = "noxi", n_arenas: int = 3,
+             protocol_seed: int = 0, cfg=None) -> dict:
+    rid = f"smoke--T2-iw-{token}-pre-{arm}-s42@final--{n_arenas}x2--p{protocol_seed}"
+    return IW.learner_spec(rid, dataclasses.asdict(cfg or small_cfg(arm)),
+                           protocol_seed=protocol_seed, n_arenas=n_arenas,
+                           driver_args=list(args), parent_name=("pre",))
+
+
+def clone_spec(key: str, **kw) -> dict:
+    return spec_for(TOKENS[key], args=["--grid-config", GRID_ARGS[key]], **kw)
+
+
+def adapter_for(model, spec, *, xi=None, protocol_seed: int = 0):
+    return IW.InWeightsAdapter(model, spec, stream=42, protocol_seed=protocol_seed, xi=xi)
+
+
+def records_equal(a, b, float_tol=None):
+    for name in ("per_update", "blockend"):
+        for k, x in a[name].items():
+            y = b[name][k]
+            if x.dtype.kind == "f" and float_tol is not None:
+                np.testing.assert_allclose(x, y, rtol=0, atol=float_tol, err_msg=f"{name}.{k}")
+            else:
+                assert np.array_equal(x, y, equal_nan=x.dtype.kind == "f"), f"{name}.{k}"
+
+
+def weights(module) -> dict:
+    return {k: v.detach().clone() for k, v in module.state_dict().items()}
+
+
+def changed(a: dict, b: dict) -> list[str]:
+    return [k for k in a if not torch.equal(a[k], b[k])]
+
+
+def learner_state(ad) -> str:
+    """The fingerprint without the adapter's and learner's episode counters:
+    the weights, gradients, optimizer and method state."""
+    tensors, scalars = [], []
+    IW._state_items_policy(ad.policy, tensors, scalars)
+    ad.learner.state(tensors, scalars, {id(ad.policy): "policy"})
+    scalars = [s for s in scalars if s[0] != "learner"]
+    return IW.StateDigest()(tensors, scalars)
+
+
+def store_row(arena, update=1, start=None):
+    keys = P.Keys(42, 0)
+    row = keys.row(arena, P.PHASE_STORE, update, 0)
+    if start is not None:
+        row = dataclasses.replace(row, start=tuple(start))
+    return row
+
+
+def play_store(adapter, arena, update=1, start=None):
+    return P._play(adapter, [store_row(arena, update, start)], P.STORE_CAP, P.STORE,
+                   batch=False)[0]
+
+
+# ---------------------------------------------------------------------------
+# The labelled-step rule and the skip of an episode without a labelled step
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", sorted(GRID_ARGS))
+def test_each_method_moves_the_weights_on_a_labelled_episode_and_not_on_an_unlabelled_one(
+        model, key):
+    """Through the driver: an episode that starts on the goal has one step,
+    the arrival, and no label, so it takes no update (weights, optimizer and
+    method state, the whole fingerprint, unchanged); an episode from a start
+    cell takes one, and the weights move."""
+    ad = adapter_for(model, clone_spec(key))
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    w0, f0 = weights(ad.policy), learner_state(ad)
+    res = play_store(ad, arenas[0], start=arenas[0].goal)
+    assert res.reached and res.steps == 0 and not res.stored
+    assert ad.learner.n_skipped == 1 and ad.learner.n_updates == 0
+    assert learner_state(ad) == f0 and not changed(w0, weights(ad.policy))
+    res = play_store(ad, arenas[0], update=2)
+    assert res.stored and ad.learner.n_updates == 1
+    assert changed(w0, weights(ad.policy)), key
+    assert learner_state(ad) != f0
+
+
+def test_labels_point_at_the_goal_from_the_first_step_and_the_arrival_is_unlabelled(model):
+    """The label at every step taken is the unit vector from the float
+    position to the goal cell times 0.95 (lo 0.5 + 0.9 x 0.5); the arrival
+    step is unlabelled; the inputs carry no goal."""
+    from hopfield_nav.evaluation.protocols import env_xy_float
+
+    ad = adapter_for(model, clone_spec("none"))
+    seen = []
+    ad.learner.learn = lambda batch, k: seen.append(batch) or False
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    positions = []
+    real_label = ad.label
+
+    def spy(obs):
+        positions.append(env_xy_float(obs.env))
+        return real_label(obs)
+    ad.label = spy
+    for u in range(1, 30):
+        res = play_store(ad, arenas[0], update=u)
+        b = seen[-1]
+        T = b.obs.shape[1]
+        lab, mask = b.teacher_move_action[0], b.move_label_mask[0]
+        goal = np.asarray(arenas[0].goal, dtype=np.float64)
+        want = np.stack([(goal - p) / np.linalg.norm(goal - p) * 0.95
+                         for p in positions[-T:]])
+        np.testing.assert_allclose(lab.numpy(), want, atol=1e-6)
+        assert mask[0] == 1.0
+        if res.reached:
+            assert mask[-1] == 0.0 and float(mask[:-1].min()) == 1.0
+            break
+        assert float(mask.min()) == 1.0
+    else:
+        pytest.fail("no store-allowed episode reached its goal in 29 tries")
+    # The goal is not an input: the same position in two arenas with
+    # different goals gives the same input up to the view.
+    assert b.obs.shape[-1] == ad.policy.rnn.input_size
+
+
+# ---------------------------------------------------------------------------
+# The collector computes the same inputs, labels and rewards
+# ---------------------------------------------------------------------------
+
+class _ReplayRng:
+    """Stands in for ``Obs.rng``: the von Mises and Beta draws give back a
+    recorded action's heading and speed."""
+
+    def __init__(self, actions, lo, span):
+        self.actions, self.lo, self.span, self.i = list(actions), lo, span, 0
+
+    def vonmises(self, mu, kappa):
+        a = self.actions[self.i]
+        return math.atan2(float(a[1]), float(a[0]))
+
+    def beta(self, a_, b_):
+        a = self.actions[self.i]
+        self.i += 1
+        return (float(np.linalg.norm(a.astype(np.float64))) - self.lo) / self.span
+
+    def random(self):
+        return 1.0
+
+
+def _make_collector(cfg, embed_dim: int = 8, seed: int = 0):
+    """``tests.fixtures.make_collector`` with the polar head's action bounds."""
+    from hopfield_nav.policy.action_head import action_bounds_from
+    from hopfield_nav.policy.agent import NavAgent, compute_input_dim
+    from hopfield_nav.rollout.collector import RolloutCollector
+    from hopfield_nav.tests.fixtures import StubVectorHash
+
+    vh = StubVectorHash(Npos=16, embed_dim=embed_dim)
+    collector = RolloutCollector(vh, cfg, embed_dim, torch.device("cpu"))
+    torch.manual_seed(seed)
+    dim = compute_input_dim(cfg.agent, embed_dim, cfg.env.observation_size)
+    agent = NavAgent(cfg.agent, dim, action_bounds=action_bounds_from(cfg.env)).eval()
+    return collector, agent
+
+
+def _collector_rollout(seed: int):
+    from hopfield_nav.tests.fixtures import make_stub_cfg
+    from hopfield_nav.world.env import make_env
+
+    cfg = make_stub_cfg(movement_mode="continuous", input_hopfield_signal=False,
+                        input_prev_reward=True, input_prev_action=True,
+                        input_sensory=True, novelty_reward=0.3, wall_penalty=0.1,
+                        persistence_bonus=0.2, batch_envs=1, steps_per_rollout=40)
+    cfg.agent.memory_backend = "none"
+    cfg.agent.action_polar = True
+    cfg.agent.input_prev_displacement = True
+    cfg.hopfield.novelty_scale_remaining = True
+    cfg.hopfield.novelty_scale_cap = 10.0
+    cfg.env.size = 10
+    cfg.env.distal_amp = 1.0
+    cfg.env.goal_radius = 1.0
+    cfg.env.min_action_norm, cfg.env.max_action_norm = 0.5, 1.0
+    cfg.teacher_mode = "goal"
+    cfg.label_speed_frac = 0.9
+    collector, agent = _make_collector(cfg, seed=0)
+    env = make_env(cfg.env, "continuous", seed=5)
+    env.set_goal((7, 2))
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    r = collector.collect_rollout(
+        copy.copy(env), agent, [None], allow_store=True, h_rnn=None, env_offset=(3, 4),
+        task_mode=True, store_fired_init=None, ends_on_goal=True,
+        freeze_done_state=True, teacher_beta=0.0, teacher_noise_deg=30.0)
+    return cfg, agent, env, r
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_the_collector_gives_the_same_inputs_labels_and_shaped_rewards(seed):
+    """B9's collector (one row, goal-mode teacher, student driving, Agent-HaSH's
+    shaping) and this adapter, replaying the collector's actions through the
+    driver: the same inputs, labels and label mask (cloning), and the same
+    shaped rewards, alive steps, policy mask, values, log-probabilities and
+    truncation bootstrap (PPO)."""
+    cfg, agent, env, r = _collector_rollout(seed)
+    alive = r.alive_mask[0]
+    L = int(alive.sum())
+    start = tuple(int(round(float(v))) for v in
+                  np.asarray(env.goal_location, np.float64) - r.goal_disp[0, 0].numpy())
+    if np.linalg.norm(np.subtract(start, env.goal_location)) <= 1.0:
+        pytest.skip("this seed starts within the goal radius")
+    m = IW.InWeightsModel(cfg=cfg, agent=agent, device="cpu",
+                          raw_config=dataclasses.asdict(cfg), checkpoint="stub")
+    polar = agent.polar_head
+    arena = P.Arena(index=0, spec=None, env=env, movement_mode="continuous")
+    actions = list(r.move_actions[0, :L].numpy())
+    reached = bool(r.goal_reached[0, L - 1])
+    got = {}
+    for token, args in (("naive", ["--grid-config", "R_none"]), ("ppo-naive", [])):
+        spec = IW.learner_spec(f"smoke--T2-iw-{token}-pre-noxi-s42@final--1x1--p0",
+                               cfg, protocol_seed=0, n_arenas=1, driver_args=args,
+                               parent_name=("pre",))
+        ad = IW.InWeightsAdapter(m, spec, stream=42, protocol_seed=0)
+        ad.learner.learn = lambda batch, k, _t=token: got.__setitem__(_t, batch) or False
+        ad.begin_block(0, arena)
+        rng = _ReplayRng(actions, float(polar.lo), float(polar.hi - polar.lo))
+        row = P.Row(arena=arena, phase=P.PHASE_STORE, update=1, episode=0, start=start,
+                    key=(42, 0, P.PHASE_STORE, 1, 0, 0))
+        orig = P.episode_rng
+        P.episode_rng = lambda *k: rng
+        try:
+            res = P._play(ad, [row], cfg.steps_per_rollout, P.STORE, batch=False)[0]
+        finally:
+            P.episode_rng = orig
+        assert res.reached == reached
+        assert res.steps + int(res.reached) == L
+    c, p = got["naive"], got["ppo-naive"]
+    np.testing.assert_allclose(c.obs[0].numpy(), r.obs[0, :L].numpy(), atol=1e-5)
+    np.testing.assert_allclose(c.teacher_move_action[0].numpy(),
+                               r.teacher_move_action[0, :L].numpy(), atol=1e-6)
+    assert torch.equal(c.move_label_mask[0], (r.move_label_mask * r.alive_mask)[0, :L])
+    np.testing.assert_allclose(p.obs[0].numpy(), r.obs[0, :L].numpy(), atol=1e-5)
+    np.testing.assert_allclose(p.rewards[0].numpy(), r.rewards[0, :L].numpy(), atol=1e-5)
+    assert torch.equal(p.goal_reached[0], r.goal_reached[0, :L])
+    assert torch.equal(p.alive_mask[0], alive[:L])
+    assert torch.equal(p.policy_action_mask[0], r.policy_action_mask[0, :L])
+    np.testing.assert_allclose(p.values[0].numpy(), r.values[0, :L].numpy(), atol=1e-5)
+    np.testing.assert_allclose(p.move_log_probs[0].numpy(), r.move_log_probs[0, :L].numpy(),
+                               atol=1e-3)
+    np.testing.assert_allclose(p.bootstrap_value.numpy(), r.bootstrap_value.numpy(),
+                               atol=1e-5)
+    assert float(p.rewards.abs().sum()) > 0
+
+
+# ---------------------------------------------------------------------------
+# PPO
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("token,args", [("ppo-naive", []),
+                                        ("ppo-ewc", ["--method-args", "lam=1000"])])
+def test_the_ppo_updates_move_the_policy_and_value_and_ewc_penalises_after_a_block(
+        model, token, args):
+    ad = adapter_for(model, spec_for(token, args=args))
+    w0 = weights(ad.policy)
+    rec = P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0))
+    assert rec["n_stored"] == 4 and ad.learner.n_updates == 4
+    moved = changed(w0, weights(ad.policy))
+    assert any("value_head" in k for k in moved)
+    assert any(k.startswith(("rnn.", "movement_mean.", "polar_head.")) for k in moved)
+    assert not any(k.startswith("store_head.") for k in moved), "the store head is frozen"
+    assert ad.learner.last_stats["grad_steps"] >= 1
+    if token == "ppo-ewc":
+        meth = ad.learner.method
+        assert meth._fisher and meth.speed_weight == 1.0
+        # block 1's updates paid the penalty toward block 0's anchor
+        assert ad.learner.last_stats["prior_penalty"] > 0
+    else:
+        assert ad.learner.method is None and "prior_penalty" not in ad.learner.last_stats
+
+
+def test_ppo_knobs_reach_the_update(model):
+    spec = spec_for("ppo-naive", args=["--ppo-lr", "3e-4", "--ppo-epochs", "2",
+                                       "--freeze-spread", "--init-log-kappa", "1.0",
+                                       "--epsilon", "1.0"])
+    assert spec["ppo"]["lr"] == 3e-4 and spec["ppo"]["ppo_epochs"] == 2
+    assert spec["shaping"]["gamma"] == 0.99 and spec["shaping"]["gae_lambda"] == 0.95
+    ad = adapter_for(model, spec)
+    polar = ad.policy.polar_head
+    spread = [p for m in (polar.log_kappa_head, polar.speed_nu_head) if m is not None
+              for p in m.parameters()]
+    assert spread and not any(p.requires_grad for p in spread)
+    assert ad.learner.optimizer.param_groups[0]["lr"] == 3e-4
+    seen = []
+    ad.learner.learn = lambda b, k: seen.append(b) or False
+    arena = arenas_for(model.cfg, 1)[0]
+    ad.begin_block(0, arena)
+    play_store(ad, arena)
+    # epsilon 1: every action is a random unit step, none scored by the surrogate
+    assert float(seen[0].policy_action_mask.sum()) == 0.0
+    assert np.allclose(seen[0].move_actions[0].norm(dim=-1).numpy(), 1.0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Determinism
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("token,args", [
+    ("ewc", ["--grid-config", "C_ewc_lam100"]),
+    ("er", ["--grid-config", "B_er_buf10_rb1"]),
+    ("xdgsi", ["--grid-config", "N2_xdgsi_g0.5_lam100"]),
+    ("ppo-ewc", ["--method-args", "lam=100"])])
+def test_a_seeded_run_repeats_exactly_whatever_the_global_torch_state(model, token, args):
+    out = []
+    for global_seed in (0, 12345):
+        torch.manual_seed(global_seed)
+        np.random.seed(global_seed)
+        ad = adapter_for(model, spec_for(token, args=args))
+        rec = P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=3, keys=P.Keys(42, 0))
+        out.append((rec, ad.fingerprint(), weights(ad.policy)))
+    records_equal(out[0][0], out[1][0])
+    assert out[0][1] == out[1][1]
+    assert not changed(out[0][2], out[1][2])
+
+
+def test_another_protocol_seed_gives_another_run(model):
+    fps = []
+    for pseed in (0, 1):
+        ad = adapter_for(model, spec_for("ewc", args=["--grid-config", "C_ewc_lam100"],
+                                         protocol_seed=pseed), protocol_seed=pseed)
+        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, pseed))
+        fps.append(ad.fingerprint())
+    assert fps[0] != fps[1]
+
+
+@pytest.mark.parametrize("key", ["online_ewc", "multihead", "xdg"])
+def test_batched_and_one_at_a_time_evaluation_agree(model, key):
+    """The same episodes and the same learning: store-allowed episodes run
+    one at a time in both, so their records and the final weights are
+    identical. Evaluation gives the same first action to float rounding
+    (per-row tasks for the task-conditioned arms); later steps can drift
+    where a rounding difference is amplified by the recurrent state, which
+    the adapter interface allows (protocol.Adapter), so only a few episodes
+    may differ at all."""
+    out = []
+    for batched in (True, False):
+        ad = adapter_for(model, clone_spec(key))
+        log = P.ActionLog()
+        rec = P.run_protocol(ad, arenas_for(model.cfg, 3), schedule=2, keys=P.Keys(42, 0),
+                             batched=batched, action_log=log)
+        out.append((rec, ad.fingerprint(), log.by_key()))
+    (ra, fa, la), (rb, fb, lb) = out
+    assert fa == fb
+    for k in ("store_reached", "store_steps", "store_stored", "store_start_cell"):
+        assert np.array_equal(ra["per_update"][k], rb["per_update"][k]), k
+    assert la.keys() == lb.keys()
+    first = max(float(np.abs(la[k][0][1] - lb[k][0][1]).max()) for k in la)
+    assert first < 1e-5
+    differ = [k for k in la if len(la[k]) != len(lb[k]) or max(
+        float(np.abs(x[1] - y[1]).max()) for x, y in zip(la[k], lb[k])) > 1e-4]
+    assert len(differ) <= 0.05 * len(la), (len(differ), len(la))
+
+
+# ---------------------------------------------------------------------------
+# The fingerprint
+# ---------------------------------------------------------------------------
+
+class _LearnsWhileEvaluated(IW.InWeightsAdapter):
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        with torch.no_grad():
+            next(self.policy.parameters()).add_(1e-3)
+
+
+class _MethodChangesWhileEvaluated(IW.InWeightsAdapter):
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        self.learner.method.rng.randint(10)
+
+
+@pytest.mark.parametrize("cls", [_LearnsWhileEvaluated, _MethodChangesWhileEvaluated])
+def test_learning_or_method_state_changing_during_evaluation_fails_the_run(model, cls):
+    ad = cls(model, clone_spec("er"), stream=42, protocol_seed=0)
+    with pytest.raises(P.FingerprintChanged):
+        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=1, keys=P.Keys(42, 0))
+
+
+def test_the_state_digest_equals_a_fresh_one_after_any_change():
+    t = {"a": torch.arange(6.0), "b": torch.zeros(3, dtype=torch.int64)}
+    d = IW.StateDigest()
+    first = d(list(t.items()), [("s", 1)])
+    assert first == IW.StateDigest()(list(t.items()), [("s", 1)])
+    t["a"][2] = 7.0
+    second = d(list(t.items()), [("s", 1)])
+    assert second != first and second == IW.StateDigest()(list(t.items()), [("s", 1)])
+    assert d(list(t.items()), [("s", 2)]) != second
+    t["a"].data[0] = -0.0
+    assert d(list(t.items()), [("s", 1)]) == IW.StateDigest()(list(t.items()), [("s", 1)])
+
+
+def test_the_fingerprint_sees_every_methods_state(model):
+    """Each method's state after a block is in the fingerprint: changing any
+    tensor the method holds changes it."""
+    for key in ("online_ewc", "si", "er", "clear", "derpp", "lwf"):
+        ad = adapter_for(model, clone_spec(key))
+        arenas = arenas_for(model.cfg, 2)
+        ad.begin_block(0, arenas[0])
+        play_store(ad, arenas[0])
+        play_store(ad, arenas[0], update=2)
+        ad.block_boundary(0)
+        ad.begin_block(1, arenas[1])
+        play_store(ad, arenas[1], update=3)
+        tensors, scalars = [], []
+        IW._state_items(ad.learner.method, "method", tensors, scalars, {id(ad.policy): "p"})
+        live = [(n, t) for n, t in tensors if t is not None and t.numel()
+                and t.dtype.is_floating_point]
+        assert live, key
+        f0 = ad.fingerprint()
+        with torch.no_grad():
+            live[0][1].view(-1)[0] += 1.0
+        assert ad.fingerprint() != f0, (key, live[0][0])
+
+
+# ---------------------------------------------------------------------------
+# The xi arm
+# ---------------------------------------------------------------------------
+
+def test_the_xi_arm_reads_xi_from_its_table_at_the_env_position():
+    from hopfield_nav.evaluation.protocols import env_xy_float
+
+    m = small_model("xi")
+    xi = fake_xi(2)
+    ad = adapter_for(m, clone_spec("none", arm="xi", cfg=m.cfg), xi=xi)
+    seen = []
+    ad.learner.learn = lambda b, k: seen.append(b) or False
+    arenas = arenas_for(m.cfg, 2)
+    ad.begin_block(0, arenas[0])
+    pos = []
+    real = ad.label
+    ad.label = lambda o: pos.append(env_xy_float(o.env)) or real(o)
+    play_store(ad, arenas[0])
+    x = seen[0].obs[0]
+    want = np.stack([xi.at(0, p) for p in pos])
+    np.testing.assert_array_equal(x[:, -EMBED:].numpy(), want)
+    rec = P.run_protocol(adapter_for(m, clone_spec("none", arm="xi", cfg=m.cfg), xi=xi),
+                         arenas, schedule=2, keys=P.Keys(42, 0))
+    assert rec["n_stored"] >= 1
+    with pytest.raises(P.ProtocolError, match="xi table holds another arena"):
+        bad = adapter_for(m, clone_spec("none", arm="xi", cfg=m.cfg), xi=fake_xi(2))
+        bad.xi = type(xi)(xi=xi.xi, arenas=tuple(reversed(xi.arenas)), meta={})
+        bad.begin_block(0, arenas[0])
+    with pytest.raises(P.ProtocolError, match="needs its xi tables"):
+        adapter_for(m, clone_spec("none", arm="xi", cfg=m.cfg))
+
+
+# ---------------------------------------------------------------------------
+# Plans, run ids and refusals
+# ---------------------------------------------------------------------------
+
+def test_the_spec_names_the_grid_version_point_and_method(model):
+    s = clone_spec("online_ewc")
+    assert s["learner"] == "cloning" and s["method_token"] == "ewc"
+    assert s["grid"]["version"] == 2 and s["grid"]["config_id"] == "C_ewc_lam100"
+    assert s["grid_point"] == 23 and s["config"]["method"] == "online_ewc"
+    assert s["labels"]["speed"] == pytest.approx(0.95) and s["method_seed"] == 0
+    ad = adapter_for(model, s)
+    assert ad.learner.runner.describe()["grid"] == s["grid"]
+    d = IW.describe_model(dataclasses.asdict(model.cfg), "x.pt", s)
+    assert d["config_keys"]["learner"] == "cloning" and d["config_keys"]["grid_point"] == 23
+    p = spec_for("ppo-ewc", args=["--method-args", "lam=10"])
+    assert p["method"] == "online_ewc" and p["method_args"]["lam"] == 10.0
+    assert p["method_args"]["fisher"] == "true" and p["grid"] is None
+
+
+@pytest.mark.parametrize("rid_token,args,match", [
+    ("ewc", ["--grid-config", "R_none"], "is 'naive'"),
+    ("naive", [], "names its grid configuration"),
+    ("naive", ["--grid-config", "R_none", "--ppo-lr", "1e-4"], "PPO knob"),
+    ("ewc", ["--grid-config", "J_hnet_b10000"], "not ported"),
+    ("ppo-naive", ["--method-args", "lam=1"], "method-args for ppo-naive"),
+    ("ppo-ewc", ["--grid-config", "C_ewc_lam100"], "cloning grid"),
+    ("naive", ["--grid-config", "R_none", "--bogus"], "not this driver's flags"),
+])
+def test_the_spec_refuses_what_the_run_id_does_not_say(rid_token, args, match):
+    with pytest.raises(P.ProtocolError, match=match):
+        spec_for(rid_token, args=args)
+
+
+def test_a_tuning_id_names_its_grid_point():
+    cfg = dataclasses.asdict(small_cfg())
+    rid = "smoke--T2-iw-ewc-pre-noxi-s42@16M--10x100--p9001--g23"
+    s = IW.learner_spec(rid, cfg, protocol_seed=9001, n_arenas=10, parent_name=("pre",))
+    assert s["grid"]["config_id"] == "C_ewc_lam100" and s["grid_point"] == 23
+    for g, match in (("g7", "two digits"), ("g99", "holds 58"), ("g00", "is 'naive'")):
+        with pytest.raises(P.ProtocolError, match=match):
+            IW.learner_spec(rid.replace("g23", g), cfg, protocol_seed=9001, n_arenas=10,
+                            parent_name=("pre",))
+    with pytest.raises(P.ProtocolError, match="but --g23 is"):
+        IW.learner_spec(rid, cfg, protocol_seed=9001, n_arenas=10, parent_name=("pre",),
+                        driver_args=["--grid-config", "C_ewc_lam10"])
+
+
+def test_the_spec_refuses_the_wrong_arm_and_a_model_part_without_the_parent():
+    cfg = dataclasses.asdict(small_cfg())
+    with pytest.raises(P.ProtocolError, match="xi arm"):
+        IW.learner_spec("smoke--T2-iw-naive-pre-xi-s42@final--1x1--p0", cfg,
+                        protocol_seed=0, n_arenas=1, parent_name=("pre",),
+                        driver_args=["--grid-config", "R_none"])
+    with pytest.raises(P.ProtocolError, match="must end in the parent's name -ahc"):
+        IW.learner_spec("smoke--T2-iw-naive-pre-noxi-s42@final--1x1--p0", cfg,
+                        protocol_seed=0, n_arenas=1, parent_name=("ahc",),
+                        driver_args=["--grid-config", "R_none"])
+
+
+def test_unsupported_configurations_are_refused():
+    cfg = small_cfg()
+    cfg.agent = dataclasses.replace(cfg.agent, input_abs_position=True)
+    with pytest.raises(ValueError, match="abs_position"):
+        IW.check_supported(cfg)
+    cfg = small_cfg()
+    cfg.agent = dataclasses.replace(cfg.agent, memory_backend="hopfield")
+    with pytest.raises(ValueError, match="memory_backend"):
+        IW.check_supported(cfg)
+    cfg = small_cfg()
+    cfg.hopfield.persistence_realized = True
+    with pytest.raises(P.ProtocolError, match="persistence_realized"):
+        spec_for("ppo-naive", cfg=cfg)
+
+
+def test_the_model_loads_a_checkpoint_file_and_the_learner_trains_a_copy(tmp_path):
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    cfg = small_cfg()
+    torch.manual_seed(4)
+    agent = load_agent(cfg, None, 0, torch.device("cpu"))
+    f = tmp_path / "navigate_final.pt"
+    torch.save({"agent_state_dict": agent.state_dict(), "config": dataclasses.asdict(cfg)},
+               f)
+    m = IW.InWeightsModel.load(f, device="cpu")
+    assert not changed(weights(agent), weights(m.agent))
+    ad = adapter_for(m, clone_spec("none"))
+    P.run_protocol(ad, arenas_for(m.cfg, 2), schedule=1, keys=P.Keys(42, 0))
+    assert changed(weights(m.agent), weights(ad.policy))
+    assert not changed(weights(agent), weights(m.agent)), "the model stays as loaded"
+
+
+# ---------------------------------------------------------------------------
+# End to end through the store (CPU)
+# ---------------------------------------------------------------------------
+
+def _registered_fake_set(n: int = 10):
+    specs = fake_specs(n)
+    body = json.dumps({"stream": 42, "kind": "test", "protocol_seed": 0, "n": n,
+                       "arenas": [s.to_json() for s in specs]})
+    contract.install()
+    p = mint_fake_testset(42, "test", 0, 30, body=body)
+    contract.register_testsets(42)
+    return contract.file_sha256(p), specs
+
+
+PAPER = "T2-iw-ewc-pre-noxi-s42@final--10x10--p0"
+CLEAN = {"sha": "0123456789abcdef", "snapshot": "/snapshots/x", "dirty": False}
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_paper_run_end_to_end_from_the_launchers_plan(monkeypatch):
+    """plan_fields (as the launcher calls it), plan_run, iw_run (plans again,
+    checks the model and adapter against the plan, contract kind iw-protocol),
+    validate and score, with a stand-in model for the parent's recorded
+    checkpoint (its file and config, a small agent's weights)."""
+    _registered_fake_set()
+    ckpt = parent_checkpoint(PAPER)
+    args = dict(pretraining=pretraining(PAPER), checkpoint=ckpt, stream=42,
+                protocol_seed=0, n_arenas=10, episodes=10,
+                driver_args=["--grid-config", "C_ewc_lam100", "--device", "cpu"])
+    fields = IW.plan_fields(PAPER, **args)
+    assert fields["contract_kind"] == "iw-protocol" and fields["method"] == "ewc"
+    cfg = fields["config"]
+    assert cfg["learner"] == "cloning" and cfg["arm"] == "noxi"
+    assert cfg["grid_point"] == 23 and cfg["pretraining"] == "T2-iw-pre-noxi-s42@final"
+    assert cfg["learner_config"]["grid"]["config_id"] == "C_ewc_lam100"
+    planned = store.plan_run(PAPER, "protocol", fields)
+    stand_in = small_model(raw_config=parent_config(PAPER), checkpoint=ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    m = IW.iw_run(PAPER, model=stand_in, **args)
+    assert m["status"] == "complete" and m["config_hash"] == planned["config_hash"]
+    assert m["parent"] == "T2-iw-pre-noxi-s42"
+    rec = json.loads((paths.run_dir(PAPER) / "adapter.json").read_text())
+    assert rec["adapter"]["name"] == "inweights" and rec["record"]["method"] == "ewc"
+    v = store.validate(PAPER)
+    assert v.valid, v.problems
+    s = score.score(PAPER)
+    assert {"P", "ACC", "forgetting"} <= set(s)
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_smoke_ppo_run_and_a_wrong_model_through_iw_run(monkeypatch):
+    _registered_fake_set()
+    ckpt = parent_checkpoint(PAPER)
+    rid = "smoke--T2-iw-ppo-ewc-pre-noxi-s42@final--3x2--p0"
+    args = dict(pretraining=pretraining(PAPER), stream=42, protocol_seed=0, n_arenas=3,
+                episodes=2, driver_args=["--method-args", "lam=100", "--device", "cpu"])
+    fields = IW.plan_fields(rid, **args)
+    assert fields["contract_kind"] is None and fields["method"] == "ppo-ewc"
+    assert fields["config"]["learner"] == "ppo"
+    wrong = small_model(raw_config=parent_config(PAPER), checkpoint="/elsewhere.pt")
+    with pytest.raises(P.ProtocolError, match="not .*the file"):
+        IW.iw_run(rid, model=wrong, **args)
+    other = copy.deepcopy(parent_config(PAPER))
+    other["ppo"]["lr"] = 1.0
+    with pytest.raises(P.ProtocolError, match="differs"):
+        IW.iw_run(rid, model=small_model(raw_config=other, checkpoint=ckpt), **args)
+    m = IW.iw_run(rid, model=small_model(raw_config=parent_config(PAPER), checkpoint=ckpt),
+                  **args)
+    assert m["status"] == "complete" and m["method"] == "ppo-ewc"
+    with pytest.raises(P.ProtocolError, match="names its parent"):
+        IW.plan_fields(rid, **{**args, "pretraining": None})
+
+
+def smoke_parent(tid: str, cfg, seed: int = 0, embed: int = 0) -> str:
+    """A smoke training in the store that recorded a real in-weights
+    checkpoint (``cfg``'s small agent, random weights): planned, running,
+    navigate_final.pt written and recorded, complete. Returns the file."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    ckpts = paths.run_dir(tid) / "ckpts"
+    ckpts.mkdir(parents=True)
+    raw = dataclasses.asdict(cfg)
+    raw["save_dir"] = str(ckpts)
+    store.plan_run(tid, "smoke", {"config": raw})
+    store.set_status(tid, "running", job="100")
+    torch.manual_seed(seed)
+    agent = load_agent(cfg, None, embed, torch.device("cpu"))
+    f = ckpts / "navigate_final.pt"
+    torch.save({"agent_state_dict": agent.state_dict(), "config": raw}, f)
+    store.record_checkpoint(tid, f)
+    store.set_status(tid, "complete", env_steps=0)
+    return str(f)
+
+
+@pytest.mark.usefixtures("repo_contract")
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_iw_run_loads_the_recorded_checkpoint_file(arm):
+    """No stand-in: iw_run loads the parent's recorded file
+    (``InWeightsModel.load``), checks it against the plan and runs it."""
+    _registered_fake_set()
+    parent = f"smoke--T2-iw-pre-{arm}-s42"
+    f = smoke_parent(parent, small_cfg(arm), embed=EMBED if arm == "xi" else 0)
+    rid = f"smoke--T2-iw-er-pre-{arm}-s42@final--3x2--p0"
+    m = IW.iw_run(rid, pretraining=f"{parent}@final", stream=42, protocol_seed=0,
+                  n_arenas=3, episodes=2, xi=fake_xi(3) if arm == "xi" else None,
+                  driver_args=["--grid-config", "B_er_buf10_rb1", "--device", "cpu"])
+    assert m["status"] == "complete" and m["parent_checkpoint"] == f
+    rec = json.loads((paths.run_dir(rid) / "adapter.json").read_text())
+    assert rec["record"]["checkpoint"] == f
+    assert ("xi_tables" in rec["record"]) == (arm == "xi")
+
+
+def test_the_command_line_hands_the_driver_flags_through(monkeypatch):
+    got = {}
+    monkeypatch.setattr(IW, "iw_run", lambda rid, **kw: got.update(kw, rid=rid) or {
+        "run_id": rid, "status": "complete", "env_steps": 0})
+    IW.main(["--run-id", PAPER, "--pretraining", "T2-iw-pre-noxi-s42@final",
+             "--stream", "42", "--protocol-seed=0", "--n-arenas", "10", "--episodes", "10",
+             "--grid-config", "C_ewc_lam100", "--unbatched", "--device", "cpu"])
+    assert got["rid"] == PAPER and got["protocol_seed"] == 0 and got["n_arenas"] == 10
+    assert got["driver_args"] == ["--grid-config", "C_ewc_lam100", "--unbatched",
+                                  "--device", "cpu"]
