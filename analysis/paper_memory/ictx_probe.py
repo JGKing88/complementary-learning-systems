@@ -73,6 +73,14 @@ readout's last input, with the state's gain over it as a paired sign-flip
 test over the scored lifetimes. ``analyse`` computes both readouts and both
 tests; ``PRIMARY_READOUT`` and ``PRIMARY_GAIN_TEST`` pick the verdict and
 stay at round 1's design until Jack decides.
+
+**Round 3** (``PROBE_VERSION`` 3). The recognition gain counts revisits only
+(episodes in an arena other than the block-end arena), as ``acc_revisits``
+does, so the echo cannot carry it. A paper pool runs from its parts' own
+commit, so the pooled analysis is the code the parts ran. ``pool_problems``
+compares a pool's recorded states sha256 with its parts' current files (a
+part rerun after its pool leaves the pool stale). A part's ``probe.json``
+says it is a part analysis and calls its verdict ``part_verdict``.
 """
 from __future__ import annotations
 
@@ -91,17 +99,19 @@ import traceback
 import numpy as np
 import torch
 
-from . import paths, store, testsets
+from . import paths, store, testsets, xi_tables
 from . import protocol as P
 from .agenthash_adapter import sample_actions
-from .incontext_adapter import (InContextModel, check_arm, check_xi_scaffold,
-                                describe_model, policy_input, reads_xi)
+from .incontext_adapter import (InContextModel, check_arm, describe_model, policy_input,
+                                reads_xi)
 from .protocol import EVAL, STORE, Obs
 
 PROBE = "arenaid"
 #: 2 (round 2): runs in parts, one per test set, pooled by ``pool_run``; the
 #: states file keeps the inputs, the zero-state controls and the stream.
-PROBE_VERSION = 2
+#: 3 (round 3): the recognition gain counts revisits only; a part's
+#: probe.json is labelled a part analysis.
+PROBE_VERSION = 3
 ORDER_TAG = "pm.ictx.probe.order.v1"
 PERMUTATION_TAG = "pm.ictx.probe.perm.v1"
 #: The episode field of every probe key is EPISODE_BASE + the lifetime index.
@@ -663,6 +673,27 @@ def gain_test(state_runs: list[dict], control_runs: list[dict], *, readout: str,
             "significant": bool(T > 0 and pval < GAIN_ALPHA)}
 
 
+def revisit_runs(runs: list[dict], meta: np.ndarray, orders: np.ndarray,
+                 train) -> list[dict]:
+    """Each set's recognition decode (``decode`` on its episodes) kept to the
+    scored revisits: episodes in an arena other than the block-end arena,
+    the ones ``acc_revisits`` counts. Returns, per set, the accuracy, the
+    count and the per-lifetime accuracies, as ``gain_test`` reads them, so
+    an echo of the block-end arena cannot carry the gain."""
+    out = []
+    for si, d in enumerate(runs):
+        m = meta[:, 0] == si
+        lt, b, a = meta[m, 1], meta[m, 2], meta[m, 3]
+        te = ~np.isin(lt, list(train))
+        lt_t, b_t, a_t = lt[te], b[te], a[te]
+        rv = a_t != orders[si, lt_t, b_t]
+        hit, lv = d["hit"][rv], lt_t[rv]
+        out.append({"acc": float(hit.mean()) if len(hit) else 0.0, "n": int(rv.sum()),
+                    "per_lifetime": {int(v): float(hit[lv == v].mean())
+                                     for v in np.unique(lv)}})
+    return out
+
+
 def _stream_of(arrays: dict, stream: int | None) -> int:
     """The states file's stream (S5), or ``stream`` for a file without one;
     a ``stream`` that disagrees with the file's is refused."""
@@ -804,11 +835,18 @@ def analyse(arrays: dict, *, n_train: int = N_TRAIN, n_perm: int = N_PERMUTATION
         first = passes[0]
         rp = dict(rec[f"pass{first}"], readout_pass=first)
         if "rec_control" in arrays:
+            # Round 3: the gain counts revisits only, as acc_revisits does, so
+            # that an echo of the block-end arena cannot carry it.
             ctrl = rec_runs(arrays["rec_control"], 0, ("rec-ctrl", first))
-            inp = rec_runs(arrays["rec_inputs"], 0, ("rec-input", first))
-            rp["gain_over_control"] = gain_test(runs_by_pass[first], ctrl,
-                                                readout="recognition", stream=stream)
-            rp["gain_over_control"]["input_only_acc"] = _pooled(inp, K)["acc"]
+            inp = revisit_runs(rec_runs(arrays["rec_inputs"], 0, ("rec-input", first)),
+                               meta, orders, train)
+            rp["gain_over_control"] = gain_test(
+                revisit_runs(runs_by_pass[first], meta, orders, train),
+                revisit_runs(ctrl, meta, orders, train),
+                readout="recognition", stream=stream)
+            rp["gain_over_control"]["episodes"] = "revisits"
+            rp["gain_over_control"]["input_only_acc"] = float(
+                sum(r["acc"] * r["n"] for r in inp) / max(sum(r["n"] for r in inp), 1))
         else:
             rp["gain_over_control"] = None
         out["recognition"] = rec
@@ -997,10 +1035,9 @@ def probe_run(run_id: str, *, schedule, protocol_seeds=None,
                                 P.GOAL_RADIUS)
         tables = None
         if reads_xi(model.cfg):
-            from . import xi_tables
             tables = (xi[p] if xi is not None and p in xi
                       else xi_tables.load(stream, kind, p, n_arenas))
-            check_xi_scaffold(model.cfg, tables)
+            xi_tables.check_xi_scaffold(model.cfg, tables)
             for a in arenas:
                 if tables.arenas[a.index] != a.spec:
                     raise ProbeError(f"set {p}, arena {a.index}: the xi table holds "
@@ -1049,15 +1086,23 @@ def probe_run(run_id: str, *, schedule, protocol_seeds=None,
         store.atomic_write_npz(d / STATES, arrays)
         result = analyse(arrays, n_train=n_train, n_perm=n_perm, stream=stream,
                          primary=primary, gain_test_on=gain_test_on)
+        if part_seed is not None:
+            # A part's verdict is on its one set; the statistic is the pool's.
+            result["primary"]["part_verdict"] = result["primary"].pop("verdict")
         gpu = None
         if model.device.type == "cuda":
             gpu = {"name": torch.cuda.get_device_name(model.device),
                    "max_allocated_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 3),
                    "max_reserved_gb": round(torch.cuda.max_memory_reserved() / 2 ** 30, 3)}
+        pool_id = run_id[:-len(f"-p{part_seed}")] if part_seed is not None else None
         store.atomic_write_json(d / RESULT, {
-            "run_id": run_id, "design": DESIGN, "result": result, "counts": counts,
-            "part_of": (run_id[:-len(f"-p{part_seed}")] if part_seed is not None
-                        else None),
+            "run_id": run_id,
+            "analysis": (f"part analysis of test set {part_seed} alone, not the "
+                         f"pre-registered statistic, which is the pool's ({pool_id})"
+                         if part_seed is not None else
+                         "smoke probe of several sets under one id"),
+            "design": DESIGN, "result": result, "counts": counts,
+            "part_of": pool_id,
             "wall_s": round(time.time() - t0, 1), "gpu": gpu})
         hb.beat(update=0, env_steps=counts["env_steps"], force=True, phase="done")
         return counts["env_steps"]
@@ -1120,8 +1165,9 @@ def pool_run(run_id: str, *, protocol_seeds=None, log: str | None = None) -> dic
     ``TEST_SEEDS``, each a complete paper probe, all with the same config
     apart from ``PART_KEYS`` (so the same checkpoint, design, schedule and
     primary readout) and run from the same clean commit; the pool itself
-    runs from a clean commit. Nothing is planned if a part is missing or
-    differs. CPU only; no episodes run."""
+    runs from that commit (round 3), so ``analyse`` is the code the parts
+    ran. Nothing is planned if a part is missing or differs. CPU only; no
+    episodes run. ``pool_problems`` checks a pool against its parts later."""
     rid = store.parse_run_id(run_id)
     if rid.shape != "probe":
         raise ProbeError(f"{run_id} is a {rid.shape} id, not a probe's")
@@ -1173,6 +1219,10 @@ def pool_run(run_id: str, *, protocol_seeds=None, log: str | None = None) -> dic
     code = P._git_code()
     if paper and not (code.get("sha") and code.get("dirty") is False):
         raise ProbeError(f"{run_id}: a paper pool runs from a clean commit, not {code}")
+    if paper and code.get("sha") not in shas:
+        raise ProbeError(f"{run_id}: a paper pool runs from its parts' commit "
+                         f"{next(iter(shas))}, not {code.get('sha')}, so that the pooled "
+                         "analysis is the code the parts ran")
     config = {k: v for k, v in first.items() if k not in PART_KEYS}
     config.update({
         "protocol_seeds": list(seeds),
@@ -1205,11 +1255,47 @@ def pool_run(run_id: str, *, protocol_seeds=None, log: str | None = None) -> dic
                          n_perm=int(first["n_permutations"]), stream=int(first["stream"]),
                          primary=primary, gain_test_on=gain_on)
         store.atomic_write_json(d / RESULT, {
-            "run_id": run_id, "design": DESIGN, "result": result,
+            "run_id": run_id,
+            "analysis": ("pool of every part: the pre-registered statistic" if paper
+                         else "smoke pool"),
+            "design": DESIGN, "result": result,
             "parts": config["parts"], "wall_s": round(time.time() - t0, 1)})
         return 0
 
     return _in_store(run_id, rid.kind, fields, log, work)
+
+
+def pool_problems(run, m: dict | None = None) -> list[str]:
+    """Why a complete pool no longer stands for its parts, or [] if it does:
+    each part it recorded is still in the store, complete, and its
+    ``probe_states.npz`` still has the sha256 the pool recorded when it read
+    it. A part rerun after its pool completed (``pm plan --rerun``) rewrites
+    its states, and the pool's statistic is then stale. ``run`` is the
+    pool's run id or directory; ``m`` its manifest if already read. Any
+    other run gives []. Needs only the store, so ``store.validate`` can call
+    it for a pooled probe (the proposed B4/B5 change in the build notes)."""
+    d = store.run_path(run)
+    m = store.read_manifest(d) if m is None else m
+    cfg = m.get("config") or {}
+    if m.get("status") != "complete" or not cfg.get("pooled"):
+        return []
+    out = []
+    for pid, rec in sorted((cfg.get("parts") or {}).items()):
+        pd = paths.run_dir(pid)
+        if not (pd / store.MANIFEST).exists():
+            out.append(f"part {pid} is no longer in the store")
+            continue
+        pm = store.read_manifest(pd)
+        if pm.get("status") != "complete":
+            out.append(f"part {pid} is {pm.get('status')}, not complete")
+        f = pd / STATES
+        now = store.file_sha256(f) if f.exists() else None
+        if now != rec.get("states_sha256"):
+            out.append(f"part {pid}'s {STATES} has sha256 {str(now)[:16]}, but the pool "
+                       f"read {str(rec.get('states_sha256'))[:16]}: the part changed after "
+                       "the pool, whose statistic is stale; pool again "
+                       f"(`pm plan --rerun {m.get('run_id')} --reason TEXT`)")
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1240,6 +1326,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the readouts of a probe_states.npz and exit")
     p.add_argument("--stream", type=int, default=None,
                    help="with --analyse: the stream of a states file that records none")
+    p.add_argument("--check-pool", action="store_true",
+                   help="print why the pool <run-id> no longer stands for its parts "
+                        "(pool_problems) and exit 1 if it does not")
     return p
 
 
@@ -1255,6 +1344,12 @@ def main(argv: list[str] | None = None) -> int:
                                  primary=args.primary, gain_test_on=args.gain_test),
                          indent=1, default=float))
         return 0
+    if args.check_pool:
+        if not args.run_id:
+            raise SystemExit("--check-pool needs --run-id")
+        problems = pool_problems(args.run_id)
+        print("\n".join(problems) if problems else f"{args.run_id}: its parts are unchanged")
+        return 1 if problems else 0
     if args.pool:
         if not args.run_id:
             raise SystemExit("--pool needs --run-id")

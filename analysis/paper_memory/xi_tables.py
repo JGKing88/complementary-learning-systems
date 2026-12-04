@@ -269,6 +269,33 @@ def _scaffold_of(cfg) -> dict:
     }
 
 
+def check_xi_scaffold(cfg, tables) -> None:
+    """The xi tables were built from the scaffold the checkpoint's config
+    names: ``_scaffold_of(cfg)`` equals the tables' ``meta["scaffold"]`` on
+    every ``SCAFFOLD_KEYS`` key, compared as sorted JSON so that True and 1
+    differ. Tables that record no scaffold are refused too. Raises
+    ``protocol.ProtocolError`` naming every difference, so a protocol or
+    probe driver refuses the run before it plans anything. Both drivers that
+    read ξ call it (B14's ``ictx_run`` and ``ictx_probe.probe_run``, B11's
+    ``iw_run``), from here so that neither adapter imports the other."""
+    from .protocol import ProtocolError
+
+    want = _scaffold_of(cfg)
+    have = (getattr(tables, "meta", None) or {}).get("scaffold")
+    if not isinstance(have, dict):
+        raise ProtocolError("the xi tables record no scaffold settings (meta['scaffold']), "
+                            "so nothing shows they fit the checkpoint")
+
+    def canon(v):
+        return json.dumps(v, sort_keys=True)
+    diff = {k: (have.get(k), want[k]) for k in SCAFFOLD_KEYS
+            if canon(have.get(k)) != canon(want[k])}
+    if diff:
+        raise ProtocolError("the xi tables were built from other scaffold settings than "
+                            "the checkpoint's config names, as (tables, checkpoint): "
+                            f"{diff}")
+
+
 def _read_run(run_json: Path):
     from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
     if not run_json.exists():

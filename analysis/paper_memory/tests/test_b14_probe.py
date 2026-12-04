@@ -837,3 +837,206 @@ def test_a_smoke_parent_whose_checkpoint_names_another_save_dir_runs_protocol_ru
                       n_arenas=3, episodes=2, driver_args=["--device", "cpu"])
     assert out["status"] == "complete" and store.validate(rid).valid
 
+
+
+# ---------------------------------------------------------------------------
+# Round 3: the rules the reviewer's surviving mutants found untested, the
+# pool's commit, a stale pool, the recognition gain on revisits, part labels
+# ---------------------------------------------------------------------------
+
+def test_the_gain_p_is_one_sided():
+    """R13: a state worse than its control has p near 1, not significant; a
+    two-sided p would call a large negative gain significant."""
+    rng = np.random.default_rng(0)
+    lts = range(16, 24)
+    worse = [{"per_lifetime": {lt: float(rng.uniform(0.1, 0.3)) for lt in lts},
+              "acc": 0.2, "n": 8} for _ in range(8)]
+    better = [{"per_lifetime": {lt: float(rng.uniform(0.7, 0.9)) for lt in lts},
+               "acc": 0.8, "n": 8} for _ in range(8)]
+    neg = PR.gain_test(worse, better, readout="blockend", stream=STREAM)
+    assert neg["gain"] < -0.4 and neg["p_sign_flip"] == 1.0 and not neg["significant"]
+    pos = PR.gain_test(better, worse, readout="blockend", stream=STREAM)
+    assert pos["p_sign_flip"] == pytest.approx(1 / (1 + PR.GAIN_FLIPS)) and pos["significant"]
+
+
+def test_the_recognition_null_shuffles_within_each_lifetime_and_block(monkeypatch):
+    """R28: recognition's permutation null shuffles labels within a training
+    lifetime and block (group lifetime * 1000 + block), as registered; the
+    block-end null within a lifetime."""
+    a = _with_recognition(_synthetic(S=1, Lt=6, K=30, D=8), echo=False)
+    real = PR.decode
+    groups = {}
+
+    def spy(X, y, lifetime, group, *args, **kw):
+        tag = (kw.get("perm_seed") or ("",))[0]
+        if kw.get("n_perm"):
+            groups[tag] = (np.array(lifetime), np.array(group))
+        return real(X, y, lifetime, group, *args, **kw)
+    monkeypatch.setattr(PR, "decode", spy)
+    PR.analyse(a, n_train=4, n_perm=2)
+    meta = a["rec_meta"]
+    lt, grp = groups["rec"]
+    assert np.array_equal(lt, meta[:, 1])
+    assert np.array_equal(grp, meta[:, 1] * 1000 + meta[:, 2])
+    lt, grp = groups["ident"]
+    assert np.array_equal(grp, lt)
+
+
+def test_the_recognition_gain_counts_revisits_only():
+    """Round 3 item 6: the recognition gain leaves out the echo episodes
+    (the block-end arena), as acc_revisits does. A control that matches the
+    state on every revisit and fails only on the scored echo episodes has a
+    gain of exactly 0; counted over every episode it would be positive."""
+    a = _with_recognition(_synthetic(S=1, Lt=24, K=30, D=40), echo=False)
+    meta = a["rec_meta"]
+    a["blockend_inputs"] = a["states"].copy()
+    a["blockend_control"] = a["states"].copy()
+    a["rec_inputs"] = a["rec_states"][:, 0].copy()
+    ctrl = a["rec_states"][:, 0].copy()
+    end = a["orders"][meta[:, 0], meta[:, 1], meta[:, 2]]
+    echo_scored = (end == meta[:, 3]) & (meta[:, 1] >= PR.N_TRAIN)
+    assert echo_scored.sum() == 8 * 2
+    ctrl[echo_scored] = np.random.default_rng(9).normal(size=ctrl[echo_scored].shape) * 50
+    a["rec_control"] = ctrl
+    r = PR.analyse(a, n_perm=5)["readouts"]["recognition"]
+    g = r["gain_over_control"]
+    assert g["episodes"] == "revisits" and g["n_lifetimes"] == 8
+    assert g["gain"] == 0.0 and not g["significant"]
+    assert g["state_acc"] == pytest.approx(r["acc_revisits"])
+
+
+def _paper_design(monkeypatch, seeds=(0, 1)):
+    """The pre-registered design shrunk to the small model's: a paper part
+    then runs at ``_part_kw``'s 10 arenas, 4 lifetimes, 3 to train."""
+    monkeypatch.setattr(PR, "TEST_SEEDS", tuple(seeds))
+    monkeypatch.setattr(PR, "TEST_N_ARENAS", 10)
+    monkeypatch.setattr(PR, "N_LIFETIMES", 4)
+    monkeypatch.setattr(PR, "N_TRAIN", 3)
+    monkeypatch.setattr(PR, "N_PERMUTATIONS", 5)
+
+
+def _code(monkeypatch, sha):
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN, sha=sha))
+
+
+def _writable(f):
+    for p in (f.parent, f):
+        os.chmod(p, os.stat(p).st_mode | 0o200)
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_paper_pool_needs_its_parts_commit_and_goes_stale_when_a_part_changes(
+        monkeypatch):
+    """R16: paper parts from different commits do not pool. Item 4: a paper
+    pool runs from its parts' own commit. Item 5: pool_problems compares the
+    pool's recorded states sha256 with the parts' current files. Item 8: a
+    part's probe.json is a part analysis with a part_verdict; the pool's
+    holds the verdict."""
+    sets = _registered_sets((0, 1))
+    ckpt = _parent()
+    model = _stand_in(TRAINING, ckpt)
+    _paper_design(monkeypatch)
+    mixed = f"{TRAINING}@final--probe-arenaid-2"
+    for p, sha in ((0, "a" * 16), (1, "b" * 16)):
+        _code(monkeypatch, sha)
+        assert PR.probe_run(PR.part_id(mixed, p), **_part_kw(model, sets))["status"] == \
+            "complete"
+    with pytest.raises(PR.ProbeError, match="different or unclean commits"):
+        PR.pool_run(mixed)
+    assert not (paths.run_dir(mixed) / store.MANIFEST).exists()
+
+    pool = f"{TRAINING}@final--probe-arenaid-3"
+    _code(monkeypatch, "c" * 16)
+    for p in (0, 1):
+        PR.probe_run(PR.part_id(pool, p), **_part_kw(model, sets, schedule=3))
+    part = json.loads((paths.run_dir(PR.part_id(pool, 0)) / PR.RESULT).read_text())
+    assert part["analysis"].startswith("part analysis of test set 0") and pool in \
+        part["analysis"]
+    assert "verdict" not in part["result"]["primary"]
+    assert isinstance(part["result"]["primary"]["part_verdict"], bool)
+    _code(monkeypatch, "d" * 16)
+    with pytest.raises(PR.ProbeError, match="runs from its parts' commit c{16}, not d{16}"):
+        PR.pool_run(pool)
+    assert not (paths.run_dir(pool) / store.MANIFEST).exists()
+    _code(monkeypatch, "c" * 16)
+    assert PR.pool_run(pool)["status"] == "complete"
+    res = json.loads((paths.run_dir(pool) / PR.RESULT).read_text())
+    assert res["analysis"] == "pool of every part: the pre-registered statistic"
+    assert isinstance(res["result"]["primary"]["verdict"], bool)
+    assert PR.pool_problems(pool) == []
+    assert PR.main(["--check-pool", "--run-id", pool]) == 0
+    # a part rerun after the pool rewrites its states: the pool is stale
+    f = paths.run_dir(PR.part_id(pool, 1)) / PR.STATES
+    _writable(f)
+    with np.load(f) as z:
+        arrays = {k: z[k] for k in z.files}
+    arrays["states"] = arrays["states"] + 1
+    np.savez(f.with_suffix(".tmp.npz"), **arrays)
+    os.replace(f.with_suffix(".tmp.npz"), f)
+    problems = PR.pool_problems(pool)
+    assert len(problems) == 1 and PR.part_id(pool, 1) in problems[0]
+    assert "stale" in problems[0]
+    assert PR.main(["--check-pool", "--run-id", pool]) == 1
+    assert PR.pool_problems(PR.part_id(pool, 0)) == []        # not a pool
+    # a part planned again for a rerun is named too
+    mf = paths.run_dir(PR.part_id(pool, 0)) / store.MANIFEST
+    _writable(mf)
+    m0 = json.loads(mf.read_text())
+    m0["status"] = "planned"
+    mf.write_text(json.dumps(m0))
+    problems = PR.pool_problems(pool)
+    assert len(problems) == 2 and f"{PR.part_id(pool, 0)} is planned, not complete" in \
+        problems[0]
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_pool_refuses_unfinished_parts_old_versions_and_states_that_change(monkeypatch):
+    """R17: a part that is not complete does not pool. R27: nor a part of
+    another probe version. R23: a part's states that change after the pool
+    recorded their sha256 end the pool failed before it analyses them."""
+    sets = _registered_sets((0, 1))
+    ckpt = _parent()
+    model = _stand_in(TRAINING, ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    unfinished = f"smoke--{TRAINING}@final--probe-arenaid-2"
+    PR.probe_run(PR.part_id(unfinished, 0), **_part_kw(model, sets))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(PR, "run_lifetimes", lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("a part that fails")))
+        with pytest.raises(RuntimeError, match="a part that fails"):
+            PR.probe_run(PR.part_id(unfinished, 1), **_part_kw(model, sets))
+    assert store.read_manifest(PR.part_id(unfinished, 1))["status"] == "failed"
+    with pytest.raises(PR.ProbeError, match="-p1 is failed, not complete"):
+        PR.pool_run(unfinished, protocol_seeds=(0, 1))
+
+    old = f"smoke--{TRAINING}@final--probe-arenaid-3"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(PR, "PROBE_VERSION", PR.PROBE_VERSION - 1)
+        for p in (0, 1):
+            PR.probe_run(PR.part_id(old, p), **_part_kw(model, sets, schedule=3))
+    with pytest.raises(PR.ProbeError, match=f"probe version {PR.PROBE_VERSION - 1}, not "
+                                            f"{PR.PROBE_VERSION}"):
+        PR.pool_run(old, protocol_seeds=(0, 1))
+    assert not (paths.run_dir(old) / store.MANIFEST).exists()
+
+    moving = f"smoke--{TRAINING}@final--probe-arenaid-4"
+    for p in (0, 1):
+        PR.probe_run(PR.part_id(moving, p), **_part_kw(model, sets, schedule=4))
+    f = paths.run_dir(PR.part_id(moving, 1)) / PR.STATES
+    real_plan = store.plan_run
+
+    def plan_then_rewrite(run_id, *a, **k):
+        out = real_plan(run_id, *a, **k)
+        if run_id == moving:
+            _writable(f)
+            with np.load(f) as z:
+                arrays = {k2: z[k2] for k2 in z.files}
+            arrays["states"] = arrays["states"] * 2
+            np.savez(f.with_suffix(".tmp.npz"), **arrays)
+            os.replace(f.with_suffix(".tmp.npz"), f)
+        return out
+    monkeypatch.setattr(store, "plan_run", plan_then_rewrite)
+    with pytest.raises(PR.ProbeError, match="changed while the pool read it"):
+        PR.pool_run(moving, protocol_seeds=(0, 1))
+    m = store.read_manifest(moving)
+    assert m["status"] == "failed" and not (paths.run_dir(moving) / PR.STATES).exists()

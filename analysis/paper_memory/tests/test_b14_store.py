@@ -19,7 +19,6 @@ import torch
 from analysis.paper_memory import contract, paths, score, store
 from analysis.paper_memory import incontext_adapter as IC
 from analysis.paper_memory import protocol as P
-from analysis.paper_memory.tests import b14_store_proposal
 from analysis.paper_memory.tests.fake_agenthash import fake_specs
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     make_parent, mint_fake_testset, repo_contract)
@@ -157,9 +156,10 @@ def smoke_parent(tid: str, cfg, seed: int = 0, embed: int = 0) -> str:
     return str(f)
 
 
-def _rewrite_parent(parent: str, f: str, seed: int) -> str:
+def _rewrite_parent(parent: str, f: str, seed: int, config_change: dict | None = None) -> str:
     """The parent's file written again and its new bytes recorded (B11's
-    probe). Returns the new sha256."""
+    probe); ``config_change`` updates the file's config. Returns the new
+    sha256."""
     from hopfield_nav.evaluation.checkpoint_io import load_agent
 
     d = paths.run_dir(parent)
@@ -168,7 +168,8 @@ def _rewrite_parent(parent: str, f: str, seed: int) -> str:
     torch.manual_seed(seed)
     other = load_agent(small_cfg("noxi"), None, 0, torch.device("cpu"))
     torch.save({"agent_state_dict": other.state_dict(),
-                "config": store.read_manifest(parent)["config"]}, f)
+                "config": {**store.read_manifest(parent)["config"], **(config_change or {})}},
+               f)
     old, new = None, store.file_sha256(Path(f))
     pm = store.read_manifest(parent)
     for e in pm["checkpoints"].values():
@@ -244,6 +245,23 @@ def test_a_parent_written_again_after_the_load_ends_the_run_parent_changed(
 
 
 @pytest.mark.usefixtures("repo_contract")
+def test_a_parent_written_again_with_another_config_after_the_plan_ends_parent_changed():
+    """Round 3: ictx_run calls protocol.end_if_parent_changed_since_plan
+    before check_ictx_model_is_planned. That check compares the loaded
+    file's config with the planned one, so a parent written again after the
+    plan with another config would be refused there (the run left planned,
+    cause none) before execute could end it parent_changed."""
+    _registered_fake_set()
+    f = smoke_parent(PARENT, small_cfg("noxi"))
+    store.plan_run(RID, "smoke", IC.plan_fields(RID, **SMOKE_ARGS))
+    _rewrite_parent(PARENT, f, 99, config_change={"batch_envs": 2})
+    with pytest.raises(store.ParentChanged, match="written again after the plan"):
+        IC.ictx_run(RID, **SMOKE_ARGS)
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+
+
+@pytest.mark.usefixtures("repo_contract")
 def test_a_fingerprint_failure_ends_the_run_failed_with_its_cause(monkeypatch):
     _registered_fake_set()
     smoke_parent(PARENT, small_cfg("noxi"))
@@ -291,9 +309,9 @@ def _k10pass_run(monkeypatch, specs):
 
 
 @pytest.mark.usefixtures("repo_contract")
-def test_a_k10pass_paper_run_completes_validates_and_scores_with_the_store_change(
-        monkeypatch):
-    b14_store_proposal.install(monkeypatch)
+def test_a_k10pass_paper_run_completes_validates_and_scores(monkeypatch):
+    """On the store with B4/B5 round 15's k10pass change: one per_update row
+    per trial, valid, scored."""
     specs = _registered_fake_set()
     m = _k10pass_run(monkeypatch, specs)
     assert m["status"] == "complete"
@@ -311,42 +329,22 @@ def test_a_k10pass_paper_run_completes_validates_and_scores_with_the_store_chang
     assert np.array_equal(pu["block"], [b for b, _ in P.k10pass_trials(10)])
 
 
-@pytest.mark.xfail(not b14_store_proposal.applied(), strict=True, raises=store.StoreError,
-                   reason="store.py refuses a k10pass per_update record until B4/B5 "
-                          "apply tests/b14_store_proposal.CHANGES")
-@pytest.mark.usefixtures("repo_contract")
-def test_a_k10pass_run_on_the_store_as_it_is(monkeypatch):
-    """With the plan's guard turned off, the run reaches its end and the store
-    refuses the record it writes, which is the failure the guard prevents."""
-    monkeypatch.setattr(P, "k10pass_store_problems", lambda fields: [])
-    specs = _registered_fake_set()
-    _k10pass_run(monkeypatch, specs)
-
-
-@pytest.mark.skipif(b14_store_proposal.applied(), reason="store.py holds the k10pass change")
-@pytest.mark.usefixtures("repo_contract")
-def test_the_store_as_it_is_refuses_a_k10pass_plan_before_any_gpu_time(monkeypatch):
-    """G1: plan_fields, and so ictx_run before it loads a model, refuses k10pass
-    on the store as it is, naming the store's own complaint."""
-    specs = _registered_fake_set()
-    _parent()
-    with pytest.raises(P.ProtocolError, match="(?s)refuses the per_update record.*eval_steps"):
-        IC.plan_fields(K10, **_args(episodes="k10pass"))
-    loads = []
-    monkeypatch.setattr(IC.InContextModel, "load", classmethod(
-        lambda cls, *a, **k: loads.append(a) or pytest.fail("loaded a model")))
-    with pytest.raises(P.ProtocolError, match="refuses the per_update record"):
-        IC.ictx_run(K10, xi=stub_xi(specs), **_args(episodes="k10pass"))
-    assert loads == [] and not (paths.run_dir(K10) / store.MANIFEST).exists()
-    b14_store_proposal.install(monkeypatch)
-    assert IC.plan_fields(K10, **_args(episodes="k10pass"))["schedule"] == "k10pass"
+@pytest.mark.parametrize("K,k", [(3, 2), (3, 10), (10, 10), (30, 10)])
+def test_the_store_accepts_the_k10pass_record(K, k):
+    """Round 15 holds the k10pass change: the store accepts the per_update
+    record a k10pass run writes (one row per trial, every eval entry at its
+    fill), so the plan's guard lets k10pass through."""
+    fields = {"n_arenas": K, "schedule": P.K10PASS, "config": {"trials_per_new_arena": k}}
+    assert P.k10pass_store_problems(fields) == []
+    assert store.record_dims(fields)["T"] == len(P.k10pass_trials(K, k))
 
 
 @pytest.mark.usefixtures("repo_contract")
 def test_the_k10pass_guard_refuses_whatever_the_store_refuses(monkeypatch):
-    """G1, independent of which store change B4/B5 land: the plan refuses k10pass
-    exactly when the store refuses the record, and leaves numbered schedules alone."""
-    _registered_fake_set()
+    """G1, independent of the store's rules: the plan refuses k10pass exactly
+    when the store refuses the record, quoting it, before ictx_run loads a
+    model, and leaves numbered schedules alone."""
+    specs = _registered_fake_set()
     _parent()
     seen = []
 
@@ -354,57 +352,20 @@ def test_the_k10pass_guard_refuses_whatever_the_store_refuses(monkeypatch):
         seen.append((name, arrays["block"].shape, dims.get("K")))
         return ["per_update: a complaint"]
     monkeypatch.setattr(store, "record_problems", refuse)
-    with pytest.raises(P.ProtocolError, match="a complaint"):
+    with pytest.raises(P.ProtocolError, match="(?s)refuses the per_update record.*a complaint"):
         IC.plan_fields(K10, **_args(episodes="k10pass"))
     assert seen == [(store.PER_UPDATE, (145,), 10)]
+    loads = []
+    monkeypatch.setattr(IC.InContextModel, "load", classmethod(
+        lambda cls, *a, **k: loads.append(a) or pytest.fail("loaded a model")))
+    with pytest.raises(P.ProtocolError, match="refuses the per_update record"):
+        IC.ictx_run(K10, xi=stub_xi(specs), **_args(episodes="k10pass"))
+    assert loads == [] and not (paths.run_dir(K10) / store.MANIFEST).exists()
     seen.clear()
     IC.plan_fields(f"{TRAINING}@final--10x10--p0", **_args(episodes=10))
     assert seen == []
     monkeypatch.setattr(store, "record_problems", lambda name, arrays, **dims: [])
     assert IC.plan_fields(K10, **_args(episodes="k10pass"))["schedule"] == "k10pass"
-
-
-@pytest.mark.usefixtures("repo_contract")
-def test_the_store_change_checks_k10pass_records_and_leaves_numbered_ones_alone(
-        monkeypatch):
-    b14_store_proposal.install(monkeypatch)
-    m = {"n_arenas": 3, "schedule": "k10pass", "config": {"trials_per_new_arena": 10}}
-    dims = store.record_dims(m)
-    assert dims["T"] == 33 and dims["per_update_eval"] is False
-    assert dims["block_sizes"] == [10, 11, 12]
-    rec = store.empty_record(store.PER_UPDATE, 3, T=33)
-    rec["block"][:] = [0] * 10 + [1] * 11 + [2] * 12
-    assert store.record_problems(store.PER_UPDATE, rec, **dims) == []
-    bad = {k: v.copy() for k, v in rec.items()}
-    bad["eval_steps"][5, 0] = 3
-    assert any("eval_steps must hold -1" in p
-               for p in store.record_problems(store.PER_UPDATE, bad, **dims))
-    bad = {k: v.copy() for k, v in rec.items()}
-    bad["block"][:] = [0] * 11 + [1] * 10 + [2] * 12
-    assert any("blocks must hold" in p
-               for p in store.record_problems(store.PER_UPDATE, bad, **dims))
-    # a numbered schedule: the same checks as before the change
-    m2 = {"n_arenas": 2, "schedule": 2, "config": {}}
-    d2 = store.record_dims(m2)
-    assert d2["per_update_eval"] is True and d2["block_sizes"] is None and d2["T"] == 4
-    rec2 = store.empty_record(store.PER_UPDATE, 2, T=4)
-    rec2["block"][:] = [0, 0, 1, 1]
-    rec2["eval_steps"][:, 0] = 5
-    rec2["eval_path_len"][:, 0] = 1.0
-    rec2["eval_optimal_len"][:, 0] = 1.0
-    rec2["eval_start_cell"][:, 0] = 1
-    rec2["eval_steps"][2:, 1] = 5
-    rec2["eval_path_len"][2:, 1] = 1.0
-    rec2["eval_optimal_len"][2:, 1] = 1.0
-    rec2["eval_start_cell"][2:, 1] = 1
-    assert store.record_problems(store.PER_UPDATE, rec2, **d2) == []
-    rec2["eval_steps"][3, 1] = -1
-    assert store.record_problems(store.PER_UPDATE, rec2, **d2) != []
-
-
-def test_the_store_proposal_still_applies_to_store_py():
-    """CHANGES still finds the text it edits (or store.py holds it already)."""
-    assert b14_store_proposal.applied() or b14_store_proposal.proposed_source()
 
 
 def test_the_launcher_knows_the_ictx_driver():

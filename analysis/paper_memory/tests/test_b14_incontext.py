@@ -639,12 +639,14 @@ def test_the_run_ends_check_the_weights_once_more():
 
 
 def test_the_xi_scaffold_check_compares_every_scaffold_key():
-    """S1: the tables' recorded scaffold must be the checkpoint config's."""
+    """S1: the tables' recorded scaffold must be the checkpoint config's, on
+    every key and as JSON (True is not 1). The check lives in xi_tables
+    (round 3), so that neither adapter imports the other for it."""
     from analysis.paper_memory import xi_tables
 
     cfg = small_cfg("xi")
     specs = fake_specs(2)
-    IC.check_xi_scaffold(cfg, stub_xi(specs))
+    xi_tables.check_xi_scaffold(cfg, stub_xi(specs))
     for k in xi_tables.SCAFFOLD_KEYS:
         t = stub_xi(specs)
         sc = dict(t.meta["scaffold"])
@@ -653,11 +655,18 @@ def test_the_xi_scaffold_check_compares_every_scaffold_key():
                                                if isinstance(sc[k], str) else sc[k] + 1)
         t.meta["scaffold"] = sc
         with pytest.raises(P.ProtocolError, match=k):
-            IC.check_xi_scaffold(cfg, t)
+            xi_tables.check_xi_scaffold(cfg, t)
+    t = stub_xi(specs)
+    sc = t.meta["scaffold"]
+    assert isinstance(sc["static_vectorhash"], bool)
+    sc["static_vectorhash"] = int(sc["static_vectorhash"])
+    with pytest.raises(P.ProtocolError, match="static_vectorhash"):
+        xi_tables.check_xi_scaffold(cfg, t)
     t = stub_xi(specs)
     del t.meta["scaffold"]
     with pytest.raises(P.ProtocolError, match="record no scaffold"):
-        IC.check_xi_scaffold(cfg, t)
+        xi_tables.check_xi_scaffold(cfg, t)
+    assert not hasattr(IC, "check_xi_scaffold")
 
 
 def _fake_checkpoint_run(monkeypatch, model, specs):
