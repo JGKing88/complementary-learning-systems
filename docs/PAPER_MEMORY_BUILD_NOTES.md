@@ -218,9 +218,12 @@ block in `config.py` with a comment naming the build, and keep edits to
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
   limit, a cancel), `raised` (a code error, or a trainer that stopped
-  before its finish), `refused` (a store or contract check, the parent file
-  written again after the load, a preflight's SystemExit with a message),
-  `parent_retired` (ParentRetired), `retired_rename` (a start that could
+  before its finish), `refused` (a store or contract check, a preflight's
+  SystemExit with a message, a protocol start refused 4 times in a row),
+  `parent_retired` (ParentRetired), `parent_changed` (round 13 item 17: the
+  parent file written again between the model's load and the move to
+  running, `protocol.ParentChanged`; a parent-side race the launcher treats
+  as it treats `parent_retired`), `retired_rename` (a start that could
   not rename a retired file aside 3 times in a row, now
   `store.RetiredRenameFailed`), and `lost` (the process ended without an
   end and another process records it with no signal to name). set_status
@@ -233,8 +236,11 @@ block in `config.py` with a comment naming the build, and keep edits to
   the error in hand (`sys.exc_info`) when no cause is named, so
   train_navigate's except block records the cause unchanged and
   train_navigate.py did not change. B6's driver records `signal` for
-  SIGTERM and SIGINT and `protocol.end_cause_of(exc)` otherwise (a
-  ProtocolError is `refused`). The store's own ends: ParentRetired at the
+  SIGTERM and SIGINT and `protocol.end_cause_of(exc)` otherwise (ParentChanged
+  is `parent_changed`, any other ProtocolError `refused`). A parent_changed
+  run is not superseded (the store records the new file's sha256 at the
+  move), so a re-plan of it counts toward RESUBMIT_LIMIT, unlike a
+  superseded re-plan. The store's own ends: ParentRetired at the
   move to complete and at a fork's next link are `parent_retired`.
 - B6's driver ignores every SIGTERM after the first (round 13 item 4).
   `protocol._sigterm_handler` replaces `_on_sigterm`: the first SIGTERM

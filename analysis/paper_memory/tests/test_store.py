@@ -4816,7 +4816,7 @@ def test_every_end_records_a_cause_from_a_fixed_set():
     Any other move clears it, a cause with another status is refused, and a
     manifest written before round 13 reads as None."""
     assert store.END_CAUSES == ("signal", "raised", "refused", "parent_retired",
-                                "retired_rename", "lost")
+                                "parent_changed", "retired_rename", "lost")
     rid = "smoke--T2-iw-pre-noxi-s42"
     m = store.plan_run(rid, "smoke", {"config": {}})
     assert m["end_cause"] is None and store.end_cause(m) is None
