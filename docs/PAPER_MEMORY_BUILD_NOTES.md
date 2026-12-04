@@ -277,6 +277,10 @@ block in `config.py` with a comment naming the build, and keep edits to
   planned parent (B6's driver does it before each start, so a run queued
   before its parent was rerun is not stranded); its move to running checks
   the file against the parent's record, and B7 keeps such runs in todo/.
+  Round 12: when B6's own move to running raises (the store refuses the
+  parent's file, or any other StoreError there), `protocol._stop` leaves the
+  run planned instead of failing it, so nothing is counted against it;
+  `_stop` now marks only a running run failed or killed.
 - Every protocol run planned again forgets the sha256 its last attempt read
   (`parent_checkpoint_sha256` and `parent_checkpoint_record_time` cleared;
   the entry keeps the old sha256 under `parent_checkpoint_sha256_cleared`

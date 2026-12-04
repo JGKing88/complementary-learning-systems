@@ -1031,10 +1031,17 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
 
 
 def _stop(d, status: str, reason: str, env_steps: int) -> None:
-    """Mark a run that has not finished failed or killed (a planned or running
-    one; anything else was decided already)."""
-    if store.read_manifest(d)["status"] in ("planned", "running"):
+    """Mark a running run that has not finished failed or killed. A run still
+    planned stays planned: its move to running raised (the store refused the
+    parent's file, store.ParentRetired, or another StoreError) or was
+    interrupted, so nothing ran and nothing is counted against it, and B7's
+    PARENT_WAITS keeps it in todo/. Anything else was decided already."""
+    now = store.read_manifest(d)["status"]
+    if now == "running":
         store.set_status(d, status, reason=reason[:2000], env_steps=env_steps)
+    elif now == "planned":
+        print(f"protocol: {d.name} did not start and stays planned: "
+              f"{reason.splitlines()[0][:300]}", file=sys.stderr, flush=True)
 
 
 def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
@@ -1057,7 +1064,8 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     to running, writes heartbeats, ``arenas.json``, ``adapter.json``
     (``Adapter.run_record``) and both records, and marks it complete. An
     error marks it failed, and SIGTERM or SIGINT marks it killed, with the
-    reason.
+    reason; a run whose move to running itself raised stays planned
+    (``_stop``).
     """
     numerics = set_numerics()
     wrong = {k: (config.get(k, "missing"), v) for k, v in numerics.items()
