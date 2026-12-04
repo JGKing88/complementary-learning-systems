@@ -417,16 +417,35 @@ learners and records are in its module docstring.
   6 re-plans from killed, whatever its failures. Superseded re-plans count
   toward neither, and neither do parent_changed re-plans (round 14 item 11,
   Jack's decision): planning again a run whose end cause is
-  `parent_changed` skips `_override` in plan_run and set_status
-  (`_parent_changed_replan`), refuses `--beyond-limit`, and marks the
-  planned entry `parent_changed` (the end it answers: status, time,
-  reason), which `_resubmissions` skips as it skips `superseded`. The mark
-  is on the entry itself, not read from the entry before it, since a note
-  entry (NOTE_ENTRIES) can sit between. Earlier counted resubmissions still
-  count. Both refusals name the cap and `--beyond-limit`, and say that
-  neither kind of re-plan is counted; the
+  `parent_changed` skips `_override` in plan_run and set_status, refuses
+  `--beyond-limit`, and marks the planned entry `parent_changed` (the end
+  it answers: status, time, reason), which `_resubmissions` skips as it
+  skips `superseded`. The mark is on the entry itself, not read from the
+  entry before it, since a note entry (NOTE_ENTRIES) can sit between.
+  Earlier counted resubmissions still count. Both refusals name the cap and
+  `--beyond-limit`, and say that these moves are not counted; the
   override record in the history entry (and a resume mark) carries `cap`
   and `limit`.
+- A person's stop counts toward no cap (round 15 item 1). `stopped` is the
+  eighth end cause: a person stopped the run with `pm stop` (B7 round 16,
+  `launcher.person_stop`), and nothing reruns or resumes it without a
+  person. set_status takes it on running (or planned) to killed as it takes
+  `signal`, and `launcher.stop_cause()` switches to it by itself now that
+  it is in END_CAUSES. `store.UNCOUNTED_CAUSES` is (`parent_changed`,
+  `stopped`), and `_uncounted_end` (which replaces round 14's
+  `_parent_changed_replan`) decides for both: a re-plan after such an end
+  (plan_run, set_status) and, for `stopped`, a training's resume
+  (`mark_resume`, then the start from its resume point) skip the cap check,
+  refuse `--beyond-limit` ("running it again counts toward no cap"), and
+  the moving entry carries a key of the cause's name (the end it answers),
+  which `_resubmissions` skips. A stop and a resume are two decisions by a
+  person, and a training's cap of 2 should not be spent on them; the caps
+  exist to stop automatic loops. Proposed §0.4 row: "12-04 | a person's
+  `pm stop` ends a run killed with cause `stopped`; planning it again or
+  resuming it counts toward neither RESUBMIT_LIMIT nor KILL_LIMIT, and
+  `--beyond-limit` is refused for it (B4/B5 round 15) | a stop and a resume
+  are two decisions by a person; the caps exist to stop automatic loops |
+  none".
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
@@ -443,8 +462,9 @@ learners and records are in its module docstring.
   running, `protocol.ParentChanged`; a parent-side race the launcher treats
   as it treats `parent_retired`), `retired_rename` (a start that could
   not rename a retired file aside 3 times in a row, now
-  `store.RetiredRenameFailed`), and `lost` (the process ended without an
-  end and another process records it with no signal to name). set_status
+  `store.RetiredRenameFailed`), `lost` (the process ended without an
+  end and another process records it with no signal to name), and
+  `stopped` (round 15 item 1: a person's `pm stop`). set_status
   refuses a missing or unknown cause, and a cause with any other status.
   The cause goes in the manifest's `end_cause` (None after any other move)
   and the history entry's `cause`. `store.end_cause(m)` (a manifest, run id

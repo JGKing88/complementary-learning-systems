@@ -3838,7 +3838,7 @@ def test_pm_stop_records_a_persons_stop_and_nothing_continues_the_training(tmp_p
     m = store.read_manifest(RID)
     assert m["status"] == "killed" and m["reason"] == launcher.stop_reason(stop)
     assert "stopped by a person (pm stop" in m["reason"]
-    assert store.end_cause(m) == launcher.stop_cause() == "signal"
+    assert store.end_cause(m) == launcher.stop_cause() == "stopped"
     ev = launcher.chain_events(RID)
     assert [e["event"] for e in ev[-2:]] == [launcher.STOPPED, "scancel"]
     assert ev[-1]["job"] == job2 and ev[-1]["ok"] is True
@@ -4018,9 +4018,11 @@ def test_pm_stop_of_a_running_protocol_run_stops_its_driver(tmp_path, ckpt, slur
 
 
 def test_a_stop_records_cause_stopped_once_the_store_has_it(monkeypatch):
+    # The store has it since B4/B5 round 15 item 1; without it, signal.
+    assert "stopped" in store.END_CAUSES and launcher.stop_cause() == "stopped"
+    monkeypatch.setattr(store, "END_CAUSES",
+                        tuple(c for c in store.END_CAUSES if c != "stopped"))
     assert launcher.stop_cause() == "signal"
-    monkeypatch.setattr(store, "END_CAUSES", (*store.END_CAUSES, "stopped"))
-    assert launcher.stop_cause() == "stopped"
 
 
 def test_a_persons_rerun_lifts_a_stop_once_the_store_plans_it_again(tmp_path, ckpt, slurm,
