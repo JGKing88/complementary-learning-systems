@@ -3928,7 +3928,29 @@ def test_pm_stop_of_a_queued_protocol_run(tmp_path, ckpt, slurm):
     outcome stopped, pm plan leaves it there, no worker runs it, and pm
     launch --resume requeues it. A worker that meets a stop on a run still
     running with its job gone ends it killed with the stop's reason."""
-    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B7-stopq")
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2, 3, 4], name="B7-stopq")
+    # ids[3]: running in the store with its job gone (a dead attempt); pm stop
+    # ends it killed with the stop. ids[4]: running under a live job outside
+    # the queue; pm stop leaves its end to that job and says so.
+    store.set_status(ids[3], "running", job="556")
+    store.atomic_write_json(paths.run_dir(ids[3]) / store.HEARTBEAT,
+                            {"job": "556", "unix": time.time(), "every_s": 60.0})
+    assert launcher.stop_run(ids[3], "a dead attempt (test)", out=_quiet) == 0
+    m = store.read_manifest(ids[3])
+    assert m["status"] == "killed" and "a dead attempt (test)" in m["reason"]
+    assert json.loads((launcher.done_dir() / f"{ids[3]}.json").read_text())["outcome"] == \
+        launcher.STOPPED
+    store.set_status(ids[4], "running", job="557")
+    store.atomic_write_json(paths.run_dir(ids[4]) / store.HEARTBEAT,
+                            {"job": "557", "unix": time.time(), "every_s": 60.0})
+    slurm.jobs["557"] = ("by-hand", "RUNNING")
+    lines = []
+    assert launcher.stop_run(ids[4], "a hand run (test)", out=lines.append) == 1
+    assert store.read_manifest(ids[4])["status"] == "running"
+    assert any("running under job 557, outside the queue" in ln for ln in lines), lines
+    del slurm.jobs["557"]
+    assert launcher.stop_run(ids[4], "again (test)", out=_quiet) == 0  # once it is gone
+    assert store.read_manifest(ids[4])["status"] == "killed"
     assert launcher.stop_run(ids[0], "not needed (test)", out=_quiet) == 0
     rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
     assert rec["outcome"] == launcher.STOPPED and rec["history"][-1]["event"] == launcher.STOPPED
