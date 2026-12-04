@@ -446,6 +446,97 @@ learners and records are in its module docstring.
   `--beyond-limit` is refused for it (B4/B5 round 15) | a stop and a resume
   are two decisions by a person; the caps exist to stop automatic loops |
   none".
+- A person's finish (round 15 item 2). `pm stop` marks a training killed,
+  and the store tests none of a killed training's checkpoints. A finish
+  ends a training early on purpose and leaves it complete, so its recorded
+  step targets and its `@final` can be tested. The store's API, for B7
+  round 17's `pm finish RUN --reason`:
+  - `store.request_finish(run_id, *, who, reason)` writes
+    `finish_request.json` (`store.FINISH_REQUEST`) into the run directory and
+    returns it: `run_id`, `who`, `reason`, `time` (UTC), `written_by`
+    (account@host), `job`, `status_at_request`, `env_steps_at_request`. It
+    raises StoreError, writing nothing, for a run that is not a training, an
+    empty `who` or `reason`, a planned or complete training, a training
+    whose contract kind pins its stop (`store.finish_refusal`), and a second
+    request.
+  - `store.finish_request(run_id)` returns the request or None, and raises
+    StoreError for a file that is not a request.
+  - `store.finish_refusal(contract_kind)` returns why a kind cannot be
+    finished, or None.
+  - `TrainingHook.finish_requested()` returns the request or None. Until a
+    request exists it costs one failed open per call, then it returns the
+    record it read. An OSError other than a missing file is printed and
+    reads as no request, and the next update tries again.
+  - `TrainingHook.finish()` reads the request again, so a request made after
+    the last update boundary counts too. A training that ends complete after
+    a request records the finish: the manifest's `finish` and the history
+    entry of the move to complete hold `who`, `time` and `reason` from the
+    request, its `written_by` and `job`, `env_steps` and `update` at the end,
+    and `finished` (the end time). The entry's reason says "finished early
+    on a person's request (pm finish by WHO at TIME: REASON), at N
+    environment steps". `set_status(..., "complete", finish=...)` takes the
+    record and refuses it on any other move.
+  - The trainer (train_navigate's run_navigate, paper path only) checks the
+    request at each update boundary and ends there as `--stop_at_gate_n`
+    does: the resume point at that update, a periodic checkpoint if
+    `--ckpt_every` is positive, the final evaluation, `navigate_final.pt`,
+    complete, and `TRAINING_DONE reason=finish_requested`. A continuation
+    that starts with a request already present runs no update and ends at
+    its resume point ("already stopped: a person asked to finish the run").
+    So a request on a training between links, or on a failed or killed one
+    that a person resumes later, waits for the next link. Without
+    `--pm_run_dir` the check is always None, and Agent-HaSH's training does
+    not change.
+  - A start from update 0 (a fresh plan, a re-plan with no resume point)
+    removes the request, which was about an earlier attempt. The entry of
+    that start keeps it as `finish_request_cleared`.
+  - The validator (`_finish_problems`, among the contract's checks) refuses
+    a finish record on a kind that cannot be finished, a record whose
+    request file is gone or differs in `who`, `time` or `reason`, and a
+    record whose `env_steps` is not the manifest's. A request in a complete
+    training that ended without a record is a warning: the run ended on its
+    own, or the request came after its last update.
+  - The live trainings on 9ff3b74 never read a request.
+
+  What the contract pins about stops, kind by kind. Each refusal comes from
+  the contract itself, so a new kind needs no code:
+  - ictx-train, ictx-aided-train, iw-pretrain and meta-train pin no stop.
+    The runbook runs them "until flat or 160M" (§4.2 to §4.4), and the pilot
+    ends at 48 h of training (§0.4 12-04), so a finish is allowed.
+  - ictx-ppo-train pins `stop_at_env_steps` null: "a final run has no early
+    stop and trains to the 160M cap". Refused.
+  - ictx-ppo-tune pins `stop_at_env_steps` 16000000, exactly. Refused.
+  - ictx-decode-pretrain has `budget` false and its record pins 20000 steps.
+    Refused, and its loop never checks.
+  - iw-transplant trains nothing. Refused.
+  - A run with no contract kind (smoke, regression) has no pin. Allowed.
+
+  The validator never checked that a complete training reached its cap, so
+  a finished run was never at risk of being refused for its length. What
+  makes it valid is a complete status, environment steps above 0, and a
+  finish record that matches its request and kind. A cap check (a budgeted
+  kind reaches its last target, its tuning budget or a held gate, or has a
+  finish record) would need the trainer's end reason in the manifest, which
+  9ff3b74 does not write; not done this round.
+
+  Proposed §0.4 row: "12-04 | `pm finish RUN --reason` (B7 round 17 on
+  store.request_finish) ends a training complete at its next update
+  boundary, or at the start of its next link, with its resume point and
+  navigate_final.pt; its manifest records who, when, why and the
+  environment steps; allowed for ictx-train, ictx-aided-train, iw-pretrain
+  and meta-train, refused for ictx-ppo-train (no early stop), ictx-ppo-tune
+  (exactly 16M), ictx-decode-pretrain and iw-transplant (B4/B5 round 15) |
+  ending a main arm at flat or the pilot at 48 h must leave checkpoints the
+  store tests; the contract already pins where the refused kinds stop |
+  none".
+- Heartbeat extras for the watchdog (round 15 item 3). `TrainingHook.beat`
+  takes `**extra` and passes it to `Heartbeat.beat`, which keeps it for
+  later beats, the thread's included. train_navigate's `_pm_beat` passes
+  `n_arenas` on lifetime runs: the arenas per lifetime the update just ran
+  (the log's `arenas=`), so a gate move shows at the next update's beat.
+  The decode pretraining's beat passes `decode_step`, the Adam step just
+  taken, at every step. Proposed §0.4 row: none (a record the watchdog
+  reads; no decision).
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
   `cause`, one of `store.END_CAUSES`: `signal` (a SIGTERM or SIGINT the run
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
@@ -1148,6 +1239,20 @@ turn (its output is `mutants_r16.out` next to it).
 - New tests: `analysis/paper_memory/tests/`, fast and on CPU where possible.
   A test that needs the scaffold or a GPU is marked `@pytest.mark.slow` and
   run in a job.
+- Run pytest only with `PM_ROOT` and `CLS_RUNS` exported to scratch
+  directories in the shell itself, for example `PM_ROOT=/tmp/<you>/pm_root
+  CLS_RUNS=/tmp/<you>/cls_runs python -m pytest ...`. conftest's `pm_root`
+  sets PM_ROOT for each test with monkeypatch, so a test's
+  `monkeypatch.undo()` also undoes it; with the shell's values the undo
+  falls back to scratch. On 12-04 a B4/B5 test called `monkeypatch.undo()`,
+  and test_store's teardown, which walked `paths.root()`, then added user
+  write bits to every directory of the real store, making its 6 complete
+  run directories writable (round 15 item 5). Two fixes since then:
+  `paths.root()` raises `paths.RealStoreUnderTest` when PM_ROOT is unset
+  inside a pytest run (PYTEST_CURRENT_TEST is set, which pytest never lets
+  a test undo), and every teardown that gives write bits back walks the
+  `pm_root` fixture, never `paths.root()`. Use `monkeypatch.context()` for
+  a patch that must end inside a test, never `monkeypatch.undo()`.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,

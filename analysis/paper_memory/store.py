@@ -2443,7 +2443,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                host: str | None = None, gpu: str | None = None,
                resume_from: str | os.PathLike | None = None,
                resume_update: int | None = None, beyond_limit: bool = False,
-               supersede_dependents: bool = False, cause: str | None = None) -> dict:
+               supersede_dependents: bool = False, cause: str | None = None,
+               finish: Mapping | None = None) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
@@ -2504,6 +2505,15 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     the run" and the cause ``parent_retired``, and ParentRetired is raised.
     A superseded training is not planned again
     (``_refuse_superseded_training``).
+
+    ``finish``, a person's finish request (``request_finish``), goes only
+    with a training's move to complete (``TrainingHook.finish``): the
+    manifest's ``finish`` and the entry's record who asked, when and why,
+    and the environment steps and update at the end, and the reason says
+    so (round 15 item 2). A training's start from update 0 (running with no
+    ``resume_from``) removes a finish request left in its directory, which
+    was about an earlier attempt; the entry's ``finish_request_cleared``
+    keeps it.
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
@@ -2522,6 +2532,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                             "planned again)" if replan else ""))
     if status in ("failed", "killed") and not reason:
         raise StoreError(f"{rid}: {status} needs a reason")
+    if finish is not None and not (status == "complete" and is_training):
+        raise StoreError(f"{rid}: a finish record goes only with a training's move to "
+                         f"complete, not a {shape_of(m)}'s move to {status}")
     bad_cause = _cause_problem(rid, status, cause)
     if bad_cause:
         raise StoreError(bad_cause)
@@ -2616,6 +2629,14 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         if unrecorded:
             why += (f"; checkpoint files it never recorded are renamed aside: "
                     f"{[Path(r['from']).name for r in unrecorded]}")
+    # A start from update 0 is a new attempt: a finish request left from an
+    # earlier one would end it after its first update (round 15 item 2).
+    stale_finish = (_stale_finish_request(d)
+                    if status == "running" and is_training and where is None else None)
+    if stale_finish is not None:
+        note = (f"its finish request (by {stale_finish.get('who')} at "
+                f"{stale_finish.get('time')}) was about an earlier attempt and is removed")
+        why = f"{why}; {note}" if why else note
     cleared = aside = None
     if replan:
         notes = []
@@ -2667,12 +2688,23 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         m["ended"] = t
     if env_steps is not None:
         m["env_steps"] = int(env_steps)
+    fin = None if finish is None else _finish_record(finish, m.get("env_steps"), t)
+    if fin is not None:
+        note = (f"finished early on a person's request (pm finish by {fin['who']} at "
+                f"{fin['time']}: {str(fin['reason'])[:300]}), at {fin['env_steps']} "
+                f"environment steps")
+        reason = f"{reason}; {note}" if reason else note
+        m["finish"] = fin
     m["status"], m["reason"], m["end_cause"] = status, reason, cause
     entry = {"status": status, "time": t, "reason": reason,
              "job": str(job) if job else None,
              "env_steps": None if env_steps is None else int(env_steps)}
     if cause is not None:
         entry["cause"] = cause
+    if fin is not None:
+        entry["finish"] = fin
+    if stale_finish is not None:
+        entry["finish_request_cleared"] = stale_finish
     if status == "running" and where is not None:
         entry["resumed_from"] = {"path": where, "update": (
             None if resume_update is None else int(resume_update))}
@@ -2706,6 +2738,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if mark is not None:
         with contextlib.suppress(FileNotFoundError):
             (d / RESUME_MARK).unlink()
+    if stale_finish is not None:
+        with contextlib.suppress(FileNotFoundError):
+            (d / FINISH_REQUEST).unlink()
     if replan and is_training:
         _set_aside_retired(d, m)
     if status == "complete":
@@ -2900,6 +2935,203 @@ def _read_mark(d: Path) -> dict | None:
     except ValueError as exc:
         raise StoreError(f"{d / RESUME_MARK} is not JSON ({exc})") from None
     return rec if isinstance(rec, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# A person's finish: ending a training early on purpose (round 15 item 2)
+# ---------------------------------------------------------------------------
+
+# `pm stop` marks a training killed, and the store tests none of a killed
+# training's checkpoints. Ending a training early on purpose (a main arm at
+# flat, the pilot at 48 h of training, runbook §0.4 12-04) takes a finish
+# instead: a person writes a finish request into the run directory
+# (``request_finish``), the trainer reads it at each update boundary
+# (``TrainingHook.finish_requested``) and ends there as --stop_at_gate_n ends
+# (resume point, navigate_final.pt, complete), and ``TrainingHook.finish``
+# records the finish in the manifest (``finish``) and in the history entry of
+# the move to complete. The request stays in the run directory as the record
+# the validator compares with (``_finish_problems``).
+FINISH_REQUEST = "finish_request.json"
+# What a finish record copies from the request; the validator compares them.
+FINISH_FIELDS = ("who", "time", "reason")
+
+
+def finish_refusal(contract_kind: str | None) -> str | None:
+    """Why a training of contract kind ``contract_kind`` cannot end on a
+    person's finish, or None if it can. The contract decides: a kind that
+    trains nothing (iw-transplant) has nothing to finish; a kind with no
+    step targets (``budget`` false: ictx-decode-pretrain) has its length
+    pinned in its record; a kind whose config pins ``stop_at_env_steps``
+    stops where the contract says (ictx-ppo-train: null, no early stop, to
+    the cap; ictx-ppo-tune: exactly 16M). ictx-train, ictx-aided-train,
+    iw-pretrain and meta-train pin no stop (the runbook's "until flat or
+    160M"), and a run with no contract kind (smoke, regression) has no pin."""
+    if contract_kind is None:
+        return None
+    spec = contract.load()["kinds"].get(contract_kind)
+    if spec is None:
+        return f"{contract_kind} is not a contract kind"
+    if spec.get("stage") != "train":
+        return f"{contract_kind} is not a training kind"
+    if "learner" in spec and spec["learner"] is None:
+        return (f"a {contract_kind} training trains nothing, so it has nothing to "
+                "finish early")
+    if spec.get("budget") is False or spec.get("env_steps") == 0:
+        steps = ((spec.get("record") or {}).get("values") or {}).get("steps")
+        return (f"a {contract_kind} training has no step targets, and the contract pins "
+                "its length" + (f" ({steps} steps in its record)" if steps else ""))
+    cfg = spec.get("config") or {}
+    if "stop_at_env_steps" in cfg:
+        stop = cfg["stop_at_env_steps"]
+        return (f"the contract pins where a {contract_kind} training stops: "
+                + ("no early stop, it trains to the cap (stop_at_env_steps null)"
+                   if stop is None else
+                   f"at exactly {stop} environment steps (stop_at_env_steps)"))
+    return None
+
+
+def finish_request(run: str | os.PathLike) -> dict | None:
+    """The finish request in run ``run``'s directory (``request_finish``),
+    or None. StoreError for a file that is not a request; an OSError other
+    than a missing file is the caller's."""
+    p = run_path(run) / FINISH_REQUEST
+    try:
+        text = p.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        rec = json.loads(text)
+    except ValueError as exc:
+        raise StoreError(f"{p} is not JSON ({exc})") from None
+    if not isinstance(rec, dict) or not all(
+            isinstance(rec.get(k), str) and rec[k].strip() for k in FINISH_FIELDS):
+        raise StoreError(f"{p} is not a finish request: it needs {list(FINISH_FIELDS)} "
+                         "as text")
+    return rec
+
+
+def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
+    """A person decides that training ``run_id`` ends early, complete, with
+    testable checkpoints (`pm finish RUN --reason TEXT`, B7 round 17); return
+    the request. Writes FINISH_REQUEST into the run directory: who, why, when
+    (UTC), the account and host that wrote it, the Slurm job if any, and the
+    run's status and environment steps at the request.
+
+    A running training ends at its next update boundary: it writes its
+    resume point and navigate_final.pt and ends complete, as --stop_at_gate_n
+    ends it (train_navigate). On a training between links, or a failed or
+    killed one that is resumed later (``mark_resume``), the request waits:
+    the next link that continues the run from its resume point ends it at
+    once, with no further update. A start from update 0 (a fresh plan, or a
+    re-plan with no resume point) removes the request, and its history entry
+    keeps it (``finish_request_cleared``).
+
+    Refuses: a run that is not a training; an empty ``who`` or ``reason``; a
+    planned training (nothing to finish) or a complete one; a training whose
+    contract kind pins its stop (``finish_refusal``); and a second request.
+    Trainings on code before round 15 never read the request."""
+    for name, text in (("who", who), ("reason", reason)):
+        if not (isinstance(text, str) and text.strip()):
+            raise StoreError(f"pm finish needs a {name} (runbook §7.3: decisions are "
+                             "logged)")
+    d = run_path(run_id)
+    m = read_manifest(d)
+    rid = m["run_id"]
+    if shape_of(m) != "training":
+        raise StoreError(f"{rid} is a {shape_of(m)} run; only a training ends on a "
+                         "person's finish")
+    if m["status"] not in ("running", *STOPPED):
+        raise StoreError(f"{rid} is {m['status']}; a finish ends a training that has "
+                         "started and not yet ended complete")
+    why = finish_refusal((m.get("contract") or {}).get("kind"))
+    if why is not None:
+        raise StoreError(f"{rid} cannot be finished early: {why}. `pm stop` ends it "
+                         "killed instead, and the store then tests none of its checkpoints")
+    old = finish_request(d)
+    if old is not None:
+        raise StoreError(f"{rid} already has a finish request, by {old['who']} at "
+                         f"{old['time']}: {old['reason']}")
+    rec = {"run_id": rid, "who": who.strip(), "reason": reason.strip()[:2000],
+           "time": now_iso(), "written_by": _who(),
+           "job": os.environ.get("SLURM_JOB_ID") or None,
+           "status_at_request": m["status"], "env_steps_at_request": m.get("env_steps")}
+    atomic_write_json(d / FINISH_REQUEST, rec)
+    return rec
+
+
+def _finish_record(req: Mapping, env_steps: int | None, t: str) -> dict:
+    """The finish record of a training that ended complete at time ``t``
+    after request ``req``: the request's who, time and reason, its writer and
+    job, the environment steps at the end and the update (``req``'s
+    ``update``, which TrainingHook.finish adds), and the end time."""
+    update = req.get("update")
+    return {**{k: req.get(k) for k in FINISH_FIELDS},
+            "written_by": req.get("written_by"), "job": req.get("job"),
+            "env_steps": None if env_steps is None else int(env_steps),
+            "update": None if update is None else int(update), "finished": t}
+
+
+def _stale_finish_request(d: Path) -> dict | None:
+    """At a training's start from update 0: the finish request in its
+    directory, which was about an earlier attempt (set_status records it in
+    the history entry and then removes the file), or None."""
+    try:
+        return finish_request(d)
+    except StoreError:
+        return {"unreadable": (d / FINISH_REQUEST).read_text(errors="replace")[:2000]}
+
+
+def _finish_problems(d: Path, m: Mapping) -> list[str]:
+    """A complete training that ended on a person's finish (``finish`` in
+    its manifest): its kind allows one (``finish_refusal``), the request is
+    in the run directory with the record's who, time and reason, and the
+    record's environment steps are the run's."""
+    fin = m.get("finish")
+    if fin is None:
+        return []
+    try:
+        shape = shape_of(m)
+    except StoreError:
+        shape = None
+    if shape != "training":
+        return [f"a finish record on a {shape} run; only a training ends on a person's "
+                "finish"]
+    out = []
+    why = finish_refusal((m.get("contract") or {}).get("kind"))
+    if why is not None:
+        out.append(f"it ended on a person's finish, but {why}")
+    try:
+        req = finish_request(d)
+    except StoreError as exc:
+        out.append(str(exc))
+    else:
+        if req is None:
+            out.append(f"it ended on a person's finish, but its directory has no "
+                       f"{FINISH_REQUEST}")
+        else:
+            differ = [f"{k} ({fin.get(k)!r} in the record, {req.get(k)!r} in the request)"
+                      for k in FINISH_FIELDS if fin.get(k) != req.get(k)]
+            if differ:
+                out.append(f"its finish record differs from {FINISH_REQUEST}: {differ}")
+    if fin.get("env_steps") != m.get("env_steps"):
+        out.append(f"its finish record says {fin.get('env_steps')} environment steps, the "
+                   f"manifest {m.get('env_steps')}")
+    return out
+
+
+def _finish_warnings(d: Path, m: Mapping) -> list[str]:
+    """A finish request in a complete training that ended without it: it
+    ended on its own (or the request came after its last update)."""
+    if m.get("status") != "complete" or m.get("finish") is not None:
+        return []
+    try:
+        req = finish_request(d)
+    except StoreError as exc:
+        return [str(exc)]
+    if req is None:
+        return []
+    return [f"{FINISH_REQUEST} by {req['who']} at {req['time']} is left over: the run "
+            "ended complete without it"]
 
 
 def _resume_mark_for(d: Path, m: Mapping, resume_from) -> dict:
@@ -3915,6 +4147,8 @@ class TrainingHook:
         # What this hook's claim is for, written into the claim file
         # (CLAIM_ROLES): a link's start, or a fresh plan (``_start_claim``).
         self.claim_role = "start"
+        # A person's finish request, once read (``finish_requested``).
+        self._finish: dict | None = None
 
     @property
     def open(self) -> bool:
@@ -4305,9 +4539,29 @@ class TrainingHook:
             raise StoreError(f"{m['run_id']}: the startup fills differ from the ones "
                              f"the first link recorded: {changed}")
 
-    def beat(self, update: int, env_steps: int) -> None:
+    def beat(self, update: int, env_steps: int, **extra) -> None:
+        """The update loop's numbers. ``extra`` goes into the heartbeat as
+        it is and stays there for later beats (Heartbeat.beat): train_navigate
+        passes ``n_arenas`` on lifetime runs and ``decode_step`` in the decode
+        pretraining, for the watchdog's no-progress rule (B8; round 15
+        item 3)."""
         self.update, self.env_steps = int(update), int(env_steps)
-        self.heartbeat.beat(update=update, env_steps=env_steps)
+        self.heartbeat.beat(update=update, env_steps=env_steps, **extra)
+
+    def finish_requested(self) -> dict | None:
+        """A person's finish request for this run (``request_finish``), or
+        None. Cheap enough for every update boundary: one failed open until a
+        request exists, then the record this hook read. An OSError other than
+        a missing file (a network file system's hiccup) is printed and reads
+        as no request; the next call tries again. A file that is not a
+        request raises StoreError."""
+        if self._finish is None:
+            try:
+                self._finish = finish_request(self.run_dir)
+            except OSError as exc:
+                print(f"pm: could not read {self.run_dir / FINISH_REQUEST} ({exc!r}); "
+                      "trying again at the next update", file=sys.stderr, flush=True)
+        return self._finish
 
     def _end(self, state: str) -> None:
         self.ended = True
@@ -4324,7 +4578,13 @@ class TrainingHook:
         becomes complete only after the move to complete succeeded (written
         into the now read-only directory, ``write_into_run``); if the move
         raised and the store ended the run itself (ParentRetired: failed),
-        the heartbeat says that status."""
+        the heartbeat says that status.
+
+        A run that ends after a person's finish request (``request_finish``;
+        read here again, so a request since the last update boundary counts)
+        records the finish: who, when and why, and the environment steps and
+        update at the end, in the manifest's ``finish`` and the entry of the
+        move to complete (round 15 item 2)."""
         if env_steps is not None:
             self.env_steps = int(env_steps)
             self.heartbeat.latest["env_steps"] = int(env_steps)
@@ -4333,12 +4593,14 @@ class TrainingHook:
         problems = _env_steps_problems({**m, "env_steps": steps})
         if problems:
             raise StoreError(f"{m['run_id']} is not marked complete: " + "; ".join(problems))
+        req = self.finish_requested()
         # No thread beat may land while the move makes the directory
         # read-only; the heartbeat says complete only once the run is.
         self.heartbeat.stop_thread()
         self._release_claim()
         try:
-            set_status(self.run_dir, "complete", env_steps=self.env_steps)
+            set_status(self.run_dir, "complete", env_steps=self.env_steps,
+                       finish=None if req is None else {**req, "update": self.update})
         except BaseException:
             # The store may have ended the run itself (ParentRetired moves a
             # fork to failed): the heartbeat says that end. A run left
@@ -4625,6 +4887,8 @@ def _contract_problems(d: Path, m: Mapping, rid: RunId) -> list[str]:
     comparison of the store's copy, which ``_manifest_problems`` makes); a
     training that forks a pretraining meets ``_decode_parent_problems``;
     and a complete run's environment steps (``_env_steps_problems``), a
+    person's finish (``_finish_problems``: allowed for its kind, and the
+    record matches the request and the run), a
     decode pretraining's record (``_decode_record_problems``: values the
     config does not hold, the gradient clip and the zeroed view columns),
     and a protocol run's records at the dimensions ``record_dims`` reads.
@@ -4649,6 +4913,7 @@ def _contract_problems(d: Path, m: Mapping, rid: RunId) -> list[str]:
     if m.get("status") != "complete":
         return out
     out += _env_steps_problems(m)
+    out += _finish_problems(d, m)
     if rid.shape == "training" and ckind:
         out += _decode_record_problems(m, contract.load()["kinds"].get(ckind, {}))
     if rid.shape == "protocol":
@@ -4745,7 +5010,7 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
             problems += score_mod.summary_problems(d)
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
-    warnings = _mark_warnings(d, m)
+    warnings = _mark_warnings(d, m) + _finish_warnings(d, m)
     sup = superseded(m) if shape in ("protocol", "training") else None
     if sup is not None and shape == "protocol":
         # Not a problem of the run: its results are left out, and it may be

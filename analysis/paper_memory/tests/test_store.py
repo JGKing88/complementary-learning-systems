@@ -25,11 +25,12 @@ pytestmark = pytest.mark.usefixtures("repo_contract")
 
 
 @pytest.fixture(autouse=True)
-def _writable_tmp():
-    """Complete runs are read-only; give pytest back write bits to clean up."""
+def _writable_tmp(pm_root):
+    """Complete runs are read-only; give pytest back write bits to clean up.
+    It walks conftest's temporary store, never paths.root(): a test's
+    monkeypatch.undo() also undoes PM_ROOT (round 15 item 5)."""
     yield
-    root = paths.root()
-    for dirpath, dirs, files in os.walk(root):
+    for dirpath, dirs, files in os.walk(pm_root):
         os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
 
 
@@ -5143,6 +5144,258 @@ def test_a_persons_stop_and_its_resume_count_toward_no_cap(monkeypatch, tmp_path
         m = store.plan_run(prot, "smoke", {"config": {"a": 1}}, reason=f"lifted {i}")
         assert m["history"][-1]["stopped"]["reason"] == f"pm stop {i}"
     assert store._resubmissions(m, ("killed",)) == []
+
+
+# ---------------------------------------------------------------------------
+# Round 15 item 2: a person's finish
+# ---------------------------------------------------------------------------
+
+def _writable_run(d):
+    """Give a complete run's directory and files back their user write bit,
+    for a test that edits them (store.make_readonly undoes it)."""
+    for dirpath, _dirs, files in os.walk(d):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | stat.S_IWUSR)
+        for name in files:
+            p = os.path.join(dirpath, name)
+            os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
+
+
+def test_a_persons_finish_ends_a_training_complete_with_its_record(monkeypatch, tmp_path):
+    """request_finish writes the request into the run directory; the hook
+    reads it (None before, then the cached record without reading again);
+    finish records who, when, why, the environment steps and the update in
+    the manifest and the entry of the move to complete; the run is valid.
+    The validator refuses a record that does not match the request or the
+    run, or whose request is gone."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    store.plan_run("smoke--T0-toy-noxi-s8", "smoke", {"config": cfg})
+    for who, why in (("", "flat"), ("jack", "  ")):
+        with pytest.raises(store.StoreError, match="pm finish needs a"):
+            store.request_finish(rid, who=who, reason=why)
+    with pytest.raises(store.StoreError, match="is planned; a finish ends a training that "
+                       "has started"):
+        store.request_finish("smoke--T0-toy-noxi-s8", who="jack", reason="flat")
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(5, 500)
+    assert hook.finish_requested() is None and store.finish_request(rid) is None
+    req = store.request_finish(rid, who="jack", reason="flat across 16M to 64M (test)")
+    assert json.loads((d / store.FINISH_REQUEST).read_text()) == req
+    assert (req["who"], req["status_at_request"]) == ("jack", "running")
+    with pytest.raises(store.StoreError, match="already has a finish request, by jack"):
+        store.request_finish(rid, who="someone", reason="again")
+    assert hook.finish_requested() == req
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "finish_request", lambda run: 1 / 0)
+        assert hook.finish_requested() == req                   # read once, then kept
+    hook.beat(6, 600)
+    hook.finish()
+    m = store.read_manifest(rid)
+    fin = m["finish"]
+    assert m["status"] == "complete" and m["env_steps"] == 600
+    assert {k: fin[k] for k in ("who", "time", "reason", "env_steps", "update")} == {
+        "who": "jack", "time": req["time"], "reason": req["reason"], "env_steps": 600,
+        "update": 6}
+    assert m["history"][-1]["finish"] == fin and fin["finished"] == m["ended"]
+    assert "finished early on a person's request (pm finish by jack" in m["reason"]
+    v = store.validate(rid, write=False)
+    assert v.valid and not any(store.FINISH_REQUEST in w for w in v.warnings), (
+        v.problems, v.warnings)
+    with pytest.raises(store.StoreError, match="is complete"):
+        store.request_finish(rid, who="jack", reason="again")
+    # The validator compares the record with the request and the run.
+    _writable_run(d)
+    good = store.read_manifest(rid)
+    for edit, problem in (
+            (lambda m: m["finish"].update(env_steps=1),
+             "its finish record says 1 environment steps, the manifest 600"),
+            (lambda m: m["finish"].update(reason="other"),
+             "its finish record differs from finish_request.json: [\"reason ('other'")):
+        bad = json.loads(json.dumps(good))
+        edit(bad)
+        store.atomic_write_json(d / store.MANIFEST, bad)
+        v = store.validate(rid, write=False)
+        assert not v.valid and any(problem in p for p in v.problems), v.problems
+    store.atomic_write_json(d / store.MANIFEST, good)
+    (d / store.FINISH_REQUEST).rename(d / "aside.json")
+    v = store.validate(rid, write=False)
+    assert any("ended on a person's finish, but its directory has no finish_request.json"
+               in p for p in v.problems), v.problems
+    (d / "aside.json").rename(d / store.FINISH_REQUEST)
+    store.make_readonly(d)
+    assert store.validate(rid, write=False).valid
+
+
+def test_a_finish_request_waits_through_a_resume_and_goes_at_a_start_from_update_0(
+        monkeypatch, tmp_path):
+    """A request on a training that then fails waits: the continuation from
+    its resume point (after pm resume) keeps it. A start from update 0 (a
+    re-plan with no resume point) removes it, and the entry of that start
+    keeps it. A finish set_status refuses on anything but a training's move
+    to complete; a request on a run that ended complete without it is a
+    warning."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(3, 300)
+    resume = _resume_point(save)
+    req = store.request_finish(rid, who="jack", reason="the pilot reached 48 h (test)")
+    hook.fail("RuntimeError: CUDA error")
+    store.mark_resume(rid, "transient")
+    hook = store.TrainingHook(d)
+    hook.start(cfg, resume_from=resume, update=3, env_steps=300)
+    assert store.finish_request(rid) == req and hook.finish_requested() == req
+    assert "finish_request_cleared" not in store.read_manifest(rid)["history"][-1]
+    hook.fail("RuntimeError: CUDA error again")
+    resume.unlink()
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="from the start (test)")
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    m = store.read_manifest(rid)
+    assert m["history"][-1]["finish_request_cleared"] == req
+    assert "was about an earlier attempt and is removed" in m["history"][-1]["reason"]
+    assert not (d / store.FINISH_REQUEST).exists() and hook.finish_requested() is None
+    with pytest.raises(store.StoreError, match="a finish record goes only with a "
+                       "training's move to complete"):
+        store.set_status(rid, "killed", reason="x", cause="signal", finish=req)
+    # A request that came after the run's last update, then an end without it.
+    store.request_finish(rid, who="jack", reason="late (test)")
+    store.set_status(rid, "complete", env_steps=400)
+    v = store.validate(rid, write=False)
+    assert v.valid and any("finish_request.json by jack" in w and "is left over" in w
+                           for w in v.warnings), v.warnings
+
+
+@pytest.mark.parametrize("kind, refusal", [
+    ("ictx-train", None),
+    ("ictx-aided-train", None),
+    ("iw-pretrain", None),
+    ("meta-train", None),
+    (None, None),
+    ("ictx-ppo-train", "the contract pins where a ictx-ppo-train training stops: no early "
+                       "stop, it trains to the cap (stop_at_env_steps null)"),
+    ("ictx-ppo-tune", "the contract pins where a ictx-ppo-tune training stops: at exactly "
+                      "16000000 environment steps (stop_at_env_steps)"),
+    ("ictx-decode-pretrain", "a ictx-decode-pretrain training has no step targets, and the "
+                             "contract pins its length (20000 steps in its record)"),
+    ("iw-transplant", "a iw-transplant training trains nothing, so it has nothing to "
+                      "finish early"),
+    ("ictx-protocol", "ictx-protocol is not a training kind"),
+])
+def test_which_kinds_a_person_may_finish(kind, refusal):
+    """Round 15 item 2 (d): the contract pins the stop of the PPO kinds (no
+    early stop; exactly 16M), the decode pretraining's length and the
+    transplant's zero steps; the kinds that train until flat or 160M pin
+    none, and neither does a run with no contract kind."""
+    assert store.finish_refusal(kind) == refusal
+
+
+def test_a_finish_is_refused_where_the_contract_pins_the_stop():
+    """request_finish refuses a running ictx-ppo-train training, and the
+    validator refuses a finish record on a kind that pins its stop."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import ppo_config
+
+    contract.install()
+    rid = "T4-ictx-gru512-ppo-xi-s42"
+    cfg = ppo_config("xi")
+    cfg.update(arena_stream=stream_file(42), save_dir=str(paths.run_dir(rid) / "ckpts"))
+    store.plan_run(rid, "training", {"config": cfg, "contract_kind": "ictx-ppo-train"})
+    store.set_status(rid, "running", job="5")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{rid} cannot be finished early: the contract pins where a ictx-ppo-train "
+            "training stops")):
+        store.request_finish(rid, who="jack", reason="flat (test)")
+    assert not (paths.run_dir(rid) / store.FINISH_REQUEST).exists()
+    m = store.read_manifest(rid)
+    m["finish"] = {"who": "jack", "time": "t", "reason": "r", "env_steps": None}
+    assert any("it ended on a person's finish, but the contract pins where a "
+               "ictx-ppo-train training stops" in p
+               for p in store._finish_problems(paths.run_dir(rid), m))
+
+
+def test_a_finished_trainings_checkpoints_are_tested_and_a_stopped_ones_are_not():
+    """The point of a finish over pm stop: a protocol run plans on a
+    finished paper training's @final; on a training a person stopped
+    (killed, cause stopped) the store refuses it."""
+    contract.install()
+    tid = pretraining_id(PAPER_RUN)
+    make_parent(tid, "final", status="running")
+    req = store.request_finish(tid, who="jack", reason="flat at 1M (test)")
+    store.TrainingHook(paths.run_dir(tid)).finish(env_steps=1_000_000)
+    m = store.read_manifest(tid)
+    assert m["status"] == "complete" and m["finish"]["reason"] == req["reason"]
+    assert store._finish_problems(paths.run_dir(tid), m) == []
+    v = store.validate(tid, write=False)
+    assert not any("finish record" in p or "person's finish" in p for p in v.problems), \
+        v.problems
+    rid = contract_protocol_run(PAPER_RUN)
+    assert store.read_manifest(rid)["status"] == "complete"
+    # The same training stopped by a person instead.
+    other = PAPER_RUN.replace("-s42@", "-s43@")
+    otid = pretraining_id(other)
+    make_parent(otid, "final", status="running")
+    store.set_status(otid, "killed", reason="pm stop by a person (test)", cause="stopped")
+    orid = store.parse_run_id(other)
+    sha = registered_testset(stream=orid.seed, seed=orid.protocol_seed)
+    ckpt = parent_checkpoint(other, status="killed")
+    cfg = protocol_config("iw", parent_config(other), sha, n_arenas=orid.n_arenas,
+                          schedule=orid.schedule, final=True, stream=orid.seed,
+                          pretraining=pretraining(other))
+    with pytest.raises(store.StoreError, match="its checkpoints are not tested"):
+        store.plan_run(other, "protocol", {"config": cfg, "testset_hash": sha,
+                                           "final": True, "method": "ewc",
+                                           "contract_kind": "iw-protocol",
+                                           "parent_checkpoint": ckpt})
+
+
+def test_the_hook_passes_extra_numbers_into_the_heartbeat(monkeypatch, tmp_path):
+    """Round 15 item 3: TrainingHook.beat passes extra keywords to the
+    heartbeat (n_arenas on lifetime runs, decode_step in the decode
+    pretraining), and the thread's later beats keep them."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(3, 300, n_arenas=4)
+    hook.heartbeat.beat(force=True)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["update"], hb["env_steps"], hb["n_arenas"]) == (3, 300, 4)
+    hook.beat(0, 0, decode_step=17)
+    hook.heartbeat.beat(force=True)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["decode_step"], hb["n_arenas"]) == (17, 4)
+    hook.fail("test over")
+
+
+def test_the_store_root_refuses_the_real_store_under_pytest(monkeypatch, pm_root):
+    """Round 15 item 5: on 12-04 a test's monkeypatch.undo() undid
+    conftest's PM_ROOT, and a teardown walking paths.root() made the real
+    store's complete run directories writable. Under pytest a missing
+    PM_ROOT now raises; outside pytest the root is the real store's place."""
+    assert paths.root() == pm_root
+    monkeypatch.delenv("PM_ROOT")
+    with pytest.raises(paths.RealStoreUnderTest, match="PM_ROOT is not set inside a "
+                       "pytest run"):
+        paths.root()
+    with pytest.raises(paths.RealStoreUnderTest):
+        store.run_path("smoke--T0-toy-noxi-s7")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    assert paths.root() == paths.runs_root() / "paper_memory"
+
+
+def test_the_teardown_walks_the_temporary_store_whatever_a_test_undoes(pm_root):
+    """Round 15 item 5: this file's teardown gives write bits back on
+    conftest's temporary store (the pm_root fixture), not on paths.root().
+    PM_ROOT is gone here, as after a monkeypatch.undo(); a teardown that
+    walked paths.root() would raise RealStoreUnderTest (the store's
+    refusal), and before that refusal it walked the real store. The
+    read-only directory below must come back writable for pytest's
+    cleanup. conftest's monkeypatch puts PM_ROOT back afterwards."""
+    ro = pm_root / "runs" / "complete-looking"
+    ro.mkdir(parents=True)
+    os.chmod(ro, 0o555)
+    del os.environ["PM_ROOT"]
+    with pytest.raises(paths.RealStoreUnderTest):
+        paths.root()
 
 
 def test_the_hook_records_the_cause_of_the_error_in_hand():

@@ -1136,6 +1136,8 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     assert m["slurm_jobs"] == ["777"]
     hb = json.loads((d / store.HEARTBEAT).read_text())
     assert (hb["state"], hb["update"], hb["env_steps"]) == ("complete", 0, 0)
+    # B4/B5 round 15 item 3: the decode step, the watchdog's progress count.
+    assert hb["decode_step"] == 6
     final = d / "ckpts" / "navigate_final.pt"
     rec = m["checkpoints"]["navigate_final.pt"]
     assert (rec["path"], rec["sha256"], rec["update"]) == (
@@ -1163,6 +1165,7 @@ def test_e2e_a_store_pretraining_ends_complete_and_a_store_fork_reads_its_file(
     hb = json.loads((ld / store.HEARTBEAT).read_text())
     assert (lm["status"], lm["slurm_jobs"]) == ("running", ["777"])
     assert (hb["state"], hb["update"], hb["env_steps"]) == ("link_done", 0, 0)
+    assert hb["decode_step"] == 1
     assert not (ld / "ckpts" / "navigate_final.pt").exists()
     proc = subprocess.run(
         [sys.executable, "-c", _ZERO_STEPS_CHILD, "--continue_from",
