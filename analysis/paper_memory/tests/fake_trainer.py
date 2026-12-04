@@ -19,12 +19,17 @@ file, LINK_DONE) after the first update that finishes with less than M
 minutes before SLURM_JOB_END_TIME (off when that is unset); ``--update_s S``
 makes each update take S seconds. With PM_FAKE_TRAINER_BUSY=1 in its
 environment the store's start refuses it (RunBusy), as when another job
-holds the run.
+holds the run. With PM_FAKE_TRAINER_RETIRED_BUSY=1 the store's rename of
+retired checkpoints aside fails (an OSError from ``_set_aside_retired``),
+so the store's own start logs the refusal and raises RetiredFileBusy, or,
+after RETIRED_RENAME_REFUSALS refusals in a row, the StoreError that fails
+the run.
 """
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import json
 import os
 import signal
@@ -114,6 +119,10 @@ def main(argv=None) -> int:
     try:
         if os.environ.get("PM_FAKE_TRAINER_BUSY") == "1":
             raise store.RunBusy("fake trainer: another job holds the run (test)")
+        if os.environ.get("PM_FAKE_TRAINER_RETIRED_BUSY") == "1":
+            def busy(d, m):
+                raise OSError(errno.EBUSY, "Device or resource busy (fake trainer test)")
+            store._set_aside_retired = busy
         start = resume["update"] if resume else 0
         hook.start(dataclasses.asdict(cfg), resume_from=args.continue_from,
                    update=start if resume else None,

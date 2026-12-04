@@ -53,11 +53,15 @@ Training chains. ``pm launch`` submits link 1. A link's job runs ``pm worker
 link's start: ``--continue_from <run>/ckpts/resume/latest.pt`` when that file
 exists, a fresh start when ``ckpts/`` holds no checkpoint, and a refusal
 otherwise. When the trainer ends, ``classify_link_end`` reads its exit code,
-its LINK_DONE or TRAINING_DONE line, the manifest and the heartbeat. Only a
-link that printed LINK_DONE and left a resume file, a running manifest and a
-link_done heartbeat submits the next link, so nothing is resubmitted after
-TRAINING_DONE or a code error; anything else is left to the watchdog or an
-operator. A failed or killed training is continued (from its resume file)
+its LINK_DONE or TRAINING_DONE line, the manifest and the heartbeat. A link
+that printed LINK_DONE and left a resume file, a running manifest and a
+link_done heartbeat submits the next link. So does a link Slurm ended at its
+time limit (StartTime + TimeLimit, which a scancel does not move) after its
+resume point advanced, and a link whose start the store refused with
+RetiredFileBusy (the store fails the run after RETIRED_RENAME_REFUSALS of
+those in a row). Nothing is resubmitted after TRAINING_DONE, a code error or
+a scancel; anything else is left to the watchdog or an operator. A failed or
+killed training is continued (from its resume file)
 only after someone decided so with ``pm resume RUN --reason TEXT``
 (``store.mark_resume``); ``pm launch`` then submits its next link. A run that
 a dead link left running is resumed by ``pm launch --resume RUN``. ``pm plan
@@ -387,7 +391,19 @@ def find_queue_file(run_id: str) -> Path | None:
     its private name (``<file>.moving``), which a file has while it moves: in
     todo/ or done/ while pm plan --rerun plans the run again, in a claim
     directory while a worker claims, rewrites or returns it. So pm plan never
-    queues a run a second time while its file is between two names."""
+    queues a run a second time while its file is between two names.
+
+    One look goes todo/, done/, then the claim directories, so a file a
+    worker moves from its claim directory to done/ or todo/ while the look
+    passes can be missed; a miss is looked for again before it counts."""
+    for _ in range(2):
+        p = _look_for_queue_file(run_id)
+        if p is not None:
+            return p
+    return None
+
+
+def _look_for_queue_file(run_id: str) -> Path | None:
     name = _qfile(run_id)
     for p in (todo_dir() / name, done_dir() / name, todo_dir() / (name + MOVING),
               done_dir() / (name + MOVING)):
@@ -849,14 +865,17 @@ def resume_path(run_id: str) -> Path:
 
 
 SET_ASIDE_PREFIX = "resume.set_aside."   # store.set_aside_resume's renamed resume/
-RETIRED_MARK = ".retired."               # store: <file>.retired.<UTC time>
+RETIRED_MARK = store.RETIRED_SUFFIX      # store: <file>.retired.<UTC time>[.<n>]
 
 
 def checkpoint_files(run_id: str) -> list[Path]:
     """Every checkpoint (``*.pt``) under the run's ``ckpts/`` that a fresh
     start would train over: not a resume point the store set aside
-    (``resume.set_aside.<time>/``) nor a file it retired and renamed aside
-    (``<file>.retired.<time>``), which the store keeps for good."""
+    (``resume.set_aside.<time>/``) nor a file it retired and renamed aside,
+    which the store keeps for good. The store's retired names end in the
+    time (``<file>.retired.<UTC time>``, then ``.1``, ``.2`` if taken), so
+    the ``*.pt`` glob never matches them; the RETIRED_MARK test only guards
+    against a name that ends in ``.pt`` after it."""
     d = paths.run_dir(run_id) / "ckpts"
     if not d.exists():
         return []
@@ -1120,7 +1139,24 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
          out: Callable[[str], None] = print) -> int:
     """``pm plan``: expand the tranche, check every run, then write what is
     missing. Nothing is written if any run is refused. Planning twice changes
-    nothing; a planned run whose config or launch record changed is refused."""
+    nothing; a planned run whose config or launch record changed is refused.
+
+    One pm plan runs at a time (``queue/plan.lock``, held for the whole
+    plan; LaunchError naming its holder otherwise). Two at once could both
+    find no queue file for a run, and when a worker claimed the first one's
+    file from todo/ before the second created its own, the queue held the
+    run twice (B7 round 13). ``pm plan --rerun`` takes no lock: it holds the
+    run's queue file under its private name instead (``rerun``)."""
+    lock_path = paths.queue_dir() / PLAN_LOCK
+    lock = take_lock(lock_path, "pm plan")
+    try:
+        return _plan(tranche_path, code_dir=code_dir, out=out)
+    finally:
+        drop_lock(lock_path, lock)
+
+
+def _plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike,
+          out: Callable[[str], None]) -> int:
     t, text = load_tranche(tranche_path)
     specs = expand(t)
     problems = []
@@ -1177,12 +1213,17 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
                          "why": f"pm plan: planned, and its queue file was in done/ "
                                 f"({rec.get('outcome')})"})
                     rec.pop("outcome", None)
-                if rec is not None and move_claim(q, rec, todo_dir() / q.name):
+                dest = todo_dir() / q.name
+                if rec is not None and move_claim(q, rec, dest):
                     counts["queued"] += 1
                     out(f"requeued   {s.run_id}: planned, its queue file was in done/")
+                elif dest.exists():
+                    out(f"left       {s.run_id}: planned, and its queue file is in done/ "
+                        f"({q}), but {dest} exists too, so requeuing it would queue the run "
+                        "twice; both are left for a person to sort out")
                 else:
                     out(f"left       {s.run_id}: its queue file {q} moved while pm plan "
-                        "requeued it (another pm plan or a rerun took it)")
+                        "requeued it (a pm plan --rerun took it)")
             elif q.name.endswith(MOVING):
                 out(f"left       {s.run_id}: its queue file is at {q}, its private name "
                     "while it moves (a worker or a pm plan --rerun moving it, or one that "
@@ -1195,16 +1236,18 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
                 counts["queued"] += 1
                 out(f"queued     {s.run_id}")
             else:
-                # Another pm plan queued it at the same moment.
+                # Another process created it after this plan found none (the
+                # plan lock keeps out every pm plan that takes it).
                 other = None
                 with contextlib.suppress(OSError, ValueError):
                     other = _read_json(dest)
                 diff = _queue_diff(other, p.record) if isinstance(other, dict) else None
                 if diff:
-                    out(f"left       {s.run_id}: another pm plan queued it differently in "
-                        f"{dest}: {diff}")
+                    out(f"left       {s.run_id}: another process queued it differently in "
+                        f"{dest} while this pm plan ran: {diff}")
                 else:
-                    out(f"unchanged  {s.run_id}: another pm plan queued it just now")
+                    out(f"unchanged  {s.run_id}: another process queued it in {dest} while "
+                        "this pm plan ran, with the same record")
         else:
             out(f"not queued {s.run_id}: its manifest is {status} and it has no queue "
                 "file; a rerun goes through pm plan --rerun")
@@ -1675,16 +1718,44 @@ def live_named(jobs: list[tuple[str, str, str]], name: str) -> list[str]:
     return [j for j, n, s in jobs if n == name and s in LIVE_STATES]
 
 
+def limit_seconds(txt: str) -> float | None:
+    """squeue's time limit (``%l``: ``M:SS``, ``H:MM:SS`` or ``D-HH:MM:SS``)
+    in seconds; None for UNLIMITED, NOT_SET or anything else."""
+    txt = txt.strip()
+    days = 0
+    if "-" in txt:
+        d, txt = txt.split("-", 1)
+        if not d.isdigit():
+            return None
+        days = int(d)
+    parts = txt.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    s = 0
+    for p in parts:
+        s = s * 60 + int(p)
+    return float(days * 86400 + s)
+
+
 def job_end_time(job: str | None = None) -> float | None:
-    """This job's end as a Unix time: squeue's EndTime (fresh, so a changed
-    limit counts), else SLURM_JOB_END_TIME; None outside Slurm."""
+    """When Slurm's time limit ends this job, as a Unix time: its StartTime
+    plus its TimeLimit as squeue gives them now (``%S|%l``), else
+    SLURM_JOB_END_TIME; None outside Slurm.
+
+    Not squeue's EndTime (``%e``): a plain scancel sets EndTime to the cancel
+    time before its SIGTERM arrives (Jack's job 29764863_0: 5 h limit,
+    started 06:33:15, cancelled, End 06:34:19), so a cancelled link would
+    look like one at its limit. A scancel changes neither StartTime nor
+    TimeLimit; ``scontrol update TimeLimit`` changes the limit, so a limit
+    shortened during a link still counts (B7 round 13)."""
     job = job or os.environ.get("SLURM_JOB_ID")
     if job:
         with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
-            r = slurm_run(["squeue", "-h", "-j", str(job), "-o", "%e"])
-            txt = r.stdout.strip()
-            if r.returncode == 0 and txt and txt[0].isdigit():
-                return time.mktime(time.strptime(txt, "%Y-%m-%dT%H:%M:%S"))
+            r = slurm_run(["squeue", "-h", "-j", str(job), "-o", "%S|%l"])
+            start, _, limit = r.stdout.strip().partition("|")
+            secs = limit_seconds(limit)
+            if r.returncode == 0 and start[:1].isdigit() and secs is not None:
+                return time.mktime(time.strptime(start, "%Y-%m-%dT%H:%M:%S")) + secs
     raw = os.environ.get("SLURM_JOB_END_TIME")
     with contextlib.suppress(TypeError, ValueError):
         t = float(raw)
@@ -1931,6 +2002,19 @@ def links_run(run_id: str) -> int:
             - sum(1 for e in ev if e["event"] == "link_end" and e.get("outcome") == "busy"))
 
 
+def retired_refusal(run_id: str, n_history: int) -> int | None:
+    """The refusal number (1 to RETIRED_RENAME_REFUSALS) of a RetiredFileBusy
+    the store logged after the first ``n_history`` history entries (a
+    ``retired_rename_refused`` entry), or None: that RunBusy was another
+    one. The trainer prints the same line for every RunBusy, so the store's
+    entry tells them apart."""
+    with contextlib.suppress(store.StoreError, OSError, ValueError):
+        for e in reversed(store.read_manifest(run_id)["history"][n_history:]):
+            if e.get("retired_rename_refused"):
+                return int(e["retired_rename_refused"])
+    return None
+
+
 def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
                 after: str | None = None, dry_run: bool = False,
                 out: Callable[[str], None] = print) -> str | None:
@@ -1963,8 +2047,11 @@ def resume_mark(run_id: str, m: Mapping | None = None) -> dict | None:
     killed training's last failure, or None. The launcher never continues a
     failed or killed training without one; the trainer's TrainingHook.start
     checks the mark again and consumes it. Read here only to decide whether
-    to submit or start a link: a mark for an earlier failure answers nothing
-    (the store's own rule, ``set_status``)."""
+    to submit or start a link: a mark for an earlier failure answers nothing.
+    Which failure a mark answers is the store's judgement, not the last
+    history entry: a start refused with RetiredFileBusy logs an entry
+    (``retired_rename_refused``) and leaves the failure the mark answers in
+    place (store round 12)."""
     m = store.read_manifest(run_id) if m is None else m
     if m["status"] not in ("failed", "killed"):
         return None
@@ -1972,9 +2059,9 @@ def resume_mark(run_id: str, m: Mapping | None = None) -> dict | None:
         mark = _read_json(paths.run_dir(run_id) / store.RESUME_MARK)
     except (OSError, ValueError):
         return None
-    last = m["history"][-1]
-    answers = {"status": last.get("status"), "time": last.get("time"),
-               "reason": last.get("reason")}
+    # TODO(B4/B5 round 13): switch to the public helper for _failure_of that
+    # round adds; until then the store's private rule, so the two never differ.
+    answers = store._failure_of(m)
     return mark if isinstance(mark, dict) and mark.get("answers") == answers else None
 
 
@@ -2012,7 +2099,8 @@ def classify_link_end(rc: int, saw_link_done: bool, saw_training_done: bool,
     before the hook started); the watchdog reads those. ``run_link`` turns
     an unclear end into ``time_limit`` (which also submits the next link)
     when Slurm ended the link at its time limit after the resume point
-    advanced, and records ``busy`` when the store refused the start.
+    advanced, and records ``busy`` when the store refused the start. A busy
+    end submits the next link only when the refusal was RetiredFileBusy.
     """
     if status == "complete":
         return "training_done"
@@ -2039,7 +2127,8 @@ class _TrainerEnd:
 # their start with RunBusy; the manifest is left as it is.
 BUSY_LINE = "pm: not starting, and the run's manifest is left as it is"
 BUSY = "busy"
-# A SIGTERM this close to the job's end is Slurm's time limit.
+# A SIGTERM this close to the end of the job's time limit (``job_end_time``)
+# is Slurm's time limit; a scancel's SIGTERM comes before it.
 TIME_LIMIT_SLACK_S = 120.0
 
 
@@ -2101,8 +2190,10 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
     the resume file exists. So every start of a link job, a Slurm requeue of
     the same batch script included, continues a run that has one, and the
     store's ResumeRequired (a fresh start of a run that already ran and has
-    a resume point) is never met. At the end it classifies the link and, on
-    LINK_DONE only, submits the next link.
+    a resume point) is never met. At the end it classifies the link and
+    submits the next link after LINK_DONE, after Slurm's time limit once the
+    resume point advanced, and after a start the store refused with
+    RetiredFileBusy; never after anything else.
     """
     batch = read_batch(batch_id)
     spec = read_training_spec(run_id)
@@ -2191,29 +2282,50 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
     chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:],
                 **extra)
     out(f"pm link {link} of {run_id} ({mode}): {' '.join(shlex.quote(c) for c in cmd[2:])}")
+    n_history = len(store.read_manifest(run_id)["history"])
     t = _run_trainer(cmd, REPO_ROOT)
     rc, saw_link, saw_done = t.rc, t.link_done, t.training_done
     if t.busy:
-        # The store refused the start (RunBusy: another job holds the run).
-        # This link ran nothing: its log link goes back, and links_run does
-        # not count its trainer_start.
+        # The store refused the start (RunBusy). This link ran nothing: its
+        # log link goes back, and links_run does not count its trainer_start.
         with contextlib.suppress(OSError):
             if old_log is not None:
                 store.link_log(d, old_log)
             else:
                 (d / "log").unlink()
+        refusal = retired_refusal(run_id, n_history)
+        if refusal is None:
+            # Another job may hold the run: a person or the watchdog decides.
+            chain_event(run_id, "link_end", job=job, link=link, outcome=BUSY, rc=rc,
+                        note="the store refused the start (RunBusy); nothing ran")
+            out(f"pm link {link} of {run_id}: the store refused the start (RunBusy); "
+                "nothing ran, and the log link is back")
+            return rc
+        # RetiredFileBusy: the start could not rename a retired checkpoint
+        # aside. The next link tries again; the store fails the run at the
+        # start after RETIRED_RENAME_REFUSALS refusals in a row, which ends
+        # the chain as a code error.
+        note = (f"the store refused the start (RetiredFileBusy, refusal {refusal} of "
+                f"{store.RETIRED_RENAME_REFUSALS} in a row before a start fails the run): it "
+                "could not rename a retired checkpoint aside; nothing ran, and the next "
+                "link tries again")
         chain_event(run_id, "link_end", job=job, link=link, outcome=BUSY, rc=rc,
-                    note="the store refused the start (RunBusy); nothing ran")
-        out(f"pm link {link} of {run_id}: the store refused the start (RunBusy); nothing "
-            "ran, and the log link is back")
+                    retired_rename_refused=refusal, note=note)
+        out(f"pm link {link} of {run_id}: {note}")
+        if refusal <= store.RETIRED_RENAME_REFUSALS:
+            submit_link(run_id, batch, link,
+                        reason=f"a retired checkpoint could not be renamed aside (refusal "
+                               f"{refusal} of {store.RETIRED_RENAME_REFUSALS})",
+                        after=os.environ.get("SLURM_JOB_ID"), out=out)
         return rc
     m = store.read_manifest(run_id)
     outcome = classify_link_end(rc, saw_link, saw_done, m["status"],
                                 _heartbeat(run_id).get("state"), resume_path(run_id).exists())
     note = None
     if outcome == "unclear" and m["status"] == "running" and t.sigterm:
-        # The job's end as Slurm has it now (its limit may have changed since
-        # the link started); the one read at the start if squeue cannot say.
+        # Where the job's time limit ends now (StartTime + TimeLimit: a
+        # limit changed since the link started counts, a scancel does not
+        # move it); the one read at the start if squeue cannot say.
         end = job_end_time() or end
     if outcome == "unclear" and m["status"] == "running" and t.sigterm \
             and end is not None and time.time() >= end - TIME_LIMIT_SLACK_S:
@@ -2358,21 +2470,25 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     ran = (m.get("code") or {}).get("sha")
     if ran and ran != batch["code"].get("sha") and not dry_run:
         # A chain finishes on the code it started with (coordinator, B7 round
-        # 12): the next link runs from the newest batch of that code whose
-        # snapshot is still on disk, as workers do (_code_batch).
-        own = _code_batch(s.tranche, ran)
+        # 12): the next link runs from the snapshot of the newest batch of
+        # that code still on disk (_code_batch). Only the snapshot: its link
+        # settings come from the profile as checked now (B7 round 13,
+        # old_code_batch).
+        own = _code_batch(s.tranche, ran, s.profile)
         if own is None:
             gone = _code_batches(s.tranche, ran)
             raise LaunchError(
-                f"it ran code {ran}, and no batch of {s.tranche} with that code has its "
-                "snapshot on disk"
+                f"it ran code {ran}, and no batch of {s.tranche} with that code and profile "
+                f"{s.profile} has its snapshot on disk"
                 + (f" (the newest, {gone[-1]['batch']}, had {gone[-1]['code'].get('snapshot')})"
                    if gone else " (no batch of this tranche records it)")
                 + "; a chain finishes on the code it started with")
-        out(f"code       {rid}: it ran code {ran[:12]}, so its next link runs from batch "
-            f"{own['batch']} ({own['code'].get('snapshot')}), not this batch's "
-            f"{str(batch['code'].get('sha'))[:12]}")
-        batch = own
+        cur_sha = str(batch["code"].get("sha"))[:12]
+        batch = old_code_batch(own, batch, s.profile)
+        out(f"code       {rid}: it ran code {ran[:12]}, so its next link runs from the "
+            f"snapshot of batch {own['batch']} ({own['code'].get('snapshot')}), not this "
+            f"batch's {cur_sha}, with the profile {s.profile} as it stands now (batch "
+            f"{batch['batch']})")
     code = batch["code"]
     has_resume = resume_path(rid).exists()
     if mark is not None:
@@ -2588,15 +2704,58 @@ def _code_batches(tranche: str, sha: str) -> list[dict]:
     return out
 
 
-def _code_batch(tranche: str, sha: str) -> dict | None:
-    """The newest batch of this tranche that ran code ``sha`` and whose
-    snapshot is still on disk: a run that ran that code goes on under it."""
+def _code_batch(tranche: str, sha: str, profile: str) -> dict | None:
+    """The newest batch of this tranche that ran code ``sha``, records
+    ``profile`` and whose snapshot is still on disk: a run that ran that code
+    goes on under it. (A batch ``old_code_batch`` wrote records only the
+    training profiles it was written for.)"""
     best = None
     for b in _code_batches(tranche, sha):
         snap = b["code"].get("snapshot")
-        if snap and Path(snap).is_dir():
+        if snap and Path(snap).is_dir() and profile in (b.get("profiles") or {}):
             best = b
     return best
+
+
+def old_code_batch(own: Mapping, current: Mapping, pname: str) -> dict:
+    """A batch record for the next link of a training that ran older code:
+    the code and snapshot of ``own`` (the newest batch of that code on disk),
+    and training profile ``pname`` as ``current`` (this launch's batch, whose
+    profiles pm launch checked) has it. Written as
+    ``<current batch>-code-<sha[:12]>``, beside the batches it sorts between.
+
+    The link's job runs the old snapshot's own launcher, which reads this
+    record: sbatch's partition and time come from it, and so do the
+    continuation flags (--exit_before_slurm_end_min, --resume_every), which
+    every trainer version accepts. An old launcher builds its Profile from
+    the record's fields, and one from before a field was added refuses a
+    record that has it, so the profile keeps exactly the fields of ``own``'s
+    record, each with today's value; a field today's Profile lacks keeps
+    ``own``'s value. A pre-round-12 batch's train-ictx had exit_min 15,
+    under the floor of 32 that check_profile sets now (B7 round 13)."""
+    old = (own.get("profiles") or {}).get(pname)
+    if old is None:
+        raise LaunchError(f"batch {own['batch']} has no profile {pname}, so its snapshot "
+                          "cannot run this training's next link")
+    now = current["profiles"][pname]
+    prof = {k: (now[k] if k in now else v) for k, v in old.items()}
+    batch = {"batch": f"{current['batch']}-code-{str(own['code'].get('sha'))[:12]}",
+             "tranche": current["tranche"], "created": store.now_iso(),
+             "smoke": current.get("smoke"), "tranche_file": current.get("tranche_file"),
+             "code": dict(own["code"]), "code_of": own["batch"],
+             "env": dict(current.get("env") or {}), "pm_root": current.get("pm_root"),
+             "profiles": {pname: prof}, "jobs": []}
+    path = batches_dir() / f"{batch['batch']}.json"
+    if path.exists():
+        # Another training of this launch that ran the same code.
+        prev = _read_json(path)
+        if prev["code"] != batch["code"]:
+            raise LaunchError(f"batch record {path} exists with code {prev['code']}, not "
+                              f"{batch['code']}")
+        prev["profiles"][pname] = prof
+        batch = prev
+    _write_json(path, batch)
+    return batch
 
 
 def recheck_protocol_configs(specs: Sequence[RunSpec], code_dir) -> list[str]:
@@ -2647,7 +2806,7 @@ def _launch_workers(name: str, pname: str, batch: dict, by_id: Mapping[str, RunS
     total = len(live)
     for sha in [cur, *sorted((s for s in by_sha if s != cur), key=str)]:
         rids = by_sha.get(sha, [])
-        b = batch if sha == cur else _code_batch(name, sha)
+        b = batch if sha == cur else _code_batch(name, sha, pname)
         if b is None or pname not in b.get("profiles", {}):
             out(f"refuse     workers for {len(rids)} runs of {name} that ran code {sha} (for "
                 f"example {rids[0]}): no batch of {name} with that code and profile {pname} "
@@ -2721,6 +2880,7 @@ def worker_name_re(tranche: str) -> re.Pattern:
 
 WORKER_LOCK = ".worker.lock"   # in claimed/<job>/: the one worker that owns it
 LAUNCH_LOCK = "launch.lock"    # in queue/: the one pm launch running
+PLAN_LOCK = "plan.lock"        # in queue/: the one pm plan (of a tranche) running
 
 
 def _pid_alive(pid: Any) -> bool:
@@ -3027,7 +3187,11 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     whatever the exit code: a second SIGTERM (Slurm's own, then the worker's)
     can end a driver while it writes its killed record, so it exits 1 with the
     run still running. It is marked killed and goes back to todo, as a
-    stopped run does (at the time limit, as timed_out).
+    stopped run does (at the time limit, as timed_out). The same holds for a
+    run still planned, or with no manifest the worker can read, while the
+    worker was stopping: the stop ended its driver before it started the
+    run, so it goes back to todo unmarked, not to done as refused (B7 round
+    13).
     """
     by_signal = rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM)
     if status == "complete":
@@ -3035,7 +3199,7 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     if status == "failed":
         return "done", "failed", None
     mark = "killed" if status == "running" else None
-    if status == "killed" or by_signal or (status == "running" and stop):
+    if status == "killed" or by_signal or (stop and status in ("running", "planned", None)):
         if stop == "time limit":
             return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "timed_out", mark
         if stop:
