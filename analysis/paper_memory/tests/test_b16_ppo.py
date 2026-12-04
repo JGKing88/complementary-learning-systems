@@ -335,6 +335,36 @@ def test_record_line_and_jsonl(tmp_path):
     assert got[1]["value_loss"] == 7.0                          # the last one kept
 
 
+def test_pool_stats_count_the_padding_pad_common_adds():
+    """Rows, common length and alive steps of the pool PPO trains on: the
+    padded share is the cells no row was alive in, from packing (each row
+    to its lifetime's longest) and from pad_common (each lifetime to the
+    update's longest)."""
+    trials = _trials()
+    short = [_trial(2, 4, e, np.random.default_rng(1)) for e in ([1, 4], [2, 2])]
+    batches = lifetime.pad_common([lifetime.pack(trials), lifetime.pack(short)])
+    s = lifetime_ppo.pool_stats(batches)
+    alive_rows = [int(t) for t in (sum(t.alive_mask[b].sum() for t in trials)
+                                   for b in range(3))]
+    alive_short = [3, 6]
+    L = max(alive_rows)
+    assert s["pool_rows"] == 5 and s["pool_len"] == L
+    assert s["pool_steps"] == sum(alive_rows) + sum(alive_short)
+    assert s["pool_padded_frac"] == pytest.approx(1 - s["pool_steps"] / (5 * L))
+    # No alive mask (every non-lifetime stage without ends_on_goal): no padding.
+    plain = trials[0]
+    plain = RolloutBatch(**{**plain.__dict__, "alive_mask": None})
+    s0 = lifetime_ppo.pool_stats([plain, plain])
+    assert s0 == {"pool_rows": 6.0, "pool_len": 7.0, "pool_steps": 42.0,
+                  "pool_padded_frac": 0.0}
+    rec = lifetime_ppo.record(update=1, cum_env_steps=1, env_steps=1, arenas=2,
+                              losses={}, lifetime_summary={}, walls={}, replay=None,
+                              pool=s)
+    assert rec["pool_padded_frac"] == s["pool_padded_frac"]
+    assert f"pool rows=5 len={L} padded={s['pool_padded_frac']:.3f}" in (
+        lifetime_ppo.format_line(rec))
+
+
 # ---------------------------------------------------------------------------
 # The tuning grid
 # ---------------------------------------------------------------------------
@@ -614,9 +644,12 @@ def test_e2e_ppo_lifetimes_record_every_update(b16_runs):
     for r in recs:
         for key in ("approx_kl", "clip_frac", "move_entropy", "value_loss", "epochs_run",
                     "success_known_reached", "pin_step_frac", "pin_step_frac_search",
-                    "wall_clip_frac", "replay_kl", "replay_dlogp_max"):
+                    "wall_clip_frac", "replay_kl", "replay_dlogp_max",
+                    "pool_rows", "pool_len", "pool_steps", "pool_padded_frac"):
             assert key in r, key
         assert r["replay_dlogp_max"] < 1e-3, r
+        # The pool's alive steps are the update's environment steps.
+        assert r["pool_steps"] == r["env_steps"], r
     # PPO, not the supervised update, and no epsilon warning.
     assert "act_nll=" not in out and "move_loss=" in out
     assert "is INERT for this schedule" not in out
