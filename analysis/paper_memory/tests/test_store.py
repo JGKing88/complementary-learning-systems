@@ -4247,6 +4247,8 @@ def test_a_set_aside_keeps_a_write_made_during_its_scan(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("role, text", [
     ("plan", "held the start claim for a fresh plan and ended before it let the claim go"),
+    ("restamp", "held the start claim for a contract re-stamp and ended before it let "
+                "the claim go"),
     ("start", "held the start claim and stopped before its first heartbeat"),
     (None, "held the start claim and ended without letting it go")])
 def test_a_taken_claim_is_described_by_what_its_holder_was_doing(monkeypatch, tmp_path,
@@ -5203,6 +5205,62 @@ def test_a_re_stamp_is_decided_by_the_validators_contract_checks(monkeypatch):
     assert store.read_manifest(FORK_RUN)["contract"]["sha256"] == new
     for rid in (DPRE_ID, FORK):
         assert store.read_manifest(rid)["validation"]["verdict"] == "invalid"
+
+
+def test_a_re_stamp_holds_the_start_claim_of_a_run_that_may_start(monkeypatch, capsys):
+    """Round 14 item 3: two planned smoke trainings under the old contract.
+    While the launcher's queue holds a claimed run, --apply is refused and
+    nothing moves. Then: a live link (Slurm job 111) holds the start claim
+    of one, so that start wins and the run is skipped, untouched. The other
+    is re-stamped under its own start claim (role restamp): a link that
+    tries to start between the re-read and the write is RunBusy, so the
+    re-stamp never writes the planned manifest back over its move."""
+    contract.install()
+    old = contract.CONTRACT_V1_SHA256
+    rid, busy = "smoke--T0-toy-noxi-s3", "smoke--T0-toy-noxi-s4"
+    for r, n in ((rid, 3), (busy, 4)):
+        store.plan_run(r, "smoke", {"config": {"anything": n}})
+    new = _changed_contract(monkeypatch, lambda c: c["evaluation"]["k10pass"]
+                            .__setitem__("trials_per_new_arena", 11))
+    q = paths.queue_dir() / "claimed" / "31000001"
+    q.mkdir(parents=True)
+    (q / f"{busy}.json").write_text("{}")
+    assert store.reinstall_contract("k10 11")["queue_claimed"] == [f"31000001/{busy}.json"]
+    assert cli.main(["contract", "reinstall", "--reason", "k10 11"]) == 0
+    assert (f"claimed  31000001/{busy}.json: a worker's claim in the launcher's queue; "
+            "--apply refuses until every worker has stopped") in capsys.readouterr().out
+    with pytest.raises(store.StoreError, match=re.escape(
+            "the launcher's queue holds 1 claimed run(s)")):
+        store.reinstall_contract("k10 11", apply=True)
+    assert contract.file_sha256(contract.installed_path()) == old
+    (q / f"{busy}.json").unlink()
+
+    _dead_claim(store.run_path(busy) / store.CLAIM)
+    monkeypatch.setattr(store, "_squeue_states", lambda job: ["RUNNING"])   # job 111 lives
+    d = store.run_path(rid)
+    real = store.write_into_run
+    seen = {}
+
+    def a_link_starts_meanwhile(run, name, write):
+        if name == store.MANIFEST and store.run_path(run).name == rid:
+            seen["claim"] = json.loads((d / store.CLAIM).read_text())
+            other = store.TrainingHook(d)
+            other.me = dict(other.me, pid=other.me["pid"] + 1)       # another process
+            with pytest.raises(store.RunBusy, match="holds the start claim"):
+                other.claim()
+        return real(run, name, write)
+
+    monkeypatch.setattr(store, "write_into_run", a_link_starts_meanwhile)
+    rep = store.reinstall_contract("k10 11", apply=True)
+    assert seen["claim"]["role"] == "restamp"
+    assert [r["run_id"] for r in rep["restamped"]] == [rid] and not (d / store.CLAIM).exists()
+    m = store.read_manifest(rid)
+    assert (m["status"], m["contract"]["sha256"]) == ("planned", new)
+    [skip] = rep["skipped"]
+    assert skip["run_id"] == busy
+    assert skip["why"].startswith("a start holds its start claim, so it is left as it is")
+    assert "Slurm job 111" in skip["why"]
+    assert store.read_manifest(busy)["contract"]["sha256"] == old
 
 
 def test_a_contract_reinstall_needs_a_reason():

@@ -310,7 +310,15 @@ block in `config.py` with a comment naming the build, and keep edits to
   earlier pass whose verdict names another contract. The CLI prints each
   verdict. (d) It rebuilds the index after the verdicts, with the smoke
   runs if the old index had them. Running it again after a part-way apply
-  finishes the job.
+  finishes the job. Stop every worker first (round 14 item 3): `--apply`
+  also refuses while the launcher's queue under the store holds a claimed
+  run (`queue/claimed/<job>/<run_id>.json`, a path check, no launcher
+  import). A run that is not complete may start, so its re-stamp holds its
+  start claim (`_start_claim`, the new role `restamp` in
+  `store.CLAIM_ROLES`): a training's link that starts meanwhile is RunBusy,
+  and a link that holds the claim first wins and the run is skipped. A
+  protocol driver's move to running takes no start claim, so the claimed-
+  queue check and stopping the workers are what keep a protocol start out.
 - A refused protocol start is logged and counted (round 13 item 8). When a
   check refuses a planned protocol run's move to running (a StoreError
   other than RunBusy, or a ContractError, from set_status: the parent file
