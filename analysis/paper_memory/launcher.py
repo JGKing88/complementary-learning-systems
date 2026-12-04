@@ -1123,13 +1123,34 @@ def _decode_parent_config_problem(spec: RunSpec, cfg: Mapping, dp) -> str | None
             f"that {parent} recorded (fork it with --load_checkpoint {path})")
 
 
+def _contract_problem(run_id: str, ckind: str | None, config: Mapping) -> str | None:
+    """The contract check store.plan_run makes of a new run with a contract
+    kind (the kind's stage, then ``contract.check``), made before pm plan
+    writes anything: found only at plan_run, a refusal of a later run left
+    the earlier ones planned, and a ContractError came out as a traceback
+    (B7 round 15, gate G1)."""
+    if ckind is None:
+        return None
+    rid = store.parse_run_id(run_id)
+    stage = (contract.load()["kinds"].get(ckind) or {}).get("stage")
+    want = {"training": "train", "protocol": "protocol"}.get(rid.shape)
+    if stage != want:
+        return f"{run_id}: contract kind {ckind!r} is not a {rid.shape} kind"
+    try:
+        contract.check(ckind, rid.arm, config, run_model=store.model_family(rid.model))
+    except contract.ContractError as exc:
+        return f"{run_id}: {exc}"
+    return None
+
+
 def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
     prof = check_profile(spec)
     m = store.read_manifest(spec.run_id) if store.manifest_path(spec.run_id).exists() else None
     if spec.shape == "training":
         dp = decode_parent(spec) if m is None else None
         cfg = build_training_config(spec.entry, fresh_argv(spec, prof), code_dir)
-        bad = _decode_parent_config_problem(spec, cfg, dp)
+        bad = _decode_parent_config_problem(spec, cfg, dp) or (
+            _contract_problem(spec.run_id, spec.contract_kind, cfg) if m is None else None)
         if bad:
             raise LaunchError(bad)
         fields = {"config": cfg, "contract_kind": spec.contract_kind,
@@ -1168,6 +1189,10 @@ def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
         raise LaunchError(f"{spec.run_id}: planned with config hash {m['config_hash'][:12]}, "
                           f"the driver now builds {chash[:12]}; a different config needs "
                           "a different run id")
+    bad = (_contract_problem(spec.run_id, fields.get("contract_kind"), fields["config"])
+           if m is None else None)
+    if bad:
+        raise LaunchError(bad)
     rec = queue_record(spec, chash)
     q, old = _read_queue_file(spec.run_id)
     if q is not None:
@@ -1218,7 +1243,7 @@ def _plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike,
         for spec in specs:
             try:
                 prepared.append(_prepare(spec, code_dir, plans))
-            except (LaunchError, store.StoreError) as exc:
+            except (LaunchError, store.StoreError, contract.ContractError) as exc:
                 problems.append(str(exc))
     if problems:
         out(f"pm plan {t['tranche']}: refused, nothing written")
@@ -1229,7 +1254,15 @@ def _plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike,
     for p in prepared:
         s = p.spec
         if p.manifest is None:
-            store.plan_run(s.run_id, s.kind, p.fields)
+            try:
+                store.plan_run(s.run_id, s.kind, p.fields)
+            except (store.StoreError, contract.ContractError, ValueError) as exc:
+                # A check of plan_run's that _prepare does not make. The runs
+                # above are planned already; say so rather than end in a
+                # traceback.
+                out(f"pm plan {t['tranche']}: refused {s.run_id} while writing, after "
+                    f"{counts['planned']} runs were planned (listed above): {exc}")
+                return 1
             counts["planned"] += 1
             out(f"planned    {s.run_id}")
         else:
