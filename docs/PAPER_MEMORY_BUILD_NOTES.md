@@ -237,11 +237,27 @@ block in `config.py` with a comment naming the build, and keep edits to
   train_navigate's except block records the cause unchanged and
   train_navigate.py did not change. B6's driver records `signal` for
   SIGTERM and SIGINT and `protocol.end_cause_of(exc)` otherwise (ParentChanged
-  is `parent_changed`, any other ProtocolError `refused`). A parent_changed
-  run is not superseded (the store records the new file's sha256 at the
-  move), so a re-plan of it counts toward RESUBMIT_LIMIT, unlike a
-  superseded re-plan. The store's own ends: ParentRetired at the
-  move to complete and at a fork's next link are `parent_retired`.
+  is `parent_changed`, any other ProtocolError `refused`). The same
+  rewrite seen at the move to running itself has the same cause since
+  round 14 item 10: `_record_parent_sha` raises `store.ParentChanged` when
+  the file's sha256 is not the one its parent training recorded, or not the
+  one it had at the run's first start, or the parent recorded the file again
+  since; `store.end_cause_of` maps it to `parent_changed`, and the driver's
+  `_stop` ends the planned run failed with that cause at once (it was a
+  counted refusal, cause `refused`, before). The rerun rule is the same at
+  both moments: `pm plan --rerun`, whose plan check compares the file with
+  the parent's record again, so a file that stays changed (a registered
+  file edited after registration) refuses the re-plan instead of looping. A
+  file the parent records no sha256 for, a missing file and a superseded
+  parent stay `refused`: a run waiting for its parent's record (B7's
+  PARENT_WAITS) stays planned. A fork's refusals at its move to running
+  (`_record_fork`) are all still `refused`, and a file retired or recorded
+  again during a run is `parent_retired` at the move to complete.
+  A parent_changed run is not superseded (the store records the new file's
+  sha256 at the move), so a re-plan of it counts toward RESUBMIT_LIMIT,
+  unlike a superseded re-plan. The store's own ends:
+  ParentRetired at the move to complete and at a fork's next link are
+  `parent_retired`.
 - B6's driver ignores every SIGTERM after the first (round 13 item 4).
   `protocol._sigterm_handler` replaces `_on_sigterm`: the first SIGTERM
   raises `_Killed`, and any later one, or any signal once the driver has

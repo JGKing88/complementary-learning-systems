@@ -760,7 +760,9 @@ def test_the_parents_status_and_file_decide_what_may_be_read():
     Path(ck).write_bytes(b"retrained")
     v = store.validate(at16, write=False)
     assert any("which it had when the run started" in p for p in v.problems), v.problems
-    with pytest.raises(store.StoreError, match="which it had when the run first started"):
+    with pytest.raises(store.ParentChanged,                       # round 14 item 10
+                       match="which it had when the run first started; it was written "
+                       r"again, so the run ends failed \(cause parent_changed\)"):
         store.set_status(at16, "running", job="8")
     Path(ck).unlink()
     v = store.validate(at16, write=False)
@@ -2664,8 +2666,8 @@ def test_a_protocol_run_reads_only_the_checkpoint_its_parent_recorded(tmp_path):
     changed = re.escape(f"which its training {rid} recorded")
     with pytest.raises(store.StoreError, match=changed):
         store.plan_run(p1, "protocol", fields(1))
-    with pytest.raises(store.StoreError, match=re.escape(f"but its training {rid} recorded "
-                                                         f"{recorded}")):
+    with pytest.raises(store.ParentChanged, match=re.escape(  # round 14 item 10
+            f"but its training {rid} recorded {recorded}; it was written again")):
         store.set_status(p0, "running", job="1")
     assert store.read_manifest(p0)["status"] == "planned"
     assert any(re.search(changed, x) for x in store.validate(p0, write=False).problems)
@@ -4946,13 +4948,15 @@ def test_every_end_records_a_cause_from_a_fixed_set():
 
 def test_end_cause_of_maps_an_error_to_its_cause():
     """end_cause_of: no error is signal for killed and raised for failed;
-    KeyboardInterrupt signal; ParentRetired parent_retired;
+    KeyboardInterrupt signal; ParentRetired parent_retired; ParentChanged
+    parent_changed (round 14 item 10);
     RetiredRenameFailed retired_rename; any other StoreError, a
     ContractError and a SystemExit with a code or message refused; a
     SystemExit 0 or None, and any other error, raised."""
     cases = [(None, "killed", "signal"), (None, "failed", "raised"),
              (KeyboardInterrupt(), "killed", "signal"),
              (store.ParentRetired("p"), "failed", "parent_retired"),
+             (store.ParentChanged("p"), "failed", "parent_changed"),
              (store.RetiredRenameFailed("r"), "failed", "retired_rename"),
              (store.StoreError("s"), "failed", "refused"),
              (store.DependentsExist("d", []), "failed", "refused"),
