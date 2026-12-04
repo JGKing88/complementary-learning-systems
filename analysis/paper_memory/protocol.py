@@ -1053,19 +1053,38 @@ def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
     return store.end_cause_of(exc, status)
 
 
-def _stop(d, status: str, reason: str, env_steps: int, cause: str) -> None:
+def _stop(d, status: str, reason: str, env_steps: int, cause: str,
+          exc: BaseException | None = None) -> None:
     """Mark a running run that has not finished failed or killed, with its
-    ``cause`` (store.END_CAUSES). A run still
-    planned stays planned: its move to running raised (the store refused the
-    parent's file, store.ParentRetired, or another StoreError) or was
-    interrupted, so nothing ran and nothing is counted against it, and B7's
-    PARENT_WAITS keeps it in todo/. Anything else was decided already."""
+    ``cause`` (store.END_CAUSES). A run still planned did not start: its
+    move to running raised or was interrupted, so nothing ran. If a check
+    refused the move (``exc`` a StoreError or ContractError, cause
+    ``refused``, not RunBusy), the refusal is logged in the history
+    (``store.refuse_start``) and counted, and the run stays planned for the
+    next start until START_REFUSALS refusals came in a row; the next one
+    ends it failed with cause ``refused``. An interrupted or busy start, or
+    any other error, leaves it planned with nothing logged. Anything else
+    was decided already."""
     now = store.read_manifest(d)["status"]
     if now == "running":
         store.set_status(d, status, reason=reason[:2000], env_steps=env_steps, cause=cause)
     elif now == "planned":
-        print(f"protocol: {d.name} did not start and stays planned: "
-              f"{reason.splitlines()[0][:300]}", file=sys.stderr, flush=True)
+        first = reason.splitlines()[0][:300]
+        if cause == "refused" and not isinstance(exc, store.RunBusy):
+            try:
+                after = store.refuse_start(d, reason, job=os.environ.get("SLURM_JOB_ID"))
+            except (store.StoreError, OSError) as log_exc:
+                print(f"protocol: {d.name} did not start ({first}), and its refusal could "
+                      f"not be logged: {log_exc}", file=sys.stderr, flush=True)
+                return
+            if after["status"] == "failed":
+                print(f"protocol: {d.name} did not start and ended failed: "
+                      f"{after['reason'][:300]}", file=sys.stderr, flush=True)
+                return
+            first = (f"{first} (refusal {store.start_refusals(after)} of "
+                     f"{store.START_REFUSALS} in a row)")
+        print(f"protocol: {d.name} did not start and stays planned: {first}",
+              file=sys.stderr, flush=True)
 
 
 def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
@@ -1090,7 +1109,9 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     (``Adapter.run_record``) and both records, and marks it complete. An
     error marks it failed, and SIGTERM or SIGINT marks it killed, with the
     reason and the cause (``signal``, or ``end_cause_of`` the error); a run
-    whose move to running itself raised stays planned (``_stop``).
+    whose move to running itself raised stays planned (``_stop``), and a
+    refused move is logged and counted (``store.refuse_start``: the run ends
+    failed, cause ``refused``, at the refusal after START_REFUSALS in a row).
 
     ``loaded_sha256`` is the sha256 of the parent file the adapter's weights
     came from (``AgentHashModel.checkpoint_sha256``). After the move to
@@ -1190,7 +1211,7 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     except BaseException as exc:
         stopping["ending"] = True
         reason = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc()[-1500:]
-        _stop(d, "failed", reason, state["env_steps"], end_cause_of(exc))
+        _stop(d, "failed", reason, state["env_steps"], end_cause_of(exc), exc)
         raise
     finally:
         signal.signal(signal.SIGTERM, old_handler)

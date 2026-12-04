@@ -753,7 +753,9 @@ KILL_LIMIT = 6
 #                   the trainer stopped before its finish without one.
 #   refused         a check refused the run after it was planned: a store or
 #                   contract check, the parent file written again after the
-#                   load, a preflight's SystemExit with its message.
+#                   load, a preflight's SystemExit with its message, or a
+#                   protocol run's move to running refused START_REFUSALS
+#                   times in a row and once more (refuse_start).
 #   parent_retired  its parent retired the checkpoint it read, or is itself
 #                   superseded (ParentRetired).
 #   retired_rename  a training's start could not rename a retired file, or
@@ -2492,6 +2494,60 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
                          "retired_rename_refused": n + 1})
     atomic_write_json(d / MANIFEST, m)
     raise RetiredFileBusy(f"{rid}: {why}") from exc
+
+
+# Round 13 item 8: a planned protocol run whose move to running a check
+# refuses (a StoreError other than RunBusy from set_status, such as a parent
+# file that is not the one its training recorded) stays planned for the next
+# start to try again, and B6's driver logs each refusal (refuse_start). Once
+# START_REFUSALS came in a row, the next one ends the run failed with cause
+# "refused"; only a person plans it again (`pm plan --rerun`).
+START_REFUSALS = 3
+
+
+def start_refusals(m: Mapping) -> int:
+    """How many starts in a row the store refused at the end of ``m``'s
+    history (entries with ``start_refused``, ``refuse_start``); 0 after any
+    other entry."""
+    n = 0
+    for e in reversed(m.get("history") or []):
+        if "start_refused" not in e:
+            break
+        n += 1
+    return n
+
+
+def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) -> dict:
+    """Log that planned protocol run ``run``'s move to running was refused
+    (``reason``, the refusal's message) and return the manifest. The
+    history gains an entry at planned with ``start_refused``, the count of
+    refusals in a row (``start_refusals``), and the run is left planned. A
+    refusal after START_REFUSALS in a row moves it to failed instead, with
+    cause ``refused`` and the reason naming the count. StoreError for a run
+    that is not a planned protocol run, or an empty reason."""
+    if not (isinstance(reason, str) and reason.strip()):
+        raise StoreError(f"{run}: a refused start needs the refusal's message")
+    d = run_path(run)
+    m = read_manifest(d)
+    rid = m["run_id"]
+    if m["status"] != "planned" or shape_of(m) != "protocol":
+        raise StoreError(f"{rid} is a {m['status']} {shape_of(m)} run; only a planned "
+                         "protocol run's refused start is logged")
+    n = start_refusals(m)
+    what = reason.strip()[:2000]
+    if n >= START_REFUSALS:
+        return set_status(d, "failed", job=job, cause="refused", reason=(
+            f"its move to running was refused {n + 1} times in a row (START_REFUSALS = "
+            f"{START_REFUSALS}); the run fails, and a person plans it again (`pm plan "
+            f"--rerun {rid} --reason TEXT`). The last refusal: {what}"))
+    m["history"].append({
+        "status": "planned", "time": now_iso(), "job": str(job) if job else None,
+        "env_steps": None, "start_refused": n + 1,
+        "reason": (f"a start was refused: {what}; the run is left planned for the next "
+                   f"start to try again (refusal {n + 1} of {START_REFUSALS} in a row "
+                   "before a refusal fails the run)")})
+    atomic_write_json(d / MANIFEST, m)
+    return m
 
 
 def _failure_of(m: Mapping) -> dict:
