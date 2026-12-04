@@ -62,6 +62,7 @@ class FakeSlurm:
 
     def __init__(self):
         self.calls: list[tuple[list[str], str | None]] = []
+        self.timeouts: list[tuple[list[str], float]] = []      # each call's timeout
         self.jobs: dict[str, tuple[str, str]] = {}
         self.next = 5000
         self.fail_squeue = False
@@ -101,6 +102,7 @@ class FakeSlurm:
 
     def __call__(self, cmd, input=None, timeout=120):
         self.calls.append((list(cmd), input))
+        self.timeouts.append((list(cmd), timeout))
         if cmd[0] == "sbatch":
             self.next += 1
             jid = str(self.next)
@@ -341,6 +343,16 @@ def test_expand_smoke_method_grid_and_store_checkpoint(ckpt):
     ({"training": "T4-ictx-gru512-xi-s42", "entry": "my.trainer"}, "paper training runs"),
     ({"training": "T4-ictx-gru512-xi-s42", "hidden": 512}, "unknown keys"),
     ({"training": "smoke--T4-ictx-gru512-xi-s42"}, "smoke: true adds it"),
+    ({"training": "T4-ictx-gru512-xi-s42", "env": {"PM_ROOT": "/x"}},
+     r"\['PM_ROOT'\] are not variables a tranche sets"),
+    ({"training": "T4-ictx-gru512-xi-s42", "env": ["PYTORCH_CUDA_ALLOC_CONF=x"]},
+     "env must map variable names to values"),
+    ({"training": "T4-ictx-gru512-xi-s42", "env": {"PYTORCH_CUDA_ALLOC_CONF": True}},
+     "must be a one-line string"),
+    ({"training": "T4-ictx-gru512-xi-s42", "env": {"PYTORCH_CUDA_ALLOC_CONF": " "}},
+     "must be a one-line string"),
+    ({"training": "T4-ictx-gru512-xi-s42", "env": {"PYTORCH_CUDA_ALLOC_CONF": "a\nb"}},
+     "must be a one-line string"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "arm": "xi", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "not the pretraining's arm"),
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "model": "meta", "schedules": [10],
@@ -1452,6 +1464,56 @@ def test_dry_run_prints_sbatch_and_submits_nothing(tmp_path, ckpt, slurm):
     assert _store_bytes() == before
 
 
+ALLOC = "expandable_segments:True"
+
+
+def test_a_trainings_env_reaches_its_trainer_in_every_link(tmp_path, slurm, monkeypatch,
+                                                           capsys):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    tp = _tranche(tmp_path, [_training(env={"PYTORCH_CUDA_ALLOC_CONF": ALLOC})])
+    assert launcher.plan(tp, out=_quiet) == 0
+    assert launcher.read_training_spec(RID)["env"] == {"PYTORCH_CUDA_ALLOC_CONF": ALLOC}
+    rc, lines = _launch(tp, dry_run=True)
+    assert rc == 0 and any(f"would run PYTORCH_CUDA_ALLOC_CONF={ALLOC} python -m" in ln
+                           for ln in lines)
+    rc, _ = _launch(tp)
+    batch = _only_batch()
+    capsys.readouterr()
+    assert _link(slurm, monkeypatch, batch) == 0
+    assert _link(slurm, monkeypatch, batch) == 0
+    got = [ln for ln in capsys.readouterr().out.splitlines()
+           if ln.startswith("fake trainer: PYTORCH_CUDA_ALLOC_CONF=")]
+    assert got == [f"fake trainer: PYTORCH_CUDA_ALLOC_CONF={ALLOC}"] * 2   # fresh, continue
+    starts = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"]
+    assert [(e["mode"], e["env"]) for e in starts] == [
+        ("fresh", {"PYTORCH_CUDA_ALLOC_CONF": ALLOC}),
+        ("continue", {"PYTORCH_CUDA_ALLOC_CONF": ALLOC})]
+    assert store.read_manifest(RID)["status"] == "complete"
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ      # the launcher's own is unchanged
+    # The env is part of the plan: a tranche that drops it differs from it.
+    tp2 = _tranche(tmp_path, [_training()])
+    lines = []
+    assert launcher.plan(tp2, out=lines.append) == 1
+    assert any("planned differently" in ln and
+               f"env ({{'PYTORCH_CUDA_ALLOC_CONF': '{ALLOC}'}} -> None)" in ln for ln in lines)
+
+
+def test_a_training_without_env_keeps_the_record_it_had(tmp_path, slurm, monkeypatch,
+                                                         capsys):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    rec = launcher.read_training_spec(RID)
+    assert set(rec) == {"run_id", "tranche", "profile", "entry", "args", "contract_kind",
+                        "method", "note"}
+    rc, _ = _launch(tp)
+    capsys.readouterr()
+    assert _link(slurm, monkeypatch, _only_batch()) == 0
+    assert "fake trainer: PYTORCH_CUDA_ALLOC_CONF=None" in capsys.readouterr().out
+    start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
+    assert "env" not in start
+
+
 def test_launch_refuses_smoke_mismatch_and_unplanned_runs(tmp_path, ckpt, slurm):
     tp = _tranche(tmp_path, [_training()])
     with pytest.raises(launcher.LaunchError, match="not planned"):
@@ -1706,7 +1768,10 @@ def test_a_driver_that_refuses_a_killed_run_does_not_cycle(tmp_path, ckpt, slurm
 
 def test_a_run_stopped_at_the_time_limit_three_times_fails(tmp_path, ckpt, slurm):
     """Item 11: time-limit stops count with the crashes; the third marks the
-    run failed (longer than a worker's time limit) before it is stopped."""
+    run failed (longer than a worker's time limit) before it is stopped.
+    Round 15: its cause is refused (a worker's refusal, so a watchdog that
+    resubmits by cause leaves it alone), which _finish reads as outcome
+    refused, and its reason counts the time-limit stops alone."""
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0],
                          driver_args=["--fake-seconds", "120"], name="B7-long")
     outcomes = []
@@ -1714,11 +1779,14 @@ def test_a_run_stopped_at_the_time_limit_three_times_fails(tmp_path, ckpt, slurm
         w = _worker("B7-long", k=1, job=f"81{i}", end_in=14.0, margin=3.0)
         assert w.run() == 0
         outcomes.append(w.records[0]["outcome"])
-    assert outcomes == ["timed_out", "timed_out", "failed"]
+    assert outcomes == ["timed_out", "timed_out", "refused"]
     m = store.read_manifest(ids[0])
     assert m["status"] == "failed" and m["reason"].startswith(launcher.TOO_LONG)
+    assert store.end_cause(m) == "refused"
+    assert "reached the time limit of a worker job 3 times (the last 812)" in m["reason"]
+    assert "(2 before this stop)" in m["reason"]
     rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
-    assert rec["crashes"] == 2 and rec["attempts"] == 3 and rec["outcome"] == "failed"
+    assert rec["crashes"] == 2 and rec["attempts"] == 3 and rec["outcome"] == "refused"
 
 
 def test_an_error_in_the_worker_loop_stops_its_drivers_and_returns_claims(tmp_path, ckpt,
@@ -3022,6 +3090,11 @@ def test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced
         signal.signal(signal.SIGTERM, original)
     assert errors == []
     assert not [c for c, _ in slurm.calls if c[0] == "squeue" and "%e" in c]
+    # Round 15: the squeue after each SIGTERM waits SIGTERM_SQUEUE_TIMEOUT_S
+    # (inside KillWait), the one at each link's start the default.
+    limits = [t for c, t in slurm.timeouts if c[0] == "squeue" and "%S|%l" in c]
+    assert launcher.SIGTERM_SQUEUE_TIMEOUT_S == 10.0
+    assert sorted(limits) == [launcher.SIGTERM_SQUEUE_TIMEOUT_S] * 4 + [120] * 4
     ev = launcher.chain_events(RID)
     ends = [e for e in ev if e["event"] == "link_end"]
     assert [e["outcome"] for e in ends] == ["time_limit", "unclear", "unclear", "time_limit"]
@@ -3107,7 +3180,7 @@ def test_every_ending_status_change_names_its_cause():
         k, b = _missing_causes(p.read_text(), p.name)
         n, bad = n + k, bad + b
     assert bad == []
-    assert n >= 10                      # 6 in the launcher, 4 in the fake driver
+    assert n >= 9                       # 5 in the launcher, 4 in the fake driver
     # The check itself catches a missing cause, a cause outside END_CAUSES and
     # a status that is not a literal.
     src = ("store.set_status(r, 'killed', reason='x')\n"
@@ -3195,8 +3268,11 @@ def test_a_refused_end_is_never_silent(tmp_path, ckpt, slurm, monkeypatch, capsy
     """B7 round 14: when the store refuses an end the launcher records (a
     driver that died, a run found running with its job gone, a returned
     claim), the run is not left looking fine. The message goes on stderr and
-    with the queue file: in its history for a returned claim, and in done/
-    with outcome end_not_recorded for a person otherwise."""
+    with the queue file. Round 15: a refusal at a driver's end and at a
+    returned claim sends the file back to todo/ (the first with the end the
+    worker meant to record); the next worker tries again, and a refusal
+    there leaves the file in done/ with outcome end_not_recorded for a
+    person."""
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1, 2], name="B7-loud",
                          driver_args=["--fake-mode", "crash"])
     real = store.set_status
@@ -3213,13 +3289,19 @@ def test_a_refused_end_is_never_silent(tmp_path, ckpt, slurm, monkeypatch, capsy
     w.skip.update(ids[1:])
     assert w.run() == 0
     assert [(r["outcome"], r["to"]) for r in w.records] == [
-        (launcher.END_NOT_RECORDED, "done")]
+        (launcher.END_NOT_RECORDED, "todo")]
     assert store.read_manifest(ids[0])["status"] == "running"
-    rec = json.loads((launcher.done_dir() / f"{ids[0]}.json").read_text())
+    rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
     ended = rec["history"][-1]
     assert ended["event"] == "ended" and rec["outcome"] == launcher.END_NOT_RECORDED
     assert f"could not mark {ids[0]} killed (cause signal;" in ended[launcher.END_NOT_RECORDED]
     assert "refused (test)" in ended[launcher.END_NOT_RECORDED]
+    pending = ended[launcher.PENDING_END]
+    assert {k: pending[k] for k in ("status", "cause", "job", "to", "outcome")} == {
+        "status": "killed", "cause": "signal", "job": "900", "to": "todo",
+        "outcome": "crashed"}
+    assert rec["crashes"] == 1                                # the crash still counts
+    assert launcher._pending_end(rec) == pending
     assert f"pm queue: could not mark {ids[0]} killed" in capsys.readouterr().err
     # A returned claim: the run stays running and the file says why.
     real(ids[1], "running", job="111")
@@ -3230,19 +3312,116 @@ def test_a_refused_end_is_never_silent(tmp_path, ckpt, slurm, monkeypatch, capsy
     assert f"could not mark {ids[1]} killed (cause lost;" in \
         rec["history"][-1][launcher.END_NOT_RECORDED]
     assert store.read_manifest(ids[1])["status"] == "running"
-    # The next worker finds it running with its job gone, is refused again,
-    # and leaves it in done/ rather than start a second driver.
+    # The next worker finds both running with their jobs gone, is refused
+    # again, and leaves them in done/ rather than start a second driver; for
+    # ids[0] it tried the end worker 900 meant to record.
     w = _worker("B7-loud", job="901", k=1)
     w.skip.add(ids[2])
     assert w.run() == 0 and w.records == []
-    rec = json.loads((launcher.done_dir() / f"{ids[1]}.json").read_text())
-    assert rec["outcome"] == launcher.END_NOT_RECORDED
-    assert rec["history"][-1]["event"] == launcher.END_NOT_RECORDED
-    assert "refused (test)" in rec["history"][-1]["why"]
-    assert store.read_manifest(ids[1])["status"] == "running"
+    for rid, what in ((ids[0], "killed (cause signal; the driver died with exit"),
+                      (ids[1], "killed (cause lost; found running in the queue")):
+        rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+        assert rec["outcome"] == launcher.END_NOT_RECORDED
+        assert rec["history"][-1]["event"] == launcher.END_NOT_RECORDED
+        assert f"could not mark {rid} {what}" in rec["history"][-1]["why"]
+        assert "refused (test)" in rec["history"][-1]["why"]
+        assert store.read_manifest(rid)["status"] == "running"
+    assert "recorded by pm worker 901: worker 900 could not" in json.loads(
+        (launcher.done_dir() / f"{ids[0]}.json").read_text())["history"][-1]["why"]
     assert "pm queue: could not mark" in capsys.readouterr().err
     # With the store accepting it, the end records the cause it names.
     monkeypatch.setattr(store, "set_status", real)
     assert launcher.set_stopped(ids[1], "killed", "found running (test)", "lost") is None
     m = store.read_manifest(ids[1])
     assert m["status"] == "killed" and store.end_cause(m) == "lost"
+
+
+# ---------------------------------------------------------------------------
+# B7 round 15: a refused end goes back to todo with the end it meant to
+# record; TOO_LONG's cause and count; squeue's timeout after a SIGTERM
+# ---------------------------------------------------------------------------
+
+def test_the_next_worker_records_the_end_a_refused_worker_meant_to(tmp_path, ckpt, slurm,
+                                                                   monkeypatch):
+    """A worker whose store refused a driver's end (a transient NFS error)
+    sends the queue file to todo/ with that end (PENDING_END). The next
+    worker that finds the run running with the first job gone records that
+    end, not a plain "found running": a killed run is then planned again and
+    runs (here the crash mode crashes again), and a failed one, or a last
+    allowed crash, goes to done/ as it would have."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B7-pend",
+                         driver_args=["--fake-mode", "crash"])
+    real = store.set_status
+
+    def refuse(run, status, *a, **k):
+        if status in ("failed", "killed"):
+            raise OSError("Stale file handle (test)")
+        return real(run, status, *a, **k)
+
+    monkeypatch.setattr(store, "set_status", refuse)
+    w = _worker("B7-pend", job="920", k=1)
+    w.skip.add(ids[1])
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == [
+        (launcher.END_NOT_RECORDED, "todo")]
+    monkeypatch.setattr(store, "set_status", real)
+    # ids[1]: a driver that exited 1 without an end, its failed end refused.
+    real(ids[1], "running", job="950")
+    path = launcher.todo_dir() / f"{ids[1]}.json"
+    rec = json.loads(path.read_text())
+    rec["history"] += [
+        {"event": "claimed", "time": store.now_iso(), "job": "950"},
+        {"event": "ended", "time": store.now_iso(), "job": "950", "rc": 1,
+         "outcome": launcher.END_NOT_RECORDED, launcher.END_NOT_RECORDED: "refused (test)",
+         launcher.PENDING_END: {"status": "failed", "cause": "lost", "job": "950",
+                                "reason": "the driver exited 1 without recording an end",
+                                "to": "done", "outcome": "failed"}}]
+    path.write_text(json.dumps(rec))
+    w = _worker("B7-pend", job="921", k=1)
+    assert w.run() == 0
+    assert [(r["run_id"], r["outcome"], r["to"]) for r in w.records] == [
+        (ids[0], "crashed", "todo")]
+    m = store.read_manifest(ids[0])
+    first = [h for h in m["history"] if h["status"] == "killed"][0]
+    assert first["cause"] == "signal" and first["reason"].startswith(
+        "the driver died with exit -9 (signal or kill) under worker job 920 (recorded by "
+        "pm worker 921: worker 920 could not)")
+    rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
+    events = [e["event"] for e in rec["history"]]
+    assert events[-4:] == [launcher.END_RECORDED, "planned_again", "claimed", "ended"]
+    assert rec["crashes"] == 2
+    m = store.read_manifest(ids[1])
+    assert m["status"] == "failed" and store.end_cause(m) == "lost"
+    assert "(recorded by pm worker 921: worker 950 could not)" in m["reason"]
+    rec = json.loads((launcher.done_dir() / f"{ids[1]}.json").read_text())
+    assert rec["outcome"] == "failed" and rec["history"][-1]["event"] == launcher.END_RECORDED
+
+
+def test_a_pending_end_is_read_only_until_the_file_is_claimed_again():
+    pend = {"status": "killed", "cause": "signal", "reason": "r", "job": "1", "to": "todo",
+            "outcome": "crashed"}
+    ended = {"event": "ended", launcher.PENDING_END: pend}
+    assert launcher._pending_end({"history": [ended]}) == pend
+    assert launcher._pending_end({"history": [ended, {"event": "returned"}]}) == pend
+    for later in ("claimed", launcher.END_RECORDED):
+        assert launcher._pending_end({"history": [ended, {"event": later}]}) is None
+    assert launcher._pending_end({"history": [{"event": "ended", "outcome": "killed"}]}) is None
+    assert launcher._pending_end({}) is None
+
+
+def test_too_longs_reason_counts_the_time_limit_stops_alone(tmp_path, ckpt, slurm):
+    """One crash and one time-limit stop before: the reason says 2 time-limit
+    stops (with this one) and 2 earlier stops and crashes together, with
+    cause refused."""
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-too")
+    store.set_status(rid, "running", job="1")
+    rec = {"crashes": 2, "history": [{"event": "ended", "outcome": "crashed"},
+                                     {"event": "ended", "outcome": "timed_out"}]}
+    w = _worker("B7-too", job="930")
+    w._mark_too_long(launcher._Child(rid, None, None, Path("x"), rec, time.time()))
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "refused"
+    assert m["reason"] == (
+        f"{launcher.TOO_LONG}: its driver reached the time limit of a worker job 2 times "
+        f"(the last 930), and a run is rerun at most {launcher.MAX_CRASHES} times after "
+        "time-limit stops and crashes together (2 before this stop)")
