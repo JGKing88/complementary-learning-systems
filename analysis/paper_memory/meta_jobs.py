@@ -118,7 +118,9 @@ def g1(checkpoint: str, *, arm: str, fresh: bool, stream: int, protocol_seed: in
             "steps_alive": int(sum(int(r.alive_mask.sum()) for r in rollouts)),
             "g1": rows_out,
             "max_replay_over_lr": max(r["replay_vs_b11"]["max_over_lr"] for r in rows_out),
-            "max_live_over_lr": max(r["live_vs_b11"]["max_over_lr"] for r in rows_out)}
+            "max_live_over_lr": max(r["live_vs_b11"]["max_over_lr"] for r in rows_out),
+            "max_b11_live_vs_b11_over_lr": max(r["b11_live_vs_b11"]["max_over_lr"]
+                                               for r in rows_out)}
 
 
 # ---------------------------------------------------------------------------
