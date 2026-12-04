@@ -297,7 +297,7 @@
       "learner": "dagger",
       "returns": false,
       "arms": ["xi-aided"],
-      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0 and Adam at lr 3e-4 (GRID_MLP_NAV_PLAN 7.6 stage 2; runbook 0.4, 12-03): ppo.lr is 3e-4, no warmup (ppo.lr_warmup_updates 0) or KL-adaptive multiplier (ppo.adaptive_kl null) changes it, and no stage of the schedule overrides it (no lr= in the canonical schedule). Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
+      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0 and Adam at lr 3e-4 (GRID_MLP_NAV_PLAN 7.6 stage 2; runbook 0.4, 12-03): ppo.lr is 3e-4, no warmup (ppo.lr_warmup_updates 0) or KL-adaptive multiplier (ppo.adaptive_kl null) changes it, and no stage of the schedule overrides it (no lr= in the schedule, with or without spaces before the =). Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
       "config": {
         "lifetime_order": "stream",
         "aux_disp_weight": 2.0,
@@ -306,7 +306,7 @@
         "ppo.lr": 0.0003,
         "ppo.lr_warmup_updates": 0,
         "ppo.adaptive_kl": null,
-        "schedule": {"pattern": "(?:(?!lr=).)*"}
+        "schedule": {"pattern": "(?:(?!lr\\s*=).)*"}
       },
       "pretraining": {
         "kind": "ictx-decode-pretrain",
