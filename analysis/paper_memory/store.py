@@ -4752,6 +4752,33 @@ def _queue_claims() -> list[str]:
     return sorted(p.relative_to(base).as_posix() for p in base.glob("*/*.json"))
 
 
+def _retired_dir_of(sha: str | None) -> Path | None:
+    """The newest ``contract/retired/<sha>_<UTC>/`` directory, or None."""
+    base = paths.contract_dir() / "retired"
+    if not sha or not base.is_dir():
+        return None
+    found = sorted(p for p in base.glob(f"{sha}_*") if p.is_dir())
+    return found[-1] if found else None
+
+
+def _retire_moves(pending: list[tuple[Path, str]]) -> list[tuple[str, str]]:
+    """(source, destination) for each contract file to retire, given with
+    the sha256 it belongs to: into ``contract/retired/<sha>_<UTC now>/``,
+    or into the newest directory for that sha256 when it holds none of
+    the files going there (an earlier apply that stopped between its two
+    renames moved the contract and left the hash file)."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest: dict[str, Path] = {}
+    for _, sha in pending:
+        if sha in dest:
+            continue
+        names = [f.name for f, s in pending if s == sha]
+        prev = _retired_dir_of(sha)
+        dest[sha] = (prev if prev is not None and not any((prev / n).exists() for n in names)
+                     else paths.contract_dir() / "retired" / f"{sha}_{stamp}")
+    return [(str(f), str(dest[sha] / f.name)) for f, sha in pending]
+
+
 def _restamp(d: Path, row: Mapping, before: Mapping, entry: Mapping,
              hook: "TrainingHook | None" = None) -> str | None:
     """Re-stamp run directory ``d`` (``reinstall_contract``'s ``row``,
@@ -4774,8 +4801,11 @@ def _restamp(d: Path, row: Mapping, before: Mapping, entry: Mapping,
                 "reinstall again")
     new = entry["new"]
     now["contract"] = dict(now["contract"], sha256=new)
+    # Where the contract it was planned under is kept: this pass's move, or
+    # an earlier pass's when this one finishes a part-way apply.
+    kept = _retired_dir_of(row["from"])
     stamp = {"from": row["from"], "to": new, "reason": entry["reason"], "by": entry["by"],
-             "time": entry["time"], "retired_to": entry["retired_to"],
+             "time": entry["time"], "retired_to": None if kept is None else str(kept),
              "config_check": row["check"]}
     if hook is not None and hook._claim_why:
         stamp["start_claim_taken_over"] = hook._claim_why
@@ -4807,7 +4837,11 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
 
     a. The installed contract_v1.json and its hash file move into
        ``contract/retired/<old sha256>_<UTC>/`` (never deleted), and
-       ``contract.install`` installs the tree's copy. The test-set registry
+       ``contract.install`` installs the tree's copy. A hash file that
+       names another sha256 moves too, even with no contract beside it
+       (an apply stopped between its two renames), into the directory its
+       contract went to (``_retire_moves``), so install never overwrites
+       it. The test-set registry
        is left alone; if the store's copy differs from git's it refuses
        (StoreError, naming the entries that differ) before anything moves.
     b. Every run whose manifest names another contract sha256 is checked
@@ -4856,7 +4890,10 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
     link that starts after them, but not a protocol driver that a worker
     starts, hence the first rule. Running it
     again after a part-way apply finishes the job: a contract already
-    installed is not moved, and runs already re-stamped are not touched.
+    installed is not moved, runs already re-stamped are not touched (but
+    validated if their verdict names the old contract), and each re-stamp's
+    ``retired_to`` is where the contract it was planned under is kept now
+    (``_retired_dir_of``), whichever pass moved it.
     An unreadable manifest is reported and left alone.
     """
     if not (isinstance(reason, str) and reason.strip()):
@@ -4870,14 +4907,19 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         raise StoreError(f"{diff}. reinstall leaves the registry alone, so it refuses; "
                          "reconcile the two copies first")
     old = file_sha256(inst) if inst.exists() else None
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    retired_dir = None
-    moves: list[tuple[str, str]] = []
+    held = hfile.read_text().split()[:1] if hfile.exists() else []
+    hsha = held[0] if held and re.fullmatch(r"[0-9a-f]{64}", held[0]) else None
+    pending: list[tuple[Path, str]] = []
     if old is not None and old != new:
-        retired_dir = paths.contract_dir() / "retired" / f"{old}_{stamp}"
-        moves = [(str(f), str(retired_dir / f.name)) for f in (inst, hfile) if f.exists()]
+        pending.append((inst, old))
+    if hfile.exists() and hsha != new:
+        # The installed copy's hash file, or one an apply left behind when it
+        # stopped between its two renames: retired too, never overwritten.
+        pending.append((hfile, hsha or old or "unknown"))
+    moves = _retire_moves(pending)
     report = {"apply": bool(apply), "reason": reason, "installed_sha256": old,
-              "new_sha256": new, "moves": moves, "install": old != new,
+              "hash_file_sha256": hsha, "new_sha256": new, "moves": moves,
+              "install": old != new or hsha != new,
               "restamped": [], "unchecked": [], "reruns": [], "running": [],
               "skipped": [], "unreadable": [], "current": 0, "validated": [],
               "index": None}
@@ -4926,8 +4968,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         os.rename(src, dst)
     contract.install()                  # writes only what is missing or not the tree's
-    entry = {"time": now_iso(), "by": _who(), "new": new, "reason": reason,
-             "retired_to": None if retired_dir is None else str(retired_dir)}
+    entry = {"time": now_iso(), "by": _who(), "new": new, "reason": reason}
     done: dict[str, list] = {"restamped": [], "unchecked": []}
     for row in [*report["restamped"], *report["unchecked"]]:
         d = paths.run_dir(row["run_id"])
