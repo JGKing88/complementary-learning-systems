@@ -969,6 +969,46 @@ def test_agenthash_model_load_hashes_the_bytes_it_loads(tmp_path, monkeypatch):
     assert src.checkpoint_sha256 is None                # built, not loaded
 
 
+def test_agenthash_model_load_hashes_the_bytes_it_loaded_not_a_later_read(tmp_path,
+                                                                           monkeypatch):
+    """Round 13 item 10: the file is written again between the read and the
+    hash (inside torch.load). The recorded sha256 is of the bytes the
+    weights came from, not of the file as it is after, so a load that
+    hashed a second read of the file fails here."""
+    import dataclasses
+
+    import analysis.continual.agenthash as continual_agenthash
+    from analysis.paper_memory import agenthash_adapter
+    from analysis.paper_memory.agenthash_adapter import AgentHashModel
+
+    src, other = fake_model(seed=3), fake_model(seed=4)
+    path = tmp_path / "navigate_final.pt"
+
+    def save(m):
+        torch.save({"config": dataclasses.asdict(m.cfg),
+                    "agent_state_dict": m.agent.state_dict()}, path)
+
+    save(src)
+    loaded_sha = contract.file_sha256(path)
+    real_load = torch.load
+
+    def load_then_rewrite(f, *a, **k):
+        out = real_load(f, *a, **k)
+        save(other)                                     # written again after the read
+        return out
+
+    monkeypatch.setattr(torch, "load", load_then_rewrite)
+    monkeypatch.setattr(continual_agenthash, "load_scaffold_cache",
+                        lambda vh, cache, cfg, mmap: setattr(vh, "encoded_Phi",
+                                                             src.vh.encoded_Phi))
+    monkeypatch.setattr(agenthash_adapter, "scaffold_cache_meta", lambda cache, cfg: {})
+    loaded = AgentHashModel.load(str(path), device="cpu", scaffold_cache=str(tmp_path))
+    assert contract.file_sha256(path) != loaded_sha     # the file changed
+    assert loaded.checkpoint_sha256 == loaded_sha
+    for k, v in src.agent.state_dict().items():
+        assert torch.equal(loaded.agent.state_dict()[k], v), k
+
+
 def test_execute_takes_only_protocol_shaped_ids(model, tmp_path):
     ck = tmp_path / "ck.pt"
     ck.write_bytes(b"x")
