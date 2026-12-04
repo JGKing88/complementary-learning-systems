@@ -1019,6 +1019,27 @@ def test_a_stopped_training_is_never_resubmitted_whatever_its_end(tmp_path, wslu
         info["reason"]
 
 
+def test_a_link_that_ended_stopped_stays_a_persons_after_the_lift(tmp_path, wslurm,
+                                                                 monkeypatch):
+    """pm stop's scancel failed while link 1 was pending: the link started,
+    read the stop and ended ``stopped`` before its trainer (run_link), so
+    the run stays planned. A person lifts the stop with nothing resumed:
+    only the link's outcome says it was their decision."""
+    batch = _chain(tmp_path)
+    _pass()
+    _stop_record_only()
+    assert _link(wslurm, monkeypatch, batch) == 3
+    wslurm.finish("5001", "FAILED", exit_code="3:0")
+    end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
+    assert end["outcome"] == launcher.STOPPED and store.read_manifest(RID)["status"] == "planned"
+    assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
+    for _ in range(3):
+        _pass()
+    assert not _events("person") and not _wd_submissions()
+    (info,) = [e for e in _events("info") if e.get("job") == "5001"]
+    assert "lifted since" in info["reason"] and "a person's decision" in info["action"]
+
+
 def test_a_stopped_runs_links_are_neither_widened_nor_cancelled(tmp_path, wslurm):
     """pm stop's scancel failed: its pending link is not widened, and once it
     runs, a stalled heartbeat cancels nothing. status.json lists the stop."""
@@ -2752,10 +2773,14 @@ def test_the_one_opt_out_reads_a_built_store_and_writes_nothing_there(
     assert paths.root() == built and json.loads((paths.root() / "kept.json").read_text()) == {}
     before = sorted(built.rglob("*"))
     mode = os.stat(built / "kept.json").st_mode
-    for write in (lambda: store.atomic_write_json(built / "new.json", {}),
-                  lambda: xi_tables.write_atomic(built / "t.npz", {}, {}),
-                  lambda: os.chmod(built / "kept.json", 0o444)):
-        with pytest.raises(pytest.fail.Exception, match="a write under the real roots"):
+    # Each is refused by its own wrapper, before a temporary file exists:
+    # the store's _atomic would otherwise make one there before its chmod.
+    for name, write in (("_atomic", lambda: store.atomic_write_json(built / "new.json", {})),
+                        ("write_atomic", lambda: xi_tables.write_atomic(built / "t.npz", {},
+                                                                         {})),
+                        ("chmod", lambda: os.chmod(built / "kept.json", 0o444))):
+        with pytest.raises(pytest.fail.Exception,
+                           match=rf"called {name}\(.*a write under the real roots"):
             write()
     assert sorted(built.rglob("*")) == before and os.stat(built / "kept.json").st_mode == mode
     store.atomic_write_json(tmp_path / "own.json", {})          # its own directory is free
