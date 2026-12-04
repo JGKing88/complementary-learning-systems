@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -391,6 +392,79 @@ def test_ppo_knobs_reach_the_update(model):
     assert np.allclose(seen[0].move_actions[0].norm(dim=-1).numpy(), 1.0, atol=1e-6)
 
 
+AGENTHASH_RUN = Path("/orcd/pool/003/jackking/cls_runs/agent_ckpts/"
+                     "navigate_embw_E4a95m2p_gseh_s42/run.json")
+
+
+def test_ppo_starts_at_agenthashs_settings_not_the_parents_optimizer():
+    """Runbook §7.4: PPO's knobs start at Agent-HaSH's run; the parent's ppo
+    block is its pretraining's optimizer. Discount and lambda stay the
+    parent's (the contract pins them)."""
+    cfg = small_cfg()
+    cfg.ppo = dataclasses.replace(cfg.ppo, lr=3e-4, clip_coef=0.2, ppo_epochs=4,
+                                  n_minibatches=1, target_kl=None, ent_coef=0.01)
+    spec = spec_for("ppo-naive", cfg=cfg)
+    assert {k: spec["ppo"][k] for k in IW.AGENTHASH_PPO} == IW.AGENTHASH_PPO
+    assert spec["ppo"]["gamma"] == cfg.ppo.gamma
+    assert spec["ppo"]["gae_lambda"] == cfg.ppo.gae_lambda
+    assert set(IW.AGENTHASH_PPO) == set(IW.PPO_FLAGS)
+    spec = spec_for("ppo-naive", cfg=cfg, args=["--ppo-clip", "0.3"])
+    assert spec["ppo"]["clip_coef"] == 0.3 and spec["ppo"]["lr"] == 1e-4
+    if AGENTHASH_RUN.exists():
+        run = json.loads(AGENTHASH_RUN.read_text())["config"]["ppo"]
+        assert {k: run[k] for k in IW.AGENTHASH_PPO} == IW.AGENTHASH_PPO
+
+
+class _CellEnv:
+    def __init__(self, cell, size=8):
+        self.current_location, self.size = np.array(cell), size
+
+
+def test_the_motion_summary_reads_a_wall_pin_as_train_navigate_does():
+    m = IW._Motion(2)
+    for _ in range(10):
+        # row 0 pushes into the west wall and barely moves; row 1 moves freely
+        m.moves([0, 1], [[-1.0, 0.0], [0.0, 1.0]], [[-0.05, 0.0], [0.0, 1.0]],
+                [_CellEnv((0, 4)), _CellEnv((4, 4))])
+    s = m.summary()
+    assert set(s) == set(IW.MOTION_FIELDS) and s["steps"] == 20
+    assert s["pin_frac"] == 0.5 and s["clip_frac"] == 0.5 and s["edge_frac"] == 0.5
+    assert s["realized_mag"] == pytest.approx((0.05 + 1.0) / 2)
+
+
+@pytest.mark.parametrize("token,args,keys", [
+    ("ppo-ewc", ["--method-args", "lam=100"],
+     {"approx_kl", "clip_frac", "move_entropy", "value_loss", "epochs_run"}),
+    ("ewc", ["--grid-config", "C_ewc_lam100"], {"clone_nll", "grad_norm"}),
+])
+@pytest.mark.parametrize("batched", [True, False])
+def test_the_learner_record_has_a_line_per_update_and_eval_batch(model, tmp_path, token,
+                                                                 args, keys, batched):
+    path = tmp_path / IW.LEARNER_LOG
+    spec = spec_for(token, args=args)
+    ad = IW.InWeightsAdapter(model, spec, stream=42, protocol_seed=0, log_path=path)
+    rec = P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0),
+                         batched=batched)
+    ad.close()
+    lines = [json.loads(s) for s in path.read_text().splitlines()]
+    assert lines == ad.log
+    store_lines = [x for x in lines if x["phase"] == P.PHASE_STORE]
+    eval_lines = [x for x in lines if x["phase"] != P.PHASE_STORE]
+    pu, be = rec["per_update"], rec["blockend"]
+    assert [x["steps"] for x in store_lines] == [int(s) for s in pu["store_steps"]]
+    # every move of every episode reaches the motion summary, capped or not
+    assert [x["motion"]["steps"] for x in store_lines] == [int(s) for s in pu["store_steps"]]
+    for x in store_lines:
+        assert x["learned"] and x["learner"] == spec["learner"] and keys <= set(x["stats"])
+    n_eval = sum(int(k) + 1 for k in pu["block"]) + (1 + 2) * P.BLOCKEND_EPISODES
+    assert sum(x["rows"] for x in eval_lines) == n_eval
+    if batched:
+        assert len(eval_lines) == len(pu["block"]) + 2
+    ev = sum(int(pu["eval_steps"][t, :int(k) + 1].sum()) for t, k in enumerate(pu["block"]))
+    ev += int(sum(be["steps"][k, :k + 1].sum() for k in range(2)))
+    assert sum(x["motion"]["steps"] for x in eval_lines) == ev
+
+
 # ---------------------------------------------------------------------------
 # Determinism
 # ---------------------------------------------------------------------------
@@ -744,6 +818,11 @@ def test_iw_run_loads_the_recorded_checkpoint_file(arm):
     rec = json.loads((paths.run_dir(rid) / "adapter.json").read_text())
     assert rec["record"]["checkpoint"] == f
     assert ("xi_tables" in rec["record"]) == (arm == "xi")
+    # the learner record: 6 store-allowed episodes and 6 + 3 evaluation batches
+    log = [json.loads(s) for s in
+           (paths.run_dir(rid) / IW.LEARNER_LOG).read_text().splitlines()]
+    assert sum(x["phase"] == P.PHASE_STORE for x in log) == 6 and len(log) == 15
+    assert store.validate(rid).valid
 
 
 def test_the_command_line_hands_the_driver_flags_through(monkeypatch):
