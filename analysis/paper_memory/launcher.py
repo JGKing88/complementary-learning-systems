@@ -172,6 +172,11 @@ class Profile:
     mem_gb: int | None = None
     exit_min: tuple[float, ...] = ()             # per link; the last value repeats
     resume_every: int | None = None
+    # The longest update measured for this type of training, in minutes (gate
+    # G2 fills it in from the pilots). Every exit_min must be at least
+    # 2 x this + 5 (``exit_floor``): the link must finish the update it is in
+    # and write its resume point before Slurm's limit.
+    update_min: float | None = None
     # Workers.
     k: int | None = None                         # runs at once per GPU (G2)
     mem_base_gb: int = 0
@@ -179,6 +184,11 @@ class Profile:
     claim_cutoff_min: float = 0.0                # no new claim with less time left
     exit_margin_min: float = 0.0                 # stop and return claims this early
     max_workers: int = 1
+
+    def exit_floor(self) -> float | None:
+        """The least exit margin a training profile may have, in minutes:
+        twice its longest measured update plus 5 (B7 round 12)."""
+        return None if self.update_min is None else 2.0 * float(self.update_min) + 5.0
 
     def exit_min_for(self, link: int) -> float | None:
         if not self.exit_min:
@@ -193,13 +203,24 @@ class Profile:
 
 
 TRAIN_PARTITIONS = ("ou_bcs_normal", "pi_fiete")     # runbook §8.2: non-preemptible
+# Runbook §8.2's worker partitions with its overflow, in one list until the
+# watchdog (B8) adds the overflow after an hour pending (coordinator, B7 round
+# 12). Workers requeue on preemption.
+WORKER_PARTITIONS = ("ou_bcs_low", "mit_preemptable", "mit_normal_gpu")
+# Partition time limits (sinfo -o "%P %l", 2026-12-03) that are shorter than
+# a profile could ask for; a profile's time_min must fit every partition it
+# lists (``profile_problems``).
+PARTITION_MAX_MIN = {"mit_normal_gpu": 360}
 
 PROFILES: dict[str, Profile] = {p.name: p for p in (
     Profile(
         name="train-ictx", role="train", partitions=TRAIN_PARTITIONS,
         time_min=330, gres="gpu:1", cpus=4, mem_gb=48,
-        exit_min=(15,), resume_every=2, min_time_min=60,
+        exit_min=(32,), resume_every=2, min_time_min=60, update_min=800 / 60,
         source=(
+            "update_min 13.3 (800 s): the longest in-context update measured, B16 at "
+            "width 2048 with the KL stop off (coordinator, B7 round 12; G2 replaces "
+            "it), so exit_min 32 = 2 x 13.3 + 5 rounded up. "
             "time: 5.5 h links (runbook §8.2). gres gpu:1, not gpu:a100:1: the "
             "coordinator's decision of 2026-12-02 (B7 round 2); each link_start event "
             "in the chain log records the GPU model and host the link got. The widths "
@@ -209,16 +230,17 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
             "busy on average, sacct TotalCPU/Elapsed of B13's jobs 31374327 "
             "(15:48/14:06) and 31383350 (38:24/20:56). mem: MaxRSS 27.4 GB (31374327, "
             "width 512, 10 arenas), 27.4 GB (31374328, width 2048), 27.8 GB "
-            "(31383350); 48 GB is 1.7 times that. exit_min 15 and resume_every 2: "
-            "B13's pilot command (smoke/pm_build/B13/pilot_cmd.sh); about 400 s per "
-            "update at 10 arenas (runbook §0.2), so 15 min covers an update and the "
-            "resume write, and a crash loses at most 2 updates")),
+            "(31383350); 48 GB is 1.7 times that. B13's pilot command "
+            "(smoke/pm_build/B13/pilot_cmd.sh) set exit_min 15 for about 400 s per "
+            "update at 10 arenas (runbook §0.2); B16's 800 s updates need the 32 above. "
+            "resume_every 2: a crash loses at most 2 updates")),
     Profile(
         name="train-iw", role="train", partitions=TRAIN_PARTITIONS,
         time_min=330, gres="gpu:1", cpus=4, mem_gb=48,
-        exit_min=(15,), resume_every=25, min_time_min=60,
+        exit_min=(15,), resume_every=25, min_time_min=60, update_min=16.3 / 60,
         source=(
-            "the in-weights agent is Agent-HaSH's controller (runbook D2), so "
+            "update_min 0.27 (16.3 s), so the exit floor is 5.5 min and exit_min 15 "
+            "keeps B13's value. The in-weights agent is Agent-HaSH's controller (runbook D2), so "
             "Agent-HaSH's measured training: 16.3 s per update on an A100, 10.6 to "
             "11.6 on an H100, 28 GB of RAM and one busy CPU (runbook §8.3). time: 5.5 "
             "h links (§8.2). gres gpu:1: the coordinator's decision of 2026-12-02 "
@@ -226,13 +248,15 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
             "times 28 GB. resume_every 25: at 16.3 s per update a crash loses at most "
             "6.8 min. G2 replaces these with the pretraining's own measurements")),
     Profile(
-        name="worker", role="worker", partitions=("ou_bcs_low",),
-        overflow=("mit_preemptable", "mit_normal_gpu"), requeue=True,
+        name="worker", role="worker", partitions=WORKER_PARTITIONS, requeue=True,
         time_min=240, gres="gpu:1", cpus=16, k=None,
         mem_base_gb=8, mem_per_run_gb=2, claim_cutoff_min=30, exit_margin_min=5,
         min_time_min=45, max_workers=64,
         source=(
-            "partitions, requeue, time up to 4 h and 8 to 16 CPUs: runbook §8.2; "
+            "partitions: ou_bcs_low with §8.2's overflow (mit_preemptable, "
+            "mit_normal_gpu) in one list until B8's watchdog adds the overflow itself "
+            "(coordinator, B7 round 12); 4 h fits mit_normal_gpu's 6 h limit. "
+            "requeue, time up to 4 h and 8 to 16 CPUs: runbook §8.2; "
             "max_workers 64: ou_bcs_low's cap of 64 GPUs (§8.1). k: set from gate G2 "
             "(pm launch refuses a worker profile without it, or takes --k). "
             "mem_per_run 2 GB: an Agent-HaSH protocol run at 10 x 200 peaked at 1.40 "
@@ -245,13 +269,13 @@ PROFILES: dict[str, Profile] = {p.name: p for p in (
     Profile(
         name="smoke-train", role="train", partitions=TRAIN_PARTITIONS, smoke=True,
         time_min=15, gres="gpu:1", cpus=4, mem_gb=48,
-        exit_min=(13, 3), resume_every=1, min_time_min=10,
+        exit_min=(13, 7), resume_every=1, min_time_min=10, update_min=56.9 / 60,
         source=(
             "time 15 min: a builder's smoke job (runbook §7.1). gres, cpus, mem: as "
-            "train-ictx. exit_min (13, 3): link 1 ends after its first update "
-            "(B13 job 31383350's L.log: 176 s from launch to the trainer's link-exit "
-            "line, then 56.9 s for u1 at 2 arenas), and link 2 runs to the end of a "
-            "short schedule")),
+            "train-ictx. update_min 0.95: 56.9 s for u1 at 2 arenas (B13 job "
+            "31383350's L.log, 176 s from launch to the trainer's link-exit line), so "
+            "the exit floor is 6.9 min. exit_min (13, 7): link 1 ends after its first "
+            "update, and link 2 runs to the end of a short schedule")),
     Profile(
         name="smoke-worker", role="worker",
         partitions=("ou_bcs_low", "ou_bcs_normal", "pi_fiete"), smoke=True,
@@ -319,22 +343,79 @@ def _read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text())
 
 
+def _place(src: Path, dest: Path) -> bool:
+    """Move ``src``, a file under a name only this process uses, to ``dest``
+    unless ``dest`` exists: a hard link, which fails on an existing name, then
+    the unlink of ``src``. False (``src`` left as it is) when ``dest`` exists.
+    On NFS a retried link can report EEXIST after it went through, so a
+    ``dest`` that is the same file counts as placed."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dest)
+    except FileExistsError:
+        with contextlib.suppress(OSError):
+            if os.path.samefile(src, dest):
+                os.unlink(src)
+                return True
+        return False
+    os.unlink(src)
+    return True
+
+
+def _create_exclusive(dest: Path, obj: Any) -> bool:
+    """Write ``obj`` as JSON to ``dest`` only if no file has that name: a
+    temporary file beside it (a name no glob of the queue matches), then
+    ``_place``. False when ``dest`` exists; nothing is left behind."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{socket.gethostname()}.{os.getpid()}.tmp")
+    _write_json(tmp, obj)
+    try:
+        if _place(tmp, dest):
+            return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return False
+
+
 def _write_json(path: Path, obj: Any) -> None:
     store.atomic_write_json(Path(path), obj)
 
 
 def find_queue_file(run_id: str) -> Path | None:
-    """Where a run's queue file is: todo, a worker's claim, or done."""
+    """Where a run's queue file is: todo, a worker's claim, or done; or under
+    its private name (``<file>.moving``), which a file has while it moves: in
+    todo/ or done/ while pm plan --rerun plans the run again, in a claim
+    directory while a worker claims, rewrites or returns it. So pm plan never
+    queues a run a second time while its file is between two names."""
     name = _qfile(run_id)
-    for p in (todo_dir() / name, done_dir() / name):
+    for p in (todo_dir() / name, done_dir() / name, todo_dir() / (name + MOVING),
+              done_dir() / (name + MOVING)):
         if p.exists():
             return p
     base = claimed_dir()
     if base.exists():
         for d in sorted(base.iterdir()):
-            if (d / name).exists():
-                return d / name
+            for p in (d / name, d / (name + MOVING)):
+                if p.exists():
+                    return p
     return None
+
+
+def _read_queue_file(run_id: str) -> tuple[Path | None, dict | None]:
+    """``find_queue_file`` and the record in it. A file that moves between
+    the two (a worker claimed or moved it on) is looked for again; LaunchError
+    if it keeps moving."""
+    for _ in range(5):
+        q = find_queue_file(run_id)
+        if q is None:
+            return None, None
+        try:
+            return q, _read_json(q)
+        except FileNotFoundError:
+            continue
+    raise LaunchError(f"{run_id}: its queue file kept moving while it was read (a worker "
+                      "claiming and returning it?); nothing written, run this again")
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +781,32 @@ def check_profile(spec: RunSpec) -> Profile:
         raise LaunchError(f"{spec.run_id}: profile {prof.name} is "
                           f"{'' if prof.smoke else 'not '}a smoke profile, and the run "
                           f"is {'' if spec.smoke else 'not '}a smoke run")
+    bad = profile_problems(prof)
+    if bad:
+        raise LaunchError(f"{spec.run_id}: profile {prof.name}: " + "; ".join(bad))
     return prof
+
+
+def profile_problems(prof: Profile) -> list[str]:
+    """What a profile breaks: a training's exit margins below its exit floor
+    (2 x its longest measured update + 5 min) or no measured update, and a
+    time limit longer than a listed partition allows."""
+    out = []
+    if prof.role == "train":
+        floor = prof.exit_floor()
+        if floor is None:
+            out.append("no update_min (its longest measured update, which G2 fills in), "
+                       "so its exit margin cannot be checked")
+        else:
+            low = [m for m in prof.exit_min if m < floor]
+            if low or not prof.exit_min:
+                out.append(f"exit_min {list(prof.exit_min)} is below {floor:.1f} min, "
+                           f"2 x its longest update ({prof.update_min:.1f} min) + 5")
+    for part in prof.partitions:
+        cap = PARTITION_MAX_MIN.get(part)
+        if cap is not None and prof.time_min > cap:
+            out.append(f"time_min {prof.time_min} exceeds {part}'s limit of {cap} min")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -742,10 +848,22 @@ def resume_path(run_id: str) -> Path:
     return paths.run_dir(run_id) / "ckpts" / "resume" / "latest.pt"
 
 
+SET_ASIDE_PREFIX = "resume.set_aside."   # store.set_aside_resume's renamed resume/
+RETIRED_MARK = ".retired."               # store: <file>.retired.<UTC time>
+
+
 def checkpoint_files(run_id: str) -> list[Path]:
-    """Every checkpoint (``*.pt``) under the run's ``ckpts/``."""
+    """Every checkpoint (``*.pt``) under the run's ``ckpts/`` that a fresh
+    start would train over: not a resume point the store set aside
+    (``resume.set_aside.<time>/``) nor a file it retired and renamed aside
+    (``<file>.retired.<time>``), which the store keeps for good."""
     d = paths.run_dir(run_id) / "ckpts"
-    return sorted(d.rglob("*.pt")) if d.exists() else []
+    if not d.exists():
+        return []
+    return sorted(f for f in d.rglob("*.pt")
+                  if RETIRED_MARK not in f.name
+                  and not any(part.startswith(SET_ASIDE_PREFIX)
+                              for part in f.relative_to(d).parts[:-1]))
 
 
 _CONFIG_MARKER = "PM_CONFIG_JSON "
@@ -990,9 +1108,9 @@ def _prepare(spec: RunSpec, code_dir, protocol_plans: Mapping) -> _Prepared:
                           f"the driver now builds {chash[:12]}; a different config needs "
                           "a different run id")
     rec = queue_record(spec, chash)
-    q = find_queue_file(spec.run_id)
+    q, old = _read_queue_file(spec.run_id)
     if q is not None:
-        diff = _queue_diff(_read_json(q), rec)
+        diff = _queue_diff(old, rec)
         if diff:
             raise LaunchError(f"{spec.run_id}: queued differently in {q}: {diff}")
     return _Prepared(spec, fields, m, rec, q)
@@ -1044,27 +1162,49 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
                 _write_json(trainings_dir() / _qfile(s.run_id), p.record)
             continue
         if p.existing_record is not None:
-            if p.existing_record.parent == done_dir() and \
+            q = p.existing_record
+            if q.parent == done_dir() and not q.name.endswith(MOVING) and \
                     store.read_manifest(s.run_id)["status"] == "planned":
                 # Planned and never run to an end (refused before it started,
                 # e.g. while its parent could not be read): back to todo.
-                rec = _read_json(p.existing_record)
-                rec.setdefault("history", []).append(
-                    {"event": "requeued", "time": store.now_iso(),
-                     "why": f"pm plan: planned, and its queue file was in done/ "
-                            f"({rec.get('outcome')})"})
-                rec.pop("outcome", None)
-                _write_json(p.existing_record, rec)
-                todo_dir().mkdir(parents=True, exist_ok=True)
-                os.replace(p.existing_record, todo_dir() / p.existing_record.name)
-                counts["queued"] += 1
-                out(f"requeued   {s.run_id}: planned, its queue file was in done/")
+                try:
+                    rec = _read_json(q)
+                except FileNotFoundError:
+                    rec = None
+                if rec is not None:
+                    rec.setdefault("history", []).append(
+                        {"event": "requeued", "time": store.now_iso(),
+                         "why": f"pm plan: planned, and its queue file was in done/ "
+                                f"({rec.get('outcome')})"})
+                    rec.pop("outcome", None)
+                if rec is not None and move_claim(q, rec, todo_dir() / q.name):
+                    counts["queued"] += 1
+                    out(f"requeued   {s.run_id}: planned, its queue file was in done/")
+                else:
+                    out(f"left       {s.run_id}: its queue file {q} moved while pm plan "
+                        "requeued it (another pm plan or a rerun took it)")
+            elif q.name.endswith(MOVING):
+                out(f"left       {s.run_id}: its queue file is at {q}, its private name "
+                    "while it moves (a worker or a pm plan --rerun moving it, or one that "
+                    "stopped part way)")
             continue
         status = store.read_manifest(s.run_id)["status"]
         if status == "planned":
-            _write_json(todo_dir() / _qfile(s.run_id), p.record)
-            counts["queued"] += 1
-            out(f"queued     {s.run_id}")
+            dest = todo_dir() / _qfile(s.run_id)
+            if _create_exclusive(dest, p.record):
+                counts["queued"] += 1
+                out(f"queued     {s.run_id}")
+            else:
+                # Another pm plan queued it at the same moment.
+                other = None
+                with contextlib.suppress(OSError, ValueError):
+                    other = _read_json(dest)
+                diff = _queue_diff(other, p.record) if isinstance(other, dict) else None
+                if diff:
+                    out(f"left       {s.run_id}: another pm plan queued it differently in "
+                        f"{dest}: {diff}")
+                else:
+                    out(f"unchanged  {s.run_id}: another pm plan queued it just now")
         else:
             out(f"not queued {s.run_id}: its manifest is {status} and it has no queue "
                 "file; a rerun goes through pm plan --rerun")
@@ -1157,12 +1297,35 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
         raise LaunchError(f"{run_id}: worker job {q.parent.name} holds its queue file ({q}); "
                           "nothing changed. Rerun it once the worker has moved it on (`pm "
                           "worker --return-dead` returns a dead job's claims)")
+    if q is not None and q.name.endswith(MOVING):
+        raise LaunchError(f"{run_id}: its queue file is at {q}, the private name a pm plan "
+                          "--rerun holds it under while it plans the run again: another one "
+                          "runs now, or one stopped part way. Nothing changed. If no pm plan "
+                          f"runs, rename it to {q.name[:-len(MOVING)]} and run this again")
     readers = (store.readers_of(run_id, pm=m) if training and supersede_dependents else [])
+    held = None
+    if q is not None:
+        # Hold the queue file under its private name while the run is planned
+        # again: no worker claims it and no pm plan queues the run meanwhile.
+        # The rename succeeds for one process only.
+        held = q.with_name(q.name + MOVING)
+        try:
+            os.rename(q, held)
+        except FileNotFoundError:
+            raise LaunchError(
+                f"{run_id}: its queue file {q} moved while pm plan --rerun took it (a "
+                "worker claimed it, or another pm plan moved it); nothing changed. "
+                "Look where it is now and run this again if it still needs it") from None
     try:
         after = store.plan_run(run_id, m["kind"], replan_fields(m), reason=reason,
                                fresh=fresh, beyond_limit=beyond_limit,
                                supersede_dependents=supersede_dependents)
-    except store.DependentsExist as exc:
+    except BaseException as exc:
+        if held is not None and not _place(held, q):
+            print(f"pm plan: {q} appeared while the rerun held the run's queue file; it is "
+                  f"left at {held} for a person to sort out", file=sys.stderr, flush=True)
+        if not isinstance(exc, store.DependentsExist):
+            raise
         flags = " --fresh" if fresh else ""
         raise LaunchError(
             f"{run_id}: planning it again retires checkpoints that {len(exc.readers)} "
@@ -1183,17 +1346,25 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
         chain_event(run_id, "rerun", reason=reason, was=m["status"],
                     was_reason=m.get("reason"), **extra)
     else:
-        rec = _read_json(q)
-        rec["crashes"] = 0
-        rec.setdefault("history", []).append(
-            {"event": "rerun", "time": store.now_iso(), "reason": reason,
-             **({"beyond_limit": True} if beyond_limit else {}),
-             **({"superseded": sup["reason"]} if sup is not None else {})})
-        rec.pop("outcome", None)
-        _write_json(q, rec)
-        if q.parent == done_dir():
-            todo_dir().mkdir(parents=True, exist_ok=True)
-            os.replace(q, todo_dir() / q.name)
+        dest = todo_dir() / _qfile(run_id)
+        try:
+            rec = _read_json(held)
+            rec["crashes"] = 0
+            rec.setdefault("history", []).append(
+                {"event": "rerun", "time": store.now_iso(), "reason": reason,
+                 **({"beyond_limit": True} if beyond_limit else {}),
+                 **({"superseded": sup["reason"]} if sup is not None else {})})
+            rec.pop("outcome", None)
+            _write_json(held, rec)
+            placed = _place(held, dest)
+        except FileNotFoundError:
+            raise LaunchError(f"{run_id} is planned again, but its queue file {held} went "
+                              "away while the rerun held it (no other process takes that "
+                              f"name); it is now at {find_queue_file(run_id)}") from None
+        if not placed:
+            raise LaunchError(f"{run_id} is planned again, but {dest} appeared while the "
+                              f"rerun held its queue file, so it is left at {held} for a "
+                              "person to sort out (the queue must not hold the run twice)")
     past = ", beyond the resubmit limit" if beyond_limit else ""
     if sup is not None:
         past += f", on the new attempt of its parent (it was superseded: {sup['reason']})"
@@ -1338,14 +1509,20 @@ def queue_hold(run_id: str, m: Mapping | None = None) -> str | None:
     """Why the queue leaves a run alone (in ``todo/``, never started or moved
     by a worker), or None: a manifest status the launcher does not know, or
     a superseded run (``store.superseded``: its parent retired the file it
-    read), which only a person plans again (`pm plan --rerun RUN --reason
-    TEXT`). The exception is a ``parent_retired_end``, which the worker
-    plans again itself."""
+    read) that has a result or failed for its own reasons: a complete run, or
+    a failed one that is not a ``parent_retired_end``. Only a person plans
+    those again (`pm plan --rerun RUN --reason TEXT`). A superseded run with
+    no result, killed or ended by ParentRetired, goes on by itself: it waits
+    while its parent records no such file (``parent_wait``), then a worker
+    plans it again (the acknowledgment was given at the retirement,
+    ``--supersede-dependents``; coordinator, B7 round 12)."""
     if m is None:
         return None
     if m.get("status") not in RUN_STATES:
         return f"its manifest is {m.get('status')!r}, which the launcher leaves alone"
     if store.shape_of(m) != "protocol" or parent_retired_end(m):
+        return None
+    if m.get("status") not in ("complete", "failed"):
         return None
     sup = store.superseded(m)
     if sup is not None:
@@ -1548,11 +1725,14 @@ def fit_window(time_min: int, min_time_min: int, now: datetime | None = None,
     A job that ends before the window (with START_SLACK for its wait) or
     starts after it is unchanged. One that would cross it is shortened to end
     at the window, if that leaves ``min_time_min``; otherwise it is held with
-    ``--begin`` at the window's end, as is a job submitted during the window.
+    ``--begin`` at the window's end, as is a job submitted during the window
+    (its last START_SLACK included).
     """
     now = _now() if now is None else now
     w0, w1 = window
     start = begin if begin is not None and begin > now else now
+    if w0 <= start < w1:
+        return Fit(time_min, w1, "held")
     expected = start + (START_SLACK if start == now else timedelta(0))
     if expected >= w1 or expected + timedelta(minutes=time_min) <= w0:
         return Fit(time_min, begin, "unchanged")
@@ -1744,8 +1924,11 @@ def chain_events(run_id: str) -> list[dict]:
 
 
 def links_run(run_id: str) -> int:
-    """How many links started the trainer; the next link is this plus 1."""
-    return sum(1 for e in chain_events(run_id) if e["event"] == "trainer_start")
+    """How many links started the trainer, less those the store refused to
+    start (RunBusy, outcome ``busy``); the next link is this plus 1."""
+    ev = chain_events(run_id)
+    return (sum(1 for e in ev if e["event"] == "trainer_start")
+            - sum(1 for e in ev if e["event"] == "link_end" and e.get("outcome") == "busy"))
 
 
 def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
@@ -1826,7 +2009,10 @@ def classify_link_end(rc: int, saw_link_done: bool, saw_training_done: bool,
     manifest is killed. ``link_done``: exit 0, a LINK_DONE line, a resume
     file, a running manifest and a link_done heartbeat; only this submits the
     next link. ``unclear``: anything else (a timeout, a signal, a refusal
-    before the hook started); the watchdog reads those.
+    before the hook started); the watchdog reads those. ``run_link`` turns
+    an unclear end into ``time_limit`` (which also submits the next link)
+    when Slurm ended the link at its time limit after the resume point
+    advanced, and records ``busy`` when the store refused the start.
     """
     if status == "complete":
         return "training_done"
@@ -1840,29 +2026,68 @@ def classify_link_end(rc: int, saw_link_done: bool, saw_training_done: bool,
     return "unclear"
 
 
-def _run_trainer(cmd: list[str], cwd: Path) -> tuple[int, bool, bool]:
+@dataclass
+class _TrainerEnd:
+    rc: int
+    link_done: bool
+    training_done: bool
+    busy: bool                 # the store refused the start (RunBusy)
+    sigterm: bool              # this link got SIGTERM (Slurm's time limit, scancel)
+
+
+# The line train_navigate (and the fake trainer) print when the store refuses
+# their start with RunBusy; the manifest is left as it is.
+BUSY_LINE = "pm: not starting, and the run's manifest is left as it is"
+BUSY = "busy"
+# A SIGTERM this close to the job's end is Slurm's time limit.
+TIME_LIMIT_SLACK_S = 120.0
+
+
+def _run_trainer(cmd: list[str], cwd: Path) -> _TrainerEnd:
     """Run the trainer, copying its output to ours line by line and watching
-    for LINK_DONE and TRAINING_DONE. SIGTERM is passed on to it."""
+    for LINK_DONE, TRAINING_DONE and the store's RunBusy refusal. SIGTERM is
+    passed on to it, and noted."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+    term = []
 
     def forward(signum, frame):
+        term.append(time.time())
         with contextlib.suppress(OSError):
             proc.send_signal(signum)
 
     old = signal.signal(signal.SIGTERM, forward)
-    saw_link = saw_done = False
+    saw_link = saw_done = busy = False
     try:
         for line in proc.stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
             saw_link = saw_link or line.startswith("LINK_DONE")
             saw_done = saw_done or line.startswith("TRAINING_DONE")
+            busy = busy or line.startswith(BUSY_LINE)
         rc = proc.wait()
     finally:
         signal.signal(signal.SIGTERM, old)
-    return rc, saw_link, saw_done
+    return _TrainerEnd(rc, saw_link, saw_done, busy, bool(term))
+
+
+def resume_identity(run_id: str) -> dict | None:
+    """The resume file as it stands (inode, size, mtime in ns), or None if
+    there is none. The trainer replaces it atomically (a new file renamed
+    over the old), so a changed identity means the resume point advanced. Its
+    update is not read: that needs torch.load of the whole checkpoint."""
+    with contextlib.suppress(OSError):
+        st = resume_path(run_id).stat()
+        return {"ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return None
+
+
+def _describe_resume(ident: Mapping | None) -> str:
+    if not ident:
+        return "no resume file"
+    t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ident["mtime_ns"] / 1e9))
+    return f"a resume file written at {t}"
 
 
 def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) -> int:
@@ -1936,15 +2161,21 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
             out(f"{run_id}: {exc}")
             return 5
     d = paths.run_dir(run_id)
+    old_log = None
+    with contextlib.suppress(OSError):
+        old_log = os.readlink(d / "log")
     with contextlib.suppress(OSError):
         store.link_log(d, slurm_log(job))
     extra = {} if mark is None else {"resume_mark": {k: mark.get(k) for k in
                                                      ("by", "time", "reason")}}
+    end = job_end_time()
+    extra["job_end"] = end
+    extra["resume_at_start"] = resume_identity(run_id)
     if resume_path(run_id).exists():
         argv, mode = continue_argv(run_id, prof, link), "continue"
     else:
         ck = checkpoint_files(run_id)
-        fr = fresh_start(m) if ck else None
+        fr = fresh_start(m)
         if ck and fr is None:
             chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=4,
                         note=f"fresh start refused: ckpts has {len(ck)} checkpoints and "
@@ -1960,15 +2191,51 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
     chain_event(run_id, "trainer_start", job=job, link=link, mode=mode, argv=cmd[1:],
                 **extra)
     out(f"pm link {link} of {run_id} ({mode}): {' '.join(shlex.quote(c) for c in cmd[2:])}")
-    rc, saw_link, saw_done = _run_trainer(cmd, REPO_ROOT)
+    t = _run_trainer(cmd, REPO_ROOT)
+    rc, saw_link, saw_done = t.rc, t.link_done, t.training_done
+    if t.busy:
+        # The store refused the start (RunBusy: another job holds the run).
+        # This link ran nothing: its log link goes back, and links_run does
+        # not count its trainer_start.
+        with contextlib.suppress(OSError):
+            if old_log is not None:
+                store.link_log(d, old_log)
+            else:
+                (d / "log").unlink()
+        chain_event(run_id, "link_end", job=job, link=link, outcome=BUSY, rc=rc,
+                    note="the store refused the start (RunBusy); nothing ran")
+        out(f"pm link {link} of {run_id}: the store refused the start (RunBusy); nothing "
+            "ran, and the log link is back")
+        return rc
     m = store.read_manifest(run_id)
     outcome = classify_link_end(rc, saw_link, saw_done, m["status"],
                                 _heartbeat(run_id).get("state"), resume_path(run_id).exists())
+    note = None
+    if outcome == "unclear" and m["status"] == "running" and t.sigterm:
+        # The job's end as Slurm has it now (its limit may have changed since
+        # the link started); the one read at the start if squeue cannot say.
+        end = job_end_time() or end
+    if outcome == "unclear" and m["status"] == "running" and t.sigterm \
+            and end is not None and time.time() >= end - TIME_LIMIT_SLACK_S:
+        now_id = resume_identity(run_id)
+        if now_id is not None and now_id != extra["resume_at_start"]:
+            outcome = "time_limit"
+            note = ("Slurm ended the link at its time limit, after the resume point "
+                    f"advanced ({_describe_resume(extra['resume_at_start'])} at the link's "
+                    f"start, {_describe_resume(now_id)} now); the chain goes on, and this "
+                    "is not a failure")
+        else:
+            note = ("Slurm ended the link at its time limit and the resume point did not "
+                    "advance during the link; a person or the watchdog decides")
     chain_event(run_id, "link_end", job=job, link=link, outcome=outcome, rc=rc,
-                status=m["status"], link_done_line=saw_link, training_done_line=saw_done)
-    out(f"pm link {link} of {run_id}: exit {rc}, {outcome}")
-    if outcome == "link_done":
-        submit_link(run_id, batch, link + 1, reason="LINK_DONE",
+                status=m["status"], link_done_line=saw_link, training_done_line=saw_done,
+                **({"sigterm": True, "job_end": end} if t.sigterm else {}),
+                **({"note": note} if note else {}))
+    out(f"pm link {link} of {run_id}: exit {rc}, {outcome}" + (f" ({note})" if note else ""))
+    if outcome in ("link_done", "time_limit"):
+        submit_link(run_id, batch, link + 1,
+                    reason="LINK_DONE" if outcome == "link_done" else
+                    "time limit, the resume point advanced",
                     after=os.environ.get("SLURM_JOB_ID"), out=out)
     return rc
 
@@ -2088,6 +2355,24 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     if live:
         out(f"skip       {rid}: live job {live}")
         return False
+    ran = (m.get("code") or {}).get("sha")
+    if ran and ran != batch["code"].get("sha") and not dry_run:
+        # A chain finishes on the code it started with (coordinator, B7 round
+        # 12): the next link runs from the newest batch of that code whose
+        # snapshot is still on disk, as workers do (_code_batch).
+        own = _code_batch(s.tranche, ran)
+        if own is None:
+            gone = _code_batches(s.tranche, ran)
+            raise LaunchError(
+                f"it ran code {ran}, and no batch of {s.tranche} with that code has its "
+                "snapshot on disk"
+                + (f" (the newest, {gone[-1]['batch']}, had {gone[-1]['code'].get('snapshot')})"
+                   if gone else " (no batch of this tranche records it)")
+                + "; a chain finishes on the code it started with")
+        out(f"code       {rid}: it ran code {ran[:12]}, so its next link runs from batch "
+            f"{own['batch']} ({own['code'].get('snapshot')}), not this batch's "
+            f"{str(batch['code'].get('sha'))[:12]}")
+        batch = own
     code = batch["code"]
     has_resume = resume_path(rid).exists()
     if mark is not None:
@@ -2100,16 +2385,23 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
         hb = _heartbeat(rid).get("state")
         if not has_resume:
             raise LaunchError("running with no live job and no resume file")
-        if hb != "link_done" and rid not in resume:
+        # A link Slurm ended at its time limit after its resume point advanced
+        # chains as a link exit does (run_link's time_limit), so a chain that
+        # broke there (its next submit failed) is resumed too.
+        last = [e for e in chain_events(rid) if e["event"] in ("trainer_start", "link_end")]
+        timed = bool(last) and last[-1]["event"] == "link_end" and \
+            last[-1].get("outcome") == "time_limit"
+        if hb != "link_done" and not timed and rid not in resume:
             raise LaunchError(f"its last link ended without LINK_DONE (heartbeat {hb}); the "
                               "watchdog resubmits infrastructure failures, or pass "
                               f"--resume {rid}")
-        reason = "chain resumed" if hb == "link_done" else "operator resume (--resume)"
+        reason = ("chain resumed" if hb == "link_done" else
+                  "chain resumed after a time limit" if timed else "operator resume (--resume)")
     else:
         half = unfinished_set_aside(rid, m)
         if half:
             raise LaunchError(half)
-        fr = fresh_start(m) if not has_resume and checkpoint_files(rid) else None
+        fr = fresh_start(m) if not has_resume else None
         if not has_resume and checkpoint_files(rid) and fr is None:
             raise LaunchError(f"planned, but {paths.run_dir(rid) / 'ckpts'} already holds "
                               "checkpoints and no resume file; a fresh start would "
@@ -2125,7 +2417,6 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
             if changed:
                 raise LaunchError("the snapshot's trainer builds a config that differs from "
                                   f"the planned one in {changed}")
-    ran = (m.get("code") or {}).get("sha")
     if ran and ran != code["sha"] and not dry_run:
         raise LaunchError(f"it ran code {ran}; this batch is {code['sha']}")
     link = links_run(rid) + 1
@@ -2154,7 +2445,24 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
     or of a failed or killed training that has a `pm resume` mark) and
     enough workers for its queued protocol runs. Safe to run twice: runs
     with a live job, complete runs, and failed or killed runs without a mark
-    are left alone."""
+    are left alone. One launch runs at a time (``queue/launch.lock``): two
+    at once would count the same live jobs and submit twice the workers. A
+    dry run takes no lock and writes nothing."""
+    if dry_run:
+        return _launch(tranche, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
+                       resume=resume, out=out)
+    lock_path = paths.queue_dir() / LAUNCH_LOCK
+    lock = take_lock(lock_path, "pm launch")
+    try:
+        return _launch(tranche, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
+                       resume=resume, out=out)
+    finally:
+        drop_lock(lock_path, lock)
+
+
+def _launch(tranche: str, *, smoke: bool, dry_run: bool, k: int | None,
+            workers: int | None, resume: Sequence[str],
+            out: Callable[[str], None]) -> int:
     path = _resolve_tranche(tranche)
     t, _text = load_tranche(path)
     specs = expand(t)
@@ -2267,19 +2575,27 @@ def _worker_jobs(tranche: str) -> dict[str, dict]:
     return out
 
 
-def _code_batch(tranche: str, sha: str) -> dict | None:
-    """The newest batch of this tranche that ran code ``sha`` and whose
-    snapshot is still on disk: a run that ran that code goes on under it."""
-    best = None
+def _code_batches(tranche: str, sha: str) -> list[dict]:
+    """Every batch of this tranche that ran code ``sha``, oldest first."""
+    out = []
     d = batches_dir()
     if d.exists():
         for f in sorted(d.glob("*.json")):          # <tranche>-<YYYYmmdd-HHMMSS>: oldest first
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 b = _read_json(f)
-                snap = b["code"].get("snapshot")
-                if b.get("tranche") == tranche and b["code"].get("sha") == sha and snap \
-                        and Path(snap).is_dir():
-                    best = b
+                if b.get("tranche") == tranche and b["code"].get("sha") == sha:
+                    out.append(b)
+    return out
+
+
+def _code_batch(tranche: str, sha: str) -> dict | None:
+    """The newest batch of this tranche that ran code ``sha`` and whose
+    snapshot is still on disk: a run that ran that code goes on under it."""
+    best = None
+    for b in _code_batches(tranche, sha):
+        snap = b["code"].get("snapshot")
+        if snap and Path(snap).is_dir():
+            best = b
     return best
 
 
@@ -2403,16 +2719,109 @@ def worker_name_re(tranche: str) -> re.Pattern:
 # The queue: claims
 # ---------------------------------------------------------------------------
 
-def claim_file(src: Path, dest: Path) -> bool:
-    """Take ``src`` by renaming it to ``dest``. A rename succeeds for one
-    process only. On NFS a retried rename can report ENOENT after it went
-    through, so a missing source counts as a win when ``dest``, in the
-    caller's own directory, exists."""
+WORKER_LOCK = ".worker.lock"   # in claimed/<job>/: the one worker that owns it
+LAUNCH_LOCK = "launch.lock"    # in queue/: the one pm launch running
+
+
+def _pid_alive(pid: Any) -> bool:
     try:
-        os.rename(src, dest)
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
         return True
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _restart_count() -> str | None:
+    """This Slurm job's start: SLURM_RESTART_COUNT, which Slurm sets only once
+    the job has been requeued, so "0" for its first start; None outside
+    Slurm."""
+    if not os.environ.get("SLURM_JOB_ID"):
+        return None
+    return os.environ.get("SLURM_RESTART_COUNT") or "0"
+
+
+def take_lock(path: Path, what: str, *, restart: str | None = None) -> dict:
+    """Create the lock file ``path`` (``_create_exclusive``: host, pid, time,
+    and for a worker the Slurm restart count) and return its record. A lock
+    that exists is stale only when its process is gone on this host, or, with
+    ``restart`` given, when it is an earlier start of the same Slurm job (a
+    requeued job keeps its id and may land on another host); a stale lock is
+    renamed aside and replaced. Otherwise LaunchError names its holder."""
+    me = {"what": what, "host": socket.gethostname(), "pid": os.getpid(),
+          "time": store.now_iso(), "restart": restart}
+    for _ in range(5):
+        if _create_exclusive(path, me):
+            return me
+        try:
+            held = _read_json(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise LaunchError(f"{what}: the lock {path} cannot be read ({exc}); remove it if "
+                              "no such process runs") from None
+        same_host = held.get("host") == me["host"]
+        earlier = (restart is not None and held.get("restart") is not None
+                   and str(held.get("restart")) != str(restart))
+        if not ((same_host and not _pid_alive(held.get("pid"))) or earlier):
+            raise LaunchError(f"{what}: {path} is held by pid {held.get('pid')} on "
+                              f"{held.get('host')} since {held.get('time')}"
+                              + (f" (restart {held.get('restart')})"
+                                 if held.get("restart") is not None else "")
+                              + "; remove the file if that process is gone")
+        aside = path.with_name(f"{path.name}.stale.{me['host']}.{me['pid']}")
+        try:
+            os.rename(path, aside)
+        except FileNotFoundError:
+            continue
+        try:
+            moved = _read_json(aside)
+        except (OSError, ValueError):
+            moved = None
+        if moved != held:
+            # Another process replaced the stale lock first: put its lock back.
+            if not _place(aside, path):
+                with contextlib.suppress(OSError):
+                    os.unlink(aside)
+            continue
+        with contextlib.suppress(OSError):
+            os.unlink(aside)
+    raise LaunchError(f"{what}: could not take the lock {path}")
+
+
+def drop_lock(path: Path, rec: Mapping) -> None:
+    """Remove the lock file ``path`` if it is still this process's."""
+    with contextlib.suppress(OSError, ValueError):
+        if _read_json(path) == dict(rec):
+            path.unlink()
+
+
+def claim_file(src: Path, dest: Path) -> bool:
+    """Take ``src`` as ``dest`` (in the caller's own directory). ``src`` is
+    renamed to ``dest``'s private name (``<dest>.moving``), which succeeds for
+    one process only, and then placed at ``dest`` only if no file has that
+    name (``_place``): a rename would replace one, and the queue would hold
+    the run twice. Refused, the file goes back to ``src`` (or stays under the
+    private name, with a message, if ``src`` was taken meanwhile). On NFS a
+    retried rename can report ENOENT after it went through, so a missing
+    source counts as a win when the private name exists."""
+    private = dest.with_name(dest.name + MOVING)
+    try:
+        os.rename(src, private)
     except FileNotFoundError:
-        return dest.exists()
+        if not private.exists():
+            return False
+    if _place(private, dest):
+        return True
+    back = _place(private, src)
+    print(f"pm queue: {dest} exists already, so {src} was not claimed; "
+          + ("it is back in place" if back else f"it is left at {private} for a person "
+                                                "to sort out"),
+          file=sys.stderr, flush=True)
+    return False
 
 
 def _set_killed(run_id: str, reason: str) -> bool:
@@ -2464,9 +2873,18 @@ def move_claim(path: Path, rec: Mapping, dest: Path) -> bool:
               file=sys.stderr, flush=True)
         return False
     _write_json(private, dict(rec))
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(private, dest)
-    return True
+    if dest == path:
+        # In place: no other process uses this name in the owner's directory.
+        os.replace(private, dest)
+        return True
+    if _place(private, dest):
+        return True
+    back = private != path and _place(private, path)
+    print(f"pm queue: {dest} appeared while {_claim_run_id(path)} moved there, so the "
+          "queue would hold it twice; "
+          + (f"left at {path}" if back else f"left at {private}")
+          + " for a person to sort out", file=sys.stderr, flush=True)
+    return False
 
 
 def return_claim(f: Path, why: str, me_dir: Path) -> bool:
@@ -2486,11 +2904,7 @@ def return_claim(f: Path, why: str, me_dir: Path) -> bool:
         print(f"pm queue: {mine} unreadable ({exc}); returned as it is", file=sys.stderr)
         rec = None
     if rec is None:
-        dest = todo_dir() / f"{rid}.json"
-        if dest.exists():
-            return False
-        os.replace(mine, dest)
-        return True
+        return _place(mine, todo_dir() / f"{rid}.json")
     rec.setdefault("history", []).append({"event": "returned", "time": store.now_iso(),
                                           "why": why})
     return move_claim(mine, rec, todo_dir() / f"{rid}.json")
@@ -2555,6 +2969,9 @@ def return_dead_claims(me: str, *, out: Callable[[str], None] = print) -> list[s
                 out(f"returned   {_claim_run_id(f)} to todo ({why})")
         if j != me:
             with contextlib.suppress(OSError):
+                if not _claim_files(base / j):
+                    (base / j / WORKER_LOCK).unlink()
+            with contextlib.suppress(OSError):
                 (base / j).rmdir()
     return returned
 
@@ -2605,7 +3022,12 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     Killed with no signal and no stop: the driver refused a killed run (B6's
     driver never plans one again; the worker plans it again before starting
     the driver, so only a race gets here). It goes to done as refused, so it
-    never cycles between todo and a driver that refuses it.
+    never cycles between todo and a driver that refuses it. A manifest still
+    running while the worker was stopping its drivers (``stop`` set) is a stop
+    whatever the exit code: a second SIGTERM (Slurm's own, then the worker's)
+    can end a driver while it writes its killed record, so it exits 1 with the
+    run still running. It is marked killed and goes back to todo, as a
+    stopped run does (at the time limit, as timed_out).
     """
     by_signal = rc < 0 or rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM)
     if status == "complete":
@@ -2613,7 +3035,7 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     if status == "failed":
         return "done", "failed", None
     mark = "killed" if status == "running" else None
-    if status == "killed" or by_signal:
+    if status == "killed" or by_signal or (status == "running" and stop):
         if stop == "time limit":
             return ("todo" if crashes + 1 <= MAX_CRASHES else "done"), "timed_out", mark
         if stop:
@@ -2949,6 +3371,20 @@ class Worker:
     # -- the loop ---------------------------------------------------------
 
     def run(self) -> int:
+        # One worker per claim directory: a second `pm worker` with the same
+        # job id (inside one salloc, say) would return the first one's claims
+        # and mark its live runs killed. It refuses before touching anything.
+        self.dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.dir / WORKER_LOCK
+        lock = take_lock(lock_path, f"pm worker {self.job}", restart=_restart_count())
+        try:
+            return self._run()
+        finally:
+            drop_lock(lock_path, lock)
+            with contextlib.suppress(OSError):
+                self.dir.rmdir()
+
+    def _run(self) -> int:
         old = {s: signal.signal(s, self._on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
         self.dir.mkdir(parents=True, exist_ok=True)
         self.wdir.mkdir(parents=True, exist_ok=True)
