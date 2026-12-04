@@ -174,6 +174,17 @@ class FreshStartRequired(RunBusy):
     way (the message says so)."""
 
 
+class RetiredFileBusy(RunBusy):
+    """A training's move to running could not rename a retired checkpoint
+    aside (``_set_aside_retired``), so it did not start: the new attempt
+    would overwrite a file a protocol run read. The store logs the refusal
+    in a history entry at the current status (``retired_rename_refused``)
+    and changes nothing else; as a RunBusy, train_navigate's main does not
+    fail the run, and the next link tries again with no counted failure.
+    After RETIRED_RENAME_REFUSALS such refusals in a row, the next one is a
+    plain StoreError, which fails the run."""
+
+
 class DependentsExist(StoreError):
     """A retirement a person asked for (a fresh plan, or a re-plan with no
     resume point) would supersede protocol runs that read the files, and
@@ -1896,7 +1907,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     update N, which the continuation writes again. Both supersede the
     protocol runs that read those files and log them. Before a training's
     move to running every retired file not yet renamed aside is
-    (``_set_aside_retired``); the move is refused if one cannot be.
+    (``_set_aside_retired``); the move is refused if one cannot be
+    (RetiredFileBusy, logged and counted, and a StoreError once
+    RETIRED_RENAME_REFUSALS refusals came in a row: ``_retired_rename_refused``).
 
     failed or killed -> planned needs a reason and stays within
     RESUBMIT_LIMIT unless ``beyond_limit``; a training planned again with no
@@ -2006,7 +2019,10 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
             why += (f"; its recorded checkpoints {retire} are retired"
                     + (f", written after u{int(resume_update)}" if where is not None else "")
                     + _superseded_note(run_readers))
-        _set_aside_retired(d, m)
+        try:
+            _set_aside_retired(d, m)
+        except OSError as exc:
+            _retired_rename_refused(d, m, exc, job)
     cleared = aside = None
     if replan:
         notes = []
@@ -2101,9 +2117,48 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
 RESUME_MARK = "resume.mark"
 
 
+# A training's start that cannot rename a retired file aside is RetiredFileBusy
+# this many times in a row; the next such start fails the run.
+RETIRED_RENAME_REFUSALS = 3
+
+
+def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
+    """A training's move to running could not rename a retired file aside
+    (``exc``): log the refusal in a history entry at the current status,
+    counted among the refusals in a row at the end of the history, and raise
+    RetiredFileBusy; once RETIRED_RENAME_REFUSALS came in a row, raise a
+    StoreError instead, writing nothing, so the trainer fails the run."""
+    rid, status = m["run_id"], m["status"]
+    n = 0
+    for e in reversed(m.get("history") or []):
+        if "retired_rename_refused" not in e:
+            break
+        n += 1
+    pending = [e.get("name") for e in m.get("retired_checkpoints") or []
+               if "retired_path" not in e]
+    if n >= RETIRED_RENAME_REFUSALS:
+        raise StoreError(
+            f"{rid}: this start could not rename the retired checkpoints {pending} aside "
+            f"({exc}), after {n} starts in a row were refused for the same reason "
+            f"(RETIRED_RENAME_REFUSALS = {RETIRED_RENAME_REFUSALS}); the run fails, since "
+            "the new attempt must not overwrite a file a protocol run read") from exc
+    why = (f"a start was refused: it could not rename the retired checkpoints {pending} "
+           f"aside ({exc}); the run is left {status} for the next link to try again "
+           f"(refusal {n + 1} of {RETIRED_RENAME_REFUSALS} in a row before a start fails "
+           "the run)")
+    m["history"].append({"status": status, "time": now_iso(), "reason": why,
+                         "job": str(job) if job else None, "env_steps": None,
+                         "retired_rename_refused": n + 1})
+    atomic_write_json(d / MANIFEST, m)
+    raise RetiredFileBusy(f"{rid}: {why}") from exc
+
+
 def _failure_of(m: Mapping) -> dict:
-    """The failure a resume mark answers: the run's last history entry."""
-    last = m["history"][-1]
+    """The failure a resume mark answers: the run's last history entry, not
+    counting refused starts (``retired_rename_refused``), which leave the
+    failure the mark answered in place."""
+    last = next((e for e in reversed(m["history"]) if "retired_rename_refused" not in e),
+                m["history"][-1])
     return {"status": last.get("status"), "time": last.get("time"),
             "reason": last.get("reason")}
 

@@ -293,7 +293,14 @@ decision for Jack):
   `*.pt` glob matches it) and records `retired_path`, writing the manifest
   after each rename. A training's move to running renames any retired file
   still pending first and does not start if it cannot, so the new attempt
-  never overwrites a file a protocol run read. A file already gone or
+  never overwrites a file a protocol run read. Round 12: such a start is
+  `store.RetiredFileBusy`, a RunBusy, so train_navigate's main leaves the
+  run alone and the next link tries again with no counted failure. The
+  store logs each refusal in a history entry at the current status
+  (`retired_rename_refused: k`, k counting refusals in a row). After 3 in a
+  row (`RETIRED_RENAME_REFUSALS`) the next start is a plain StoreError, and
+  the trainer fails the run as before. A refusal entry is neither a
+  resubmission nor the failure a resume mark answers. A file already gone or
   written again before this round gets `retired_path` None and a
   `retired_path_note`. The validator checks each kept file's sha256.
 - A protocol run is superseded when its parent retired the record it read:
