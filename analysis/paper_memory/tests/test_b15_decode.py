@@ -38,7 +38,9 @@ from hopfield_nav.tests.fixtures import make_stub_cfg
 from hopfield_nav.training import decode_pretrain as dp
 from hopfield_nav.training.stages import parse_schedule
 from hopfield_nav.training.synth_decode import Synth
-from hopfield_nav.training.world_setup import stream_fork_absorb
+from hopfield_nav.training.world_setup import (SYNTHETIC_DOMAIN_KEY,
+                                               inherited_synthetic_domain,
+                                               stream_fork_absorb)
 from hopfield_nav.world import generate
 from hopfield_nav.world.domains import AnyCells, Rect
 from hopfield_nav.world.spec import GeneratedSplit
@@ -622,6 +624,48 @@ def test_exclusions_hold_out_every_named_validation_set(tmp_path):
     assert ex["sources"] == ["this run's split", os.path.abspath(other)]
 
 
+def test_the_synthetic_domain_names_the_rectangle_the_decode_read(tmp_path):
+    """world.json's record of the pretraining: the cells whose xi the
+    sequences could read (offset bounds plus the arena size, as the xi table
+    holds them), the validation arenas they kept clear of, and the recipe."""
+    split = SimpleNamespace(
+        domains=SimpleNamespace(place=Rect(0, 0, 858, 1716), goal=AnyCells()),
+        Npos=1716, margin=80, period=1716,
+        base_val=[SimpleNamespace(offset=(100, 200), size=20)],
+        goal_cells_val=frozenset({(0, 0)}))
+    cfg = _pre_cfg()
+    cfg.env.size = 20
+    cfg.save_dir = str(tmp_path / "pre")
+    ex = dp.exclusions(cfg, split)
+    ex["xi"] = {"origin": [0, 0], "shape": [858, 1716, 1024]}
+    d = dp.synthetic_domain(cfg, ex)
+    assert d["xi_cells"] == {"x": [0, 858], "y": [0, 1716]}
+    assert d["place_bounds"] == [0, 0, 838, 1696] and d["arena_size"] == 20
+    assert d["avoid"] == [[[100, 200], 20]] and d["margin"] == 80
+    assert d["goal_cells_excluded"] == [[0, 0]] and d["goal_cells"] == 399
+    assert (d["code"], d["run"]) == ("xi", os.path.realpath(tmp_path / "pre"))
+    assert (d["steps"], d["batch"], d["seq"], d["visit"]) == (10, 256, 400, 200)
+    json.dumps(d)                                   # world.json can hold it
+    cfg.agent.input_encoded_state = False           # the grid-code fallback
+    ex["xi"] = None
+    d = dp.synthetic_domain(cfg, ex)
+    assert d["code"] == "grid" and d["xi_cells"] == {"x": [0, 858], "y": [0, 1716]}
+
+
+def test_a_descendant_inherits_the_synthetic_domain_from_its_parents_world(tmp_path):
+    parent = tmp_path / "pre"
+    parent.mkdir()
+    dom = {"run": str(parent), "xi_cells": {"x": [0, 858], "y": [0, 1716]}}
+    (parent / "world.json").write_text(json.dumps(
+        {"split": {"diagnostics": {SYNTHETIC_DOMAIN_KEY: dom}}}))
+    assert inherited_synthetic_domain(str(parent / "navigate_final.pt")) == dom
+    assert inherited_synthetic_domain(str(parent)) == dom
+    (parent / "world.json").write_text(json.dumps({"split": {"diagnostics": {}}}))
+    assert inherited_synthetic_domain(str(parent / "navigate_final.pt")) is None
+    assert inherited_synthetic_domain(str(tmp_path / "none" / "x.pt")) is None
+    assert inherited_synthetic_domain(None) is None
+
+
 # ---------------------------------------------------------------------------
 # The fork onto a stream: the parent's union goes in after the draw
 # ---------------------------------------------------------------------------
@@ -808,6 +852,19 @@ def test_e2e_decode_pretraining_writes_a_zero_update_checkpoint(b15_runs):
     assert {tuple(c) for c in rec["goal_cells_excluded"]} == set(split.goal_cells_val)
     assert rec["sources"] == ["this run's split", os.path.abspath(r["stream"])]
     assert json.loads((root / "pre" / dp.SUMMARY_NAME).read_text())["steps"] == 6
+    # world.json names the synthetic domain in place of the empty union, and
+    # every descendant (the forks, the continued link) carries it.
+    dom = split.diagnostics[SYNTHETIC_DOMAIN_KEY]
+    (x0, y0), (nx, ny) = rec["xi"]["origin"], rec["xi"]["shape"][:2]
+    assert dom["xi_cells"] == {"x": [x0, x0 + nx], "y": [y0, y0 + ny]}
+    assert dom["place_bounds"] == list(rec["place_bounds"])
+    assert dom["avoid"] == [[list(o), s] for o, s in rec["avoid"]]
+    assert dom["run"] == os.path.realpath(root / "pre") and dom["steps"] == 6
+    for d in ("pre_link", "aided0", "aided"):
+        assert _world(root / d).split.diagnostics[SYNTHETIC_DOMAIN_KEY]["xi_cells"] \
+            == dom["xi_cells"], d
+    assert _world(root / "aided").split.diagnostics[SYNTHETIC_DOMAIN_KEY] == dom
+    assert SYNTHETIC_DOMAIN_KEY not in _world(root / "fresh").split.diagnostics
 
 
 @pytest.mark.slow

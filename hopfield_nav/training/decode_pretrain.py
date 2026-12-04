@@ -71,6 +71,7 @@ from ..world.arena_stream import meta_path
 from . import inweights, link
 from . import resume as resume_io
 from .synth_decode import Synth
+from .world_setup import SYNTHETIC_DOMAIN_KEY
 
 CFG_FIELDS = {
     "decode_pretrain_steps": ("decode_pretrain_steps",),
@@ -314,6 +315,41 @@ def build_synth(cfg, field, split, device) -> tuple[Synth, dict]:
     return synth, ex
 
 
+def synthetic_domain(cfg, ex: dict) -> dict:
+    """What ``world.json`` records of the pretraining's synthetic world.
+
+    ``xi_cells`` is the half-open cell rectangle whose code the sequences
+    could read: every arena offset in ``place_bounds`` (inclusive) plus the
+    arena size, clipped to the scaffold. Arenas keep ``margin`` cells clear
+    of the ``avoid`` validation arenas, so those cells are the only ones in
+    the rectangle the decode never read."""
+    size = int(cfg.env.size)
+    x_lo, y_lo, x_hi, y_hi = (int(v) for v in ex["place_bounds"])
+    if ex.get("xi") is not None:
+        (x0, y0), (nx, ny) = ex["xi"]["origin"], ex["xi"]["shape"][:2]
+        cells = {"x": [int(x0), int(x0) + int(nx)], "y": [int(y0), int(y0) + int(ny)]}
+    else:
+        cells = {"x": [x_lo, x_hi + size], "y": [y_lo, y_hi + size]}
+    return {
+        "kind": "synthetic sequences (B15 decode pretraining)",
+        "run": os.path.realpath(str(cfg.save_dir)),
+        "code": "xi" if cfg.agent.input_encoded_state else "grid",
+        "place_bounds": [x_lo, y_lo, x_hi, y_hi],
+        "arena_size": size,
+        "xi_cells": cells,
+        "avoid": [[list(o), int(s)] for o, s in ex["avoid"]],
+        "margin": int(ex["margin"]),
+        "period": int(ex["period"]),
+        "goal_cells": len(ex["goal_cells"]),
+        "goal_cells_excluded": [list(c) for c in ex["goal_cells_excluded"]],
+        "sources": list(ex["sources"]),
+        "steps": int(cfg.decode_pretrain_steps),
+        "batch": int(cfg.decode_pretrain_batch),
+        "seq": int(cfg.decode_pretrain_seq),
+        "visit": int(cfg.decode_pretrain_visit),
+    }
+
+
 def evaluate(agent, synth: Synth, B: int, T: int, seed: int) -> dict:
     """The decode on one fixed batch of fresh sequences (``seed`` fixes it).
 
@@ -382,19 +418,26 @@ def _describe_eval(ev: dict) -> str:
 
 
 def run(cfg, agent, field, split, device, *, record_world, refresher,
-        resume_ck: dict | None = None, beat=None) -> dict:
+        resume_ck: dict | None = None, beat=None,
+        world_extra: dict | None = None) -> dict:
     """The pretraining. Returns ``{"status": "link"}`` when a Slurm link ends
     before the last step, else ``{"status": "done", "path": ...}``.
 
     ``beat``, if given, is called after every Adam step with the step number
     (train_navigate passes the results store's heartbeat under
     ``--pm_run_dir``); the caller records the final checkpoint and ends the
-    store run from the returned status."""
+    store run from the returned status.
+
+    ``world_extra`` (the run world's ``extra``) gets the synthetic domain
+    under ``SYNTHETIC_DOMAIN_KEY`` before ``world.json`` is written."""
     t_start = time.time()
-    # It trains on no arena, so its record names none (a fork's parent union).
-    split.used = {}
-    world_spec = record_world()
     synth, ex = build_synth(cfg, field, split, device)
+    # It trains on no arena, so its record names none (a fork's parent union);
+    # the diagnostics name the synthetic domain instead, which a fork carries.
+    split.used = {}
+    if world_extra is not None:
+        world_extra[SYNTHETIC_DOMAIN_KEY] = synthetic_domain(cfg, ex)
+    world_spec = record_world()
     D = sum(s.width for s in synth.specs)
     if D != agent.rnn.input_size:
         raise ValueError(f"the synthetic input is {D} wide but the agent's trunk "
@@ -520,5 +563,5 @@ def run(cfg, agent, field, split, device, *, record_world, refresher,
 
 __all__ = ["CFG_FIELDS", "DEFAULTS", "RECORD_KEY", "STATE_KEY", "SUMMARY_NAME",
            "active", "add_args", "build_synth", "check", "disp_target_is_goal_vector",
-           "evaluate", "exclusions", "note_parent", "run", "view_columns", "xi_table",
-           "zero_view_columns"]
+           "evaluate", "exclusions", "note_parent", "run", "synthetic_domain",
+           "view_columns", "xi_table", "zero_view_columns"]
