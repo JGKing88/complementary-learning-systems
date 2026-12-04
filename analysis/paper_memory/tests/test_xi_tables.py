@@ -544,7 +544,8 @@ def test_parity_with_the_real_scaffold(monkeypatch):
        each), over random continuous rollouts of 2,424 positions per arena;
     3. a sweep of half-integer and border positions through the env's own
        snapping, in the same arenas.
-    Writes the counts to ``PM_XI_PARITY_REPORT`` when set. Run it on the GPU
+    Writes the counts to ``PM_XI_PARITY_REPORT`` when set, a path outside the
+    real roots (conftest refuses one there, before the GPU work). Run it on the GPU
     model the tables were built on (each table records it): the field's last
     float32 bit depends on the model, and on an H100 check 1 found 28 elements
     of A100-built tables off by at most 9.3e-10 (job 31391589).
@@ -564,6 +565,11 @@ def test_parity_with_the_real_scaffold(monkeypatch):
     if not root or not torch.cuda.is_available():
         pytest.skip("needs a GPU and PM_XI_PARITY_ROOT (a store with streams, "
                     "minted sets and xi tables)")
+    out = os.environ.get("PM_XI_PARITY_REPORT")
+    if out:
+        # Emptied now, so conftest refuses a report under the real roots
+        # before the GPU work, and a failed run leaves no stale report.
+        Path(out).write_text("")
     monkeypatch.setenv("PM_ROOT", root)
     field, source = xt.load_field("cuda")
     _, cfg, _ = xt._read_run(Path(source["config_source"]["run_json"]))
@@ -618,7 +624,6 @@ def test_parity_with_the_real_scaffold(monkeypatch):
     report["sweep"] = sweep
 
     print(json.dumps(report, indent=1, sort_keys=True))
-    out = os.environ.get("PM_XI_PARITY_REPORT")
     if out:
         Path(out).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     assert len(arenas) >= 6 and all(r["positions"] >= 2000 for r in roll["per_arena"])

@@ -14,8 +14,10 @@ import contextlib
 import getpass
 import json
 import os
+import re
 import signal
 import socket
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -1378,9 +1380,123 @@ def test_a_link_resumed_after_a_stop_is_judged_as_any_other(tmp_path, wslurm, mo
     assert m["status"] == "killed" and store.end_cause(m) == launcher.STOPPED
     assert watchdog.decide_link_end(RID, job2, state="NODE_FAIL", cancelled=None,
                                     live_link=False).action == "resume"
+    # Link 1 is from before the stop, whatever was submitted since.
+    assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "stopped"
     _pass()
     (sub,) = _wd_submissions()
     assert sub["job"] != job2 and not _events("person")
+
+
+def _lose_chain_events(monkeypatch, *names: str) -> None:
+    """launcher.chain_event raises OSError (a full disk) for these events."""
+    real = launcher.chain_event
+
+    def lost(rid, event, **kw):
+        if event in names:
+            raise OSError(28, "No space left on device")
+        return real(rid, event, **kw)
+
+    monkeypatch.setattr(launcher, "chain_event", lost)
+
+
+def _stopped_after_a_node_fail(tmp_path, wslurm, monkeypatch, *, lose_stop: bool):
+    """Link 5001 starts and its node fails; then pm stop, whose chain event
+    is lost when ``lose_stop`` (the first pm stop raises after writing its
+    record, and a second keeps the record and writes no event). Returns the
+    tranche and the batch."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0 and _launch(tp)[0] == 0
+    batch = _only_batch()
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    wslurm.finish("5001", "NODE_FAIL")
+    if lose_stop:
+        with pytest.MonkeyPatch.context() as mp:
+            _lose_chain_events(mp, launcher.STOPPED)
+            with pytest.raises(OSError):
+                _stop()
+    assert _stop() == 0
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and store.end_cause(m) == launcher.STOPPED
+    stops = [e for e in launcher.chain_events(RID) if e["event"] == launcher.STOPPED]
+    assert len(stops) == (0 if lose_stop else 1)
+    return tp, batch
+
+
+def test_a_stop_whose_chain_event_was_lost_is_anchored_on_its_lift(tmp_path, wslurm,
+                                                                    monkeypatch):
+    """The reviewer's f3: pm stop's chain event is lost, so the chain has no
+    ``stopped`` event. pm launch --resume lifts the stop (a ``stop_lifted``
+    event) and submits link 2, whose node fails after its link_start,
+    before its trainer. The lift anchors the chain: link 2 is resumed on its
+    mark, not left silently as the stop's, and link 1 stays the stop's."""
+    tp, batch = _stopped_after_a_node_fail(tmp_path, wslurm, monkeypatch, lose_stop=True)
+    _pass()
+    assert _launch(tp, resume=[RID])[0] == 0
+    (job2,) = [j for j, (_n, st) in wslurm.jobs.items() if st == "PENDING"]
+    wslurm.run(job2, start=time.time() - 60)
+    launcher.chain_event(RID, "link_start", job=job2, link=2, batch=batch)
+    wslurm.finish(job2, "NODE_FAIL")
+    assert watchdog.decide_link_end(RID, job2, state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "resume"
+    assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "stopped"
+    _pass()
+    (sub,) = _wd_submissions()
+    assert sub["job"] != job2 and not _events("person")
+
+
+def test_a_stopped_training_whose_chain_lost_both_stop_events_goes_to_a_person(
+        tmp_path, wslurm, monkeypatch):
+    """f3 with the lift's chain event lost too: pm launch --resume moved the
+    record to stops/lifted/, then its chain_event(stop_lifted) raised, so
+    nothing was submitted. The run is killed with cause stopped, with no
+    stop record, and its chain has neither event, so the watchdog cannot
+    tell the stop's link from a resumed one: a person hears of it once, and
+    nothing is submitted. Another live link of the run still comes first."""
+    _stopped_after_a_node_fail(tmp_path, wslurm, monkeypatch, lose_stop=True)
+    with pytest.MonkeyPatch.context() as mp:
+        _lose_chain_events(mp, "stop_lifted")
+        with pytest.raises(OSError):
+            launcher.lift_stop(RID, "pm launch --resume")
+    assert launcher.person_stop(RID) is None
+    assert not [e for e in launcher.chain_events(RID) if e["event"] in watchdog.STOP_MARKS]
+    assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                    live_link=True).action == "none"
+    for _ in range(3):
+        _pass()
+    assert not _wd_submissions()
+    (p,) = _events("person")
+    assert p["job"] == "5001" and "neither pm stop's `stopped` event nor a `stop_lifted`" \
+        in p["reason"]
+    assert "`pm launch B7-test --resume " + RID + "` continues it" in p["reason"]
+
+
+def test_a_second_stop_after_a_resume_is_the_stop_of_the_resumed_link(tmp_path, wslurm,
+                                                                      monkeypatch):
+    """The reviewer's c1: stop, --resume (link 2 submitted after the first
+    stop's events), a second pm stop while link 2 runs, then a lift with
+    nothing resumed. Link 2's end is the second stop's: the chain's last
+    stop event decides, not its first."""
+    tp, batch = _stopped_after_a_node_fail(tmp_path, wslurm, monkeypatch, lose_stop=False)
+    _pass()
+    assert _launch(tp, resume=[RID])[0] == 0
+    (job2,) = [j for j, (_n, st) in wslurm.jobs.items() if st == "PENDING"]
+    wslurm.run(job2, start=time.time() - 60)
+    launcher.chain_event(RID, "link_start", job=job2, link=2, batch=batch)
+    assert _stop() == 0
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and store.end_cause(m) == launcher.STOPPED
+    events = launcher.chain_events(RID)
+    assert len([e for e in events if e["event"] == launcher.STOPPED]) == 2
+    assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
+    for _ in range(2):
+        _pass()
+    assert not _wd_submissions() and not _events("person")
+    (info,) = [e for e in _events("info") if e.get("job") == job2]
+    assert "a person's decision" in info["action"]
 
 
 def test_a_runaway_accounting_record_is_reported_once(tmp_path, wslurm):
@@ -2602,6 +2718,15 @@ def test_a_lock_whose_pid_went_to_another_process_is_stale(wslurm):
     p.write_text(json.dumps({k: v for k, v in held.items() if k != "pid_start"}))
     with pytest.raises(launcher.LaunchError, match="another watchdog holds"):
         watchdog.take_watchdog_lock()
+    # Two processes read two starts in one boot: a child started after this one.
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        theirs = watchdog.proc_start(child.pid)
+        assert theirs is not None and theirs != me and theirs.split(":")[0] == boot
+        assert int(theirs.rsplit(":", 1)[1]) > int(ticks)
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_a_sigtermed_once_writes_status_and_drops_its_lock(tmp_path, wslurm, monkeypatch):
@@ -2757,11 +2882,11 @@ def test_the_one_opt_out_reads_a_built_store_and_writes_nothing_there(
         tmp_path, tmp_path_factory, monkeypatch, _store_stays_temporary):
     """conftest's ``reads_real_store``, the slow xi parity test's opt-out: the
     store root may lie in the store its variable names, the runs root may be
-    the real one, and a write in that store (the store's, xi_tables', a
-    chmod) fails the test before it touches anything. The built store here
-    is another temporary directory, never the real store, and the runs root
-    stays test_launcher's ``_runs_root`` in tmp_path: the real one is only
-    computed."""
+    the real one, and a write in that store, by the store, xi_tables or the
+    launcher, fails the test before it touches anything. The built store
+    here is another temporary directory, never the real store, and the runs
+    root stays test_launcher's ``_runs_root`` in tmp_path: the real one is
+    only computed."""
     from analysis.paper_memory import xi_tables
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CLS_RUNS", str(cls_paths.DEFAULT_RUNS_ROOT))
@@ -2771,24 +2896,108 @@ def test_the_one_opt_out_reads_a_built_store_and_writes_nothing_there(
     monkeypatch.setenv("PM_TEST_BUILT_STORE", str(built))
     monkeypatch.setenv("PM_ROOT", str(built))
     assert paths.root() == built and json.loads((paths.root() / "kept.json").read_text()) == {}
-    before = sorted(built.rglob("*"))
-    mode = os.stat(built / "kept.json").st_mode
-    # Each is refused by its own wrapper, before a temporary file exists:
-    # the store's _atomic would otherwise make one there before its chmod.
-    for name, write in (("_atomic", lambda: store.atomic_write_json(built / "new.json", {})),
-                        ("write_atomic", lambda: xi_tables.write_atomic(built / "t.npz", {},
-                                                                         {})),
-                        ("chmod", lambda: os.chmod(built / "kept.json", 0o444))):
+    before = _tree(built)
+    # chain_event appends with open("ab"): the reviewer's f5 wrote through it.
+    for write in (lambda: store.atomic_write_json(built / "new.json", {}),
+                  lambda: xi_tables.write_atomic(built / "t.npz", {}, {}),
+                  lambda: launcher.chain_event("R-probe", "probe", note="refused"),
+                  lambda: store.make_readonly(built)):
         with pytest.raises(pytest.fail.Exception,
-                           match=rf"called {name}\(.*a write under the real roots"):
+                           match=r"a reads_real_store test tried \S+ on .*under the real roots"):
             write()
-    assert sorted(built.rglob("*")) == before and os.stat(built / "kept.json").st_mode == mode
+    assert _tree(built) == before
     store.atomic_write_json(tmp_path / "own.json", {})          # its own directory is free
+    _store_stays_temporary.clear()
     with pytest.MonkeyPatch.context() as mp:
         mp.delenv("PM_TEST_BUILT_STORE")
         with pytest.raises(pytest.fail.Exception, match="outside this test's"):
             paths.root()
     assert _store_stays_temporary == [built]
+    _store_stays_temporary.clear()
+
+
+def _tree(root: Path) -> list:
+    """Every path under ``root`` with its type, mode, mtime and bytes."""
+    return sorted((str(p), p.lstat().st_mode, p.lstat().st_mtime_ns,
+                   p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+                  for p in root.rglob("*"))
+
+
+@pytest.mark.reads_real_store("PM_TEST_BUILT_STORE")
+def test_the_opt_out_refuses_every_kind_of_write_under_a_real_root(
+        tmp_path, tmp_path_factory, monkeypatch, _store_stays_temporary):
+    """The reviewer's f5: reads_real_store refused only the writes it
+    wrapped. Its audit hook refuses each kind of write under the store the
+    variable names, here a temporary directory, never the real store: an
+    open for writing, an exclusive create, a rename, a replace, an unlink
+    (by path and against a directory's descriptor), an rmdir, a mkdir, a
+    symlink made there, a hard link to a file there, a chmod, a chown, a
+    utime, a truncate, an rmtree, and a write through a symlink in tmp_path.
+    Nothing there changes. A mkdir of a directory that exists, the bytecode
+    cache, a read and a copy out of it go through, and so do writes in
+    tmp_path, even when a real root holds tmp_path."""
+    import shutil
+    built = tmp_path_factory.mktemp("built_store")
+    kept, sub = built / "kept.json", built / "sub"
+    kept.write_text("{}")
+    sub.mkdir()
+    (sub / "old.txt").write_text("x")
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(built))
+    before = _tree(built)
+    (tmp_path / "link").symlink_to(kept)
+    dir_fd = os.open(built, os.O_RDONLY)
+    kinds = {
+        "open": [lambda: open(kept, "w"), lambda: open(kept, "a"), lambda: open(kept, "r+b"),
+                 lambda: (built / "new.txt").write_text("x"),
+                 lambda: os.open(built / "x", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644),
+                 lambda: open(tmp_path / "link", "w")],
+        "os.rename": [lambda: os.rename(kept, built / "moved.json"),
+                      lambda: os.replace(tmp_path / "own.txt", built / "kept.json"),
+                      lambda: (sub / "old.txt").rename(tmp_path / "taken.txt")],
+        "os.remove": [lambda: os.unlink(kept), lambda: (sub / "old.txt").unlink(),
+                      lambda: os.unlink("kept.json", dir_fd=dir_fd)],
+        "os.rmdir": [lambda: os.rmdir(sub)],
+        "os.mkdir": [lambda: (built / "new").mkdir(),
+                     lambda: os.makedirs(built / "a" / "b")],
+        "os.symlink": [lambda: os.symlink(tmp_path / "own.txt", built / "ln")],
+        "os.link": [lambda: os.link(kept, tmp_path / "hard")],
+        "os.chmod": [lambda: os.chmod(kept, 0o444), lambda: os.chmod(sub, 0o555)],
+        "os.chown": [lambda: os.chown(kept, os.getuid(), -1)],
+        "os.utime": [lambda: os.utime(kept, (0, 0))],
+        "os.truncate": [lambda: os.truncate(kept, 0)],
+        "shutil.rmtree": [lambda: shutil.rmtree(sub)],
+    }
+    (tmp_path / "own.txt").write_text("mine")
+    try:
+        for event, writes in kinds.items():
+            for write in writes:
+                with pytest.raises(pytest.fail.Exception, match=rf"tried {re.escape(event)} "
+                                   rf"on [^,]*{re.escape(str(built))}/.*, a write under"):
+                    write()
+    finally:
+        os.close(dir_fd)
+    assert _tree(built) == before
+    # One path each, but the first rename names two in the store.
+    assert len(_store_stays_temporary) == sum(len(w) for w in kinds.values()) + 1
+    _store_stays_temporary.clear()
+    sub.mkdir(exist_ok=True)
+    (sub / "__pycache__").mkdir()
+    (sub / "__pycache__").rmdir()
+    before = _tree(built)                                 # sub's mtime moved
+    assert json.loads(kept.read_text()) == {} and (tmp_path / "link").read_text() == "{}"
+    shutil.copy(kept, tmp_path / "copy.json")
+    os.chmod(tmp_path / "copy.json", 0o600)
+    (tmp_path / "copy.json").unlink()
+    assert _tree(built) == before and not _store_stays_temporary
+    # A real root that holds tmp_path (a pytest base directory under the
+    # runs root, say): tmp_path stays writable, the rest of the root does not.
+    monkeypatch.setenv("PM_TEST_BUILT_STORE", str(tmp_path.parent))
+    assert built.parent == tmp_path.parent
+    (tmp_path / "own.txt").write_text("still mine")
+    with pytest.raises(pytest.fail.Exception, match="tried open on"):
+        kept.write_text("[]")
+    assert _tree(built) == before
+    assert _store_stays_temporary == [kept]
     _store_stays_temporary.clear()
 
 

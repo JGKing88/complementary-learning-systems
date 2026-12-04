@@ -91,6 +91,9 @@ lists the ``pm-`` names it left alone, and why.
      with outcome ``stopped``, or a killed run whose cause is ``stopped``,
      ``stop_end``) is a person's decision: it is logged and never
      resubmitted, rerun, widened or given a worker, whatever its end cause.
+     A link submitted after the chain's last ``stopped`` or ``stop_lifted``
+     event is a person's --resume and is judged as any other; a killed,
+     stopped training whose chain has neither event goes to a person.
      A stop lifted as moot (the run completed anyway, B7 round 17) is no
      stop, and neither is a person's finish (``finish_requested``, then a
      link that ends ``training_done`` with the finish): a finished run is
@@ -791,22 +794,33 @@ def stopped_list() -> list[dict]:
     return out
 
 
-def stop_end(m: Mapping, events: Sequence[Mapping], job: str) -> bool:
+STOP_MARKS = (launcher.STOPPED, "stop_lifted")
+
+
+def stop_end(m: Mapping, events: Sequence[Mapping], job: str) -> bool | None:
     """Whether killed training ``m`` ended on a person's stop and job ``job``
     is a link of the run from before that stop. The cause ``stopped`` is pm
     stop's end, or a signal end the launcher relabelled as the stop's
     (store.relabel_stopped, B7 round 17); the stop record may have been
-    lifted since. pm stop writes a ``stopped`` chain event with its record,
-    so a link whose ``submitted`` comes after the last one (a person's
-    --resume, which leaves the run killed until its trainer starts) is judged
-    as any other. The chain's order decides, not the clocks: a stop and a
-    submit can fall in the same second."""
+    lifted since. pm stop writes a ``stopped`` chain event with a new record,
+    and launcher.lift_stop a ``stop_lifted`` event, which pm launch --resume
+    writes before its submit. A link whose ``submitted`` comes after the
+    last of these (a person's --resume, which leaves the run killed until
+    its trainer starts) is judged as any other. The chain's order decides,
+    not the clocks: a stop and a submit can fall in the same second.
+
+    None when the chain has neither event: both chain writes failed (an
+    OSError after the record was written or moved, B8 round 6 review f3),
+    so the chain cannot tell the stop's link from a resumed one, and a
+    person decides."""
     if m.get("status") != "killed" or store.end_cause(m) != launcher.STOPPED:
         return False
-    stops = [i for i, e in enumerate(events) if e.get("event") == launcher.STOPPED]
+    marks = [i for i, e in enumerate(events) if e.get("event") in STOP_MARKS]
+    if not marks:
+        return None
     subs = [i for i, e in enumerate(events)
             if e.get("event") == "submitted" and str(e.get("job")) == job]
-    return not (stops and subs and subs[-1] > stops[-1])
+    return not (subs and subs[-1] > marks[-1])
 
 
 def never_started(events: Sequence[Mapping], job: str) -> bool:
@@ -854,11 +868,19 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
     if outcome == launcher.STOPPED:
         return Decision("stopped", "the link ended stopped (a person's pm stop, lifted "
                                    f"since): {str(end.get('note'))[:300]}")
-    if stop_end(m, events, job):
+    by_stop = stop_end(m, events, job)
+    if by_stop:
         return Decision("stopped", "the run ended killed with cause stopped (a person's pm "
                                    f"stop, lifted since): {str(m.get('reason'))[:300]}")
     if live_link:
         return Decision("none", "another link of the run is live")
+    if by_stop is None:
+        return Decision("person", f"the run ended killed with cause stopped (a person's pm "
+                                  f"stop: {str(m.get('reason'))[:200]}), and its chain has "
+                                  "neither pm stop's `stopped` event nor a `stop_lifted`, so "
+                                  f"the watchdog cannot tell whether job {job} is the stop's "
+                                  f"link or a resumed one (Slurm: {state}). "
+                                  f"{launcher.resume_cmd(rid)} continues it")
     if cancelled is None and never_started(events, job):
         return Decision("person", f"the chain's last link (job {job}) never started and no "
                                   f"link of the run is live (Slurm: {state}); a person "
