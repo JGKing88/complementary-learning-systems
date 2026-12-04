@@ -1740,8 +1740,9 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     def on_signal(signum, frame):
         stop.append(signum)
 
-    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+    # The lock first: a refused lock raises with no handler left replaced.
     lock = None if dry_run else take_watchdog_lock()
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     end = launcher.job_end_time()
     n = 0
     try:
