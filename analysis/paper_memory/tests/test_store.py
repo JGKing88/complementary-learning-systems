@@ -5118,19 +5118,34 @@ def test_a_contract_reinstall_re_stamps_the_runs_it_still_covers(tmp_path, monke
         assert e["contract_restamped"]["reason"] == "eval cap 101"
         assert e["contract_restamped"]["retired_to"] == str(aside)
         assert m["history"][:-1] == before[rid]["history"]
-        assert {k: v for k, v in m.items() if k not in ("contract", "history")} == \
-            {k: v for k, v in before[rid].items() if k not in ("contract", "history")}
+        skip = ("contract", "history", "validation")
+        assert {k: v for k, v in m.items() if k not in skip} == \
+            {k: v for k, v in before[rid].items() if k not in skip}
+        # Round 14 item 1: each ended run it checked has a verdict under the new contract.
+        assert (m["validation"]["verdict"], m["validation"]["contract_sha256"]) == \
+            ("valid", new)
+        assert f"validate {rid}: valid" in out
     assert store.read_manifest(t1)["registered"] == before[t1]["registered"]
     assert store.writable_paths(store.run_path(t1)) == []
     assert store.writable_paths(store.run_path(smoke)) == []
     assert store.validate(t1, write=False).valid
-    assert store.read_manifest(prot) == before[prot]
+    m = store.read_manifest(prot)
+    assert {k: v for k, v in m.items() if k != "validation"} == \
+        {k: v for k, v in before[prot].items() if k != "validation"}
     problems = store.validate(prot, write=False).problems
     assert f"planned under contract {old}, the frozen one is {new}" in problems
     assert any("eval_cap = 100, contract says 101" in x for x in problems)
+    # Round 14 item 1: the rerun's stored verdict is invalid now, so the loader drops it.
+    assert m["validation"]["verdict"] == "invalid" and m["validation"]["problems"] == problems
+    assert (f"validate {prot}: INVALID: planned under contract {old}, the frozen one is "
+            f"{new}") in out
+    assert "validate 4 ended run(s) validated again, 1 invalid" in out
+    assert out.index("validate 4 ended") < out.index("index    rebuilt")
+    assert prot not in set(results.table(model="agenthash")["run_id"])
     rows = results.runs(nonpaper=True, include_superseded=True)
     sha_of = dict(zip(rows["run_id"], rows["contract_sha256"]))
     assert (sha_of[t1], sha_of[prot], sha_of[smoke]) == (new, old, new)
+    assert bool(rows.set_index("run_id").loc[prot, "valid"]) is False
 
     t1_history = store.read_manifest(t1)["history"]
     again = store.reinstall_contract("once more", apply=True)

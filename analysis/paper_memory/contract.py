@@ -13,7 +13,8 @@ Jack's decision and makes a new version. ``install`` never overwrites a
 different installed copy; ``reinstall`` (``store.reinstall_contract``, a dry
 run unless ``--apply``) moves it into ``contract/retired/<old sha>_<UTC>/``,
 installs the tree's, re-stamps each run whose config still passes, lists the
-runs that need a rerun under the new contract, and rebuilds the index.
+runs that need a rerun under the new contract, validates every ended run it
+checked again (writing the verdict), and then rebuilds the index.
 
 Every training and protocol entry point calls
 ``check(kind, arm, config, run_model)`` at start and refuses to run on a
@@ -1050,8 +1051,19 @@ def _cmd_reinstall(args) -> int:
     print(f"{rep['current']} run(s) already under {rep['new_sha256']}; "
           f"{len(rep['restamped'])} re-stamped, {len(rep['reruns'])} need a rerun under "
           "the new contract")
+    for v in rep["validated"]:
+        more = f" (and {len(v['problems']) - 1} more)" if len(v["problems"]) > 1 else ""
+        print(f"validate {v['run_id']}: "
+              + ("valid" if v["valid"] else f"INVALID: {v['problems'][0]}{more}")
+              + ("" if v["written"] else "; the manifest changed meanwhile, so the "
+                 "verdict was not written"))
+    if rep["apply"]:
+        bad = sum(not v["valid"] for v in rep["validated"])
+        print(f"validate {len(rep['validated'])} ended run(s) validated again, {bad} invalid")
+    else:
+        print("validate every ended run re-stamped or listed for a rerun, by --apply")
     print(f"index    rebuilt {rep['index']}" if rep["index"] else
-          "index    rebuilt by --apply")
+          "index    rebuilt by --apply, after the verdicts")
     return 0
 
 
