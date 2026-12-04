@@ -10,7 +10,7 @@ records every forward pass of the policy (its input x, the state it read, the
 movement distribution's parameters, the value and the next state), every
 trial's start cells (from the collector's vec env) and the actions the
 collector executed. ``replay`` drives a fresh ``InContextAdapter`` through
-the protocol driver's own episode loop (``protocol._play``), one store-allowed
+the protocol driver's own episode loop (``protocol.play``), one store-allowed
 episode per trial, in the lifetime's order (``block_order``), from the
 recorded start cells, with the adapter's sampler replaced by the recorded
 actions. It records the same quantities and returns a ``Comparison``: per
@@ -207,7 +207,7 @@ def record_lifetime(collector, agent, envs, offsets, *, n_envs: int, k: int,
 def replay(adapter, arenas, life: Lifetime, row: int, *, stream: int = 42,
            protocol_seed: int = 0) -> tuple[list, list, list]:
     """Drive ``adapter`` through ``life``'s trials for one row: per trial a
-    store-allowed episode through ``protocol._play`` (cap = the collector's
+    store-allowed episode through ``protocol.play`` (cap = the collector's
     T) from the recorded start cell, the adapter's sampler replaced by the
     recorded actions. ``arenas[i]`` is the arena of the lifetime's env i.
     Returns per trial the adapter's step passes, the driver's result and the
@@ -244,7 +244,7 @@ def replay(adapter, arenas, life: Lifetime, row: int, *, stream: int = 42,
                       start=start, key=(stream, protocol_seed, P.PHASE_STORE, i + 1,
                                         arenas[j].index, 0))
             n0 = len(calls)
-            res = P._play(adapter, [r], life.T, P.STORE, batch=False)[0]
+            res = P.play(adapter, [r], life.T, P.STORE, batch=False)[0]
             out_calls.append(calls[n0:])
             results.append(res)
             states.append(adapter.state())

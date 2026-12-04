@@ -3958,6 +3958,13 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
     return out
 
 
+def flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
+    """A config (a dataclass or a mapping) as dotted keys, the form
+    DERIVED_FIELDS names (``_flatten``; public for other modules, B14 round
+    4)."""
+    return _flatten(obj, prefix)
+
+
 def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) -> list[str]:
     """The dotted keys where ``actual`` is not ``planned``, leaving out
     SEGMENT_FIELDS, and a DERIVED_FIELDS key whose value is the one

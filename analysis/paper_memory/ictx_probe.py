@@ -171,8 +171,10 @@ DESIGN = {
     "control": "the zero-state network's state after one pass on the readout's last "
                "input (the block's last forward pass; a revisit's first), decoded by "
                "the same classifier; the input alone as a secondary control",
-    "gain_test": "per scored lifetime, the state's accuracy minus the control's; the "
-                 "mean over lifetimes; a one-sided paired sign-flip test",
+    "gain_test": "per scored lifetime, the state's accuracy minus the control's (for "
+                 "recognition over its revisits only, the episodes outside the "
+                 "block-end arena, as acc_revisits counts them); the mean over "
+                 "lifetimes; a one-sided paired sign-flip test",
     "gain_flips": GAIN_FLIPS, "gain_tag": GAIN_TAG, "gain_alpha": GAIN_ALPHA,
 }
 
@@ -253,7 +255,7 @@ def play_rows(model: InContextModel, queues: list[list[Episode]], keys: list[P.K
     """Play every row's episodes in order on the row's own carried state, all
     rows in one forward pass per step.
 
-    Each episode follows ``protocol._play``: it starts at the key's start cell
+    Each episode follows ``protocol.play``: it starts at the key's start cell
     facing north with the previous inputs zeroed (``EPISODE_START_RULE``), the
     arrival step's forward pass is taken into the state and its action is not
     taken, and a capped episode ends after ``cap`` moves. The state carries
@@ -913,16 +915,16 @@ def _in_store(run_id: str, kind: str, fields: dict, log: str | None, work) -> di
     """Plan ``run_id``, move it to running, run ``work(d, seen)`` (which
     returns the env steps and keeps ``seen["env"]`` current), and move it to
     complete. SIGTERM is handled as ``protocol.execute`` handles it
-    (``protocol._sigterm_handler``): the first signal ends the run killed
+    (``protocol.sigterm_handler``): the first signal ends the run killed
     with cause ``signal`` and the process exits 143, and a signal while the
     end is written waits for it. Any other error ends the run failed with
-    ``protocol.end_cause_of`` (``protocol._stop``)."""
+    ``protocol.end_cause_of`` (``protocol.stop``)."""
     d = paths.run_dir(run_id)
     store.plan_run(run_id, kind, fields)
     if log:
         store.link_log(d, log)
     stopping: dict = {}
-    old_handler = signal.signal(signal.SIGTERM, P._sigterm_handler(stopping))
+    old_handler = signal.signal(signal.SIGTERM, P.sigterm_handler(stopping))
     seen = {"env": 0}
     try:
         store.set_status(d, "running", job=os.environ.get("SLURM_JOB_ID"),
@@ -930,18 +932,18 @@ def _in_store(run_id: str, kind: str, fields: dict, log: str | None, work) -> di
         env = work(d, seen)
         stopping["ending"] = True
         return store.set_status(d, "complete", env_steps=int(env))
-    except P._Killed as exc:
+    except P.Killed as exc:
         stopping["ending"] = True
-        P._stop(d, "killed", str(exc), seen["env"], "signal")
+        P.stop(d, "killed", str(exc), seen["env"], "signal")
         raise SystemExit(143)
     except KeyboardInterrupt:
         stopping["ending"] = True
-        P._stop(d, "killed", "SIGINT (KeyboardInterrupt)", seen["env"], "signal")
+        P.stop(d, "killed", "SIGINT (KeyboardInterrupt)", seen["env"], "signal")
         raise
     except BaseException as exc:
         stopping["ending"] = True
         reason = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc()[-1500:]
-        P._stop(d, "failed", reason, seen["env"], P.end_cause_of(exc), exc)
+        P.stop(d, "failed", reason, seen["env"], P.end_cause_of(exc), exc)
         raise
     finally:
         signal.signal(signal.SIGTERM, old_handler)
@@ -1061,7 +1063,7 @@ def probe_run(run_id: str, *, schedule, protocol_seeds=None,
         "start_cell_tag": testsets.START_CELL_TAG, "action_rng_tag": P.ACTION_RNG_TAG,
         "episode_start_rule": P.EPISODE_START_RULE, **numerics,
     }
-    code = P._git_code()
+    code = P.git_code()
     if paper and not (code.get("sha") and code.get("dirty") is False):
         raise ProbeError(f"{run_id}: a paper probe runs from a clean commit, not {code}")
     fields = {"config": config, "model": "ictx", "stream": stream, "code": code,
@@ -1158,6 +1160,23 @@ def pool_arrays(parts: list[dict]) -> dict:
     return out
 
 
+#: Where a person runs a paper pool from (round 4, N3); ``--pool``'s help and
+#: ``pool_run``'s refusals say it.
+POOL_FROM = ("Run the pool from the code snapshot of the parts' commit, the "
+             "directory their manifests record as code.snapshot (under cls_runs/code). "
+             "If it is gone, make one: check that commit out in a clean tree (git "
+             "worktree add DIR SHA), then run scripts/snapshot_code.sh TAG there.")
+
+
+def pool_code_hint(manifests) -> str:
+    """``POOL_FROM`` with the parts' recorded commit and snapshot filled in."""
+    codes = {((m.get("code") or {}).get("sha"), (m.get("code") or {}).get("snapshot"))
+             for _, _, m in manifests}
+    named = "; ".join(f"commit {sha}, snapshot {snap}" for sha, snap in sorted(
+        codes, key=lambda c: (str(c[0]), str(c[1]))))
+    return f"The parts ran from {named}. {POOL_FROM}"
+
+
 def pool_run(run_id: str, *, protocol_seeds=None, log: str | None = None) -> dict:
     """Pool the parts of a probe (``{run_id}-p{P}`` for every P) into one
     probe run under ``run_id`` and analyse the pooled states, as the
@@ -1216,13 +1235,15 @@ def pool_run(run_id: str, *, protocol_seeds=None, log: str | None = None) -> dic
         problems.append(f"the parts ran from different or unclean commits: {sorted(map(str, shas))}")
     if problems:
         raise ProbeError(f"{run_id}: cannot pool:\n  " + "\n  ".join(problems))
-    code = P._git_code()
+    code = P.git_code()
+    where = pool_code_hint(manifests)
     if paper and not (code.get("sha") and code.get("dirty") is False):
-        raise ProbeError(f"{run_id}: a paper pool runs from a clean commit, not {code}")
+        raise ProbeError(f"{run_id}: a paper pool runs from a clean commit, not {code}. "
+                         f"{where}")
     if paper and code.get("sha") not in shas:
         raise ProbeError(f"{run_id}: a paper pool runs from its parts' commit "
                          f"{next(iter(shas))}, not {code.get('sha')}, so that the pooled "
-                         "analysis is the code the parts ran")
+                         f"analysis is the code the parts ran. {where}")
     config = {k: v for k, v in first.items() if k not in PART_KEYS}
     config.update({
         "protocol_seeds": list(seeds),
@@ -1321,7 +1342,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda")
     p.add_argument("--log", default=None)
     p.add_argument("--pool", action="store_true",
-                   help="pool the parts <run-id>-p<P> into the probe run <run-id>")
+                   help="pool the parts <run-id>-p<P> into the probe run <run-id>. "
+                        + POOL_FROM.replace("%", "%%"))
     p.add_argument("--analyse", default=None, metavar="STATES_NPZ",
                    help="print the readouts of a probe_states.npz and exit")
     p.add_argument("--stream", type=int, default=None,

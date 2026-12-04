@@ -671,6 +671,12 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
                            stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
                            episodes=episodes, driver_args=driver_args)
     cfg = fields["config"]
+    # P.execute runs the same check before it plans (round 15 item 6d). This
+    # runs it first, before the model load, the xi load, the scaffold check
+    # and check_ictx_model_is_planned, each of which would refuse a parent
+    # written again with another config (or scaffold) before execute could
+    # end the run parent_changed (rounds 3 and 4).
+    P.end_if_parent_changed_since_plan(run_id, cfg, parent=parent.training)
     opts = _driver_opts(driver_args)
     if model is None:
         model = InContextModel.load(parent.path, device=opts.device)
@@ -683,12 +689,6 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
     d = paths.run_dir(run_id)
     m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
     planned = m0.get("config") if m0 is not None else None
-    # P.execute runs the same check before it plans (round 15 item 6d); this
-    # runs it earlier, because check_ictx_model_is_planned compares the loaded
-    # file's config with the planned one and would refuse a parent written
-    # again with another config before execute could end the run
-    # parent_changed.
-    P.end_if_parent_changed_since_plan(run_id, cfg, parent=parent.training)
     check_ictx_model_is_planned(model, planned if planned is not None else cfg, parent,
                                 adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)

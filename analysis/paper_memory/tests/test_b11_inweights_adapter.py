@@ -1362,18 +1362,43 @@ def test_iw_run_refuses_xi_tables_of_another_scaffold():
     xi_tables.check_xi_scaffold(small_cfg("xi"), fake_xi(3))
 
 
-def _rewrite_parent(parent: str, f: str, seed: int) -> str:
+@pytest.mark.usefixtures("repo_contract")
+def test_a_parent_written_again_with_another_scaffold_ends_parent_changed_not_refused():
+    """B14 round 4, S1: iw_run's parent check runs before the model load and
+    the scaffold check. A parent written again after the plan with another
+    encoder_gain, with the old tables passed in, ends the planned run
+    parent_changed (which the launcher plans again) instead of a scaffold
+    refusal that would leave it planned on the old sha256."""
+    _registered_fake_set()
+    parent = "smoke--T2-iw-pre-xi-s42"
+    f = smoke_parent(parent, small_cfg("xi"), embed=EMBED)
+    rid = "smoke--T2-iw-er-pre-xi-s42@final--3x2--p0"
+    args = dict(pretraining=f"{parent}@final", stream=42, protocol_seed=0, n_arenas=3,
+                episodes=2, driver_args=["--grid-config", "B_er_buf10_rb1", "--device", "cpu"])
+    store.plan_run(rid, "smoke", IW.plan_fields(rid, **args))
+    gain = store.read_manifest(parent)["config"]["encoder_gain"]
+    _rewrite_parent(parent, f, 99, arm="xi", config_change={"encoder_gain": gain + 1})
+    with pytest.raises(store.ParentChanged, match="written again after the plan"):
+        IW.iw_run(rid, xi=fake_xi(3), **args)
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+
+
+def _rewrite_parent(parent: str, f: str, seed: int, arm: str = "noxi",
+                    config_change: dict | None = None) -> str:
     """A new attempt writes the parent's file again and the parent records
-    the new bytes (the reviewer's probe). Returns the new sha256."""
+    the new bytes (the reviewer's probe); ``config_change`` updates the
+    file's config. Returns the new sha256."""
     from hopfield_nav.evaluation.checkpoint_io import load_agent
 
     d = paths.run_dir(parent)
     for p in (d, d / "ckpts", Path(f)):
         os.chmod(p, os.stat(p).st_mode | 0o200)
     torch.manual_seed(seed)
-    other = load_agent(small_cfg("noxi"), None, 0, torch.device("cpu"))
+    other = load_agent(small_cfg(arm), None, EMBED if arm == "xi" else 0, torch.device("cpu"))
     torch.save({"agent_state_dict": other.state_dict(),
-                "config": store.read_manifest(parent)["config"]}, f)
+                "config": {**store.read_manifest(parent)["config"], **(config_change or {})}},
+               f)
     old, new = None, store.file_sha256(Path(f))
     pm = store.read_manifest(parent)
     for e in pm["checkpoints"].values():
