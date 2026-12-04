@@ -142,13 +142,45 @@ class WatchSlurm(FakeSlurm):
         return [c for c, _ in self.calls if c[0] in ("scancel", "scontrol", "sbatch")]
 
 
+_REAL_ROOT = paths.root
+
+
 @pytest.fixture(autouse=True)
-def _store_stays_temporary(pm_root):
-    """Fail a test that leaves conftest's temporary store. ``monkeypatch.undo()``
-    also undoes conftest's PM_ROOT and SLURM_* changes, and the rest of the test
-    then runs against the real store and the real Slurm: on 2026-12-04 a draft
-    of a test here wrote status/status.json into the real store that way."""
-    yield
+def _store_stays_temporary(pm_root, tmp_path):
+    """Stop a test before it reads or writes a store outside its temporary
+    directory. ``monkeypatch.undo()`` also undoes conftest's PM_ROOT and
+    SLURM_* changes, and the rest of the test then runs against the real store
+    and the real Slurm: on 2026-12-04 a draft of a test here wrote
+    status/status.json and status/watchdog_state.json into the real store that
+    way (the coordinator moved both to status/retired_b8_test_20261204T110319Z/).
+
+    Every store path this process computes, the watchdog's status files
+    included, comes from ``paths.root()``, read at call time (no module
+    keeps one from import time), and a subprocess the test starts inherits
+    PM_ROOT after the launcher has read the run's records through it. This
+    fixture wraps ``paths.root`` with its own MonkeyPatch, which a test's
+    ``monkeypatch.undo()`` does not undo, and fails the test
+    (``pytest.fail``, a BaseException that the watchdog's ``except
+    Exception`` cannot swallow) when the root resolves outside
+    ``tmp_path``. The path is computed, never touched, so the failure comes
+    before any write of any file."""
+    left: list[Path] = []
+
+    def root() -> Path:
+        r = _REAL_ROOT()
+        if r != tmp_path and tmp_path not in r.parents:
+            left.append(r)
+            pytest.fail(f"the store resolved to {r}, outside this test's {tmp_path} (did the "
+                        "test undo conftest's PM_ROOT?)", pytrace=True)
+        return r
+
+    guard = pytest.MonkeyPatch()
+    guard.setattr(paths, "root", root)
+    try:
+        yield left
+    finally:
+        guard.undo()
+    assert not left, f"the store resolved outside the test's directory: {left}"
     assert os.environ.get("PM_ROOT") == str(pm_root), "PM_ROOT left the test's store"
 
 
@@ -1148,6 +1180,43 @@ def test_one_watchdog_at_a_time(wslurm):
         watchdog.take_watchdog_lock()
     wslurm.finish("4242")
     assert watchdog.take_watchdog_lock()["pid"] == os.getpid()
+
+
+def test_the_guard_stops_any_write_outside_the_test_store(tmp_path_factory, wslurm, pm_root,
+                                                         monkeypatch, request,
+                                                         _store_stays_temporary):
+    """The 2026-12-04 incident's shape, pointed at another temporary directory
+    and never at the real store: a write of watchdog_state.json alone, and a
+    whole pass (status.json and watchdog_state.json), fail before anything is
+    written; and the guard outlives a test's ``monkeypatch.undo()``."""
+    names = request.fixturenames
+    # _writable_tmp (test_launcher's) walks paths.root() at teardown: the guard
+    # must be set up before it, so it is torn down after it.
+    assert names.index("_store_stays_temporary") < names.index("_writable_tmp")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PM_ROOT", str(elsewhere))
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            store.atomic_write_json(watchdog.status_path(watchdog.STATE_JSON), {"baseline": "x"})
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            _pass()
+        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+            watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet)
+        # The lock is taken before the loop's handlers replace these.
+        assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
+    assert list(elsewhere.rglob("*")) == []
+    assert len(_store_stays_temporary) == 3
+    # What the draft did: monkeypatch.undo() drops conftest's PM_ROOT. The guard
+    # has its own MonkeyPatch, so it stays. PM_ROOT goes straight to another
+    # temporary directory, so no path here resolves to the real store.
+    monkeypatch.undo()
+    monkeypatch.setenv("PM_ROOT", str(elsewhere))
+    assert paths.root is not _REAL_ROOT
+    with pytest.raises(pytest.fail.Exception, match="outside this test's"):
+        paths.root()
+    monkeypatch.setenv("PM_ROOT", str(pm_root))
+    _store_stays_temporary.clear()
 
 
 def test_the_loop_runs_passes_under_its_lock(tmp_path, wslurm):
