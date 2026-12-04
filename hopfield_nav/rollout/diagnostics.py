@@ -31,7 +31,11 @@ training-time number and a probe number mean the same thing:
   * `pin_frac`   -- share of ROWS matching §18.7's wall-pin signature,
                     `clip_frac > 0.5` AND realized speed `< 0.5`. This is the
                     clamp-immune one, and it is gate 1 in the plan: 100% of
-                    episodes at u25/u50, 0% by u150.
+                    episodes at u25/u50, 0% by u150. It is a share of rows
+                    within one instance (one rollout, or one phase of it);
+                    `merge` weights it by live steps like every other key,
+                    so a merged `pin_frac` is a step-weighted mean of those
+                    shares, not a share of rows.
   * `pin_step_frac` -- share of live STEPS that are pinned: the step was
                     clipped (`realized < 0.9 * commanded`) AND realized less
                     than 0.5 cell, the row signature's two conditions on one
