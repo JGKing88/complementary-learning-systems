@@ -26,7 +26,10 @@ row that matches its filters and checks the ``superseded`` column against
 the parent's manifest now (``store.superseded_reason``). For a row the
 index says is complete it also checks the status, the validation verdict
 and whether the run has a summary, so neither ``runs`` nor ``table``
-returns a run that is no longer complete. Either raises StaleIndex, naming
+returns a run that is no longer complete; for a row with another status it
+checks whether the run is complete now, and it does this before it filters
+on the status, so neither misses a run that completed after the index was
+written. Either raises StaleIndex, naming
 `pm index` and every run that differs, before it loads anything, so a
 figure fails at its first call and never silently loses or gains a run.
 """
@@ -55,8 +58,9 @@ def index_sha256() -> str:
 class StaleIndex(store.StoreError):
     """The index says something the store no longer does (a run superseded
     since it was written or no longer superseded, a run it says is complete
-    whose status, validation verdict or summary has changed since, or a
-    column it lacks); rebuild it with `pm index`."""
+    whose status, validation verdict or summary has changed since, a run it
+    gives another status that is complete now, or a column it lacks);
+    rebuild it with `pm index`."""
 
 
 def _stale(problems: list[str]) -> StaleIndex:
@@ -89,14 +93,17 @@ def _complete_problem(rid: str, m: dict, valid, has_summary) -> str | None:
 
 
 def _check_superseded(df) -> dict[str, dict]:
-    """Read the manifest of each row of ``df`` (but rows the index wrote as
-    unreadable) and compare its ``superseded`` column with the store now.
-    For a row the index says is complete, also compare its status, its
-    validation verdict (``valid``) and ``has_summary`` (``_complete_problem``;
-    no second read of the manifest, and one stat for the summary). Other
-    statuses are not checked again. Returns the manifests by run id;
-    StaleIndex naming every row that differs or whose manifest cannot be
-    read now."""
+    """Read the manifest of each row of ``df`` and compare its
+    ``superseded`` column with the store now. For a row the index says is
+    complete, also compare its status, its validation verdict (``valid``)
+    and ``has_summary`` (``_complete_problem``; no second read of the
+    manifest, and one stat for the summary). A row the index gives another
+    status (unreadable included) differs if the run is complete now: it
+    completed after the index was written (round 14 item 9). Other changes
+    of status (planned to running, running to failed) are not checked, since
+    neither adds a complete run nor takes one away. Returns the manifests by
+    run id; StaleIndex naming every row that differs, or whose manifest the
+    index read and cannot be read now."""
     import pandas as pd
 
     parents: dict = {}
@@ -104,12 +111,19 @@ def _check_superseded(df) -> dict[str, dict]:
     for rid, was, status, valid, has_summary in zip(
             df["run_id"], df["superseded"], df["status"], df["valid"],
             df["has_summary"]):
-        if status == "unreadable":
-            continue
         try:
             m = store.read_manifest(rid)
         except (store.StoreError, OSError, ValueError) as exc:
-            problems.append(f"{rid}: its manifest cannot be read now ({exc})")
+            if status != "unreadable":                # else the index said so
+                problems.append(f"{rid}: its manifest cannot be read now ({exc})")
+            continue
+        if status != "complete" and m.get("status") == "complete":
+            said = ("could not read its manifest" if status == "unreadable"
+                    else f"says it is {status}")
+            problems.append(f"{rid}: the index {said}, and it is complete now, "
+                            "after the index was written")
+            continue
+        if status == "unreadable":
             continue
         manifests[rid] = m
         why = store.superseded_reason(m, parents)
@@ -137,18 +151,45 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
     dropped unless ``nonpaper``; with it they are kept whatever their final
     flag, like every other run (``runs`` filters only on what it is given).
     Superseded runs are dropped unless ``include_superseded``. Each row that
-    matches the filters is checked against the store first
-    (``_check_superseded``): StaleIndex if the index missed a supersession,
-    marks a run that is no longer superseded, or says a run is complete
-    whose status, validation verdict or summary has changed since.
+    matches the filters on the other columns is checked against the store
+    first (``_check_superseded``): StaleIndex if the index missed a
+    supersession, marks a run that is no longer superseded, says a run is
+    complete whose status, validation verdict or summary has changed since,
+    or gives another status to a run that is complete now. Only then do the
+    filters on ``status``, ``valid`` and ``has_summary`` (STATE_COLUMNS)
+    apply, so ``runs(status="complete")`` raises for a run that completed
+    after the index was written instead of leaving it out. A run planned
+    after the index was written is in no row, so no check sees it: rebuild
+    the index before a figure.
 
-    That check reads the manifest of every row that matches the filters
-    (and, for a protocol run, its parent's, once per parent). The
-    coordinator measured 4.6 ms per manifest on the pool (round 13), so an
-    unfiltered ``runs()`` over 3,000 runs takes about 14 s: filter on what
-    you need.
+    That check reads the manifest of every row that matches the filters on
+    the other columns, whatever its status (and, for a protocol run, its
+    parent's, once per parent). The coordinator measured 4.6 ms per manifest
+    on the pool (round 13), so an unfiltered ``runs()`` over 3,000 runs
+    takes about 14 s, and ``runs(status="complete")`` costs the same: filter
+    on the identity columns (model, arm, seed, ...) you need.
     """
     return _runs(nonpaper, include_superseded, filters)[0]
+
+
+# Index columns a run's state changes: runs() filters on them only after it
+# has checked each row against the store (_check_superseded).
+STATE_COLUMNS = ("status", "valid", "has_summary")
+
+
+def _filtered(df, filters: dict):
+    """The rows of ``df`` whose column matches each filter's value, or one
+    of its values (a list, tuple or set)."""
+    for col, want in filters.items():
+        values = want if isinstance(want, (list, tuple, set)) else [want]
+        if col in INT_COLUMNS:
+            values = [int(v) for v in values]
+        elif col in BOOL_COLUMNS:
+            values = [bool(v) for v in values]
+        else:
+            values = [str(v) for v in values]
+        df = df[df[col].isin(values).fillna(False).astype(bool)]
+    return df
 
 
 def _runs(nonpaper: bool, include_superseded: bool, filters: dict, keep=None):
@@ -173,18 +214,18 @@ def _runs(nonpaper: bool, include_superseded: bool, filters: dict, keep=None):
     unknown = set(filters) - set(df.columns)
     if unknown:
         raise KeyError(f"no index columns {sorted(unknown)}")
-    for col, want in filters.items():
-        values = want if isinstance(want, (list, tuple, set)) else [want]
-        if col in INT_COLUMNS:
-            values = [int(v) for v in values]
-        elif col in BOOL_COLUMNS:
-            values = [bool(v) for v in values]
-        else:
-            values = [str(v) for v in values]
-        df = df[df[col].isin(values).fillna(False).astype(bool)]
+    # The columns a run's state changes go after the check against the
+    # store, so a run that completed since the index was written is
+    # StaleIndex, not silently kept out (round 14 item 9). A row the index
+    # wrote as unreadable has no columns but its id to filter on, so every
+    # query checks it.
+    unreadable = df[(df["status"] == "unreadable").fillna(False).astype(bool)]
+    df = _filtered(df, {c: v for c, v in filters.items() if c not in STATE_COLUMNS})
     if keep is not None:
         df = keep(df)
-    manifests = _check_superseded(df)
+    extra = unreadable[~unreadable["run_id"].isin(df["run_id"])]
+    manifests = _check_superseded(pd.concat([df, extra]) if len(extra) else df)
+    df = _filtered(df, {c: v for c, v in filters.items() if c in STATE_COLUMNS})
     if not include_superseded:
         df = df[df["superseded"].isna()]
     df.attrs["index_sha256"] = index_sha256()
@@ -237,7 +278,9 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     Only complete, validated, not superseded protocol runs with a summary
     (StaleIndex, before anything is loaded, if a run the index counts is
     superseded since, or is no longer complete, validated valid or with a
-    summary; rebuild it with `pm index`), and only test-set runs (final
+    summary, or if its verdict or summary changed since, or if a run the
+    index gives another status is complete now; rebuild it with `pm
+    index`), and only test-set runs (final
     True, no grid point): a
     tuning run is in the table only with
     ``tuning=True``, which drops that filter. With ``nonpaper``, complete,
