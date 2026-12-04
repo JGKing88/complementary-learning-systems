@@ -485,6 +485,7 @@ class Driver:
 DRIVERS: dict[str, Driver] = {
     # B6's driver (analysis/paper_memory/protocol.py on pm-B6-protocol).
     "agenthash": Driver("analysis.paper_memory.protocol", models=("agenthash",)),
+    "ictx": Driver("analysis.paper_memory.incontext_adapter", models=("ictx",)),  # B14
     # A stand-in that writes valid records without a model, for smoke runs.
     "fake": Driver("analysis.paper_memory.tests.fake_driver", smoke_only=True),
 }
