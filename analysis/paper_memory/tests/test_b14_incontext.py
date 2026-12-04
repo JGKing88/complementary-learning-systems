@@ -1,0 +1,501 @@
+"""B14: the in-context adapter, the k10pass schedule and the probe (CPU).
+
+The agent is a small in-context NavAgent (memory off, polar head, the
+3-layer GRU at width 16) on the fake 8 x 8 arenas of the B6 tests, built from
+the contract-passing ictx configs (``fixtures_b4b5``: the main arms, the
+aided arm and the PPO arm) with the arena size, view and width shrunk. The
+collector's vectorhash is ``StubVectorHash``, and the adapter's xi tables are
+its lookup at every cell (``xi_tables.arena_table``).
+"""
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from analysis.paper_memory import contract, ictx_equivalence as EQ, paths, score, store
+from analysis.paper_memory import incontext_adapter as IC
+from analysis.paper_memory import protocol as P
+from analysis.paper_memory.tests.fake_agenthash import OBS, SIZE, RandomWalkAdapter, fake_specs
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    mint_fake_testset, ppo_config, repo_contract, train_config)
+
+HIDDEN = 16
+EMBED = 8
+NPOS = 60
+T_TRIAL = 30
+#: (run-id arm, contract training kind) of every ictx family the adapter serves
+FAMILIES = [("noxi", "ictx-train"), ("xi", "ictx-train"), ("xi-aided", "ictx-aided-train"),
+            ("noxi", "ictx-ppo-train"), ("xi", "ictx-ppo-train")]
+
+
+# ---------------------------------------------------------------------------
+# A small in-context model
+# ---------------------------------------------------------------------------
+
+def raw_config(arm: str = "xi", kind: str = "ictx-train") -> dict:
+    return ppo_config(arm) if kind.startswith("ictx-ppo") else train_config("ictx", arm)
+
+
+def small_cfg(arm: str = "xi", kind: str = "ictx-train", hidden: int = HIDDEN):
+    from hopfield_nav.evaluation.checkpoint_io import cfg_from_checkpoint
+
+    cfg = cfg_from_checkpoint(raw_config(arm, kind))
+    cfg.env = dataclasses.replace(cfg.env, size=SIZE, observation_size=OBS, goal_radius=1.0)
+    # B13's checkpoints run the GRU with its own tanh (the fixture keeps
+    # Agent-HaSH's relu, which a GRU refuses)
+    cfg.agent = dataclasses.replace(cfg.agent, hidden_size=hidden,
+                                    rnn_nonlinearity="tanh")
+    if IC.ARM_READS_XI[arm]:
+        cfg.agent = dataclasses.replace(cfg.agent, encoded_state_dim=EMBED)
+    cfg.steps_per_rollout = T_TRIAL
+    cfg.batch_envs = 1
+    cfg.device = "cpu"
+    return cfg
+
+
+def small_model(arm: str = "xi", kind: str = "ictx-train", seed: int = 0,
+                checkpoint: str = "fake", raw=None) -> IC.InContextModel:
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    cfg = small_cfg(arm, kind)
+    embed = EMBED if IC.ARM_READS_XI[arm] else 0
+    torch.manual_seed(seed)
+    agent = load_agent(cfg, None, embed, torch.device("cpu"))
+    if embed:
+        with torch.no_grad():
+            agent.encoded_state_scale.copy_(torch.linspace(0.5, 2.0, EMBED))
+    sha = store.file_sha256(Path(checkpoint)) if Path(checkpoint).is_file() else None
+    return IC.InContextModel(cfg=cfg, agent=agent, device="cpu",
+                             raw_config=raw if raw is not None else dataclasses.asdict(cfg),
+                             checkpoint=checkpoint, embed_dim=embed, checkpoint_sha256=sha)
+
+
+def stub_vh():
+    from hopfield_nav.tests.fixtures import StubVectorHash
+    return StubVectorHash(Npos=NPOS, embed_dim=EMBED)
+
+
+def stub_xi(specs):
+    """XiTables holding the stub vectorhash's lookup at every cell."""
+    from analysis.paper_memory.xi_tables import XiTables, arena_table
+    vh = stub_vh()
+    return XiTables(xi=np.stack([arena_table(vh, s) for s in specs]),
+                    arenas=tuple(specs), meta={"stub": True})
+
+
+def arenas_for(cfg, n: int = 3, seed: int = 0):
+    return P.build_arenas(fake_specs(n, seed), cfg.env, "continuous", 1.0)
+
+
+def adapter_for(model, arenas):
+    xi = stub_xi([a.spec for a in arenas]) if model.embed_dim else None
+    return IC.InContextAdapter(model, xi=xi)
+
+
+def collector_for(model, B: int = 1):
+    from hopfield_nav.rollout.collector import RolloutCollector
+    cfg = copy.deepcopy(model.cfg)
+    cfg.batch_envs = B
+    return RolloutCollector(stub_vh(), cfg, model.embed_dim, torch.device("cpu"))
+
+
+def lifetime_for(model, arenas, *, B: int = 1, k: int = 2, epsilon: float = 0.0,
+                 teacher_beta=None, seed: int = 0):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    envs = [copy.deepcopy(a.env) for a in arenas]
+    for i, e in enumerate(envs):
+        e.rng = np.random.RandomState(100 * seed + i)
+    return EQ.record_lifetime(collector_for(model, B), model.agent, envs,
+                              [a.offset for a in arenas], n_envs=len(arenas), k=k,
+                              epsilon=epsilon, teacher_beta=teacher_beta)
+
+
+# ---------------------------------------------------------------------------
+# Equivalence with B13's training lifetimes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arm,kind", FAMILIES)
+@pytest.mark.parametrize("seed", [0, 1])
+def test_the_adapter_reads_and_outputs_what_a_training_lifetime_does_bit_for_bit(
+        arm, kind, seed):
+    """One row per lifetime (batch_envs 1): through the driver, the adapter's
+    every input, state read, movement distribution, value and next state
+    equal the collector's bit for bit, at every step of every trial of a
+    3-arena lifetime in block order (k = 2: 9 trials), and its state after
+    each trial is the collector's h_final."""
+    model = small_model(arm, kind, seed)
+    arenas = arenas_for(model.cfg, 3, seed)
+    life = lifetime_for(model, arenas, seed=seed,
+                        epsilon=0.3 if kind.startswith("ictx-ppo") else 0.0)
+    assert [tr.env_index for tr in life.trials] == [0, 0, 1, 1, 0, 2, 2, 0, 1]
+    ad = adapter_for(model, arenas)
+    cmp = EQ.compare(ad, life, 0, EQ.replay(ad, arenas, life, 0))
+    assert cmp["problems"] == []
+    assert cmp["bitwise"], cmp
+    assert cmp["trial_boundaries_ok"] == len(life.trials) == 9
+    assert cmp["steps"] > 9
+
+
+def test_the_lifetime_test_sees_both_trial_ends_and_teacher_driven_steps():
+    """The comparison covers trials that end at the goal and trials that end
+    at the cap, and a lifetime in which the teacher moves (beta 0.5, the
+    supervised stage's teacher with half the moves) compares the same."""
+    ends = set()
+    for seed in range(6):
+        model = small_model("xi", "ictx-train", seed)
+        arenas = arenas_for(model.cfg, 3, seed)
+        life = lifetime_for(model, arenas, seed=seed, teacher_beta=0.5)
+        ends |= {bool(tr.reached[0]) for tr in life.trials}
+        ad = adapter_for(model, arenas)
+        cmp = EQ.compare(ad, life, 0, EQ.replay(ad, arenas, life, 0))
+        assert cmp["bitwise"], cmp
+    assert ends == {True, False}
+
+
+def test_a_reverted_trial_boundary_rule_fails_the_comparison(monkeypatch):
+    """The test fails when the adapter breaks training's rules: resetting the
+    state at a trial start, or carrying the previous action into it."""
+    model = small_model("xi", "ictx-train", 0)
+    arenas = arenas_for(model.cfg, 3, 0)
+    life = lifetime_for(model, arenas)
+    ad = adapter_for(model, arenas)
+
+    def reset_state(arena, start, mode, _orig=ad.begin_episode):
+        _orig(arena, start, mode)
+        ad._ep.h = None
+    monkeypatch.setattr(ad, "begin_episode", reset_state)
+    cmp = EQ.compare(ad, life, 0, EQ.replay(ad, arenas, life, 0))
+    assert not cmp["bitwise"]
+    assert any("previous trial's final state" in p for p in cmp["problems"])
+
+    ad = adapter_for(model, arenas)
+    real = IC.policy_input
+
+    def stale(specs, obs, xi, device):
+        for o in obs:
+            o.prev_action = np.array([0.25, -0.5], np.float32)
+        return real(specs, obs, xi, device)
+    monkeypatch.setattr(IC, "policy_input", stale)
+    cmp = EQ.compare(ad, life, 0, EQ.replay(ad, arenas, life, 0))
+    assert any("previous-step input is not zero" in p for p in cmp["problems"])
+
+
+def test_a_scaled_xi_input_fails_the_comparison(monkeypatch):
+    """Scaling xi in the adapter (the model already scales it) is caught."""
+    model = small_model("xi", "ictx-train", 0)
+    arenas = arenas_for(model.cfg, 3, 0)
+    life = lifetime_for(model, arenas)
+    ad = adapter_for(model, arenas)
+    ad.xi = dataclasses.replace(ad.xi, xi=ad.xi.xi * 2.0)
+    cmp = EQ.compare(ad, life, 0, EQ.replay(ad, arenas, life, 0))
+    assert cmp["steps_differing_in_any_bit"]["x"] == cmp["steps"]
+
+
+def test_rows_of_the_training_batch_compare_to_float_tolerance():
+    """With the training batch of 8 rows, each row's replay agrees with its
+    row of the batch to float tolerance (a batch of 8 rounds its matrix
+    products differently from a batch of 1)."""
+    model = small_model("xi", "ictx-train", 0)
+    arenas = arenas_for(model.cfg, 3, 0)
+    life = lifetime_for(model, arenas, B=8)
+    worst = 0.0
+    for row in range(8):
+        ad = adapter_for(model, arenas)
+        cmp = EQ.compare(ad, life, row, EQ.replay(ad, arenas, life, row))
+        assert cmp["problems"] == [], cmp["problems"]
+        assert cmp["trial_boundaries_ok"] == 9
+        assert cmp["steps_differing_in_any_bit"]["x"] == 0
+        worst = max(worst, *cmp["max_abs_diff"].values())
+    assert worst < 1e-5
+
+
+def test_an_evaluation_episode_from_a_copy_matches_a_rollout_from_that_state():
+    model = small_model("xi", "ictx-train", 0)
+    arenas = arenas_for(model.cfg, 3, 0)
+    life = lifetime_for(model, arenas)
+    ad = adapter_for(model, arenas)
+    EQ.replay(ad, arenas, life, 0)
+    for j, a in enumerate(arenas):
+        r = EQ.eval_copy_check(ad, collector_for(model), model.agent, a,
+                               copy.deepcopy(a.env), a.offset)
+        assert r["steps"] == r["adapter_passes"] > 0
+        assert r["reached"] == r["collector_reached"]
+        assert r["steps_differing_in_any_bit"] == 0
+        assert r["state_unchanged"] and r["fingerprint_unchanged"]
+
+
+# ---------------------------------------------------------------------------
+# State carry, copies, the fingerprint
+# ---------------------------------------------------------------------------
+
+def _store_row(arena, update):
+    return P.Keys(42, 0).row(arena, P.PHASE_STORE, update, 0)
+
+
+def test_store_episodes_carry_the_state_and_evaluation_works_on_copies():
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 2)
+    ad = adapter_for(model, arenas)
+    ad.begin_block(0, arenas[0])
+    assert ad.state() is None
+    P._play(ad, [_store_row(arenas[0], 1)], 200, P.STORE, batch=False)
+    h1 = ad.state()
+    assert h1 is not None and h1.shape == (3, 1, HIDDEN) and ad.n_store == 1
+    fp = ad.fingerprint()
+    rows = [P.Keys(42, 0).row(a, P.PHASE_UPDATE_EVAL, 1, 0) for a in arenas[:1]]
+    P.evaluate(ad, rows, 100, batched=True)
+    P.evaluate(ad, rows, 100, batched=False)
+    assert torch.equal(ad.state(), h1) and ad.fingerprint() == fp
+    P._play(ad, [_store_row(arenas[0], 2)], 200, P.STORE, batch=False)
+    assert not torch.equal(ad.state(), h1) and ad.fingerprint() != fp
+
+
+def test_every_evaluation_row_starts_from_the_same_state():
+    """A batch of evaluation rows starts each from its own copy of the true
+    state: row n's first pass reads exactly the true state."""
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 3)
+    ad = adapter_for(model, arenas)
+    ad.begin_block(0, arenas[0])
+    P._play(ad, [_store_row(arenas[0], 1)], 200, P.STORE, batch=False)
+    h = ad.state()
+    seen = []
+    real = ad._forward
+
+    def fwd(x, hh):
+        seen.append(hh.clone())
+        return real(x, hh)
+    ad._forward = fwd
+    ad.begin_block(1, arenas[1])
+    ad.begin_block(2, arenas[2])
+    rows = [P.Keys(42, 0).row(arenas[j], P.PHASE_BLOCKEND, 1, e)
+            for j in range(3) for e in range(4)]
+    P.evaluate(ad, rows, 100, batched=True)
+    assert seen[0].shape == (3, 12, HIDDEN)
+    assert torch.equal(seen[0], h.expand(3, 12, HIDDEN))
+
+
+def test_batched_and_one_at_a_time_evaluation_agree():
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 3)
+    a1, a2 = adapter_for(model, arenas), adapter_for(model, arenas)
+    for ad in (a1, a2):
+        ad.begin_block(0, arenas[0])
+        P._play(ad, [_store_row(arenas[0], 1)], 200, P.STORE, batch=False)
+        ad.begin_block(1, arenas[1])
+        ad.begin_block(2, arenas[2])
+    rows = [P.Keys(42, 0).row(arenas[j], P.PHASE_BLOCKEND, 1, e)
+            for j in range(3) for e in range(5)]
+    logs = [P.ActionLog(), P.ActionLog()]
+    r1 = P.evaluate(a1, rows, 100, batched=True, action_log=logs[0])
+    r2 = P.evaluate(a2, rows, 100, batched=False, action_log=logs[1])
+    assert [r.reached for r in r1] == [r.reached for r in r2]
+    assert [r.steps for r in r1] == [r.steps for r in r2]
+    b1, b2 = logs[0].by_key(), logs[1].by_key()
+    worst = max(float(np.abs(x[1] - y[1]).max()) for k in b1 for x, y in zip(b1[k], b2[k]))
+    assert worst < 1e-4
+
+
+class _CarriesWhileEvaluated(IC.InContextAdapter):
+    """Broken on purpose: an evaluation episode writes its final state back."""
+
+    def end_eval_batch(self, results):
+        self.h = self._batch["h"][:, :1].clone()
+        super().end_eval_batch(results)
+
+
+class _NudgesWeightsWhileEvaluated(IC.InContextAdapter):
+    def end_eval_batch(self, results):
+        with torch.no_grad():
+            next(self.policy.parameters()).add_(1e-6)
+        super().end_eval_batch(results)
+
+
+class _ChangesTheSpreadClampWhileEvaluated(IC.InContextAdapter):
+    def end_eval_batch(self, results):
+        self.policy.polar_head.log_kappa_max = 1.0
+        super().end_eval_batch(results)
+
+
+@pytest.mark.parametrize("cls", [_CarriesWhileEvaluated, _NudgesWeightsWhileEvaluated,
+                                 _ChangesTheSpreadClampWhileEvaluated])
+def test_carrying_or_learning_during_evaluation_fails_the_run(cls):
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 2)
+    ad = cls(model, xi=stub_xi([a.spec for a in arenas]))
+    with pytest.raises(P.FingerprintChanged):
+        P.run_protocol(ad, arenas, schedule=2, keys=P.Keys(42, 0))
+
+
+def test_one_model_serves_runs_that_do_not_share_state():
+    model = small_model("noxi")
+    arenas = arenas_for(model.cfg, 2)
+    w = {k: v.clone() for k, v in model.agent.state_dict().items()}
+    r1 = P.run_protocol(IC.InContextAdapter(model), arenas, schedule=2, keys=P.Keys(42, 0))
+    r2 = P.run_protocol(IC.InContextAdapter(model), arenas, schedule=2, keys=P.Keys(42, 0))
+    for name in ("per_update", "blockend"):
+        for k, v in r1[name].items():
+            assert np.array_equal(v, r2[name][k], equal_nan=v.dtype.kind == "f"), k
+    assert all(torch.equal(w[k], v) for k, v in model.agent.state_dict().items())
+    assert not any(p.requires_grad for p in model.agent.parameters())
+
+
+def test_a_store_episode_in_an_arena_not_yet_arrived_is_refused():
+    model = small_model("noxi")
+    arenas = arenas_for(model.cfg, 2)
+    ad = IC.InContextAdapter(model)
+    ad.begin_block(0, arenas[0])
+    with pytest.raises(P.ProtocolError, match="store-allowed episode in arena 1"):
+        P._play(ad, [_store_row(arenas[1], 1)], 200, P.STORE, batch=False)
+
+
+def test_the_xi_arm_refuses_a_table_of_other_arenas():
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 2)
+    ad = IC.InContextAdapter(model, xi=stub_xi(fake_specs(2, seed=5)))
+    with pytest.raises(P.ProtocolError, match="xi table holds another arena"):
+        ad.begin_block(0, arenas[0])
+    with pytest.raises(P.ProtocolError, match="needs its xi tables"):
+        IC.InContextAdapter(model)
+
+
+# ---------------------------------------------------------------------------
+# What the adapter accepts
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arm,kind", FAMILIES)
+def test_every_family_is_supported_and_describes_its_inputs(arm, kind):
+    cfg = small_cfg(arm, kind)
+    IC.check_supported(cfg)
+    IC.check_arm(cfg, arm)
+    d = IC.describe_model(dataclasses.asdict(cfg), "x.pt")
+    assert ("encoded_state" in d["inputs"]) == IC.ARM_READS_XI[arm]
+    assert d["config_keys"] == {"carry_state": True, "blockend_from_state_copies": True}
+    assert d["network"] == {"cell": "gru", "layers": 3, "hidden": HIDDEN}
+
+
+def test_the_aided_arm_has_its_decode_head_and_the_fingerprint_covers_it():
+    model = small_model("xi-aided", "ictx-aided-train")
+    assert model.agent.goal_disp_head is not None
+    ad = adapter_for(model, arenas_for(model.cfg, 1))
+    fp = ad.fingerprint()
+    with torch.no_grad():
+        model.agent.goal_disp_head.bias.add_(1.0)
+    assert ad.fingerprint() != fp
+
+
+@pytest.mark.parametrize("change,match", [
+    (lambda c: setattr(c.agent, "memory_backend", "hopfield"), "memory backend"),
+    (lambda c: setattr(c.agent, "input_grid_code", True), "input_grid_code"),
+    (lambda c: setattr(c.agent, "rnn_cell", "lstm"), "rnn_cell"),
+    (lambda c: setattr(c.agent, "log_kappa_max_end", 4.0), "annealed spread clamp"),
+    (lambda c: setattr(c, "obs_dropout", 0.1), "obs_dropout"),
+    (lambda c: setattr(c.hopfield, "place_dropout", 0.1), "place_dropout"),
+    (lambda c: setattr(c.agent, "movement_mode", "discrete"), "movement_mode"),
+    (lambda c: setattr(c.agent, "input_goal_in_memory", True), "input channels"),
+])
+def test_unsupported_configurations_are_refused(change, match):
+    cfg = small_cfg("xi")
+    change(cfg)
+    with pytest.raises(ValueError, match=match):
+        IC.check_supported(cfg)
+
+
+@pytest.mark.parametrize("arm,cfg_arm,match", [
+    ("noxi", "xi", "reads xi"), ("xi", "noxi", "does not read xi"),
+    ("xi", "xi-aided", "aux_disp_weight"), ("xi-aided", "xi", "aux_disp_weight"),
+    ("grid-aided", "xi", "this adapter runs")])
+def test_the_run_ids_arm_must_be_the_checkpoints(arm, cfg_arm, match):
+    kind = "ictx-aided-train" if cfg_arm == "xi-aided" else "ictx-train"
+    with pytest.raises(P.ProtocolError, match=match):
+        IC.check_arm(small_cfg(cfg_arm, kind), arm)
+
+
+def test_the_model_loads_a_checkpoint_file_once_and_freezes_it(tmp_path):
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    cfg = small_cfg("xi-aided", "ictx-aided-train")
+    torch.manual_seed(3)
+    agent = load_agent(cfg, None, EMBED, torch.device("cpu"))
+    f = tmp_path / "navigate_s1M.pt"
+    torch.save({"agent_state_dict": agent.state_dict(), "config": dataclasses.asdict(cfg),
+                "step_target": 1_000_000, "cum_env_steps": 1_000_123}, f)
+    m = IC.InContextModel.load(f, device="cpu")
+    assert m.checkpoint_sha256 == store.file_sha256(f)
+    assert m.meta == {"step_target": 1_000_000, "cum_env_steps": 1_000_123}
+    assert all(torch.equal(v, agent.state_dict()[k]) for k, v in m.agent.state_dict().items())
+    assert not m.agent.training and not any(p.requires_grad for p in m.agent.parameters())
+
+
+# ---------------------------------------------------------------------------
+# The k10pass schedule
+# ---------------------------------------------------------------------------
+
+def test_k10pass_trials_are_the_training_block_order():
+    from hopfield_nav.rollout.lifetime import block_order
+    for n in (1, 3, 10, 30):
+        tr = P.k10pass_trials(n)
+        assert [j for _, j in tr] == block_order(n, 10)
+        assert len(tr) == 10 * n + n * (n - 1) // 2
+    assert len(P.k10pass_trials(30)) == 735
+
+
+def test_k10pass_runs_the_trials_with_carried_state_and_block_end_copies():
+    model = small_model("xi")
+    arenas = arenas_for(model.cfg, 3)
+    ad = adapter_for(model, arenas)
+    log = P.ActionLog()
+    states = []
+    real = ad.end_episode
+
+    def end(mode, result):
+        out = real(mode, result)
+        if mode == P.STORE:
+            states.append(ad.state())
+        return out
+    ad.end_episode = end
+    rec = P.run_k10pass(ad, arenas, keys=P.Keys(42, 0), action_log=log)
+    assert rec["n_updates"] == 33 and ad.n_store == 33
+    assert rec["trial_arena"].tolist() == [j for _, j in P.k10pass_trials(3)]
+    pu, be = rec["per_update"], rec["blockend"]
+    assert pu["block"].tolist() == [0] * 10 + [1] * 11 + [2] * 12
+    assert (pu["eval_steps"] == -1).all() and np.isnan(pu["eval_path_len"]).all()
+    assert (pu["store_steps"] >= 0).all() and not pu["store_stored"].any()
+    # every trial has its own key, so its own start cell and action stream
+    keys = [k for k in log.by_key() if k[2] == P.PHASE_STORE]
+    assert [k[3] for k in keys] == list(range(1, 34))
+    assert [k[4] for k in keys] == rec["trial_arena"].tolist()
+    # block-end episodes take the index of the block's last trial
+    ends = sorted({k[3] for k in log.by_key() if k[2] == P.PHASE_BLOCKEND})
+    assert ends == [10, 21, 33]
+    assert (be["steps"][2] >= 0).all() and (be["steps"][0, 1:] == -1).all()
+    # the state carried through every trial
+    assert all(not torch.equal(a, b) for a, b in zip(states, states[1:]))
+
+
+def test_k10pass_is_refused_for_an_adapter_without_carried_state():
+    arenas = arenas_for(small_model("noxi").cfg, 2)
+    with pytest.raises(P.ProtocolError, match="does not run the k10pass schedule"):
+        P.run_k10pass(RandomWalkAdapter(), arenas, keys=P.Keys(42, 0))
+
+
+def test_the_main_schedule_still_runs_as_before():
+    """protocol.py's k10pass additions leave run_protocol's records alone:
+    the in-context adapter on the 10 x 2 schedule gives the driver's shapes,
+    and a schedule name is refused where a number is meant."""
+    model = small_model("noxi")
+    arenas = arenas_for(model.cfg, 2)
+    rec = P.run_protocol(IC.InContextAdapter(model), arenas, schedule=3, keys=P.Keys(42, 0))
+    assert rec["per_update"]["block"].tolist() == [0, 0, 0, 1, 1, 1]
+    assert "n_updates" not in rec
+    with pytest.raises(ValueError, match="schedule 'k5pass'"):
+        P.protocol_config(stream=42, protocol_seed=0, n_arenas=2, schedule="k5pass",
+                          train_config={}, checkpoint="x", adapter={},
+                          checkpoint_sha256="0" * 64)
