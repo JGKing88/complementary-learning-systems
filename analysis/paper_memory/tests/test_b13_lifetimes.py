@@ -270,6 +270,40 @@ def test_gate_starts_a_new_window_after_a_move_and_stops_at_the_ceiling():
     assert [m["update"] for m in g.moves] == [1]
 
 
+def test_a_train_store_continuation_takes_its_device_from_the_resume_point(monkeypatch):
+    """Paper memory round 12 item 5a: train_store --continue_from takes the
+    device from the resume point's config unless --device was typed, so the
+    argument's default (cuda) no longer overrides a CPU run on a GPU node.
+    The run stops at the encoder load, the first use of the device."""
+    import argparse
+    from dataclasses import asdict
+
+    import hopfield_nav.train_store as ts
+    from hopfield_nav.config import TrainConfig
+
+    class Stop(Exception):
+        pass
+
+    seen = []
+
+    def load_encoder(path, device, gain):
+        seen.append(device)
+        raise Stop
+
+    cfg = TrainConfig()
+    cfg.device = "cpu"
+    monkeypatch.setattr(ts.resume_io, "load",
+                        lambda path, device, kind: {"config": asdict(cfg), "update": 2})
+    monkeypatch.setattr(ts, "load_encoder", load_encoder)
+    monkeypatch.setattr(ts.torch.cuda, "is_available", lambda: True)   # a GPU node
+    for typed in ({"continue_from"}, {"continue_from", "device"}):
+        args = argparse.Namespace(continue_from="resume/latest.pt", device="cuda",
+                                  _explicit=typed, phase_b_updates=50)
+        with pytest.raises(Stop):
+            ts.train_store(args)
+    assert seen == ["cpu", "cuda"]
+
+
 def test_gate_never_moves_on_a_window_without_known_trials():
     g = LifetimeGate(0.0, 16, 2)
     for u in range(1, 20):

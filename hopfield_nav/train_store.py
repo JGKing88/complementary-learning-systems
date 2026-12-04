@@ -188,8 +188,6 @@ def run_store(
 
 
 def train_store(args) -> None:
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-
     def _die(msg):                    # no parser in scope; same exit either way
         raise SystemExit(f"  ERROR [train_store]: {msg}")
 
@@ -199,13 +197,19 @@ def train_store(args) -> None:
         # overrides included -- they were already applied when it was written,
         # and re-deriving them from `args` here would let a retyped
         # --bce_pos_weight_cap change an objective the run has already trained
-        # under.
+        # under. The device too, unless --device was typed: the argument's
+        # default (cuda) would otherwise override the run's own on a GPU node,
+        # as train_navigate and train.py already avoid.
         print(f"Continuing Phase B from {args.continue_from}", flush=True)
-        resume_ck = resume_io.load(args.continue_from, device, kind="store")
+        resume_ck = resume_io.load(args.continue_from, "cpu", kind="store")
         resume_ck["_path"] = args.continue_from
         cfg = cfg_from_checkpoint(resume_ck["config"])
+        if "device" in getattr(args, "_explicit", ()):
+            cfg.device = args.device
+        device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
         ck = None
     else:
+        device = torch.device(args.device if torch.cuda.is_available() else "cpu")
         # Load Phase A checkpoint and reconstruct its config.
         print(f"Loading Phase A checkpoint: {args.load_checkpoint}", flush=True)
         ck = torch.load(args.load_checkpoint, map_location=device,
