@@ -1179,7 +1179,7 @@ def _kept_file_problems(sup: Mapping, parent: str) -> list[str]:
 
 
 def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
-                 resolved: dict | None = None) -> list[str]:
+                 resolved: dict | None = None, decode_parent: bool = True) -> list[str]:
     """Where a paper run's config, manifest or test set says something other
     than its run id (one experiment must not run under two ids).
 
@@ -1195,8 +1195,11 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     point (--g) reads a tuning set with final False; and it reads the file of
     its id's checkpoint label in its parent training, which its id or its
     config's ``pretraining`` names (``_parent_problems``; ``planning`` at
-    plan_run, which receives the parent in ``resolved``). Smoke, regression
-    and probe runs are not checked.
+    plan_run, which receives the parent in ``resolved``). A training that
+    forks a pretraining meets ``_decode_parent_problems`` too, unless
+    ``decode_parent`` is False (the validator runs it among the contract's
+    checks, ``_contract_problems``). Smoke, regression and probe runs are
+    not checked.
     """
     if rid.kind in NONPAPER_KINDS or rid.shape == "probe":
         return []
@@ -1215,7 +1218,8 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
         if stream is not None and not _same_path(stream, contract.stream_path(rid.seed)):
             out.append(f"config arena_stream {stream!r} is not the store's stream file "
                        f"for seed {rid.seed}, {contract.stream_path(rid.seed)}")
-        return out + _decode_parent_problems(rid, cfg, m, planning)
+        return out + (_decode_parent_problems(rid, cfg, m, planning) if decode_parent
+                      else [])
     if not _int_is(cfg.get("stream"), rid.seed):
         out.append(f"config stream {cfg.get('stream', 'missing')!r}, but the run id's "
                    f"seed is {rid.seed}")
@@ -4456,6 +4460,57 @@ def _kept_files(m: Mapping) -> dict[str, str]:
     return {os.path.realpath(root["path"]): str(root["retired_path"])}
 
 
+def _contract_problems(d: Path, m: Mapping, rid: RunId) -> list[str]:
+    """The validator's checks that read the contract's values, for manifest
+    ``m`` of run directory ``d`` (``rid`` its parsed id). One list:
+    ``validate`` runs it on the manifest, and ``reinstall_contract`` on a
+    copy carrying the tree's sha256 to decide a re-stamp
+    (``contract_recheck``), so a check added here counts in both. A check
+    that reads ``contract.load()`` belongs here.
+
+    The run's model and kind against the contract's (``_paper_problems``);
+    under its contract kind, the kind's model is the run id's and the config
+    passes ``contract.mismatches`` (``contract.check`` without its
+    comparison of the store's copy, which ``_manifest_problems`` makes); a
+    training that forks a pretraining meets ``_decode_parent_problems``;
+    and a complete run's environment steps (``_env_steps_problems``), a
+    decode pretraining's record (``_decode_record_problems``: values the
+    config does not hold, the gradient clip and the zeroed view columns),
+    and a protocol run's records at the dimensions ``record_dims`` reads.
+    """
+    ckind = (m.get("contract") or {}).get("kind")
+    out = _paper_problems(rid, ckind)
+    if ckind is not None:
+        try:
+            kinds = contract.load()["kinds"]
+            family = model_family(rid.model)
+            if ckind in kinds and kinds[ckind]["model"] != family:
+                out.append(f"kind {ckind} is a {kinds[ckind]['model']} kind, but the run "
+                           f"id names model {family}")
+            out += [str(x) for x in contract.mismatches(ckind, m["arm"], m["config"],
+                                                        kept=_kept_files(m))]
+        except contract.ContractError as exc:
+            out += exc.problems
+    cfg = m.get("config")
+    cfg = dataclasses.asdict(cfg) if dataclasses.is_dataclass(cfg) else cfg
+    if rid.kind not in NONPAPER_KINDS and rid.shape == "training" and isinstance(cfg, Mapping):
+        out += _decode_parent_problems(rid, cfg, m)
+    if m.get("status") != "complete":
+        return out
+    out += _env_steps_problems(m)
+    if rid.shape == "training" and ckind:
+        out += _decode_record_problems(m, contract.load()["kinds"].get(ckind, {}))
+    if rid.shape == "protocol":
+        dims = record_dims(m)
+        for name in (BLOCKEND, PER_UPDATE):
+            if not (d / name).exists():
+                out.append(f"complete protocol run without {name}")
+                continue
+            kw = dict(dims, T=None) if name == BLOCKEND else dims
+            out += record_problems(name, load_record(d, name), **kw)
+    return out
+
+
 def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     problems = [f"manifest lacks {k}" for k in REQUIRED_KEYS if k not in m]
     if problems:
@@ -4490,14 +4545,11 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
         problems.append(f"planned under contract {c.get('sha256')}, the frozen one is {sha}")
     if not contract.installed_path().exists():
         problems.append(f"the store has no contract ({contract.installed_path()})")
-    problems += _paper_problems(rid, c.get("kind"))
-    if c.get("kind") is not None:
-        try:
-            contract.check(c["kind"], m["arm"], m["config"],
-                           run_model=model_family(rid.model), kept=_kept_files(m))
-        except contract.ContractError as exc:
-            problems += exc.problems
-    problems += _id_problems(rid, m)
+    if c.get("kind") is not None and contract.installed_path().exists():
+        # contract.check's comparison of the store's copy with the frozen file.
+        problems += contract._installed_problems()
+    problems += _contract_problems(d, m, rid)
+    problems += _id_problems(rid, m, decode_parent=False)
     problems += _nonpaper_testset_problems(rid, c.get("kind"), m)
     problems += _registered_problems(m)
     problems += _checkpoint_problems(m)
@@ -4528,25 +4580,14 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
         shape = None                    # _manifest_problems has named the bad id
     complete = m["status"] == "complete"
     if complete:
+        # A complete run's environment steps, a decode pretraining's record
+        # and a protocol run's records are checked in _contract_problems.
         if not m["ended"]:
             problems.append("complete without an end time")
-        problems += _env_steps_problems(m)
-        ckind = (m.get("contract") or {}).get("kind")
-        if shape == "training" and ckind:
-            problems += _decode_record_problems(
-                m, contract.load()["kinds"].get(ckind, {}))
         w = writable_paths(d)
         if w:
             problems.append(f"complete but writable: {w[:3]}{' ...' if len(w) > 3 else ''}")
     if shape == "protocol" and complete:
-        dims = record_dims(m)
-        for name in (BLOCKEND, PER_UPDATE):
-            p = d / name
-            if not p.exists():
-                problems.append(f"complete protocol run without {name}")
-                continue
-            kw = dict(dims, T=None) if name == BLOCKEND else dims
-            problems += record_problems(name, load_record(d, name), **kw)
         s = d / SUMMARY
         if s.exists() and (d / BLOCKEND).exists():
             from . import score as score_mod
@@ -4615,33 +4656,33 @@ def all_runs() -> list[Path]:
 # pm contract reinstall (round 13 item 15)
 # ---------------------------------------------------------------------------
 
-def contract_recheck(m: Mapping) -> list[str]:
-    """Every way run ``m``'s config breaks the tree's contract, [] if none:
-    under its recorded kind (``contract.mismatches``, and the kind's model
-    against the run id's, as ``contract.check`` does, without comparing the
-    store's installed copy); for a registered training (no kind), the
-    contract's groups for its model (``contract.model_mismatches``, as
-    ``register_finished_training`` checks it). A run with neither has
-    nothing to check. The contract compares every pinned value a config
-    holds, and a run's config holds every value it used, so [] means each
-    value the run used is one the contract allows."""
-    rid = parse_run_id(m["run_id"])
-    family = model_family(rid.model)
-    ckind = (m.get("contract") or {}).get("kind")
+def contract_recheck(m: Mapping, d: str | os.PathLike | None = None) -> list[str]:
+    """Every way run ``m`` (its directory ``d``, by default the store's for
+    its id) breaks the tree's contract, [] if none: the validator's checks
+    that read the contract (``_contract_problems``), run on a copy of the
+    manifest that carries the tree's sha256, so the re-stamp is decided by
+    what the validator will check after it, a check added there later
+    included. Besides the config under the run's kind, that covers the
+    values a config does not hold (a decode pretraining's record), a fork's
+    pretraining and a complete run's records. For a registered training
+    (no kind), the contract's groups for its model too
+    (``contract.model_mismatches``, as ``register_finished_training``
+    checks it)."""
+    d = paths.run_dir(m["run_id"]) if d is None else Path(d)
     try:
-        if ckind is not None:
-            kinds = contract.load()["kinds"]
-            out = []
-            if ckind in kinds and kinds[ckind]["model"] != family:
-                out.append(f"kind {ckind} is a {kinds[ckind]['model']} kind, but the run "
-                           f"id names model {family}")
-            return out + [str(x) for x in contract.mismatches(
-                ckind, m["arm"], m["config"], kept=_kept_files(m))]
-        if m.get("registered"):
-            return [str(x) for x in contract.model_mismatches(family, m["arm"], m["config"])]
+        rid = validate_run_id(m["run_id"], m["kind"])
+    except StoreError as exc:
+        return [str(exc)]
+    copy = json.loads(json.dumps(m))
+    copy["contract"] = {**(m.get("contract") or {}), "sha256": contract.sha256()}
+    try:
+        out = _contract_problems(d, copy, rid)
+        if copy["contract"].get("kind") is None and m.get("registered"):
+            out += [str(x) for x in contract.model_mismatches(
+                model_family(rid.model), m["arm"], m["config"])]
     except contract.ContractError as exc:
         return list(exc.problems)
-    return []
+    return out
 
 
 def _registry_difference(store_reg: Path, repo_reg: Path) -> str | None:
@@ -4687,9 +4728,12 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
        is left alone; if the store's copy differs from git's it refuses
        (StoreError, naming the entries that differ) before anything moves.
     b. Every run whose manifest names another contract sha256 is checked
-       against the tree's contract under its recorded kind
-       (``contract_recheck``). One that passes, every value it used still
-       allowed, is re-stamped: ``manifest.contract.sha256`` becomes the new
+       with the validator's checks that read the contract, on a copy of its
+       manifest carrying the tree's sha256 (``contract_recheck``): its
+       config under its recorded kind, and what the config does not hold
+       (a decode pretraining's record, a fork's pretraining, a complete
+       run's records). One that passes is re-stamped:
+       ``manifest.contract.sha256`` becomes the new
        sha256, and a history entry at its current status names the old and
        new sha256, the reason, who and when (``contract_restamped``). A
        registered T1 training keeps ``registered`` and its file hashes. A
@@ -4757,7 +4801,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         if m["status"] == "running":
             report["running"].append(row)
             continue
-        problems = contract_recheck(m)
+        problems = contract_recheck(m, d)
         if problems:
             report["reruns"].append({**row, "problems": problems})
         else:
@@ -4794,8 +4838,8 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         now["contract"] = dict(now["contract"], sha256=new)
         now["history"].append({
             "status": now["status"], "time": t, "job": None, "env_steps": None,
-            "reason": (f"contract reinstalled: its config passes contract {new} under its "
-                       f"kind, so it is re-stamped from {row['from']}: {reason}"),
+            "reason": (f"contract reinstalled: it passes the validator's checks of "
+                       f"contract {new}, so it is re-stamped from {row['from']}: {reason}"),
             "contract_restamped": {"from": row["from"], "to": new, "reason": reason,
                                    "by": who, "time": t,
                                    "retired_to": None if retired_dir is None

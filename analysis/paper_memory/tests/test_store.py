@@ -5160,6 +5160,51 @@ def test_a_contract_reinstall_re_stamps_the_runs_it_still_covers(tmp_path, monke
         store.reinstall_contract("once more")
 
 
+def _changed_contract(monkeypatch, edit) -> str:
+    """Edit the tree's contract (the test's copy, ``repo_contract``) with
+    ``edit`` and freeze the new sha256; returns it."""
+    c = json.loads(contract.CONTRACT_PATH.read_text())
+    edit(c)
+    contract.CONTRACT_PATH.write_text(json.dumps(c, indent=1) + "\n")
+    new = contract.file_sha256(contract.CONTRACT_PATH)
+    monkeypatch.setattr(contract, "CONTRACT_V1_SHA256", new)
+    return new
+
+
+def test_a_re_stamp_is_decided_by_the_validators_contract_checks(monkeypatch):
+    """Round 14 item 2: the decode pretraining's record holds grad_clip 1.0,
+    a value its config does not hold, and the new contract pins 0.5. The
+    re-stamp is decided by the validator's checks that read the contract
+    (``_contract_problems``) on a copy carrying the new sha256: the
+    pretraining is listed for a rerun by its record, and the fork that read
+    it by its pretraining (``_decode_parent_problems``), though both
+    configs pass ``contract.mismatches``. Both are invalid after --apply.
+    The protocol run of the fork, which the validator does not check
+    against the fork's pretraining, is re-stamped and stays valid."""
+    contract.install()
+    _fork_chain(fork_status="complete", run_status="complete")
+    for rid in (DPRE_ID, FORK):
+        assert store.validate(rid).valid
+    new = _changed_contract(monkeypatch, lambda c: c["kinds"]["ictx-decode-pretrain"]
+                            ["record"]["values"].__setitem__("grad_clip", 0.5))
+    for rid in (DPRE_ID, FORK):
+        m = store.read_manifest(rid)
+        assert contract.mismatches(m["contract"]["kind"], m["arm"], m["config"]) == []
+    rep = store.reinstall_contract("grad clip 0.5")
+    reruns = {r["run_id"]: r["problems"] for r in rep["reruns"]}
+    assert sorted(reruns) == sorted([DPRE_ID, FORK])
+    assert any("grad_clip is 1.0, not 0.5" in p for p in reruns[DPRE_ID])
+    assert any(p.startswith(f"the decode pretraining {DPRE_ID}: ") and "grad_clip" in p
+               for p in reruns[FORK])
+    assert [r["run_id"] for r in rep["restamped"]] == [FORK_RUN]
+    rep = store.reinstall_contract("grad clip 0.5", apply=True)
+    verdicts = {v["run_id"]: v["valid"] for v in rep["validated"]}
+    assert verdicts == {DPRE_ID: False, FORK: False, FORK_RUN: True}
+    assert store.read_manifest(FORK_RUN)["contract"]["sha256"] == new
+    for rid in (DPRE_ID, FORK):
+        assert store.read_manifest(rid)["validation"]["verdict"] == "invalid"
+
+
 def test_a_contract_reinstall_needs_a_reason():
     contract.install()
     with pytest.raises(store.StoreError, match="needs a reason"):
