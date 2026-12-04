@@ -241,10 +241,17 @@ block in `config.py` with a comment naming the build, and keep edits to
   `resume/` to `resume.set_aside.<UTC time>`, never deleting it, adding each
   rename to the entry's `set_aside: [{from, to}]` as it is made. It refuses
   a protocol run, a run never planned, a running run, an empty reason, and a
-  run whose start claim may belong to a live writer (`writer_may_be_live`);
-  a dead writer's claim is left for the next start to take over. Nobody
-  moves resume points by hand. `ResumeRequired` names this route when the
-  run is planned.
+  run whose start claim may belong to a live writer (`writer_may_be_live`).
+  Round 12: the fresh plan takes the start claim itself, through
+  `TrainingHook.claim` (the O_EXCL file), from the move to planned to the
+  end of the set-aside, and releases it in a `finally`; a link that starts
+  meanwhile is RunBusy and leaves the manifest alone. A dead writer's claim
+  is taken over, and the set-aside entry's `start_claim_taken_over` says
+  whose. As a backstop the set-aside reads the manifest again after its scan
+  for readers and before its first write, and raises RunBusy, writing
+  nothing, if the status or the history length changed or the claim is no
+  longer its own. Nobody moves resume points by hand. `ResumeRequired` names
+  this route when the run is planned.
 - Every move to running with a resume point records
   `resumed from <path> at u<N>` in the history entry's reason and
   `resumed_from: {path, update}` in the entry (`set_status(...,

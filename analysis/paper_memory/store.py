@@ -1196,7 +1196,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     still planned after a rerun, with a reason: its rerun starts from update
     0. Each save_dir's resume/ is renamed aside, never deleted
     (``set_aside_resume``), and the history records the rename and why, so a
-    start without --continue_from is no longer ResumeRequired.
+    start without --continue_from is no longer ResumeRequired. It holds the
+    run's start claim from the move to planned to the end of the set-aside
+    (``_start_claim``), so a link that starts meanwhile is RunBusy.
 
     A fresh plan and a re-plan with no resume point retire every recorded
     checkpoint (renamed aside, ``_set_aside_retired``). When protocol runs
@@ -1329,16 +1331,18 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                              "no resume point")
         why = (f"planned again after {old['status']}"
                + (f" ({old.get('reason')})" if old["status"] in STOPPED else ""))
-        busy = _live_claim(d) if fresh else None
-        if busy:
-            raise RunBusy(f"{run_id}: {busy}; a fresh rerun waits until no link is "
-                          "starting")
-        m = set_status(run_id, "planned", reason=f"{why}: {reason.strip()}",
+        if not fresh:
+            return set_status(run_id, "planned", reason=f"{why}: {reason.strip()}",
+                              beyond_limit=beyond_limit,
+                              supersede_dependents=supersede_dependents and at_replan)
+        # A fresh plan holds the start claim from the move to planned to the
+        # end of the set-aside, so no link starts in between.
+        with _start_claim(d, "a fresh rerun waits until no link is starting") as hook:
+            set_status(run_id, "planned", reason=f"{why}: {reason.strip()}",
                        beyond_limit=beyond_limit,
                        supersede_dependents=supersede_dependents and at_replan)
-        return (set_aside_resume(run_id, reason,
-                                 supersede_dependents=supersede_dependents and not at_replan)
-                if fresh else m)
+            return _set_aside_resume(run_id, d, reason,
+                                     supersede_dependents and not at_replan, hook)
 
     m = {
         "schema": SCHEMA,
@@ -1735,19 +1739,24 @@ def _read_claim_file(path: Path) -> dict:
             "unix": path.stat().st_mtime, "every_s": HEARTBEAT_EVERY_S}
 
 
-def _live_claim(d: Path) -> str | None:
-    """Why the start claim of run directory ``d`` may belong to a live writer
-    (``writer_may_be_live``; any error counts as live), or None: no claim, or
-    its writer has ended."""
-    path = Path(d) / CLAIM
+@contextlib.contextmanager
+def _start_claim(d: Path, what: str):
+    """Hold run directory ``d``'s start claim for the block: the O_EXCL file
+    a link's ``TrainingHook.claim`` takes, through that same method, so a
+    link that starts meanwhile is RunBusy and leaves the manifest alone. A
+    live writer's claim, or a running heartbeat of a writer that may be
+    live, is RunBusy here too, with ``what`` said; a dead writer's claim is
+    taken over. Yields the hook (its ``_claim_why`` says whose claim it took
+    over, if any) and releases the claim after."""
+    hook = TrainingHook(d)
     try:
-        rec = _read_claim_file(path)
-        live, why = writer_may_be_live(rec)
-    except FileNotFoundError:
-        return None
-    except Exception as exc:                             # noqa: BLE001 (any error is busy)
-        return f"could not tell whether the start claim {path} is held ({exc!r})"
-    return f"{_describe(rec)} holds the start claim {path}, and {why}" if live else None
+        hook.claim()
+    except RunBusy as exc:
+        raise RunBusy(f"{exc}; {what}") from None
+    try:
+        yield hook
+    finally:
+        hook._release_claim()
 
 
 def set_aside_resume(run_id: str, reason: str, supersede_dependents: bool = False) -> dict:
@@ -1763,25 +1772,55 @@ def set_aside_resume(run_id: str, reason: str, supersede_dependents: bool = Fals
     resume/ is renamed to resume.set_aside.<UTC time> (never deleted), and
     the entry's ``set_aside`` gains each rename as it is made, so a failure
     part way leaves every rename made logged. Last, each retired file is
-    renamed aside (``_set_aside_retired``). Refused while a live writer
-    holds the start claim (``_live_claim``); a dead writer's claim is left
-    for the next start to take over. Until a start follows, the run moves to
-    running only from update 0 (``FreshStartRequired``).
+    renamed aside (``_set_aside_retired``).
+
+    The whole set-aside holds the run's start claim (``_start_claim``), so a
+    queued link that starts meanwhile is RunBusy and changes nothing. It is
+    refused (RunBusy) while a live writer holds the claim; a dead writer's
+    claim is taken over, and the entry's ``start_claim_taken_over`` says
+    whose. As a backstop, the manifest is read again after the scan for
+    readers and before the first write: if its status or history length
+    changed, or the claim is no longer this call's, it is RunBusy and
+    nothing changed. Until a start follows, the run moves to running only
+    from update 0 (``FreshStartRequired``).
     """
     if not (isinstance(reason, str) and reason.strip()):
         raise StoreError(f"{run_id}: setting the resume point aside needs a reason")
     d = paths.run_dir(run_id)
-    m = read_manifest(d)
+    _set_aside_status(run_id, read_manifest(d))
+    with _start_claim(d, "the resume point is set aside only while no link is "
+                         "starting") as hook:
+        return _set_aside_resume(run_id, d, reason, supersede_dependents, hook)
+
+
+def _set_aside_status(run_id: str, m: Mapping) -> None:
     if m["status"] != "planned" or shape_of(m) != "training":
         raise StoreError(f"{run_id} is a {m['status']} {shape_of(m)} run; only a "
                          "planned training's resume point is set aside")
-    busy = _live_claim(d)
-    if busy:
-        raise RunBusy(f"{run_id}: {busy}; the resume point is set aside only while no "
-                      "link is starting")
+
+
+def _set_aside_resume(run_id: str, d: Path, reason: str, supersede_dependents: bool,
+                      hook: "TrainingHook") -> dict:
+    """``set_aside_resume``'s work, while ``hook`` holds the start claim."""
+    m = read_manifest(d)
+    _set_aside_status(run_id, m)
     names = sorted(m.get("checkpoints") or {})
     readers, ack = _supersede_check(m, names, supersede_dependents, "a fresh plan",
                                     runs_dir=d.parent)
+    # The scan reads every protocol manifest. A writer that moved the run
+    # meanwhile without the claim owns it now: write nothing.
+    now = read_manifest(d)
+    before_n, now_n = len(m.get("history") or []), len(now.get("history") or [])
+    changes = ([f"its status went from {m['status']} to {now['status']}"]
+               if now["status"] != m["status"] else [])
+    if now_n != before_n:
+        changes.append(f"its history went from {before_n} to {now_n} entries")
+    if not hook._holds_claim():
+        changes.append(f"the start claim {hook.claim_path} is no longer this process's")
+    if changes:
+        raise RunBusy(f"{run_id}: while the store looked for protocol runs that read its "
+                      f"checkpoints, {'; '.join(changes)}. Nothing changed; plan it fresh "
+                      "again once no link is starting")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     todo = [sd / RESUME_POINT[0] for sd in _save_dirs(m) if (sd / RESUME_POINT[0]).exists()]
     t = now_iso()
@@ -1796,6 +1835,8 @@ def set_aside_resume(run_id: str, reason: str, supersede_dependents: bool = Fals
              "retired_checkpoints": retired}
     if ack:
         entry["supersede_dependents"] = ack
+    if hook._claim_why:
+        entry["start_claim_taken_over"] = hook._claim_why
     m["history"].append(entry)
     atomic_write_json(d / MANIFEST, m)
     for src in todo:
