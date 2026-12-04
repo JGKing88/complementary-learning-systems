@@ -81,12 +81,14 @@ def stub_vh():
     return StubVectorHash(Npos=NPOS, embed_dim=EMBED)
 
 
-def stub_xi(specs):
-    """XiTables holding the stub vectorhash's lookup at every cell."""
-    from analysis.paper_memory.xi_tables import XiTables, arena_table
+def stub_xi(specs, cfg=None):
+    """XiTables holding the stub vectorhash's lookup at every cell, recording
+    the scaffold settings of ``cfg`` (default: the small xi model's)."""
+    from analysis.paper_memory.xi_tables import XiTables, _scaffold_of, arena_table
     vh = stub_vh()
     return XiTables(xi=np.stack([arena_table(vh, s) for s in specs]),
-                    arenas=tuple(specs), meta={"stub": True})
+                    arenas=tuple(specs),
+                    meta={"stub": True, "scaffold": _scaffold_of(cfg or small_cfg("xi"))})
 
 
 def arenas_for(cfg, n: int = 3, seed: int = 0):
@@ -510,3 +512,215 @@ def test_the_main_schedule_still_runs_as_before():
         P.protocol_config(stream=42, protocol_seed=0, n_arenas=2, schedule="k5pass",
                           train_config={}, checkpoint="x", adapter={},
                           checkpoint_sha256="0" * 64)
+
+
+# ---------------------------------------------------------------------------
+# Round 2: actions, the fingerprint's counters, the weights digest, xi checks
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arm", ["noxi", "xi"])
+def test_the_adapters_actions_are_sample_actions_draws_from_the_episodes_stream(arm):
+    """S2 (mutant F1): every action of a store-allowed episode is
+    ``sample_actions`` of that step's movement distribution with the stream
+    ``episode_rng`` gives the episode's key, drawn in step order."""
+    from analysis.paper_memory.agenthash_adapter import sample_actions
+
+    model = small_model(arm)
+    arenas = arenas_for(model.cfg, 2)
+    ad = adapter_for(model, arenas)
+    ad.begin_block(0, arenas[0])
+    ad.begin_block(1, arenas[1])
+    moves = []
+    real = ad._forward
+
+    def fwd(x, h):
+        out = real(x, h)
+        moves.append(out[0])
+        return out
+    ad._forward = fwd
+    log = P.ActionLog()
+    row = P.Keys(42, 3).row(arenas[1], P.PHASE_STORE, 7, 0)
+    P._play(ad, [row], 30, P.STORE, batch=False, action_log=log)
+    got = log.by_key()[row.key]
+    assert len(got) == len(moves) > 1
+    rng = P.episode_rng(*row.key)
+    want = [sample_actions(m, [rng])[0] for m in moves]
+    assert all(np.array_equal(a, w) for (_, a, _), w in zip(got, want))
+    other = P.episode_rng(42, 3, P.PHASE_STORE, 8, arenas[1].index, 0)
+    assert not np.array_equal(got[0][1], sample_actions(moves[0], [other])[0])
+
+
+def test_the_fingerprint_covers_the_adapters_counters():
+    """C5: the block, the store-allowed episode count and the count of
+    forward passes taken into the state are each in the fingerprint."""
+    model = small_model("noxi")
+    ad = IC.InContextAdapter(model)
+    fp = ad.fingerprint()
+    for name, value in (("block", 0), ("n_store", 1), ("n_state_steps", 1)):
+        old = getattr(ad, name)
+        setattr(ad, name, value)
+        assert ad.fingerprint() != fp, name
+        setattr(ad, name, old)
+        assert ad.fingerprint() == fp
+
+
+def test_the_weights_digest_is_taken_at_the_load_and_sees_any_change(tmp_path):
+    """S7: InContextModel keeps the sha256 of its weights from construction;
+    a one-ulp change to any one weight changes the digest."""
+    model = small_model("xi")
+    d0 = model.weights_sha256
+    assert d0 == IC.weights_digest(model.agent)
+    model.check_weights("here")
+    for name, p in model.agent.named_parameters():
+        with torch.no_grad():
+            old = p.view(-1)[0].clone()
+            p.view(-1)[0] = torch.nextafter(old, old + 1)
+        with pytest.raises(P.FingerprintChanged, match="weights changed since the load"):
+            model.check_weights("here")
+        with torch.no_grad():
+            p.view(-1)[0] = old
+        model.check_weights("here")
+    buf = model.agent.encoded_state_scale
+    with torch.no_grad():
+        buf[0] += 1
+    assert IC.weights_digest(model.agent) != d0
+
+
+@pytest.mark.parametrize("where", ["begin_block", "block_boundary", "finish"])
+def test_a_weight_change_outside_evaluation_ends_the_run(where):
+    """S7: a weight changed between evaluations (where the fingerprint's
+    before/after check cannot see it) is caught at the next block start,
+    block boundary or the run's end."""
+    model = small_model("noxi")
+    arenas = arenas_for(model.cfg, 2)
+    ad = IC.InContextAdapter(model)
+    calls = {"n": 0}
+    real = getattr(ad, where)
+
+    def nudge(*a):
+        calls["n"] += 1
+        if calls["n"] == 2 or where == "finish":
+            with torch.no_grad():
+                next(model.agent.parameters()).view(-1)[0] += 1e-3
+        return real(*a)
+    setattr(ad, where, nudge)
+    with pytest.raises(P.FingerprintChanged, match="weights changed since the load"):
+        P.run_protocol(ad, arenas, schedule=1, keys=P.Keys(42, 0))
+    model2 = small_model("noxi")
+    ad2 = IC.InContextAdapter(model2)
+    with pytest.raises(P.FingerprintChanged, match="the run's end"):
+        orig = ad2.finish
+
+        def end():
+            with torch.no_grad():
+                next(model2.agent.parameters()).view(-1)[0] += 1e-3
+            orig()
+        ad2.finish = end
+        P.run_k10pass(ad2, arenas, keys=P.Keys(42, 0), trials_per_new_arena=1)
+
+
+def test_the_run_ends_check_the_weights_once_more():
+    """S7: run_protocol and run_k10pass call the adapter's finish hook after
+    the last block-end evaluation."""
+    model = small_model("noxi")
+    arenas = arenas_for(model.cfg, 2)
+    for run in (lambda ad: P.run_protocol(ad, arenas, schedule=1, keys=P.Keys(42, 0)),
+                lambda ad: P.run_k10pass(ad, arenas, keys=P.Keys(42, 0),
+                                         trials_per_new_arena=1)):
+        ad = IC.InContextAdapter(model)
+        seen = []
+        ad.finish = lambda: seen.append(ad.n_store)
+        run(ad)
+        assert seen == [ad.n_store] and ad.n_store > 0
+
+
+def test_the_xi_scaffold_check_compares_every_scaffold_key():
+    """S1: the tables' recorded scaffold must be the checkpoint config's."""
+    from analysis.paper_memory import xi_tables
+
+    cfg = small_cfg("xi")
+    specs = fake_specs(2)
+    IC.check_xi_scaffold(cfg, stub_xi(specs))
+    for k in xi_tables.SCAFFOLD_KEYS:
+        t = stub_xi(specs)
+        sc = dict(t.meta["scaffold"])
+        sc[k] = [1, 2] if k == "lambdas" else (not sc[k] if isinstance(sc[k], bool)
+                                               else str(sc[k]) + "x"
+                                               if isinstance(sc[k], str) else sc[k] + 1)
+        t.meta["scaffold"] = sc
+        with pytest.raises(P.ProtocolError, match=k):
+            IC.check_xi_scaffold(cfg, t)
+    t = stub_xi(specs)
+    del t.meta["scaffold"]
+    with pytest.raises(P.ProtocolError, match="record no scaffold"):
+        IC.check_xi_scaffold(cfg, t)
+
+
+def _fake_checkpoint_run(monkeypatch, model, specs):
+    """run_checkpoint's loaders replaced: the model, the set's specs and the
+    stub's xi tables; the protocol's cap set to the small model's trials."""
+    from analysis.paper_memory import testsets, xi_tables
+
+    model.cfg.schedule = "lifetime:100,envs=3,k=2"
+    monkeypatch.setattr(IC.InContextModel, "load",
+                        classmethod(lambda cls, *a, **k: model))
+    monkeypatch.setattr(testsets, "load", lambda *a, **k: specs)
+    monkeypatch.setattr(xi_tables, "load", lambda *a, **k: stub_xi(specs))
+    monkeypatch.setattr(P, "STORE_CAP", T_TRIAL)
+
+
+@pytest.mark.parametrize("perturb", [False, True])
+def test_the_bitwise_verdict_does_not_depend_on_the_fields_last_ulp(monkeypatch, perturb):
+    """S10: a field one float32 ulp off the xi tables (another GPU's field)
+    leaves the adapter's verdict bitwise, since the collector then reads the
+    tables, and the field's difference is reported on its own."""
+    model = small_model("xi")
+    specs = fake_specs(3)
+    _fake_checkpoint_run(monkeypatch, model, specs)
+    field = stub_vh()
+    if perturb:
+        field.encoded_Phi = np.nextafter(field.encoded_Phi, np.float32(np.inf))
+    out = EQ.run_checkpoint("ck.pt", stream=42, protocol_seed=0, n_arenas=3, k=2, rows=1,
+                            field=field, device="cpu", batches=(1,), tf32_training=False)
+    assert out["runs"] and all(r["bitwise"] for r in out["runs"]), out["runs"]
+    assert all(e["steps_differing_in_any_bit"] == 0 for e in out["eval_copies"])
+    diff = out["xi_field_vs_tables"]
+    assert out["xi_tables_equal_field"] is (not perturb) is diff["equal"]
+    assert out["collector_xi"] == ("xi_tables" if perturb else "field")
+    assert diff["n_entries"] == sum(s.size ** 2 for s in specs) * EMBED
+    assert diff["gpu"] is None
+    if perturb:
+        assert diff["n_differing"] == diff["n_entries"]
+        assert 0 < diff["max_abs_diff"] < 1e-6
+    else:
+        assert diff["n_differing"] == 0 and diff["max_abs_diff"] == 0.0
+
+
+def test_a_table_fed_collector_is_what_makes_the_verdict_hardware_free(monkeypatch):
+    """S10's control: the collector on the one-ulp field itself is not bitwise."""
+    model = small_model("xi")
+    specs = fake_specs(3)
+    _fake_checkpoint_run(monkeypatch, model, specs)
+    monkeypatch.setattr(EQ, "TableField", lambda field, xi, specs: field)
+    field = stub_vh()
+    field.encoded_Phi = np.nextafter(field.encoded_Phi, np.float32(np.inf))
+    out = EQ.run_checkpoint("ck.pt", stream=42, protocol_seed=0, n_arenas=3, k=2, rows=1,
+                            field=field, device="cpu", batches=(1,), tf32_training=False)
+    assert not any(r["bitwise"] for r in out["runs"])
+
+
+@pytest.mark.parametrize("change, match", [
+    (lambda c: setattr(c, "env", dataclasses.replace(c.env, goal_radius=1.5)), "goal radius"),
+    (lambda c: setattr(c, "steps_per_rollout", T_TRIAL + 1), "store cap"),
+])
+def test_the_equivalence_check_needs_the_protocols_goal_radius_and_cap(monkeypatch, change,
+                                                                       match):
+    """S1: the replay plays training trials as protocol episodes, so the
+    checkpoint's goal radius and trial length must be the protocol's."""
+    model = small_model("xi")
+    specs = fake_specs(3)
+    _fake_checkpoint_run(monkeypatch, model, specs)
+    change(model.cfg)
+    with pytest.raises(ValueError, match=match):
+        EQ.run_checkpoint("ck.pt", stream=42, protocol_seed=0, n_arenas=3, k=2, rows=1,
+                          field=stub_vh(), device="cpu", batches=(1,), tf32_training=False)

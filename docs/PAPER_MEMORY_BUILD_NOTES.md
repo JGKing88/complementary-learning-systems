@@ -47,7 +47,7 @@ temporary directory so no test touches the real store.
 | `inweights_adapter.py`, `grids/iw_ppo_grid_v1.json` | B11 | the in-weights agent at test: `InWeightsAdapter` with `CloneLearner` (B10's grid) and `PPOLearner` (the PPO grid); `learner_spec(run_id, train_config, ...)`, `plan_fields(run_id, ...)` for the launcher, `iw_run(run_id, ...)` and the CLI; `load_ppo_grid()`; the tuning selection `select_config`, `select_ppo_config` |
 | `incontext_adapter.py` | B14 | the in-context agent at test: `InContextModel.load(path, device)`, `InContextAdapter(model, xi=)` (state carried by store-allowed episodes, copies for evaluation), `plan_fields(run_id, ...)` for the launcher, `ictx_run(run_id, ...)` and the CLI; launcher driver `ictx` |
 | `ictx_equivalence.py` | B14 | the acceptance test against B13's lifetimes: `record_lifetime`, `replay`, `compare`, `run_checkpoint` and a CLI for real checkpoints on a GPU |
-| `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` and a CLI (`--analyse` reads a states file again) |
+| `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` (one part per test set), `pool_run(run_id)` (pools the parts) and a CLI (`--pool`; `--analyse` reads a states file again) |
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
 
 Interfaces in the table are the agreed names. A builder who needs a different
@@ -385,7 +385,7 @@ holds what other builds and Jack need.
   `parent_changed` (B11's `_end_if_parent_changed_since_plan`, then
   `execute`'s `loaded_sha256`); a fingerprint change ends it failed with
   cause `refused` (`end_cause_of` maps every ProtocolError there). The
-  launcher has `DRIVERS["ictx"]`; `DEFAULT_DRIVER` is unchanged (row below).
+  launcher has `DRIVERS["ictx"]`, and round 2 added `DEFAULT_DRIVER["ictx"]`.
 - The k10pass schedule (plan §2.6, test 2; 32 runs: the two main arms, two
   seeds, eight test sets, 30 arenas). It is a schedule in the driver,
   `protocol.run_k10pass`, and the change to `protocol.py` is additive. Block
@@ -423,7 +423,8 @@ checkpoint.
 
 - Runs. One probe per main-arm final checkpoint (noxi and ξ, seeds 42 and
   43, the chosen width) on the default schedule (100 or 200, fixed by plan
-  §2.6 from run set 1): 4 probes. Run id
+  §2.6 from run set 1): 4 probes, each run as eight parts and a pool (round
+  2, below). Pool id
   `T4-ictx-gru{H}-{arm}-s{seed}@final--probe-arenaid-{schedule}`; files
   `probe_states.npz` (states, labels, orders, recognition states) and
   `probe.json` (the readouts). The other schedule and k10pass take the same
@@ -546,6 +547,197 @@ protocol tests exported both.
 | 12-04 | K = 1: one in-context protocol run per GPU | two or four runs on one A100 lower its total throughput to 0.80 to 0.92 of one run (job 31605447) | none; MPS might change it |
 | 12-04 | G2 timed B13's smoke checkpoints on test set 0 of stream 42 outside the store, and the probe smoke used the tuning sets; no paper checkpoint touched a test set | G2 needs 30 arenas, which only test sets have; a smoke model's numbers mean nothing, so nothing can be selected on them | none |
 | 12-04 | the GPU equivalence job also replayed the pilot's 2M checkpoint (read only, tuning set 9001) | the only checkpoint with the paper's own training config so far | none |
+
+**B14 round 2** (branch `pm-B14-ictx-adapter-r2`, rebased onto d661149, B7
+round 16). Both DRIVERS lines stay (iw and ictx).
+
+- S9. `DEFAULT_DRIVER` now holds `"ictx": "ictx"`, so a tranche row of an
+  ictx pretraining needs no `driver:` key. B7's launcher test that expected
+  "no protocol driver for model 'ictx'" now checks a family that has none
+  (`meta`). The ictx driver also refuses a method token in the run id's model
+  part (`T4-ictx-ewc-gru512-xi-s42@final` reading `T4-ictx-gru512-xi-s42`):
+  the store's naming rule for method tests allows that id, and the in-context
+  agent has no method.
+- G1, k10pass before the store change. `incontext_adapter._plan` refuses
+  schedule k10pass unless the store accepts the per_update record a k10pass
+  run writes. `protocol.k10pass_store_problems(fields)` builds that record
+  (one row per trial from `k10pass_trials`, every eval entry at its fill
+  value) and checks it with `store.record_problems` under
+  `store.record_dims(fields)`, as `store.write_record` checks the real record
+  at the run's end. The guard therefore follows whatever change B4/B5 land,
+  not a key name. On the store as it is, `plan_fields` (the launcher's plan)
+  and `ictx_run` refuse in under a second, before a model loads, and quote
+  the store's complaint. With the proposal applied, the reviewer's 10 x
+  k10pass smoke (job 31624026, scratch store, with the S8 patch) completed in
+  36.4 s: 127,193 environment steps, 145 store trials, validated with no
+  problems, P 0.13, ACC 0.18, forgetting -0.05.
+- S6. The store proposal records no per-trial arena. A k10pass run's trial
+  arena derives from `k10pass_trials(n_arenas, trials_per_new_arena)` (both
+  in the run's config): per_update row r is trial r + 1, in arena
+  `blockend.npz`'s `arena_ids[k10pass_trials(K)[r][1]]`. `run_k10pass`
+  returns the same list as `trial_arena`, and a test checks that it equals
+  `k10pass_trials` and that the record's block column matches.
+- S1. `incontext_adapter.check_xi_scaffold(cfg, tables)` compares
+  `xi_tables._scaffold_of(cfg)` with the tables' `meta["scaffold"]` on every
+  `SCAFFOLD_KEYS` key and raises ProtocolError naming each difference; tables
+  without a recorded scaffold are refused too. `ictx_run` calls it after the
+  tables load and `probe_run` for every set, so a mismatch fails in seconds
+  with nothing planned. The real tables match the real checkpoints (lambdas
+  [11, 12, 13], Npos 1716, fwhm 0.25, static, alias 0, E4_r7.5_t0.64_n1024,
+  gain 100). `ictx_equivalence.run_checkpoint` raises if the checkpoint's goal
+  radius is not `P.GOAL_RADIUS` or its trial length not `P.STORE_CAP`, since
+  the replay plays training trials as protocol episodes.
+- S1, the exact change for B11 (`inweights_adapter.iw_run`, after line 1936,
+  `xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)`), with the
+  import inside the function as `incontext_adapter` imports from
+  `inweights_adapter` at module level:
+
+  ```python
+      if cfg["arm"] == "xi":
+          from .incontext_adapter import check_xi_scaffold
+          check_xi_scaffold(model.cfg, xi)
+  ```
+
+  B11's tests that pass hand-built tables then need a `meta["scaffold"]`
+  entry, as B14's `stub_xi` now records `xi_tables._scaffold_of` of the small
+  model's config.
+- S7. `InContextModel` keeps `weights_sha256`, a sha256 over every state-dict
+  entry's name, dtype, shape and bytes, from its construction.
+  `InContextAdapter` checks the weights against it at every `begin_block`,
+  every `block_boundary` and in a new `finish()` hook, and raises
+  FingerprintChanged (cause `refused`) on any difference. `protocol.Adapter`
+  gains `finish()` as a no-op, and `run_protocol` and `run_k10pass` call it
+  after the last block-end evaluation. The evaluation fingerprint compares
+  only before and after each batch; this check also catches a change between
+  evaluations. The probe checks the weights before and after its lifetimes
+  and records `weights_sha256` in its config. Cost: one GPU-to-host copy and
+  a sha256 of the weights per check, about 0.3 s at width 2048 and 60 checks
+  per 30-arena run.
+- S8. `ictx_jobs.smoke_parent` writes `manifest["derived"]` from the copied
+  checkpoint's `DERIVED_FIELDS` after `plan_run`, as a first link's
+  `record_derived` does; this is the reviewer's patch unchanged. Without it,
+  `ictx_run` refuses the copy (its config's save_dir is not the planned
+  one). `probe_run` now checks the checkpoint's config against the parent's
+  recorded config with `store.config_changes(..., derived)`, as `ictx_run`
+  does.
+- S10. When the field computed on the job's GPU differs from the xi tables
+  (job 31622740 on an RTX PRO 6000: up to 3.6e-12, about one float32 ulp on
+  small ξ values, while every output of the two pilot checkpoints matched to
+  0.0), `run_checkpoint` feeds the collector the tables' ξ through
+  `ictx_equivalence.TableField` (the field with `get_encoded_state` answered
+  from the tables). The adapter's bitwise verdict then does not depend on the
+  GPU. The field-vs-tables difference is its own field,
+  `xi_field_vs_tables`: equal, max_abs_diff, n_differing, n_entries and the
+  GPU's name; `collector_xi` says which source the collector read.
+  `xi_tables`' meta format is unchanged.
+- S2, S3, S4, C5 (the reviewer's surviving mutants). New tests: the adapter's
+  actions are `sample_actions` draws from `episode_rng` of the episode's key
+  in step order (F1); the probe keys lifetime 2's trials with episode
+  1000 + 2, for both the start cell and the action stream (E8); `standardise`
+  receives exactly the training lifetimes' rows (E2); the fingerprint changes
+  with each of the block, the store count and the state-step count (C5).
+- S5. `probe_states.npz` holds `stream`; `--analyse` reads it, refuses a
+  `--stream` that disagrees, and needs `--stream` for a file without one.
+
+**B14 round 2: the probe in parts (G3).** A paper probe now runs as eight
+parts and a pool, all in the store.
+
+- Parts. `T4-ictx-gru{H}-{arm}-s{seed}@final--probe-arenaid-{S}-p{P}` plays
+  test set P alone: 24 rows, about 1.1 to 1.4 h at worst per part. A paper
+  part refuses anything but one set of `TEST_SEEDS`, 30 arenas, 24
+  lifetimes, 16 to train, 100 permutations and the constants' primary
+  readout, from a clean commit. Each part writes its states and a one-set
+  analysis; the pre-registered statistic is the pool's only.
+- Pool. `python -m analysis.paper_memory.ictx_probe --pool --run-id
+  T4-...@final--probe-arenaid-{S}` (`pool_run`) needs every part of
+  `TEST_SEEDS` complete, all with the same config apart from
+  `protocol_seeds` and `testset_hashes` (so the same checkpoint, weights,
+  design, schedule and primary readout) and all from one clean commit. It
+  plans nothing if a part is missing, unfinished or different. It
+  concatenates the parts' states (renumbering `rec_meta`'s set column),
+  writes them as its own `probe_states.npz`, records each part's states
+  sha256, and runs `analyse` on the pooled arrays. CPU only, no episodes.
+  A smoke probe may still run several sets under the pool's id.
+- Preemption. Parts and the pool install `protocol._sigterm_handler`, as
+  `protocol.execute` does: the first SIGTERM ends the run killed with cause
+  `signal` and exit 143, and a signal while the end is written waits for it
+  (`ictx_probe._in_store`). Any other error ends the run failed with
+  `end_cause_of`.
+
+**B14 round 2: the probe's primary readout, pre-registered (G2).** Committed
+before any probe on a real checkpoint. Round 1's primary readout cannot fail:
+the block-end state comes right after the block's arrival pass, so its last
+input already names the arena (the smoke scored 1.00). Jack decides the
+design at R2. Both designs below are built, and `analyse` always computes
+both; two constants pick the verdict, `PRIMARY_READOUT` ("blockend" or
+"recognition") and `PRIMARY_GAIN_TEST` (False or True). They stay at round
+1's ("blockend", False) until Jack decides, and a paper part refuses other
+values, so the switch is a reviewed commit. The coordinator's recommendation
+is ("recognition", True): design (a) with (b) as its control.
+
+- Design (a), recognition at the first revisit pass. The readout is the state
+  after the first forward pass of each recognition episode (round 1's
+  episodes: from a copy of the state at the end of blocks 9 and 29, one
+  episode in each arena seen so far, keyed (stream, p, blockend, the block's
+  last trial index, arena, 1000 + l)). The classifier is round 1's (per set,
+  lifetimes 0 to 15 train and 16 to 23 score, standardised on the training
+  split, ridge with λ = D, argmax over the set's 30 arenas), trained on the
+  training lifetimes' episodes pooled over both blocks. The statistic is the
+  accuracy pooled over 8 sets x 8 scored lifetimes x 40 episodes = 2560.
+  Chance includes the echo of the block-end arena: a classifier that always
+  names the block-end arena, or guesses among the arenas seen, scores 1/(b+1)
+  per episode, 1/10 at block 9 and 1/30 at block 29, so 0.05 pooled. Its
+  standard error is sqrt(sum of p(1-p)) / n = 0.00427, and its one-sided 99%
+  bound 0.05 + 2.326 x 0.00427 = 0.0599. The null is round 1's: 100 refits
+  with labels shuffled within each training lifetime and block. Recognition
+  is decodable if the pooled accuracy is above the null's 99th percentile and
+  above 0.0599. Reported with it: the echo rate (the share of scored
+  predictions that name the block-end arena), the accuracy on revisits alone
+  (episodes in an arena other than the block-end arena), the accuracy by
+  block, and the early arrivals.
+- Design (b), the input-only control. The control state of a readout sample
+  is the network's state after one forward pass from the zero state on that
+  sample's last input: for a block end, the input of the block's last forward
+  pass (the arrival pass of its last trial, or a capped trial's last pass);
+  for a recognition episode, its first input. The same classifier (λ = D,
+  the same split, no permutations) decodes the arena from the control. The
+  gain is, for each of the 64 scored lifetimes (8 per set), the state's
+  accuracy minus the control's (over its 30 block ends, or its 40 recognition
+  episodes), averaged over lifetimes with equal weight. The test is a
+  one-sided paired sign-flip test: 10,000 sign vectors from PCG64 seeded by
+  blake2b of ("pm.ictx.probe.gain.v1", readout, stream), p = (1 + the number
+  of flipped means at or above the observed mean) / 10,001. The gain is
+  significant if it is positive and p < 0.01. Reported with it: the standard
+  error over lifetimes, both pooled accuracies, and the classifier on the
+  input itself (λ = the input width) as a secondary control. The states file
+  keeps every input and control (`blockend_inputs`, `blockend_control`,
+  `rec_inputs`, `rec_control`).
+- The verdict. With `PRIMARY_GAIN_TEST` False the primary readout passes if
+  it is decodable (round 1's rule, plus the echo bound for recognition); with
+  True it must also show a significant gain over its control. Both readouts,
+  both tests and the verdict sit in `probe.json` under `readouts`,
+  `primary_readout`, `gain_test_on` and `primary`.
+- Reading it. In the ξ arm the input holds ξ at the arena's cells, which
+  differ between arenas, and in both arms it holds the view, so the
+  zero-state control may decode the arena by itself. A significant gain then
+  says the carried state adds identity beyond the current input, which is
+  the question plan §2.7 asks.
+
+**B14 round 2: tests.** Counts and the mutation check are in the report of
+this round. Every fix has a test that fails when the fix is reverted.
+
+**B14 round 2: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | `DEFAULT_DRIVER["ictx"] = "ictx"` (applied; replaces round 1's proposed row) and the ictx driver refuses a method token in the model part | the coordinator's S9; the in-context agent has no method, and the store's method-test naming would otherwise accept one | one line each |
+| 12-04 | the ictx plan refuses k10pass while the store refuses its per_update record, checked by building that record and asking the store | a run would otherwise fail at its end after its GPU time; asking the store follows whatever change B4/B5 land | none; the guard lapses by itself once the store accepts the record |
+| 12-04 | a k10pass trial's arena is not recorded; it derives from `k10pass_trials` and `arena_ids` | the store proposal keeps the per_update schema; the derivation is exact and tested | a record field for B4/B5 if wanted |
+| 12-04 | protocol and probe runs refuse xi tables whose recorded scaffold differs from the checkpoint config's on any `SCAFFOLD_KEYS` key, and tables with no recorded scaffold | tables of another scaffold would feed the agent another ξ code without any error | none |
+| 12-04 | the in-context weights are checked against their digest at the load at every block start, block boundary and run end (`Adapter.finish`, a no-op hook in `protocol.py`) | the evaluation fingerprint only compares before and after each batch | none |
+| 12-04 | the GPU equivalence verdict feeds the collector the xi tables when the field differs from them, and reports the difference on its own | a one-ulp field difference on another GPU (job 31622740) made the verdict depend on hardware while every output matched | none |
+| 12-04 | a paper probe runs as eight parts (one test set each) and a pool that checks and concatenates them before any analysis | one 8-set probe can exceed the 6 h job limit; a part takes about 1.1 to 1.4 h at worst | none |
+| 12-04 | the probe's primary readout and test are switchable (`PRIMARY_READOUT`, `PRIMARY_GAIN_TEST`), pre-registered above, defaults unchanged until Jack decides at R2 | round 1's block-end readout cannot fail; (a) and (b) need a decision, and the statistics must be fixed before any real probe | one constant each, before the first paper probe |
 
 ## Run ids, parents and the store (B4, B5)
 

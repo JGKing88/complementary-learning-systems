@@ -201,6 +201,21 @@ def test_ictx_run_loads_the_recorded_checkpoint_file(arm):
     assert store.validate(rid).valid
 
 
+@pytest.mark.usefixtures("repo_contract")
+def test_ictx_run_refuses_xi_tables_of_another_scaffold():
+    """S1: the xi tables' recorded scaffold must be the checkpoint config's;
+    the run refuses before anything runs and stays as it was."""
+    specs = _registered_fake_set()
+    parent = "smoke--T4-ictx-gru16-xi-s42"
+    smoke_parent(parent, small_cfg("xi"), embed=EMBED)
+    rid = f"{parent}@final--3x2--p0"
+    bad = stub_xi(specs[:3])
+    bad.meta["scaffold"] = dict(bad.meta["scaffold"], lambdas=[11, 12, 14])
+    with pytest.raises(P.ProtocolError, match="lambdas"):
+        IC.ictx_run(rid, xi=bad, **{**SMOKE_ARGS, "pretraining": f"{parent}@final"})
+    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+
+
 @pytest.mark.parametrize("planned_first", [True, False])
 @pytest.mark.usefixtures("repo_contract")
 def test_a_parent_written_again_after_the_load_ends_the_run_parent_changed(
@@ -290,6 +305,10 @@ def test_a_k10pass_paper_run_completes_validates_and_scores_with_the_store_chang
     assert {"P", "ACC"} <= set(score.score(K10))
     hb = json.loads((paths.run_dir(K10) / "heartbeat.json").read_text())
     assert hb["update"] == 145
+    # the plan's guard checked the record the run then wrote
+    fields = store.read_manifest(K10)
+    assert P.k10pass_store_problems(fields) == []
+    assert np.array_equal(pu["block"], [b for b, _ in P.k10pass_trials(10)])
 
 
 @pytest.mark.xfail(not b14_store_proposal.applied(), strict=True, raises=store.StoreError,
@@ -297,8 +316,52 @@ def test_a_k10pass_paper_run_completes_validates_and_scores_with_the_store_chang
                           "apply tests/b14_store_proposal.CHANGES")
 @pytest.mark.usefixtures("repo_contract")
 def test_a_k10pass_run_on_the_store_as_it_is(monkeypatch):
+    """With the plan's guard turned off, the run reaches its end and the store
+    refuses the record it writes, which is the failure the guard prevents."""
+    monkeypatch.setattr(P, "k10pass_store_problems", lambda fields: [])
     specs = _registered_fake_set()
     _k10pass_run(monkeypatch, specs)
+
+
+@pytest.mark.skipif(b14_store_proposal.applied(), reason="store.py holds the k10pass change")
+@pytest.mark.usefixtures("repo_contract")
+def test_the_store_as_it_is_refuses_a_k10pass_plan_before_any_gpu_time(monkeypatch):
+    """G1: plan_fields, and so ictx_run before it loads a model, refuses k10pass
+    on the store as it is, naming the store's own complaint."""
+    specs = _registered_fake_set()
+    _parent()
+    with pytest.raises(P.ProtocolError, match="(?s)refuses the per_update record.*eval_steps"):
+        IC.plan_fields(K10, **_args(episodes="k10pass"))
+    loads = []
+    monkeypatch.setattr(IC.InContextModel, "load", classmethod(
+        lambda cls, *a, **k: loads.append(a) or pytest.fail("loaded a model")))
+    with pytest.raises(P.ProtocolError, match="refuses the per_update record"):
+        IC.ictx_run(K10, xi=stub_xi(specs), **_args(episodes="k10pass"))
+    assert loads == [] and not (paths.run_dir(K10) / store.MANIFEST).exists()
+    b14_store_proposal.install(monkeypatch)
+    assert IC.plan_fields(K10, **_args(episodes="k10pass"))["schedule"] == "k10pass"
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_the_k10pass_guard_refuses_whatever_the_store_refuses(monkeypatch):
+    """G1, independent of which store change B4/B5 land: the plan refuses k10pass
+    exactly when the store refuses the record, and leaves numbered schedules alone."""
+    _registered_fake_set()
+    _parent()
+    seen = []
+
+    def refuse(name, arrays, **dims):
+        seen.append((name, arrays["block"].shape, dims.get("K")))
+        return ["per_update: a complaint"]
+    monkeypatch.setattr(store, "record_problems", refuse)
+    with pytest.raises(P.ProtocolError, match="a complaint"):
+        IC.plan_fields(K10, **_args(episodes="k10pass"))
+    assert seen == [(store.PER_UPDATE, (145,), 10)]
+    seen.clear()
+    IC.plan_fields(f"{TRAINING}@final--10x10--p0", **_args(episodes=10))
+    assert seen == []
+    monkeypatch.setattr(store, "record_problems", lambda name, arrays, **dims: [])
+    assert IC.plan_fields(K10, **_args(episodes="k10pass"))["schedule"] == "k10pass"
 
 
 @pytest.mark.usefixtures("repo_contract")
@@ -349,3 +412,28 @@ def test_the_launcher_knows_the_ictx_driver():
     d = launcher.DRIVERS["ictx"]
     assert d.module == "analysis.paper_memory.incontext_adapter" and d.models == ("ictx",)
     assert callable(getattr(IC, launcher.PLAN_FUNCTION))
+
+
+def test_the_launcher_sends_ictx_runs_to_the_ictx_driver_by_default():
+    """S9: DEFAULT_DRIVER names ictx, so a tranche need not say driver: ictx."""
+    from analysis.paper_memory import launcher
+    assert launcher.DEFAULT_DRIVER["ictx"] == "ictx"
+    specs = launcher.expand({"tranche": "t", "profile": "worker", "runs": [
+        {"pretraining": f"{TRAINING}@final", "schedules": ["k10pass", 10], "n_arenas": 10,
+         "protocol_seeds": [0]}]})
+    assert [(s.run_id, s.driver, s.module, s.episodes) for s in specs] == [
+        (K10, "ictx", "analysis.paper_memory.incontext_adapter", "k10pass"),
+        (f"{TRAINING}@final--10x10--p0", "ictx", "analysis.paper_memory.incontext_adapter",
+         10)]
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_an_ictx_run_with_a_method_token_is_refused():
+    """The store lets T4-ictx-ewc-gru512 read T4-ictx-gru512 (a method test's
+    naming rule); the in-context agent has no method, so its driver refuses."""
+    _registered_fake_set()
+    _parent()
+    rid = "T4-ictx-ewc-gru512-xi-s42@final--10x10--p0"
+    with pytest.raises(P.ProtocolError, match="takes no method"):
+        IC.plan_fields(rid, pretraining=f"{TRAINING}@final", **_args())
+    assert IC.plan_fields(f"{TRAINING}@final--10x10--p0", **_args())["schedule"] == 10
