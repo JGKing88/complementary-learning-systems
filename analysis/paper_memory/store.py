@@ -1667,20 +1667,32 @@ def _set_results_aside(d: Path, m: dict, t: str, sup: Mapping) -> str | None:
     return str(dst)
 
 
+# The waits, in seconds, before each new try of a failed read of a protocol
+# run's parent manifest at its move to complete (``_parent_record_gone``).
+PARENT_READ_RETRY_S = (0.5, 1.0, 2.0)
+
+
 def _parent_record_gone(m: Mapping) -> str | None:
     """At a paper protocol run's move to complete: how its parent's record
     of the checkpoint the run read has changed since the run started
-    (retired, or written again), or None if it has not. StoreError if the
-    parent's manifest cannot be read."""
+    (retired, or written again), or None if it has not. A failed read of
+    the parent's manifest is tried again after each of PARENT_READ_RETRY_S
+    (an NFS hiccup at the very end must not fail a finished run); StoreError
+    if the last try fails too."""
     read = _read_file(m)
     if read is None or m.get("kind") != "protocol":
         return None
-    try:
-        pm = read_manifest(read[0])
-    except (StoreError, OSError, ValueError) as exc:
-        raise StoreError(f"{m['run_id']}: its parent {read[0]}'s manifest cannot be read "
-                         f"({exc}), so the move to complete cannot check the checkpoint "
-                         "the run read") from None
+    for wait in (*PARENT_READ_RETRY_S, None):
+        try:
+            pm = read_manifest(read[0])
+            break
+        except (StoreError, OSError, ValueError) as exc:
+            if wait is None:
+                raise StoreError(
+                    f"{m['run_id']}: its parent {read[0]}'s manifest cannot be read "
+                    f"({exc}; tried {len(PARENT_READ_RETRY_S) + 1} times), so the move "
+                    "to complete cannot check the checkpoint the run read") from None
+            time.sleep(wait)
     e = _record_entry(pm, read[1])
     if e is not None and _reads(read, read[1], e):
         return None
