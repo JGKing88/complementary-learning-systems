@@ -713,6 +713,51 @@ def test_the_synthetic_domain_names_the_rectangle_the_decode_read(tmp_path):
     assert d["code"] == "grid" and d["xi_cells"] == {"x": [0, 858], "y": [0, 1716]}
 
 
+def test_run_records_the_synthetic_domain_before_it_writes_world_json(
+        monkeypatch, tmp_path):
+    """The fast guard on the world.json wiring: decode_pretrain.run empties
+    the used union and puts the synthetic domain in the run world's extra
+    before it calls record_world, and RunWorld.record hands that extra to
+    world.json's diagnostics."""
+    from hopfield_nav.training import world_setup as ws
+    split = SimpleNamespace(
+        domains=SimpleNamespace(place=Rect(0, 0, 858, 1716), goal=AnyCells()),
+        Npos=1716, margin=80, period=1716,
+        base_val=[SimpleNamespace(offset=(100, 200), size=20)],
+        goal_cells_val=frozenset({(0, 0)}), used={"place": {((0, 0), 20)}})
+    cfg = _pre_cfg()
+    cfg.env.size = 20
+    cfg.save_dir = str(tmp_path / "pre")
+    ex = dp.exclusions(cfg, split)
+    ex.update(xi={"origin": [0, 0], "shape": [858, 1716, 1024]}, speed_range=[0.5, 1.0])
+    monkeypatch.setattr(dp, "build_synth", lambda *a, **k: (
+        SimpleNamespace(specs=[SimpleNamespace(width=3)]), ex))
+    extra, seen = {}, []
+
+    def record():
+        seen.append((dict(split.used), copy.deepcopy(extra)))
+        return {}
+
+    agent = SimpleNamespace(rnn=SimpleNamespace(input_size=4))   # stops run() after it
+    with pytest.raises(ValueError, match="3 wide but the agent's trunk reads 4"):
+        dp.run(cfg, agent, None, split, "cpu", record_world=record, refresher=None,
+               world_extra=extra)
+    dom = dp.synthetic_domain(cfg, ex)
+    assert seen == [({}, {SYNTHETIC_DOMAIN_KEY: dom})]
+    got = {}
+
+    def write(*args, extra=None, **kw):
+        got["extra"] = extra
+        return SimpleNamespace(summary=lambda path: {"path": path}), "world.json"
+
+    monkeypatch.setattr(ws, "write_world_spec", write)
+    rw = ws.RunWorld(worlds=[], eval_world=None, split=None, field=None, kind="declared",
+                     refresher=None, preflight=None, cfg=cfg, encoder_ident={},
+                     extra={SYNTHETIC_DOMAIN_KEY: dom})
+    assert rw.record() == {"path": "world.json"}
+    assert got["extra"] == {SYNTHETIC_DOMAIN_KEY: dom}
+
+
 def test_a_descendant_inherits_the_synthetic_domain_from_its_parents_world(tmp_path):
     parent = tmp_path / "pre"
     parent.mkdir()
