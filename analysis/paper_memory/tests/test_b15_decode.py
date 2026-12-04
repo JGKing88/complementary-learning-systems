@@ -517,6 +517,46 @@ def test_a_fork_refuses_a_copy_of_the_recorded_file(tmp_path):
     assert len(got) == 1 and "is not the file the decode pretraining's store run" in got[0]
 
 
+def test_a_retired_parent_fails_through_the_parser_naming_the_store_state(
+        pm_root, tmp_path, capsys):
+    """The store renamed the pretraining's navigate_final.pt aside when the
+    pretraining started again; a fork of the old path stops with p.error
+    naming the retirement, the run's status and the command to run again,
+    not with torch.load's traceback."""
+    from analysis.paper_memory import store
+    import hopfield_nav.train_navigate as tn
+    run = store.run_path("smoke--T0-dec-xi-aided-s7")
+    final = run / "ckpts" / "navigate_final.pt"
+    final.parent.mkdir(parents=True)
+    kept = Path(f"{final}.retired.20261203T120000Z")
+    kept.write_bytes(b"the old pretraining")
+    (run / store.MANIFEST).write_text(json.dumps({
+        "run_id": run.name, "status": "running", "checkpoints": {},
+        "retired_checkpoints": [{
+            "name": "navigate_final.pt", "path": str(final), "sha256": "a" * 64,
+            "update": 0, "retired": "2026-12-03T12:00:00+00:00",
+            "why": "a fresh start writes it again", "retired_path": str(kept)}]}))
+    msg = tn._missing_parent_message(str(final), str(tmp_path / "smoke--T0-life-xi-aided-s7"))
+    assert msg.startswith(f"{final} does not exist: the results store's training "
+                          f"{run.name} retired it at 2026-12-03T12:00:00+00:00 "
+                          f"(a fresh start writes it again), kept at {kept}.")
+    assert f"{run.name} is running now." in msg
+    assert "`pm plan --rerun smoke--T0-life-xi-aided-s7 --reason TEXT`" in msg
+    with pytest.raises(SystemExit) as exc:
+        tn.build_run(["--load_checkpoint", str(final), "--save_dir", str(tmp_path / "s")])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert f"--load_checkpoint {final} does not exist: the results store's training" in err
+    assert "Traceback" not in err
+    # Renamed aside with no store record, and simply missing.
+    (run / store.MANIFEST).unlink()
+    assert tn._missing_parent_message(str(final), None) == (
+        f"{final} does not exist; it was renamed aside as {kept}, as the results store "
+        "retires a checkpoint, but no store training records the retirement")
+    gone = tmp_path / "gone" / "navigate_final.pt"
+    assert tn._missing_parent_message(str(gone), None) == f"{gone} does not exist"
+
+
 def test_a_pretraining_outside_the_store_has_nothing_to_check(tmp_path):
     """The store refuses one for a paper aided run at plan time; a smoke store
     run may fork it. A store pretraining without a manifest is refused."""
