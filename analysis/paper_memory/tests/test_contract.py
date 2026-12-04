@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -780,12 +781,17 @@ def test_agenthash_recall_is_seed_42s():
 def test_the_arena_stream_is_the_config_seeds():
     for kind, model in KIND_MODEL.items():
         cfg = kind_config(kind, model)
-        cfg["arena_stream"] = stream_file(43)
+        seed = cfg["seed"]                  # 42, or the PPO tuning seed 44
+        cfg["arena_stream"] = stream_file(seed + 1)
         ms = contract.mismatches(kind, "noxi", cfg)
         assert [m.key for m in ms] == ["arena_stream"], kind
-        assert str(contract.stream_path(42)) in str(ms[0])
-        cfg["seed"] = 43
-        assert contract.mismatches(kind, "noxi", cfg) == [], kind
+        assert str(contract.stream_path(seed)) in str(ms[0])
+        cfg["seed"] = seed + 1
+        # The stream follows the seed; a PPO kind also limits the seed itself
+        # to its contract seeds (round 14 item 7), and 45 is not a tuning seed.
+        seeds = contract.seeds_of(kind)
+        want = [] if seeds is None or seed + 1 in seeds else ["seed"]
+        assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == want, kind
 
 
 def test_the_arena_stream_is_the_stores_file_not_just_its_name(tmp_path):
@@ -793,14 +799,15 @@ def test_the_arena_stream_is_the_stores_file_not_just_its_name(tmp_path):
     export) is not the store's stream file."""
     for kind, model in KIND_MODEL.items():
         cfg = kind_config(kind, model)
+        name = Path(cfg["arena_stream"]).name     # the config seed's (44 for a PPO tuning run)
         assert contract.mismatches(kind, "noxi", cfg) == [], kind
-        cfg["arena_stream"] = str(tmp_path / "elsewhere" / "streams" / "stream_42.jsonl.gz")
+        cfg["arena_stream"] = str(tmp_path / "elsewhere" / "streams" / name)
         assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == \
             ["arena_stream"], kind
         # The same file through a symlinked directory is the same file.
         link = tmp_path / f"link_{kind}"
         link.symlink_to(contract.paths.root())
-        cfg["arena_stream"] = str(link / "streams" / "stream_42.jsonl.gz")
+        cfg["arena_stream"] = str(link / "streams" / name)
         assert contract.mismatches(kind, "noxi", cfg) == [], kind
 
 
@@ -1092,10 +1099,11 @@ def test_tuning_and_final_ppo_runs_are_apart():
     stop. Neither passes the other's kind."""
     tune, final = ppo_config("xi", tuning=True), ppo_config("xi")
     assert check("ictx-ppo-tune", "xi", tune)
+    # Round 14 item 7: and each trains only at its own seeds (the kind's "seeds").
     assert [m.key for m in contract.mismatches("ictx-ppo-train", "xi", tune)] == [
-        "stop_at_env_steps"]
+        "stop_at_env_steps", "seed"]
     assert [m.key for m in contract.mismatches("ictx-ppo-tune", "xi", final)] == [
-        "stop_at_env_steps"]
+        "stop_at_env_steps", "seed"]
     for bad in (8_000_000, 160_000_000):
         assert [m.key for m in contract.mismatches(
             "ictx-ppo-tune", "xi", dict(tune, stop_at_env_steps=bad))] == [
@@ -1142,6 +1150,26 @@ def test_the_aided_lifetimes_learn_at_3e4():
     cfg["schedule"] = "lifetime:100,envs=10,k=10,sup=1,beta=0"
     cfg["bc"]["lr"] = 1e-3
     assert contract.mismatches("ictx-aided-train", "xi-aided", cfg) == []
+
+
+def test_each_ppo_kind_trains_only_at_the_contracts_seeds():
+    """Round 14 item 7: the PPO kinds' seeds are contract values (each kind's
+    "seeds"), not code: ictx-ppo-tune trains at the tuning seed 44 only and
+    ictx-ppo-train at the final seeds 42 and 43 only."""
+    assert (contract.seeds_of("ictx-ppo-tune"), contract.seeds_of("ictx-ppo-train")) == \
+        ([44], [42, 43])
+    assert contract.seeds_of("ictx-train") is None
+    for kind, ok, bad in (("ictx-ppo-tune", [44], [42, 43, 45]),
+                          ("ictx-ppo-train", [42, 43], [44, 41])):
+        for seed in ok + bad:
+            cfg = ppo_config("xi", tuning=kind == "ictx-ppo-tune")
+            cfg.update(seed=seed, arena_stream=stream_file(seed))
+            ms = contract.mismatches(kind, "xi", cfg)
+            if seed in ok:
+                assert ms == [], (kind, seed, ms)
+                continue
+            assert [str(m) for m in ms] == [
+                f"kind ({kind}): seed = {seed}, but {kind} trains at seed(s) {ok} only"]
 
 
 def test_the_ppo_schedule_pattern_admits_no_override_with_spaces():

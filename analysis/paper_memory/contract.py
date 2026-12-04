@@ -117,7 +117,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "488bdf3af9b235ff21ffb969d61e751dcd8d85dca5eeb6cc7781d8d66b8684ed"
+CONTRACT_V1_SHA256 = "3e300e4d435b8588b34a6cf69830c09aaad2fff840a924184a18035cb1ba5316"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -723,6 +723,24 @@ def _model_groups(c: Mapping, model: str, arm: str, cfg: Mapping, *,
     return out
 
 
+def seeds_of(kind: str) -> list[int] | None:
+    """The training seeds a kind trains at (its ``seeds``: the PPO arm's
+    tuning seed for ictx-ppo-tune, its final seeds for ictx-ppo-train), or
+    None for a kind that names none. The store ties a run id's seed to
+    them (``store._kind_id_problems``)."""
+    seeds = load()["kinds"].get(kind, {}).get("seeds")
+    return None if seeds is None else list(seeds)
+
+
+def _check_seeds(spec: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
+    """A kind with ``seeds`` trains only at those seeds."""
+    seed = cfg.get("seed", _MISSING)
+    if any(_same(s, seed) for s in spec["seeds"]):
+        return []
+    return [Mismatch(f"kind ({kind})", "seed", _OneOf(spec["seeds"]), seed, note=(
+        f"seed = {seed!r}, but {kind} trains at seed(s) {spec['seeds']} only"))]
+
+
 def _check_serves(spec: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
     """A pretraining shared by several seeds' trainings: its own seed is the
     kind's ``seed``, and it keeps clear of the other served seeds' streams,
@@ -800,6 +818,8 @@ def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping,
         # A transplant trains nothing: its source, not an arena source or a
         # budget; the kind's own entries hold its empty step targets.
         return out + _check_source(spec["source"], full, kind)
+    if "seeds" in spec:
+        out += _check_seeds(spec, full, kind)
     if "serves_seeds" in spec:
         out += _check_serves(spec, full, kind)
     if "pretraining" in spec:

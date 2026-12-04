@@ -262,7 +262,15 @@ block in `config.py` with a comment naming the build, and keep edits to
   other kind has a ppo token. Only ictx-decode-pretrain ends in -dpre (so the
   aided fork cannot take the pretraining's id), and only iw-transplant ends
   in -ahc, which it must. {H} may carry a new lineage's suffix (gru512r2).
-  Smoke and regression ids are not checked.
+  Smoke and regression ids are not checked. The PPO kinds' seeds are
+  contract values (round 14 item 7): each kind's `seeds`, [44] for
+  ictx-ppo-tune (B16's tuning seed, which Jack confirms at R2) and [42, 43]
+  for ictx-ppo-train. `contract.mismatches` refuses a config at another
+  seed (`contract._check_seeds`), and `_kind_id_problems` a run id at
+  another seed (`contract.seeds_of`), so `T4-ictx-gru512-ppo-xi-s44` no
+  longer passes as ictx-ppo-train, nor `...-ppo-c03-xi-s42` as
+  ictx-ppo-tune. This changed the contract's sha256 to 3e300e4d...; the
+  real store needs `pm contract reinstall` once it lands.
 - A superseded fork comes back as a new lineage (round 13 item 14, for
   runbook §0.4). It is never planned again under its id. The new lineage
   takes a new model token for both the pretraining and the trainings that

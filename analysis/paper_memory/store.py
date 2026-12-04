@@ -519,11 +519,22 @@ LAST_TOKEN_REQUIRED = {"iw-transplant": "ahc"}
 
 
 def _kind_id_problems(rid: RunId, contract_kind: str | None) -> list[str]:
-    """How a paper training's model part names another kind than
-    ``contract_kind`` (KIND_MODEL_PARTS, LAST_TOKEN_KINDS); [] for any other
-    run."""
+    """How a paper training's id names another kind than ``contract_kind``:
+    its model part (KIND_MODEL_PARTS, LAST_TOKEN_KINDS), or its seed, which
+    is one of the kind's ``seeds`` when the contract names them
+    (``contract.seeds_of``: ictx-ppo-tune at the tuning seed only,
+    ictx-ppo-train at the final seeds); [] for any other run."""
     if rid.shape != "training" or contract_kind is None:
         return []
+    seeds = contract.seeds_of(contract_kind)
+    out = [] if seeds is None or rid.seed in seeds else [
+        f"{rid.run_id}: an {contract_kind} training trains at seed(s) {seeds} only (the "
+        f"contract's seeds for the kind), not the run id's seed {rid.seed}"]
+    return out + _kind_model_problems(rid, contract_kind)
+
+
+def _kind_model_problems(rid: RunId, contract_kind: str) -> list[str]:
+    """``_kind_id_problems``'s model part check."""
     tokens = rid.model.split("-")[1:]
     if contract_kind in KIND_MODEL_PARTS:
         pat, what = KIND_MODEL_PARTS[contract_kind]
