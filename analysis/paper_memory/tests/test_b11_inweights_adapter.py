@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
+import io
 import json
 import math
 import os
@@ -627,6 +629,11 @@ def test_an_attempt_sets_an_earlier_record_aside_and_names_itself(model, tmp_pat
         # not closed: the attempt is killed here, and its line is already on disk
         header, *lines = [json.loads(x) for x in path.read_text().splitlines()]
         assert header["attempt"]["job_id"] == job and lines == ad.log
+        # a CPU run repeats only on hosts with the same CPU capability
+        cpu = torch.backends.cpu.get_cpu_capability()
+        assert header["attempt"]["cpu"]["capability"] == cpu
+        assert header["attempt"]["device"] == "cpu"
+        assert ad.run_record()["cpu"] == IW.cpu_record() and IW.cpu_record()["capability"] == cpu
         files.append((header, path.read_text()))
     aside = sorted(tmp_path.glob(IW.LEARNER_LOG + ".*"))
     assert len(aside) == 1 and aside[0].read_text() == files[0][1]
@@ -782,6 +789,68 @@ def test_learning_or_method_state_changing_during_evaluation_fails_the_run(
     ad = cls(model, clone_spec("er"), stream=42, protocol_seed=0)
     with pytest.raises(P.FingerprintChanged):
         P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0))
+
+
+class _WritesBehindTheCounterWhileEvaluated(IW.InWeightsAdapter):
+    """Writes a stored item through ``.data`` (no version bump) once, during
+    the first update evaluation that sees a stored item."""
+
+    wrote_at = None
+
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        buf = self.learner.method._buf
+        if buf and self.wrote_at is None:
+            buf[0].obs.data.view(-1)[0] += 1.0
+            self.wrote_at = (self.block, self.n_store)
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_a_write_behind_the_counter_in_evaluation_is_caught_by_the_block_end_audit(
+        model, monkeypatch, write):
+    """STORE_MIN 1 makes the replay buffer a store from its first item, and
+    the rolling audit is off, so only the block-end audit can see the
+    write: the update evaluation's fingerprint does not change (the gate
+    reuses the item's digest), and the block-end evaluation's after-call
+    hashes every stored item again and fails the run."""
+    monkeypatch.setattr(IW, "STORE_MIN", 1)
+    cls = _WritesBehindTheCounterWhileEvaluated if write else IW.InWeightsAdapter
+    ad = cls(model, clone_spec("er"), stream=42, protocol_seed=0)
+    ad._digest = IW.StateDigest(audit_bytes=0)
+    audits, boundaries = [], []
+    real_all = IW.StateDigest.audit_all
+    monkeypatch.setattr(IW.StateDigest, "audit_all",
+                        lambda self: audits.append(len(boundaries)) or real_all(self))
+    real_boundary = ad.block_boundary
+    monkeypatch.setattr(ad, "block_boundary",
+                        lambda k: boundaries.append(k) or real_boundary(k))
+    if not write:
+        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0))
+        assert audits == [1, 2], "one full audit after each block-end evaluation"
+        return
+    with pytest.raises(IW.StateDigestAudit, match=r"\.data or a numpy view"):
+        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0))
+    assert ad.wrote_at == (0, 1)
+    assert boundaries == [0] and audits == [1]
+
+
+@pytest.mark.parametrize("key", ["none", "multihead", "xdg", "ppo-naive"])
+def test_every_rnn_of_the_learners_policy_is_flattened_after_the_copy(model, key,
+                                                                      monkeypatch):
+    """The learner's policy is a deep copy (inside the multihead and XdG
+    wrappers, their base), whose RNN weights cuDNN would otherwise compact
+    at every forward pass; each recurrent module is flattened once. On the
+    CPU flattening changes nothing, so the policy's outputs are the
+    agent's."""
+    flat = []
+    real = torch.nn.RNNBase.flatten_parameters
+    monkeypatch.setattr(torch.nn.RNNBase, "flatten_parameters",
+                        lambda self: flat.append(id(self)) or real(self))
+    spec = spec_for("ppo-naive") if key == "ppo-naive" else clone_spec(key)
+    ad = adapter_for(model, spec)
+    rnns = [m for m in ad.policy.modules() if isinstance(m, torch.nn.RNNBase)]
+    assert rnns and sorted(flat) == sorted(id(m) for m in rnns)
+    assert all(m is not r for m in rnns for r in model.agent.modules())
 
 
 def test_the_state_digest_equals_a_fresh_one_after_any_change():
@@ -1294,21 +1363,76 @@ def test_the_model_load_hashes_the_bytes_it_loads(tmp_path):
     assert m.checkpoint_sha256 == store.file_sha256(f)
 
 
+def test_the_loaded_bytes_and_the_hashed_bytes_are_one_read(tmp_path, monkeypatch):
+    """The file is written again between the read and the weights' load: the
+    model's weights and its sha256 both come from the first bytes, so the
+    hash is not of a second read (which would name the new file) and the
+    weights are not from one."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+    from hopfield_nav.training import clone_methods
+
+    cfg = small_cfg()
+    torch.manual_seed(1)
+    a = load_agent(cfg, None, 0, torch.device("cpu"))
+    torch.manual_seed(2)
+    b = load_agent(cfg, None, 0, torch.device("cpu"))
+    f = tmp_path / "navigate_final.pt"
+    torch.save({"agent_state_dict": a.state_dict(), "config": dataclasses.asdict(cfg)}, f)
+    first = f.read_bytes()
+    seen = []
+    real = clone_methods.load_inweights_agent
+
+    def rewrite_then_load(src, device, *args, **kw):
+        torch.save({"agent_state_dict": b.state_dict(), "config": dataclasses.asdict(cfg)},
+                   f)
+        seen.append(src.getvalue() if isinstance(src, io.BytesIO) else src)
+        return real(src, device, *args, **kw)
+    monkeypatch.setattr(clone_methods, "load_inweights_agent", rewrite_then_load)
+    m = IW.InWeightsModel.load(f, device="cpu")
+    assert seen == [first]
+    assert m.checkpoint_sha256 == hashlib.sha256(first).hexdigest() != store.file_sha256(f)
+    sa, sm = a.state_dict(), m.agent.state_dict()
+    assert all(torch.equal(sa[k], sm[k]) for k in sa)
+
+
+@pytest.mark.parametrize("planned_first", [True, False])
 @pytest.mark.usefixtures("repo_contract")
-def test_a_parent_written_again_after_the_load_is_refused_before_the_run():
-    """The model check compares the loaded bytes' sha256 with the parent's
-    record: a model loaded before the file was written again never runs."""
+def test_a_parent_written_again_before_the_model_check_ends_the_run_parent_changed(
+        monkeypatch, planned_first):
+    """Written again after the load and before iw_run's model check: the
+    check does not refuse the run, which would leave it planned for a
+    person. Not yet planned: execute plans it and its loaded_sha256 check
+    ends it failed with cause parent_changed. Planned by the launcher first:
+    its config holds the old sha256, so iw_run ends it failed with that
+    cause before execute would plan a different config. The launcher plans
+    a parent_changed run again. No episode runs."""
     _registered_fake_set()
     parent = "smoke--T2-iw-pre-noxi-s42"
     f = smoke_parent(parent, small_cfg("noxi"))
-    model = IW.InWeightsModel.load(f, device="cpu")
-    _rewrite_parent(parent, f, 99)
     rid = "smoke--T2-iw-naive-pre-noxi-s42@final--3x2--p0"
-    with pytest.raises(P.ParentChanged, match="written again after the load"):
-        IW.iw_run(rid, pretraining=f"{parent}@final", stream=42, protocol_seed=0,
-                  n_arenas=3, episodes=2, model=model,
-                  driver_args=["--grid-config", "R_none", "--device", "cpu"])
-    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+    args = dict(pretraining=f"{parent}@final", stream=42, protocol_seed=0, n_arenas=3,
+                episodes=2, driver_args=["--grid-config", "R_none", "--device", "cpu"])
+    if planned_first:
+        store.plan_run(rid, "smoke", IW.plan_fields(rid, **args))
+    model = IW.InWeightsModel.load(f, device="cpu")
+    new = _rewrite_parent(parent, f, 99)
+    checked = []
+    real_check = IW.check_iw_model_is_planned
+    monkeypatch.setattr(IW, "check_iw_model_is_planned",
+                        lambda *a: checked.append(1) or real_check(*a))
+    if planned_first:
+        with pytest.raises(store.ParentChanged, match="written again after the plan"):
+            IW.iw_run(rid, model=model, **args)
+        assert checked == []
+    else:
+        with pytest.raises(P.ParentChanged, match="written again after the load"):
+            IW.iw_run(rid, model=model, **args)
+        assert checked == [1]
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and store.end_cause(m) == "parent_changed"
+    if not planned_first:
+        assert m["parent_checkpoint_sha256"] == new != model.checkpoint_sha256
+    assert not (paths.run_dir(rid) / store.BLOCKEND).exists()
 
 
 @pytest.mark.usefixtures("repo_contract")
@@ -1349,3 +1473,76 @@ def test_the_command_line_hands_the_driver_flags_through(monkeypatch):
     assert got["rid"] == PAPER and got["protocol_seed"] == 0 and got["n_arenas"] == 10
     assert got["driver_args"] == ["--grid-config", "C_ewc_lam100", "--unbatched",
                                   "--device", "cpu"]
+
+
+def test_a_grid_that_holds_an_lr_warmup_is_refused(tmp_path):
+    """ppo_update runs no lr schedule, so a grid holding a warmup other than
+    Agent-HaSH's 0 is refused rather than recorded and not run."""
+    grid = json.loads(IW.PPO_GRID_PATH.read_text())
+    assert grid["held"]["lr_warmup_updates"]["value"] == 0
+    spec_for("ppo-naive", args=["--grid", str(IW.PPO_GRID_PATH), "--grid-config", "c00"])
+    grid["held"]["lr_warmup_updates"]["value"] = 5
+    path = tmp_path / "iw_ppo_grid_warmup.json"
+    path.write_text(json.dumps(grid))
+    with pytest.raises(P.ProtocolError, match="lr_warmup_updates is a trainer schedule"):
+        spec_for("ppo-naive", args=["--grid", str(path), "--grid-config", "c00"])
+
+
+# ---------------------------------------------------------------------------
+# Tuning selection (runbook 4.2 step 2, and the fallback FOR JACK AT R3)
+# ---------------------------------------------------------------------------
+
+def _sc(p, r):
+    return {"p": p, "retention": r}
+
+
+def test_selection_is_step_2_when_a_configuration_reaches_half_success():
+    scores = {"c00": _sc(0.6, 0.40), "c01": _sc(0.5, 0.55), "c02": _sc(0.49, 0.90)}
+    assert IW.select_config(scores, center="c00") == ("c01", "step2")
+    # a retention tie goes to the center, then to the lower id
+    scores["c00"] = _sc(0.6, 0.55)
+    assert IW.select_config(scores, center="c00") == ("c00", "step2")
+    assert IW.select_config(scores) == ("c00", "step2")
+    scores["c00"] = _sc(0.4, 0.55)
+    scores["c03"] = _sc(0.7, 0.55)
+    assert IW.select_config(scores, center="c00") == ("c01", "step2")
+
+
+def test_selection_falls_back_when_no_configuration_reaches_half_success():
+    # one-episode PPO smokes scored P 0.29 to 0.32: step 2 alone selects nothing
+    scores = {"c00": _sc(0.30, 0.50), "c01": _sc(0.32, 0.40), "c02": _sc(0.31, 0.45),
+              "c03": _sc(0.29, 0.99)}
+    # within 0.02 of the best p (0.32): c00, c01, c02; c03 is 0.03 below
+    assert IW.select_config(scores, center="c00") == ("c00", "fallback")
+    scores["c02"] = _sc(0.31, 0.60)
+    assert IW.select_config(scores, center="c00") == ("c02", "fallback")
+    scores["c01"] = _sc(0.32, 0.60)
+    assert IW.select_config(scores, center="c00") == ("c01", "fallback")
+    assert IW.select_config(scores, center="c01") == ("c01", "fallback")
+    # the cloning grid's ids, with no center
+    clone = {"R_none": _sc(0.1, 0.2), "A_lr3e-4_rst0_ep1": _sc(0.1, 0.2)}
+    assert IW.select_config(clone) == ("A_lr3e-4_rst0_ep1", "fallback")
+
+
+def test_selection_refuses_scores_that_are_not_finite_numbers():
+    for bad in (float("nan"), None, True, "0.5"):
+        with pytest.raises(P.ProtocolError, match="not a finite number"):
+            IW.select_config({"c00": _sc(0.6, 0.4), "c01": _sc(bad, 0.5)})
+    with pytest.raises(P.ProtocolError, match="nothing to select"):
+        IW.select_config({})
+
+
+def test_the_ppo_grid_registers_the_selection_select_ppo_config_reads():
+    grid = IW.load_ppo_grid()
+    sel = grid["selection"]
+    assert sel["usable_p"] == IW.SELECT_USABLE_P == 0.5
+    assert sel["fallback_margin"] == IW.SELECT_FALLBACK_MARGIN == 0.02
+    assert sel["fallback"].startswith("FOR JACK AT R3")
+    assert "select_ppo_config" in sel["code"]
+    ids = [c["id"] for c in grid["configs"]]
+    scores = {i: _sc(0.30, 0.5) for i in ids}
+    assert IW.select_ppo_config(scores, grid) == ("c00", "fallback")
+    scores["c05"] = _sc(0.31, 0.6)
+    assert IW.select_ppo_config(scores, grid) == ("c05", "fallback")
+    with pytest.raises(P.ProtocolError, match="does not hold"):
+        IW.select_ppo_config({**scores, "c99": _sc(0.9, 0.9)}, grid)

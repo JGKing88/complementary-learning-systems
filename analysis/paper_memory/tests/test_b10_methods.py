@@ -418,9 +418,25 @@ def test_multihead_starts_as_the_agent_bit_for_bit(xi):
         mh.set_task(k)
         got = _outputs(mh, x)
         assert all(torch.equal(got[n], ref[n]) for n in ref), k
-    mh.set_task([2, 0, 1])
+    rows = [2, 0, 1]
+    mh.set_task(rows)
     got = _outputs(mh, x)
-    assert all(torch.equal(got[n], ref[n]) for n in ref)
+    # One task id per row: the trunk runs on the whole batch, as the agent's
+    # does, and each head on its own rows only. A GEMM's rounding depends on
+    # the batch's shape (about 5e-7 apart on Intel hosts, equal on AMD), so
+    # each routed row is compared bit for bit with its task's head applied
+    # to the same sub-batch, and the trunk's outputs with the agent's. The
+    # int task ids above show every head starts as the agent's head.
+    for n in ("store", "value", "h"):
+        assert torch.equal(got[n], ref[n]), n
+    with torch.no_grad():
+        features = mh(x, return_features=True)[4]
+        task = torch.tensor(rows)
+        for t in range(3):
+            sel = task == t
+            pm = mh.heads[t](features[sel])
+            for n in ("theta", "kappa", "speed_mu", "speed_nu"):
+                assert torch.equal(got[n][sel], getattr(pm, n)), (t, n)
     assert mh.base.movement_mean is None and mh.base.polar_head is None
 
 
