@@ -160,7 +160,8 @@ class ParentChanged(ProtocolError):
     """The parent file was written again between the model's load and the
     move to running (round 12 item 4b): a parent-side race, so the run ends
     failed with cause ``parent_changed``, as a ParentRetired end is
-    ``parent_retired``."""
+    ``parent_retired``. The store raises store.ParentChanged for the file
+    written again before the move, with the same cause (round 14 item 10)."""
 
 
 NUMERICS_KEYS = ("cudnn_allow_tf32", "cuda_matmul_allow_tf32", "cudnn_benchmark",
@@ -1054,7 +1055,9 @@ def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
     """The store's END_CAUSES entry for a protocol run that ``exc`` ended:
     ParentChanged (the parent file written again after the load) is
     ``parent_changed``; any other ProtocolError (a check refused the run) is
-    ``refused``; anything else as ``store.end_cause_of`` reads it."""
+    ``refused``; anything else as ``store.end_cause_of`` reads it (so the
+    store's ParentChanged, the file written again before the move to
+    running, is ``parent_changed`` too)."""
     if isinstance(exc, ParentChanged):
         return "parent_changed"
     if isinstance(exc, ProtocolError):
@@ -1066,8 +1069,11 @@ def _stop(d, status: str, reason: str, env_steps: int, cause: str,
           exc: BaseException | None = None) -> None:
     """Mark a running run that has not finished failed or killed, with its
     ``cause`` (store.END_CAUSES). A run still planned did not start: its
-    move to running raised or was interrupted, so nothing ran. If a check
-    refused the move (``exc`` a StoreError or ContractError, cause
+    move to running raised or was interrupted, so nothing ran. If the store
+    found the parent file written again (store.ParentChanged, cause
+    ``parent_changed``), the run ends failed with that cause, as it does
+    when the file changed after the model's load (round 14 item 10). If a
+    check refused the move (``exc`` a StoreError or ContractError, cause
     ``refused``, not RunBusy), the refusal is logged in the history
     (``store.refuse_start``) and counted, and the run stays planned for the
     next start until START_REFUSALS refusals came in a row; the next one
@@ -1075,8 +1081,11 @@ def _stop(d, status: str, reason: str, env_steps: int, cause: str,
     any other error, leaves it planned with nothing logged. Anything else
     was decided already."""
     now = store.read_manifest(d)["status"]
-    if now == "running":
+    if now == "running" or (now == "planned" and cause == "parent_changed"):
         store.set_status(d, status, reason=reason[:2000], env_steps=env_steps, cause=cause)
+        if now == "planned":
+            print(f"protocol: {d.name} did not start and ended failed: "
+                  f"{reason.splitlines()[0][:300]}", file=sys.stderr, flush=True)
     elif now == "planned":
         first = reason.splitlines()[0][:300]
         if cause == "refused" and not isinstance(exc, store.RunBusy):
@@ -1118,7 +1127,9 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
     (``Adapter.run_record``) and both records, and marks it complete. An
     error marks it failed, and SIGTERM or SIGINT marks it killed, with the
     reason and the cause (``signal``, or ``end_cause_of`` the error); a run
-    whose move to running itself raised stays planned (``_stop``), and a
+    whose move to running itself raised stays planned (``_stop``), unless
+    the store found the parent file written again (store.ParentChanged:
+    then it ends failed, cause ``parent_changed``), and a
     refused move is logged and counted (``store.refuse_start``: the run ends
     failed, cause ``refused``, at the refusal after START_REFUSALS in a row).
 
