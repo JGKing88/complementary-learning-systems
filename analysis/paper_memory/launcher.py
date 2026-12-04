@@ -2976,15 +2976,31 @@ FINISH_SINCE = "b024b0b2e2b75d6c8f1a484db8997b20837558fa"
 FINISH_ENTRIES = frozenset({"hopfield_nav.train_navigate"})
 
 
+def git_checkout(repo: str | os.PathLike | None = None) -> bool:
+    """Whether ``repo`` (default REPO_ROOT, read at the call) is a git
+    checkout: the main checkout or a worktree, whose ``.git`` is a directory
+    or a file. A code snapshot (``scripts/snapshot_code.sh``, a git archive)
+    has none: GIT_COMMIT names its commit, but the history ``code_has``
+    reads is not there."""
+    return (Path(REPO_ROOT if repo is None else repo) / ".git").exists()
+
+
 def code_has(sha: str | None, since: str,
-             repo: str | os.PathLike = REPO_ROOT) -> tuple[bool | None, str]:
+             repo: str | os.PathLike | None = None) -> tuple[bool | None, str]:
     """(whether code ``sha`` contains commit ``since``, what the answer rests
-    on), from ``git merge-base --is-ancestor since sha`` in ``repo``. True:
-    ``since`` is ``sha`` or one of its ancestors. False: it is not. None:
-    git cannot tell (no commit recorded, a commit the repository does not
-    have, git missing or failing)."""
+    on), from ``git merge-base --is-ancestor since sha`` in ``repo`` (default
+    REPO_ROOT, read at the call). True: ``since`` is ``sha`` or one of its
+    ancestors. False: it is not. None: git cannot tell (no commit recorded,
+    ``repo`` is no git checkout (``git_checkout``: a code snapshot, say), a
+    commit the repository does not have, git missing or failing). Only pm
+    stop and pm finish, a person's commands, call it; no link, worker or
+    watchdog path does (B7 round 18)."""
+    repo = REPO_ROOT if repo is None else repo
     if not sha:
         return None, "no code commit is recorded for it"
+    if not git_checkout(repo):
+        return None, (f"{repo} is no git checkout (no .git: a code snapshot, say), so git "
+                      f"cannot compare {str(sha)[:12]} with {since[:12]}")
     try:
         r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", since,
                             str(sha)], capture_output=True, text=True, timeout=60)
@@ -3215,7 +3231,9 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     (``code_has``): its links never read a request, so the run would train
     on to its cap, and the message names a plain scancel of its live link as
     the way to end it with its step targets testable, and asks for one more
-    look at squeue; a training with no resume point whose next link starts
+    look at squeue; pm finish run from a code snapshot (no .git), which
+    names a git checkout as the place to run it; a training with no resume
+    point whose next link starts
     from update 0 and removes the request: no running link, or a running
     link whose trainer has not started yet (``trainer_job``, B7 round 18
     S3); and any refusal of the store (planned, complete, a second
@@ -3243,6 +3261,14 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     sha = (m.get("code") or {}).get("sha")
     has, how = code_has(sha, FINISH_SINCE)
     name = link_name(run_id)
+    if has is None and sha and not git_checkout():
+        # B7 round 18 (B14 round 4's review): from a code snapshot no run's
+        # code can be placed, so this refusal names where to run pm finish.
+        raise LaunchError(
+            f"{run_id}: pm finish must run from a git checkout of the repository "
+            "(scripts/pm in the main checkout or a worktree), not from a code snapshot: "
+            f"{REPO_ROOT} has no .git, so whether the run's code {str(sha)[:12]} reads a "
+            "finish request cannot be told. Nothing recorded")
     if not has:
         raise LaunchError(
             f"{run_id}: {how}, "

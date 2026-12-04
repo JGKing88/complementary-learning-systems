@@ -4501,13 +4501,9 @@ def test_pm_stop_cancels_links_that_appear_after_its_cancels(tmp_path, slurm, mo
     assert not any("predates" in ln or "may not read" in ln for ln in lines), lines
 
 
-def test_code_has_reads_the_commit_graph(tmp_path):
-    """Items 2 and 9: whether a run's code contains a commit, from git. A
-    commit after it, the commit itself, one before it, one git does not
-    know, and none recorded. In this repository: the finish and stop commits
-    are the ones that added them, and the live trainings' 9ff3b74 (runbook
-    §0.4 12-04) has neither."""
-    repo = tmp_path / "repo"
+def _git_repo(repo: Path, n: int) -> list[str]:
+    """A git repository at ``repo`` with ``n`` commits in a line; their
+    shas, oldest first."""
     repo.mkdir()
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
@@ -4518,12 +4514,21 @@ def test_code_has_reads_the_commit_graph(tmp_path):
 
     git("init", "-q")
     shas = []
-    for i in range(3):
+    for i in range(n):
         (repo / "f").write_text(str(i))
         git("add", "f")
         git("commit", "-q", "-m", f"c{i}")
         shas.append(git("rev-parse", "HEAD"))
-    old, since, new = shas
+    return shas
+
+
+def test_code_has_reads_the_commit_graph(tmp_path):
+    """Items 2 and 9: whether a run's code contains a commit, from git, on a
+    repository the test builds (so it runs in a code snapshot too, B7 round
+    18). A commit after it, the commit itself, one before it, one git does
+    not know, none recorded, and a tree with no .git (a code snapshot)."""
+    repo = tmp_path / "repo"
+    old, since, new = _git_repo(repo, 3)
     assert launcher.code_has(new, since, repo) == (True, f"its code {new[:12]} contains "
                                                          f"{since[:12]}")
     assert launcher.code_has(since, since, repo)[0] is True
@@ -4532,6 +4537,23 @@ def test_code_has_reads_the_commit_graph(tmp_path):
     has, how = launcher.code_has("f" * 40, since, repo)
     assert has is None and how.startswith(f"git could not compare ffffffffffff with {since[:12]}")
     assert launcher.code_has(None, since, repo) == (None, "no code commit is recorded for it")
+    snap = tmp_path / "snapshot"
+    snap.mkdir()
+    (snap / "GIT_COMMIT").write_text(json.dumps({"sha": new, "branch": "t", "dirty": False}))
+    assert launcher.git_checkout(repo) and not launcher.git_checkout(snap)
+    assert launcher.code_has(new, since, snap) == (
+        None, f"{snap} is no git checkout (no .git: a code snapshot, say), so git cannot "
+              f"compare {new[:12]} with {since[:12]}")
+
+
+@pytest.mark.skipif(not launcher.git_checkout(),
+                    reason="reads this repository's own history, and REPO_ROOT has no .git "
+                           "(a code snapshot); test_code_has_reads_the_commit_graph tests "
+                           "code_has on a repository it builds")
+def test_the_stop_and_finish_commits_are_the_ones_that_added_them():
+    """Items 2 and 9 in this repository: STOP_SINCE and FINISH_SINCE are the
+    commits that added what they stand for, and the live trainings' 9ff3b74
+    (runbook §0.4 12-04) has neither."""
     for since, path, added in ((launcher.FINISH_SINCE, "hopfield_nav/train_navigate.py",
                                 "+def _pm_finish_requested"),
                                (launcher.STOP_SINCE, "analysis/paper_memory/launcher.py",
@@ -4643,10 +4665,12 @@ def test_pm_finish_refuses_the_kinds_whose_contract_pins_their_stop(tmp_path, sl
 
 def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, monkeypatch):
     """Item 9: a protocol run, a planned training, a trainer that never reads
-    a request, a training whose code is from before the finish commit (the
-    live trainings on 9ff3b74) or whose code git cannot place, and one whose
-    next link starts from update 0. Each refusal records nothing; the
-    old-code one names a plain scancel as the way to end the run."""
+    a request, a training whose code is from before the finish commit (as
+    the live trainings on 9ff3b74 are) or whose code git cannot place, and
+    one whose next link starts from update 0. Each refusal records nothing;
+    the old-code one names a plain scancel as the way to end the run. The
+    commit graph is a small repository the test builds, so the test runs in
+    a code snapshot too (B7 round 18)."""
     (prid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-finp")
     with pytest.raises(launcher.LaunchError, match="is a protocol run; pm finish ends a training"):
         launcher.finish_run(prid, "x (test)", out=_quiet)
@@ -4656,17 +4680,20 @@ def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, mon
         launcher.finish_run(RID, " ", out=_quiet)
     with pytest.raises(launcher.LaunchError, match=f"{RID} is planned; a finish ends"):
         launcher.finish_run(RID, "x (test)", out=_quiet)
-    store.record_code(RID, {"sha": "9ff3b74", "branch": "test", "snapshot": None})
+    old, since = _git_repo(tmp_path / "repo", 2)
+    store.record_code(RID, {"sha": old, "branch": "test", "snapshot": None})
     store.set_status(RID, "running", job="1")
     with pytest.raises(launcher.LaunchError,
                        match=f"runs {FAKE_TRAINER}, which never reads a finish request"):
         launcher.finish_run(RID, "x (test)", out=_quiet)
     monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
+    monkeypatch.setattr(launcher, "REPO_ROOT", tmp_path / "repo")
+    monkeypatch.setattr(launcher, "FINISH_SINCE", since)
     with pytest.raises(launcher.LaunchError) as exc:
         launcher.finish_run(RID, "the pilot at 48 h (test)", out=_quiet)
     msg = str(exc.value)
-    assert msg.startswith(f"{RID}: its code 9ff3b74 is from before b024b0b2e2b7, so its links "
-                          "never read a finish request")
+    assert msg.startswith(f"{RID}: its code {old[:12]} is from before {since[:12]}, so its "
+                          "links never read a finish request")
     assert "Nothing recorded" in msg and "a plain scancel" in msg
     assert f"squeue -n {launcher.link_name(RID)}" in msg and "`pm stop` would mark it killed" in msg
     # Round 18 N2: a cancel near the time limit chains on that code too.
@@ -4684,6 +4711,38 @@ def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, mon
         launcher.finish_run(RID, "x (test)", out=_quiet)
     assert store.finish_request(RID) is None and launcher.person_stop(RID) is None
     assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
+
+
+def test_pm_finish_from_a_code_snapshot_says_to_run_from_a_checkout(tmp_path, slurm,
+                                                                    monkeypatch):
+    """B7 round 18 (B14 round 4's review): pm finish run from a code
+    snapshot (no .git) cannot place the run's commit. It refuses, records
+    nothing, and says plainly that pm finish runs from a git checkout of the
+    repository, not from a snapshot. pm stop from a snapshot goes on and
+    says the same about the stop record."""
+    monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.record_code(RID, {"sha": "9ff3b74", "branch": "test", "snapshot": None})
+    store.set_status(RID, "running", job="1")
+    snap = tmp_path / "snapshot"
+    snap.mkdir()
+    (snap / "GIT_COMMIT").write_text(json.dumps({"sha": SHA, "branch": "t", "dirty": False}))
+    monkeypatch.setattr(launcher, "REPO_ROOT", snap)
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.finish_run(RID, "the pilot at 48 h (test)", out=_quiet)
+    assert str(exc.value) == (
+        f"{RID}: pm finish must run from a git checkout of the repository (scripts/pm in the "
+        f"main checkout or a worktree), not from a code snapshot: {snap} has no .git, so "
+        "whether the run's code 9ff3b74 reads a finish request cannot be told. Nothing "
+        "recorded")
+    assert store.finish_request(RID) is None
+    assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
+    lines = []
+    assert launcher.stop_run(RID, "from a snapshot (test)", out=lines.append) == 0
+    assert any(f"{snap} is no git checkout (no .git: a code snapshot, say)" in ln
+               and "check `squeue -n" in ln for ln in lines), lines
+    assert store.read_manifest(RID)["status"] == "killed"
 
 
 def test_pm_finish_between_links_ends_the_training_at_its_next_link(tmp_path, slurm,
