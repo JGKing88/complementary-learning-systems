@@ -924,6 +924,175 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
 | `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
+Round 16 (branch `pm-B45-r16`, from ba977ae). No contract change:
+contract.yaml, contract.py and the contract kinds are untouched, so there
+is nothing for `pm contract reinstall` to do. The manifest gains an
+optional `end_reason` and two history keys (`parent_changed_limit`,
+`finish_request_unreadable`); the index and the loader are unchanged, so
+no index rebuild is needed. Each change has a test that fails when the
+change is reverted (the list is at the end of this block). The notes after
+this block are from earlier rounds; where they say otherwise, these hold.
+
+- A backstop on parent_changed re-plans (item 1, the round 15 review's
+  S4). `store.PARENT_CHANGED_LIMIT` is 3. `store.parent_changed_streak(m)`
+  counts a run's parent_changed ends in a row, back to an end with another
+  cause, a superseded re-plan, or a person's re-plan past the limit. Note
+  entries and the re-plans between the ends do not break the count, and an
+  end before the start (planned to failed,
+  `protocol.end_if_parent_changed_since_plan`) counts. Why 3: one rewrite
+  of the parent's file needs one re-plan, and since round 15 that re-plan
+  takes the parent's current sha256 (`_refresh_config_sha`), so the next
+  start reads the new file. Two more cover a parent that writes the file
+  again while the run waits (a continuation that dies between its write and
+  its record, then the one after it). A fourth end in a row means something
+  loops, and each lap loads the model again, which takes minutes for
+  Agent-HaSH's scaffold. The end past the limit says so. Its reason gets
+  "this is its parent_changed end number 4 in a row (cause parent_changed:
+  its parent file was written again), and the store plans a run again
+  automatically after at most 3 such ends in a row (PARENT_CHANGED_LIMIT),
+  so something may loop: a person who has read the history decides, logged
+  (`pm plan --rerun RID --reason TEXT --beyond-limit`, ...)", and its entry
+  holds `parent_changed_limit: {ends, limit}`. Its cause stays
+  `parent_changed`, so `launcher.parent_end` still sends it back to todo.
+  The worker's `_plan_again` then gets the store's refusal ("RID is not
+  planned again: this is its parent_changed end number 4 in a row ...")
+  and moves the run to done as refused, with that text as the queue
+  record's `why`; launcher.py is unchanged. A person's `--beyond-limit`
+  re-plan is logged in the entry's `beyond_limit` (`by`, `job`, `ends`,
+  `limit`, `cap: PARENT_CHANGED_LIMIT`). It counts toward no cap (its entry
+  is still marked `parent_changed`) and starts the count again. Below the
+  limit `--beyond-limit` is still refused, and the refusal now names the
+  end's number and the limit. Proposed §0.4 row: "12-04 | a run that ends
+  parent_changed more than 3 times in a row (PARENT_CHANGED_LIMIT) is
+  planned again only on a person's `--beyond-limit`, logged; parent_changed
+  re-plans still count toward neither RESUBMIT_LIMIT nor KILL_LIMIT (B4/B5
+  round 16) | a backstop for a loop that round 15's fix did not foresee;
+  each lap loads the model again | none".
+- A stale probe pool fails validation (item 2, B14 round 3's proposal).
+  `store.validate` calls `ictx_probe.pool_problems(d, m)` for a complete
+  probe run whose config has `pooled`, and adds its lines to the problems.
+  ictx_probe imports store and torch at module scope, so validate imports
+  it inside that branch, at call time (`from . import ictx_probe`). There
+  is no import cycle, and only a pooled probe pays for the torch import.
+  test_b14_probe's stale-pool test now also checks that validate passes the
+  fresh pool and fails the stale one with pool_problems' line. Proposed
+  §0.4 row: none (B14's 12-04 row covers the check).
+- A finish only when the request ended the run (item 3).
+  `TrainingHook.finish` takes `end_reason`, the trainer's TRAINING_DONE
+  reason. train_navigate passes `outcome["reason"]`, and the fake trainer
+  passes its own. The hook records a finish only for end reason
+  `finish_requested` (`store.FINISH_END_REASON`). A run that ended for
+  another reason (`last_step_target`, `gate_held_N`, `env_step_budget`,
+  `schedule_end`) records none, even with a request on file, and the
+  validator warns that the request is left over. set_status takes
+  `end_reason` only on a training's move to complete and writes it into
+  the manifest's `end_reason` and the entry's (null on a training's move
+  to complete with no reason). The trainer reads the request through the
+  hook, which keeps it once read, so a trainer that reports
+  `finish_requested` while the hook has no request is a bug: the run ends
+  complete with that end reason and no finish record, and the hook prints
+  so. The decode pretraining and the transplant still call
+  `pm.finish(env_steps=0)` with no reason, so their manifests hold
+  `end_reason: null`. train_navigate's training is unchanged (only the
+  store call changed); the golden test result is below. Proposed §0.4 row:
+  "12-04 | a training records a person's finish only when the trainer
+  ended on it (end reason `finish_requested`); the manifest keeps the
+  trainer's end reason (B4/B5 round 16) | a request that came after the
+  last update boundary would mark a run that reached its cap as finished
+  early | none".
+- A link that takes over from update 0 keeps the finish request (item 4).
+  set_status removes a request only at a training's move from planned to
+  running with no resume point, a new attempt; a request cannot be written
+  while a run is planned. A move from running to running from update 0 (a
+  link that takes over after its predecessor died before a resume point)
+  is the same attempt. The request stays, and the trainer ends the run at
+  its first update boundary. A start out of failed or killed needs a resume
+  point (`_resume_mark_for`), and it keeps the request as before. The
+  contract for B7 round 18 (pm finish refuses a running link whose trainer
+  has not started when there is no resume point): the store removes a
+  request in exactly one place, set_status's move from planned to running
+  without `resume_from`, and records it in that entry's
+  `finish_request_cleared`. No other start, takeover or resume touches the
+  file or its fields (`who`, `time`, `reason`, `status_at_request`,
+  `env_steps_at_request`). So a request that `pm finish` accepts on a
+  running training lasts through every later link of the same attempt, and
+  only a re-plan followed by a start from update 0 drops it. The two fixes
+  need no new field or event; with this store change, B7's refusal is a
+  second guard, not a requirement. Proposed §0.4 row: none (round 15's
+  row for pm finish holds).
+- A malformed finish request never fails a training (item 5).
+  `TrainingHook.finish_requested` catches the StoreError of a file that is
+  not a request (not JSON, or without `who`, `time` and `reason` as text)
+  and reads it as no request. It prints the error once per content and
+  records it as a history note at the current status
+  (`finish_request_unreadable`: the error, the file's sha256 and its first
+  500 characters), which `store.NOTE_ENTRIES` now lists, so
+  `resume_mark_answers`, the refusal streaks, `parent_changed_streak` and
+  the launcher pass over it. A failure to write the note is printed, and
+  the training goes on. The next call reads the file again, so a person
+  can replace it with a good request (`rm` it, then `pm finish`). Proposed
+  §0.4 row: none.
+- Writable complete runs are a warning (item 6). The validator's
+  "complete but writable" check moved from the problems to the warnings
+  (`store.writable_warning`: the count of paths with a write bit and the
+  first three). `pm index` prints "WARNING: N complete run(s) are not
+  read-only (the index and the loader still count them; a person restores
+  the modes):" and one line per run (`store.writable_complete_runs`), and
+  still writes the index and exits 0. Nothing changes a mode, and nothing
+  in pm launch, pm plan or a training calls either check. On the real
+  store, the six complete run directories left user-writable at 14:44 on
+  12-04 will show as valid with this warning until Jack restores their
+  modes. Proposed §0.4 row: none (the store's own read-only rule, reported
+  instead of refused).
+- A check that a complete training reached its cap (item 7, a proposal):
+  not built. Manifests written by 9ff3b74 (the four live `pm-T*`
+  trainings) hold no end reason, and the check needs one. Round 16 adds
+  the recording half (item 3). The design for a later round, once the
+  trainings in the store run this code:
+  - What the trainer records: `end_reason` at the move to complete (done
+    for train_navigate's main path). The decode pretraining and the
+    transplant should pass their own (`decode_steps_done`,
+    `transplant_only`), so that every complete training on new code has a
+    reason.
+  - What the validator checks, for a complete training whose
+    `end_reason` is set. `last_step_target`: the config has
+    `ckpt_step_targets` and `stop_at_last_step_target`, and `env_steps` is
+    at least the largest target. `gate_held_N`: N is the config's
+    `stop_at_gate_n`. `env_step_budget`: `env_steps` is at least the
+    config's `stop_at_env_steps`. `finish_requested`: a finish record
+    (`_finish_problems` then checks it). `schedule_end`: allowed only when
+    the config sets none of the three stops; otherwise a problem ("it
+    ended at the end of its schedule, before its cap"). A finish record
+    with any reason but `finish_requested` is a problem.
+  - A manifest with no `end_reason` (before round 16) or a null one is
+    not checked; the report could list it as unchecked.
+- ppo_grid uses `store.flatten` (item 8, the B14 round 4 review). The one
+  line outside B4/B5's modules: `analysis/paper_memory/ppo_grid.py` called
+  `store._flatten`; it now calls `store.flatten`. A test parses ppo_grid
+  and fails on any `store._` name.
+- Tests. New in `tests/test_store.py`:
+  `test_parent_changed_re_plans_stop_at_their_backstop`,
+  `test_a_finish_is_recorded_only_when_the_request_ended_the_run`,
+  `test_a_link_that_takes_over_from_update_0_keeps_a_finish_request`,
+  `test_a_malformed_finish_request_never_fails_the_training`,
+  `test_a_malformed_finish_request_it_cannot_record_still_reads_as_none`,
+  `test_a_writable_complete_run_is_a_warning_not_a_refusal` and
+  `test_ppo_grid_reads_the_store_through_its_public_names`. Changed:
+  `test_parent_changed_re_plans_count_toward_no_cap` loops
+  PARENT_CHANGED_LIMIT re-plans (still over RESUBMIT_LIMIT) and matches the
+  new refusal; `test_the_validator_catches_tampering` finds "writable" in
+  the warnings; the two finish tests pass `end_reason="finish_requested"`;
+  test_pm_run_dir checks the end reason (`schedule_end` on a plain run,
+  `finish_requested` on a finished one); test_b14_probe's stale-pool test
+  validates the pool; fake_trainer's `_finish` passes its reason. Revert
+  checks: each of these reverts, applied alone, makes its tests fail (10
+  of 10): the cap refusal in `_uncounted_end`; the end's cap note in
+  set_status; validate's pool_problems call; the finish only on
+  `finish_requested`; train_navigate's `end_reason`; the planned-only
+  clearing; the hook's catch of a malformed request; writable as a warning
+  in validate; `pm index`'s writable list; ppo_grid's `store.flatten`.
+  Suite results are below.
+
 - Naming rule: every training that parents method tests has a name after
   its family (`pre`, `ahc`, a meta-training's own name), and a test's model
   part ends in it after the method. When two store trainings of the same
