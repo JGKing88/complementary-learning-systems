@@ -2337,7 +2337,8 @@ def test_the_validator_catches_tampering():
     assert not v.valid
     assert "config hashes to" in text
     assert "ACC is 0.99" in text
-    assert "writable" in text
+    assert "writable" not in text                          # a warning (round 16 item 6)
+    assert any("complete but writable" in w and store.BLOCKEND in w for w in v.warnings)
     assert "axis 2 (E) is 20, expected 21" in text
     assert "blockend_episodes" in text                     # and the contract says 20
 
@@ -5119,7 +5120,9 @@ def test_parent_changed_re_plans_count_toward_no_cap():
     _resubmissions skips, so a note entry between the end and the re-plan
     changes nothing. --beyond-limit is refused for such a re-plan. A
     failure with another cause still counts, and the earlier counted ones
-    are kept."""
+    are kept. (Round 16 item 1 bounds the re-plans in a row by
+    PARENT_CHANGED_LIMIT, which is over RESUBMIT_LIMIT; see
+    test_parent_changed_re_plans_stop_at_their_backstop.)"""
     rid = contract_protocol_run(complete=False)
     fields = _replan_fields(rid)
 
@@ -5127,7 +5130,8 @@ def test_parent_changed_re_plans_count_toward_no_cap():
         store.set_status(rid, "running", job=job)
         return store.set_status(rid, "failed", reason=f"ended: {cause}", cause=cause)
 
-    for n in range(store.RESUBMIT_LIMIT + 2):           # 4 re-plans, over the cap
+    assert store.PARENT_CHANGED_LIMIT > store.RESUBMIT_LIMIT
+    for n in range(store.PARENT_CHANGED_LIMIT):         # 3 re-plans, over the cap
         m = ends("parent_changed", str(10 + n))
         if n == 1:
             _restamp_note(rid)                                  # a note between
@@ -5137,8 +5141,9 @@ def test_parent_changed_re_plans_count_toward_no_cap():
                                                 beyond_limit=True)):
             with pytest.raises(store.StoreError, match=re.escape(
                     f"{rid} ended with cause parent_changed (its parent file was written "
-                    "again); running it again counts toward no cap, so --beyond-limit "
-                    "does not apply")):
+                    f"again), its end number {n + 1} in a row, within PARENT_CHANGED_LIMIT "
+                    f"({store.PARENT_CHANGED_LIMIT}); running it again counts toward no "
+                    "cap, so --beyond-limit does not apply")):
                 beyond()
         m = (store.plan_run(rid, "protocol", fields, reason=f"re-plan {n}") if n % 2 else
              store.set_status(rid, "planned", reason=f"re-plan {n}"))
@@ -5318,10 +5323,11 @@ def test_a_persons_finish_ends_a_training_complete_with_its_record(monkeypatch, 
         mp.setattr(store, "finish_request", lambda run: 1 / 0)
         assert hook.finish_requested() == req                   # read once, then kept
     hook.beat(6, 600)
-    hook.finish()
+    hook.finish(end_reason="finish_requested")
     m = store.read_manifest(rid)
     fin = m["finish"]
     assert m["status"] == "complete" and m["env_steps"] == 600
+    assert m["end_reason"] == m["history"][-1]["end_reason"] == "finish_requested"
     assert {k: fin[k] for k in ("who", "time", "reason", "env_steps", "update")} == {
         "who": "jack", "time": req["time"], "reason": req["reason"], "env_steps": 600,
         "update": 6}
@@ -5450,7 +5456,8 @@ def test_a_finished_trainings_checkpoints_are_tested_and_a_stopped_ones_are_not(
     tid = pretraining_id(PAPER_RUN)
     make_parent(tid, "final", status="running")
     req = store.request_finish(tid, who="jack", reason="flat at 1M (test)")
-    store.TrainingHook(paths.run_dir(tid)).finish(env_steps=1_000_000)
+    store.TrainingHook(paths.run_dir(tid)).finish(env_steps=1_000_000,
+                                                  end_reason="finish_requested")
     m = store.read_manifest(tid)
     assert m["status"] == "complete" and m["finish"]["reason"] == req["reason"]
     assert store._finish_problems(paths.run_dir(tid), m) == []
@@ -6255,3 +6262,277 @@ def test_a_contract_re_stamp_does_not_end_a_refusal_streak(monkeypatch):
     m["history"].append({"status": "planned", "time": store.now_iso(), "job": None,
                          "env_steps": None, "reason": "something that moves nothing else"})
     assert store._streak(m, "retired_rename_refused") == 0
+
+
+# ---------------------------------------------------------------------------
+# Round 16
+# ---------------------------------------------------------------------------
+
+def test_parent_changed_re_plans_stop_at_their_backstop():
+    """Round 16 item 1 (the round 15 review's S4): parent_changed re-plans
+    count toward no cap, but the end after PARENT_CHANGED_LIMIT
+    parent_changed ends in a row says so (its reason names the cause and the
+    limit, its entry holds ``parent_changed_limit``), and the store plans
+    the run again only on a person's --beyond-limit, logged with cap
+    PARENT_CHANGED_LIMIT. That re-plan counts toward no cap either and
+    starts the count again. A note entry, an end before the start (from
+    planned) and the re-plans in between keep the count; an end with
+    another cause ends it."""
+    rid = contract_protocol_run(complete=False)
+    fields = _replan_fields(rid)
+    limit = store.PARENT_CHANGED_LIMIT
+
+    def ends(job):
+        if job is not None:
+            store.set_status(rid, "running", job=job)
+        return store.set_status(rid, "failed", reason="ended: parent_changed",
+                                cause="parent_changed")
+
+    for n in range(1, limit + 1):
+        m = ends(None if n == 2 else str(40 + n))     # end 2 comes before its start
+        assert store.parent_changed_streak(m) == n
+        assert "parent_changed_limit" not in m["history"][-1]
+        assert "PARENT_CHANGED_LIMIT" not in m["reason"]
+        if n == 2:
+            _restamp_note(rid)                                  # a note between
+        m = (store.plan_run(rid, "protocol", fields, reason=f"re-plan {n}") if n % 2
+             else store.set_status(rid, "planned", reason=f"re-plan {n}"))
+        assert m["history"][-1]["parent_changed"] and "beyond_limit" not in m["history"][-1]
+        assert store.parent_changed_streak(m) == n
+    m = ends("50")
+    last = m["history"][-1]
+    assert (m["status"], store.end_cause(m)) == ("failed", "parent_changed")
+    assert last["parent_changed_limit"] == {"ends": limit + 1, "limit": limit}
+    cap_note = (f"this is its parent_changed end number {limit + 1} in a row (cause "
+                "parent_changed: its parent file was written again)")
+    assert cap_note in m["reason"]
+    assert f"at most {limit} such ends in a row (PARENT_CHANGED_LIMIT)" in m["reason"]
+    assert f"`pm plan --rerun {rid} --reason TEXT --beyond-limit`" in m["reason"]
+    before = store.read_manifest(rid)
+    for again in (lambda: store.plan_run(rid, "protocol", fields, reason="again"),
+                  lambda: store.set_status(rid, "planned", reason="again")):
+        with pytest.raises(store.StoreError,
+                           match=re.escape(f"{rid} is not planned again: {cap_note}")):
+            again()
+    assert store.read_manifest(rid) == before
+    m = store.plan_run(rid, "protocol", fields, reason="read the history (test)",
+                       beyond_limit=True)
+    last = m["history"][-1]
+    assert last["parent_changed"]["status"] == "failed"
+    assert {k: last["beyond_limit"][k] for k in ("ends", "limit", "cap")} == {
+        "ends": limit + 1, "limit": limit, "cap": "PARENT_CHANGED_LIMIT"}
+    assert last["beyond_limit"]["by"]
+    assert (f"beyond PARENT_CHANGED_LIMIT ({limit} re-plans after parent_changed ends in "
+            f"a row; this follows end number {limit + 1}), by ") in last["reason"]
+    assert store._resubmissions(m, ("failed",)) == []
+    assert store.parent_changed_streak(m) == 0
+    # The count starts again after the person's re-plan: within the limit,
+    # --beyond-limit is refused and a plain re-plan goes ahead.
+    m = ends("51")
+    assert store.parent_changed_streak(m) == 1
+    assert "parent_changed_limit" not in m["history"][-1]
+    with pytest.raises(store.StoreError, match=re.escape(
+            "its end number 1 in a row, within PARENT_CHANGED_LIMIT")):
+        store.set_status(rid, "planned", reason="again", beyond_limit=True)
+    store.set_status(rid, "planned", reason="parent file rewritten (test)")
+    # An end with another cause ends the count.
+    store.set_status(rid, "running", job="52")
+    store.set_status(rid, "failed", reason="ended: raised", cause="raised")
+    store.plan_run(rid, "protocol", fields, reason="code fixed (test)")
+    assert store.parent_changed_streak(ends("53")) == 1
+
+
+def test_a_finish_is_recorded_only_when_the_request_ended_the_run(monkeypatch, tmp_path,
+                                                                 capsys):
+    """Round 16 item 3: the trainer passes its end reason to
+    TrainingHook.finish, and the manifest and the entry of the move to
+    complete keep it (``end_reason``). A run that reached its last step
+    target with a request on file (the request came after its last update
+    boundary) records no finish, and the validator warns that the request
+    is left over; only end reason finish_requested records one. An end on a
+    request that is gone by then is printed and records none. set_status
+    refuses an end reason on any move but a training's to complete."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(5, 500)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert hook.finish_requested() == req                       # read and kept
+    hook.beat(6, 600)
+    hook.finish(end_reason="last_step_target")
+    m = store.read_manifest(rid)
+    assert m["status"] == "complete" and m.get("finish") is None
+    assert m["end_reason"] == m["history"][-1]["end_reason"] == "last_step_target"
+    assert "finish" not in m["history"][-1] and "person's request" not in (m["reason"] or "")
+    v = store.validate(rid, write=False)
+    assert v.valid and any(f"{store.FINISH_REQUEST} by jack" in w and "is left over: the "
+                           "run ended complete without it" in w for w in v.warnings), \
+        (v.problems, v.warnings)
+
+    other = "smoke--T0-toy-noxi-s8"
+    store.plan_run(other, "smoke", {"config": {"anything": 2}})
+    with pytest.raises(store.StoreError, match="an end reason goes only with a training's "
+                       "move to complete, not a training's move to running"):
+        store.set_status(other, "running", job="5", end_reason="schedule_end")
+    hook = store.TrainingHook(store.run_path(other))
+    hook.start({"anything": 2})
+    hook.beat(1, 100)
+    with pytest.raises(store.StoreError, match="an end reason goes only with a training's "
+                       "move to complete, not a training's move to killed"):
+        store.set_status(other, "killed", reason="x", cause="signal",
+                         end_reason="schedule_end")
+    capsys.readouterr()
+    hook.finish(end_reason="finish_requested")
+    err = capsys.readouterr().err
+    assert (f"pm: {other} ended on a finish request, but "
+            f"{store.run_path(other) / store.FINISH_REQUEST} holds no request now") in err
+    m = store.read_manifest(other)
+    assert (m["status"], m["end_reason"], m.get("finish")) == ("complete",
+                                                               "finish_requested", None)
+    prid = contract_protocol_run(complete=False)
+    store.set_status(prid, "running", job="6")
+    with pytest.raises(store.StoreError, match="an end reason goes only with a training's "
+                       "move to complete, not a protocol's move to complete"):
+        store.set_status(prid, "complete", end_reason="schedule_end")
+
+
+def test_a_link_that_takes_over_from_update_0_keeps_a_finish_request(monkeypatch, tmp_path):
+    """Round 16 item 4: a finish request written while the first link ran
+    (before its first resume point) stays when the next link takes the run
+    over from update 0 (a running -> running move, the same attempt), and
+    that link ends the run complete on it. Only a start out of planned
+    removes a request (test_a_finish_request_waits_through_a_resume_and_goes
+    _at_a_start_from_update_0)."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(1, 100)
+    first.heartbeat.beat(force=True)
+    first.heartbeat.stop_thread()
+    req = store.request_finish(rid, who="jack", reason="flat from the start (test)")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")          # Slurm requeued job 111
+    again = store.TrainingHook(d)
+    again.start(cfg)                                       # no resume point yet
+    m = store.read_manifest(rid)
+    entry = m["history"][-1]
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running"]
+    assert entry["reason"].endswith("started again from update 0 without a resume point")
+    assert "finish_request_cleared" not in entry and "removed" not in entry["reason"]
+    assert store.finish_request(rid) == req and again.finish_requested() == req
+    again.beat(1, 100)
+    again.finish(end_reason="finish_requested")
+    m = store.read_manifest(rid)
+    assert m["status"] == "complete" and m["finish"]["reason"] == req["reason"]
+    assert m["finish"]["update"] == 1
+    assert store.validate(rid, write=False).valid
+
+
+def test_a_malformed_finish_request_never_fails_the_training(monkeypatch, tmp_path, capsys):
+    """Round 16 item 5: a finish_request.json that is not a request (not
+    JSON; JSON without who, time and reason as text) reads as no request.
+    The hook prints it and records it once per content as a note entry
+    (``finish_request_unreadable``, in NOTE_ENTRIES), and the training goes
+    on. A good request written over it is read at the next call and ends
+    the run."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(2, 200)
+    assert "finish_request_unreadable" in store.NOTE_ENTRIES
+    capsys.readouterr()
+    (d / store.FINISH_REQUEST).write_text("{not json")
+    assert hook.finish_requested() is None
+    assert hook.finish_requested() is None                      # the same file again
+    err = capsys.readouterr().err
+    assert err.count("the training goes on as if no finish was requested") == 1
+    assert f"{d / store.FINISH_REQUEST} is not JSON" in err
+    m = store.read_manifest(rid)
+    notes = [e for e in m["history"] if "finish_request_unreadable" in e]
+    assert m["status"] == "running" and len(notes) == 1
+    assert notes[0]["status"] == "running" and notes[0]["env_steps"] == 200
+    assert notes[0]["finish_request_unreadable"]["text"] == "{not json"
+    assert "is not a finish request" in notes[0]["reason"]
+    assert store.resume_mark_answers(m) == store.resume_mark_answers(
+        {**m, "history": [e for e in m["history"] if e not in notes]})
+    (d / store.FINISH_REQUEST).write_text(json.dumps({"who": "jack"}))
+    hook.beat(3, 300)
+    assert hook.finish_requested() is None
+    m = store.read_manifest(rid)
+    notes = [e for e in m["history"] if "finish_request_unreadable" in e]
+    assert len(notes) == 2
+    assert "needs ['who', 'time', 'reason'] as text" in \
+        notes[1]["finish_request_unreadable"]["error"]
+    (d / store.FINISH_REQUEST).unlink()
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert hook.finish_requested() == req
+    hook.finish(end_reason="finish_requested")
+    m = store.read_manifest(rid)
+    assert m["status"] == "complete" and m["finish"]["reason"] == req["reason"]
+    assert store.validate(rid, write=False).valid
+
+
+def test_a_malformed_finish_request_it_cannot_record_still_reads_as_none(
+        monkeypatch, tmp_path, capsys):
+    """Round 16 item 5: if the note cannot be written, the hook prints that
+    too and still reads no request; the training goes on."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.heartbeat.stop_thread()
+    (d / store.FINISH_REQUEST).write_text("[]")
+
+    def disk_full(path, obj):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "atomic_write_json", disk_full)
+        assert hook.finish_requested() is None
+    assert "could not record that in the manifest" in capsys.readouterr().err
+    assert store.read_manifest(rid)["status"] == "running"
+
+
+def test_a_writable_complete_run_is_a_warning_not_a_refusal(capsys):
+    """Round 16 item 6: a complete run whose directory or files carry a
+    write bit is valid, with a warning in the validator's report, and `pm
+    index` lists it under a warning and still indexes it; the loader counts
+    it. A protocol run plans on a writable complete training."""
+    rid = contract_protocol_run()
+    score.score(rid)
+    d = store.run_path(rid)
+    os.chmod(d, os.stat(d).st_mode | stat.S_IWUSR)
+    v = store.validate(rid)
+    assert v.valid, v.problems
+    assert [w for w in v.warnings if "complete but writable" in w] == [
+        f"complete but writable (1 path(s) with a write bit: [{str(d)!r}]); a complete run "
+        "is read-only, so a person restores the modes (store.make_readonly)"]
+    capsys.readouterr()
+    assert cli.main(["index"]) == 0
+    out = capsys.readouterr().out
+    assert ("  WARNING: 1 complete run(s) are not read-only (the index and the loader still "
+            "count them; a person restores the modes):") in out
+    assert f"    {rid}: complete but writable (" in out     # and its verdict's manifest
+    assert results.runs(valid=True)["run_id"].tolist().count(rid) == 1
+    assert cli.main(["validate", rid]) == 0
+    store.make_readonly(d)
+    capsys.readouterr()
+    assert cli.main(["index"]) == 0
+    assert "WARNING" not in capsys.readouterr().out
+    # The pretraining it read, made writable, still takes a protocol run.
+    tid = store.read_manifest(rid)["parent"]
+    _writable_run(store.run_path(tid))
+    assert not store.validate(tid, write=False).problems
+    other = contract_protocol_run("T2-iw-ewc-pre-noxi-s42@final--10x10--p1", complete=False)
+    assert store.read_manifest(other)["status"] == "planned"
+
+
+def test_ppo_grid_reads_the_store_through_its_public_names():
+    """Round 16 item 8 (the B14 round 4 review): ppo_grid uses
+    store.flatten, not the private store._flatten, and no other private
+    name of the store."""
+    import ast
+    src = Path(store.__file__).with_name("ppo_grid.py").read_text()
+    private = sorted({n.attr for n in ast.walk(ast.parse(src))
+                      if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                      and n.value.id == "store" and n.attr.startswith("_")})
+    assert private == []
+    assert "store.flatten(" in src

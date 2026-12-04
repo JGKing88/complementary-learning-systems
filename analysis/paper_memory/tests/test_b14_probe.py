@@ -969,6 +969,8 @@ def test_a_paper_pool_needs_its_parts_commit_and_goes_stale_when_a_part_changes(
     assert isinstance(res["result"]["primary"]["verdict"], bool)
     assert PR.pool_problems(pool) == []
     assert PR.main(["--check-pool", "--run-id", pool]) == 0
+    v = store.validate(pool, write=False)
+    assert v.valid, v.problems
     # a part rerun after the pool rewrites its states: the pool is stale
     f = paths.run_dir(PR.part_id(pool, 1)) / PR.STATES
     _writable(f)
@@ -981,6 +983,9 @@ def test_a_paper_pool_needs_its_parts_commit_and_goes_stale_when_a_part_changes(
     assert len(problems) == 1 and PR.part_id(pool, 1) in problems[0]
     assert "stale" in problems[0]
     assert PR.main(["--check-pool", "--run-id", pool]) == 1
+    # B4/B5 round 16 item 2: store.validate calls pool_problems for a pool.
+    v = store.validate(pool, write=False)
+    assert not v.valid and problems[0] in v.problems, v.problems
     assert PR.pool_problems(PR.part_id(pool, 0)) == []        # not a pool
     # a part planned again for a rerun is named too
     mf = paths.run_dir(PR.part_id(pool, 0)) / store.MANIFEST
