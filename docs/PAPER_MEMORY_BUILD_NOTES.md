@@ -2048,8 +2048,19 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   `return_dead_claims_staged`, the launcher's sbatch for a worker) after
   `store.mark_resume` where a failed or killed training needs it.
 
+**Round 6, part A** (branch `pm-B8-watchdog-r6`, from B7 round 17 at
+3d26ade). test_watchdog.py has 126 tests. On 6a44e09, the 99 mutants
+(`smoke/pm_build/B8/r6/tools/mutate6.py`: rounds 4 to 6, some on conftest.py
+and the tests' fake sacct) left 2 alive in job 31663374 (97 killed). 284f8d0
+adds a test for each, and both die locally. When this was written, the
+fast suite on 6a44e09 (job 31663373) and test_watchdog.py plus all 99
+mutants on 284f8d0 (job 31664779) had not finished; their output is in
+`smoke/pm_build/B8/r6/`. Each test ran with PM_ROOT and CLS_RUNS on
+scratch. No watchdog ran against the real store, dry runs included.
+
 **Proposed §0.4 rows.** Each row is how the code stands on
-`pm-B8-watchdog-r5` (on B4/B5 round 15, 40387f7); the coordinator decides.
+`pm-B8-watchdog-r6` (on B7 round 17, 3d26ade); the coordinator decides.
+Rows 10, 12 and 13 change in round 6, and row 14 is new.
 
 1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
    status.json and cancels nothing. It cancels a training only when 4 or
@@ -2148,10 +2159,17 @@ then squeue once, then sacct for the jobs that left squeue. It writes
     when the name is `pm-watchdog`; a lock from any other job (a `--once`
     or `--loop` run by hand inside an interactive job) is stale when its
     pid is gone on this host, or, on another host, when neither the lock
-    nor status.json has been written for 30 minutes. `--once` turns a
-    SIGTERM into an exit that drops the lock. A link the watchdog
-    resubmits gets the exclude list's nodes with scontrol in the same pass
-    (submit_link takes no exclude list).
+    nor status.json has been written for 30 minutes. On this host the lock
+    also records when its process started (boot id and the start time in
+    /proc/PID/stat), so a live pid that the kernel gave to another process
+    reads stale. `--once` turns a SIGTERM into an exit that drops the lock.
+    A watchdog job that gives up waiting for the lock writes its person
+    report into status.json as well as events.log (`lock_gave_up`, and at
+    the end of `needs_person` and `recent_person_reports`), keeping the
+    rest of the file as the holder wrote it, and `pm status` prints it; a
+    holder that is alive writes the file again at its next pass. A link the
+    watchdog resubmits gets the exclude list's nodes with scontrol in the
+    same pass (submit_link takes no exclude list).
 11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
     `--widen-pi-evelina9`, off by default; a job started with it hands it to
     its successors.
@@ -2160,17 +2178,26 @@ then squeue once, then sacct for the jobs that left squeue. It writes
     `stopped`, is a person's decision: the watchdog logs it and never
     resubmits, reruns, widens or cancels anything of that run, and a
     stopped run in todo/ is no reason to replace a worker. It reads the
-    stop before any end cause, because until B4/B5 adds `stopped` to
-    `store.END_CAUSES` a stopped run ends with cause signal; so the stop
-    wins after the watchdog's own stall cancel too. `submit_link`'s refusal
-    of a stopped run is the backstop. Dead claims of a stopped run still go
+    stop before any end cause, so the stop wins after the watchdog's own
+    stall cancel too. Once the stop is lifted with nothing resumed, a
+    training that reads killed with cause `stopped` (pm stop's end, or a
+    signal end the launcher relabelled with `store.relabel_stopped`, B7
+    round 17) is still a person's decision (`stop_end`), unless the ended
+    link was submitted after pm stop's `stopped` chain event: that link
+    came from a person's `--resume`, which leaves the run killed until its
+    trainer starts, and is judged as any other. The chain's order decides,
+    not the clocks. A protocol run in done/ that reads killed, cause
+    stopped, is left alone whatever outcome its record names. A stop
+    lifted as moot (`stops/lifted/` with `"moot": true`: the run completed
+    anyway) is no stop. `submit_link`'s refusal of a stopped run is the
+    backstop. Dead claims of a stopped run still go
     back to todo/: the next worker that claims one sends it to done/ with
     outcome stopped, which is the launcher's own path. A first pass reports
     no stopped run as an orphan (pm stop leaves a planned training
     planned). status.json lists every stop record. pm stop names runs, not
     tranches, so the round 4 hook's tranche argument is gone.
-    `CAUSE_ACTIONS` maps every `store.END_CAUSES` value, and `stopped`
-    already, to a person; a test fails while a store cause has no action.
+    `CAUSE_ACTIONS` maps every `store.END_CAUSES` value, `stopped` to a
+    person; a test fails while a store cause has no action.
 13. **A person's other decisions (B7 rounds 16 and 17).** A link the
     launcher ended `unclear` with `wait_for: person` (SIGTERM before its
     time limit with no stop record: a scancel without pm stop) is reported
@@ -2178,9 +2205,19 @@ then squeue once, then sacct for the jobs that left squeue. It writes
     scancel itself for a stall; then it resubmits as before. A chain whose
     last event is the `submitted` of a job with no `link_start`, where the
     job is no longer live and the watchdog did not cancel it, is reported
-    once and left: pm launch will refuse it without `--resume` (B7 round
-    17). Such a job that a node failure ended before its start was
-    resubmitted until now.
+    once and left: pm launch and submit_link refuse it without `--resume`
+    (B7 round 17). Such a job that a node failure ended before its start was
+    resubmitted until round 4. Both reports name the command that continues
+    the run, `pm launch TRANCHE --resume RUN` with the run's tranche
+    (`launcher.resume_cmd`).
+14. **A person's finish (B7 round 17).** `pm finish` writes a
+    `finish_requested` chain event and a request in the run, and no stop.
+    The watchdog reads neither an end nor a stop in it: the run's links are
+    watched and their ends decided as before, and a link that dies before
+    its trainer reads the request is resubmitted (the next link reads it
+    and ends the run complete). A training that ended through the finish
+    (outcome `training_done` with the finish, the manifest complete) needs
+    nothing.
 
 ## Where code runs
 
@@ -2252,7 +2289,15 @@ then squeue once, then sacct for the jobs that left squeue. It writes
   any command reached it; a test's fake Slurm goes on top of the stub, so
   an undo lands on the stub. `_store_runs_no_slurm` does the same for
   `store.slurm_run`, the store's one Slurm call since round 15: it raises
-  `SlurmCalledInTest` and fails the test at teardown.
+  `SlurmCalledInTest` and fails the test at teardown. The guard has one
+  opt-out, `@pytest.mark.reads_real_store("VAR")`, which only the slow xi
+  parity test takes: it checks tables built in a real store, and reads the
+  scaffold's source run and its encoder under the real runs root. Its
+  store root may lie in the store VAR names and its runs root is
+  `cls_paths.DEFAULT_RUNS_ROOT`; the store's writes, xi_tables'
+  `write_atomic` and `os.chmod` fail it for any path under either. A copy
+  into tmp_path would have to hold every minted set's tables, the source
+  run and the encoder checkpoint.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
   6904f30 and are not yours to fix:
   `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
