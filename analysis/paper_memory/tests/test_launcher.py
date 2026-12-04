@@ -2171,6 +2171,52 @@ def test_a_queued_run_waits_while_its_parent_has_not_written_its_file_again(tmp_
     assert launcher._cannot_start(PAPER16) is None
 
 
+def test_a_run_waits_while_its_running_parent_writes_its_file_again(tmp_path, slurm):
+    """B7 round 15 (round 14 review): a parent continuation that writes a
+    step-target file in place records its sha256 only after the write
+    (store.record_checkpoint). A child that started in that window ended
+    failed with cause parent_changed, and plan_run refuses it while the file
+    differs from the record. So it waits in todo/ until the parent records
+    the file, where before round 15 the next worker planned it again at once,
+    was refused, and sent it to done/ for a person."""
+    f = _paper_reader(started=True)
+    f.write_bytes(b"navigate_s16M.pt written again in place, not yet recorded (test)")
+    store.set_status(PAPER16, "failed", reason="ParentChanged: the parent wrote "
+                     "navigate_s16M.pt again (test)", cause="parent_changed")
+    m = store.read_manifest(PAPER16)
+    assert launcher.parent_end(m) == "parent_changed" and launcher.queue_hold(PAPER16, m) is None
+    with pytest.raises(store.StoreError, match=f"navigate_s16M.pt has sha256 [0-9a-f]+, not "
+                       f"[0-9a-f]+, which its training {NATIVE} recorded"):
+        store.plan_run(PAPER16, "protocol", launcher.replan_fields(m),
+                       reason="planned again in the window (test)")
+    wait = launcher._cannot_start(PAPER16)
+    assert wait and wait.startswith(f"its parent training {NATIVE} is running and "
+                                    "navigate_s16M.pt has sha256 ")
+    assert wait.endswith("it is writing the file again and records it after the write")
+    assert launcher.parent_wait(PAPER16, None, launcher._queued_record(PAPER16)) == wait
+    w = _worker("B7-paper", job="930")
+    assert w.run() == 0
+    assert w.records == []                             # not started, not refused
+    rec = json.loads((launcher.todo_dir() / f"{PAPER16}.json").read_text())
+    assert "outcome" not in rec and not (launcher.done_dir() / f"{PAPER16}.json").exists()
+    assert store.read_manifest(PAPER16)["status"] == "failed"
+    # The parent records the file: nothing to wait for, and the store plans it.
+    store.record_checkpoint(NATIVE, f)
+    assert launcher._cannot_start(PAPER16) is None
+    store.plan_run(PAPER16, "protocol", launcher.replan_fields(m),
+                   reason="planned again once the parent recorded the file (test)")
+    assert store.read_manifest(PAPER16)["status"] == "planned"
+    # A complete parent writes nothing more: a file that differs from its
+    # record is a person's to look at, not a wait that would never end.
+    f.write_bytes(b"navigate_s16M.pt changed after the parent completed (test)")
+    assert launcher._cannot_start(PAPER16).startswith(f"its parent training {NATIVE} is "
+                                                      "running")
+    pm = store.read_manifest(NATIVE)
+    pm["status"] = "complete"                   # as if it completed meanwhile (test)
+    store.atomic_write_json(store.manifest_path(NATIVE), pm)
+    assert launcher._cannot_start(PAPER16) is None
+
+
 def test_a_parent_retired_end_goes_back_to_todo_and_its_reruns_are_bounded(
         tmp_path, ckpt, slurm):
     """A driver whose run ends failed by ParentRetired (the fake driver's

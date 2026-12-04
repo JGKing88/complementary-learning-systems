@@ -1531,15 +1531,39 @@ def parent_training(run_id: str, m: Mapping | None = None,
     return None
 
 
-def _read_name(m: Mapping | None, rec: Mapping | None) -> str | None:
-    """The file name of the checkpoint a protocol run reads: its manifest's
+def _read_path(m: Mapping | None, rec: Mapping | None) -> Path | None:
+    """The checkpoint a protocol run reads: its manifest's
     ``parent_checkpoint``, else its queue record's ``--checkpoint``, symlinks
     resolved as the store resolves them."""
     ck = (m or {}).get("parent_checkpoint")
     if not isinstance(ck, str) or not ck:
         args = [str(a) for a in (rec or {}).get("args") or []]
         ck = args[args.index("--checkpoint") + 1] if "--checkpoint" in args[:-1] else None
-    return Path(os.path.realpath(ck)).name if ck else None
+    return Path(os.path.realpath(ck)) if ck else None
+
+
+def _read_name(m: Mapping | None, rec: Mapping | None) -> str | None:
+    """The file name of the checkpoint a protocol run reads (``_read_path``)."""
+    p = _read_path(m, rec)
+    return p.name if p else None
+
+
+# sha256 of the checkpoints parent_wait compares with their parent's record,
+# keyed on (path, inode, size, mtime): a worker checks its queue every loop,
+# and a checkpoint is hashed again only when it changes.
+_SHA_CACHE: dict[tuple, str] = {}
+
+
+def _file_sha(p: Path) -> str | None:
+    """``p``'s sha256 (cached on its identity), or None if it is not a file."""
+    try:
+        st = p.stat()
+        key = (str(p), st.st_ino, st.st_size, st.st_mtime_ns)
+        if key not in _SHA_CACHE:
+            _SHA_CACHE[key] = store.file_sha256(p)
+        return _SHA_CACHE[key]
+    except OSError:
+        return None
 
 
 def parent_wait(run_id: str, m: Mapping | None = None,
@@ -1549,9 +1573,15 @@ def parent_wait(run_id: str, m: Mapping | None = None,
     killed (or running, for @final) cannot be read until it runs again or
     completes, and a parent that retired the file the run reads and has not
     recorded it again (B4/B5 round 11: plan_run and the move to running
-    refuse the run) has to write it first. Such a run waits in ``todo/``: it
-    is not started, not moved to ``done/`` and not counted for workers. A
-    parent the store does not have is the driver's to judge."""
+    refuse the run) has to write it first. So does a running parent whose
+    file now differs from the sha256 it recorded: a continuation writing a
+    step-target file in place records it only after the write (store
+    ``record_checkpoint``), and in that window plan_run refuses the run and
+    its start ends failed with cause parent_changed (B7 round 15). Such a
+    run waits in ``todo/``: it is not started, not moved to ``done/`` and not
+    counted for workers. A parent the store does not have is the driver's to
+    judge, and a stopped or complete parent whose file differs from its
+    record is a person's."""
     tid = parent_training(run_id, m, rec)
     if not tid:
         return None
@@ -1567,12 +1597,20 @@ def parent_wait(run_id: str, m: Mapping | None = None,
         return f"its parent training {tid} is {st}"
     if label == "final" and st != "complete":
         return f"it reads @final and its parent training {tid} is {st}"
-    name = _read_name(m, rec)
-    if name and store.recorded_checkpoint(pm, name) is None:
+    path = _read_path(m, rec)
+    name = path.name if path else None
+    rec_ck = store.recorded_checkpoint(pm, name) if name else None
+    if name and rec_ck is None:
         gone = [e for e in pm.get("retired_checkpoints") or [] if e.get("name") == name]
         if gone:
             return (f"its parent training {tid} retired {name} at {gone[-1].get('retired')} "
                     f"({str(gone[-1].get('why'))[:200]}) and has not recorded it again")
+    if rec_ck is not None and st == "running":
+        sha = _file_sha(path)
+        if sha is not None and sha != rec_ck[1]:
+            return (f"its parent training {tid} is running and {name} has sha256 "
+                    f"{sha[:12]}, not the {str(rec_ck[1])[:12]} it recorded: it is writing "
+                    "the file again and records it after the write")
     return None
 
 
