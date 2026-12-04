@@ -23,11 +23,12 @@ always leaves it out.
 
 The index can fall behind the store. ``runs`` reads the manifest of each
 row that matches its filters and checks the ``superseded`` column against
-the parent's manifest now (``store.superseded_reason``); ``table`` also
-checks that each run it returns is still complete and validated, with a
-summary. Either raises StaleIndex, naming `pm index` and every run that
-differs, before it loads anything, so a figure fails at its first call and
-never silently loses or gains a run.
+the parent's manifest now (``store.superseded_reason``). For a row the
+index says is complete it also checks the status, the validation verdict
+and whether the run has a summary, so neither ``runs`` nor ``table``
+returns a run that is no longer complete. Either raises StaleIndex, naming
+`pm index` and every run that differs, before it loads anything, so a
+figure fails at its first call and never silently loses or gains a run.
 """
 from __future__ import annotations
 
@@ -53,9 +54,9 @@ def index_sha256() -> str:
 
 class StaleIndex(store.StoreError):
     """The index says something the store no longer does (a run superseded
-    since it was written or no longer superseded, a run ``table`` counts
-    that is no longer complete and validated, or a column it lacks); rebuild
-    it with `pm index`."""
+    since it was written or no longer superseded, a run it says is complete
+    whose status, validation verdict or summary has changed since, or a
+    column it lacks); rebuild it with `pm index`."""
 
 
 def _stale(problems: list[str]) -> StaleIndex:
@@ -63,16 +64,46 @@ def _stale(problems: list[str]) -> StaleIndex:
                       "rebuild it with `pm index`: " + "; ".join(problems))
 
 
+VERDICT_OF_VALID = {True: "valid", False: "invalid"}
+
+
+def _complete_problem(rid: str, m: dict, valid, has_summary) -> str | None:
+    """How a run the index says is complete differs from its manifest ``m``
+    now, else None. ``valid`` and ``has_summary`` are the index's columns.
+    The status and the verdict come from ``m``; the summary costs one stat."""
+    import pandas as pd
+
+    if m.get("status") != "complete":
+        return f"{rid}: the index counts it complete, and it is {m.get('status')} now"
+    was = None if pd.isna(valid) else VERDICT_OF_VALID[bool(valid)]
+    verdict = (m.get("validation") or {}).get("verdict")
+    if verdict != was:
+        return (f"{rid}: the index says its validation verdict is {was}, and it is "
+                f"{verdict} now")
+    had = False if pd.isna(has_summary) else bool(has_summary)
+    has = (store.run_path(rid) / store.SUMMARY).exists()
+    if had != has:
+        return (f"{rid}: the index says it has {'a' if had else 'no'} {store.SUMMARY}, "
+                f"and it has {'one' if has else 'none'} now")
+    return None
+
+
 def _check_superseded(df) -> dict[str, dict]:
     """Read the manifest of each row of ``df`` (but rows the index wrote as
     unreadable) and compare its ``superseded`` column with the store now.
-    Returns the manifests by run id; StaleIndex naming every row that
-    differs or whose manifest cannot be read now."""
+    For a row the index says is complete, also compare its status, its
+    validation verdict (``valid``) and ``has_summary`` (``_complete_problem``;
+    no second read of the manifest, and one stat for the summary). Other
+    statuses are not checked again. Returns the manifests by run id;
+    StaleIndex naming every row that differs or whose manifest cannot be
+    read now."""
     import pandas as pd
 
     parents: dict = {}
     manifests, problems = {}, []
-    for rid, was, status in zip(df["run_id"], df["superseded"], df["status"]):
+    for rid, was, status, valid, has_summary in zip(
+            df["run_id"], df["superseded"], df["status"], df["valid"],
+            df["has_summary"]):
         if status == "unreadable":
             continue
         try:
@@ -88,6 +119,10 @@ def _check_superseded(df) -> dict[str, dict]:
         elif why is None and was is not None:
             problems.append(f"{rid}: the index says it is superseded ({was}), and it is "
                             f"no longer (it is {m.get('status')} now)")
+        elif status == "complete":
+            problem = _complete_problem(rid, m, valid, has_summary)
+            if problem is not None:
+                problems.append(problem)
     if problems:
         raise _stale(problems)
     return manifests
@@ -103,8 +138,9 @@ def runs(nonpaper: bool = False, include_superseded: bool = False, **filters):
     flag, like every other run (``runs`` filters only on what it is given).
     Superseded runs are dropped unless ``include_superseded``. Each row that
     matches the filters is checked against the store first
-    (``_check_superseded``): StaleIndex if the index missed a supersession
-    or marks a run that is no longer superseded.
+    (``_check_superseded``): StaleIndex if the index missed a supersession,
+    marks a run that is no longer superseded, or says a run is complete
+    whose status, validation verdict or summary has changed since.
     """
     return _runs(nonpaper, include_superseded, filters)[0]
 
@@ -220,21 +256,8 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
         test_set = (idx["final"].fillna(False).astype(bool)
                     & idx["grid"].isna())
         idx = idx[nonpaper_run | test_set].reset_index(drop=True)
-    problems = []
-    for rid in idx["run_id"]:
-        m = manifests[rid]
-        verdict = (m.get("validation") or {}).get("verdict")
-        if m.get("status") != "complete":
-            problems.append(f"{rid}: the index counts it complete, and it is "
-                            f"{m.get('status')} now")
-        elif verdict != "valid":
-            problems.append(f"{rid}: the index counts it valid, and its validation "
-                            f"verdict is {verdict} now")
-        elif not (store.run_path(rid) / store.SUMMARY).exists():
-            problems.append(f"{rid}: the index counts its {store.SUMMARY}, and it has "
-                            "none now")
-    if problems:
-        raise _stale(problems)
+    # _runs has checked that each run is still complete, validated valid and
+    # with a summary (every row it returns is complete in the index).
     rows = []
     for rec in idx.to_dict("records"):
         try:
