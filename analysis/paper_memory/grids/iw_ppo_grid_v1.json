@@ -1,0 +1,357 @@
+{
+  "schema": 1,
+  "name": "iw_ppo_grid_v1",
+  "version": 1,
+  "build": "B11",
+  "registered": "2026-12-04",
+  "note": "The in-weights agent's PPO tuning grid (runbook 4.2 step 3, 7.4), registered before any PPO tuning result exists. It varies runbook 7.4's knobs one at a time around a center at Agent-HaSH's values (agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/run.json, config.ppo), as B16's grid does for the in-context agent: five scales at three levels with the center in the middle, and two two-setting axes. Both PPO learners (ppo-naive, ppo-ewc) run every configuration. The configs are ppo_grid.ofat of the axes, and inweights_adapter checks that on every load. A tuning run names its configuration as the run id's --gNN, NN being the configuration's index in configs (c00 is --g00); a final run names it with --grid-config cNN. Two decisions are marked FOR JACK AT R2: ppo-ewc's fixed lam, and a proposed scale-only advantage configuration not registered here (not_knobs).",
+  "model": "iw",
+  "methods": [
+    "ppo-naive",
+    "ppo-ewc"
+  ],
+  "arms": [
+    "noxi",
+    "xi"
+  ],
+  "tuning_sets": {
+    "protocol_seeds": [
+      9001,
+      9002
+    ],
+    "n_arenas": 10,
+    "schedules": [
+      100,
+      200
+    ]
+  },
+  "run_ids": {
+    "tuning": "T2-iw-<ppo-naive|ppo-ewc>-<parent>-<arm>-s42@final--10x<100|200>--p<9001|9002>--g<NN>",
+    "final": "T2-iw-<ppo-naive|ppo-ewc>-<parent>-<arm>-s42@final--<n>x<schedule>--p<seed>, with --grid-config cNN"
+  },
+  "selection": "Runbook 4.2 step 2's rule, the cloning methods' own: among configurations whose success on the current arena is at least 0.5, the best mean retention on the earlier arenas (cosyne2027/cl_results.py:152-169), per method and arm, over both schedules and both tuning seeds. Ties go to the center, then to the lower id. The learner record's pin share (learner.jsonl, D7) is reported beside each configuration; a selected configuration in the wall-pin basin is reported as such (runbook 7.4).",
+  "edge_rule": "Runbook 7.4 ('that axis is extended by one step, once'), per axis, as B16's grid applies it: if the selected configuration sits at an edge of an axis not yet extended, that axis gets one more configuration at its 'extend' value on that side, every other knob at the center, run on the tuning sets the same way, and selection is redone over every configuration run so far. An axis is extended at most once. An edge whose 'extend' is null cannot extend ('extend_note' says why), and a selection there ends the rule for that axis.",
+  "center": {
+    "lr": 0.0001,
+    "ppo_epochs": 10,
+    "clip_coef": 0.15,
+    "ent_coef": 0.005,
+    "vf_coef": 0.5,
+    "init_log_kappa": null,
+    "epsilon": 0.0
+  },
+  "axes": [
+    {
+      "knob": "lr",
+      "levels": [
+        3e-05,
+        0.0001,
+        0.0003
+      ],
+      "center": 0.0001,
+      "extend": {
+        "low": 1e-05,
+        "high": 0.001
+      },
+      "reason": "Adam's learning rate. 1e-4 is Agent-HaSH's (run.json ppo.lr); the levels are about a third and three times it, on the 1-3-10 ladder B16's grid uses. One Adam step at 3e-4 already spans the clip region (project note on PPO step scale), so the high level tests that edge."
+    },
+    {
+      "knob": "ppo_epochs",
+      "levels": [
+        5,
+        10,
+        20
+      ],
+      "center": 10,
+      "extend": {
+        "low": 2,
+        "high": 40
+      },
+      "reason": "Passes over the episode per update. 10 is Agent-HaSH's. Target KL 0.1 ends an update early, so a high level is cut where the policy has moved far; in B11's smoke (job 31536245, PPO-EWC 10 x 200) updates ran 9.35 of 10 epochs on average."
+    },
+    {
+      "knob": "clip_coef",
+      "levels": [
+        0.1,
+        0.15,
+        0.2
+      ],
+      "center": 0.15,
+      "extend": {
+        "low": 0.05,
+        "high": 0.3
+      },
+      "reason": "The surrogate's clip. 0.15 is Agent-HaSH's; 0.2 is PPO's usual value."
+    },
+    {
+      "knob": "ent_coef",
+      "levels": [
+        0.00125,
+        0.005,
+        0.02
+      ],
+      "center": 0.005,
+      "extend": {
+        "low": 0.0003125,
+        "high": 0.08
+      },
+      "reason": "The movement entropy bonus. 0.005 is Agent-HaSH's. A factor of 4 either side, as in B16's grid. It is the one term that holds the heading and speed spreads open; a parent's spread may already sit at its cap (log kappa 2.5)."
+    },
+    {
+      "knob": "vf_coef",
+      "levels": [
+        0.25,
+        0.5,
+        1.0
+      ],
+      "center": 0.5,
+      "extend": {
+        "low": 0.125,
+        "high": 2.0
+      },
+      "reason": "The value loss's weight. 0.5 is Agent-HaSH's. The critic starts from the pretraining's (B9 fits it to GAE returns under Agent-HaSH's reward); in B11's smoke the value loss averaged 17, so its weight against the surrogate is worth varying."
+    },
+    {
+      "knob": "init_log_kappa",
+      "levels": [
+        null,
+        1.85
+      ],
+      "center": null,
+      "extend": null,
+      "extend_note": "Two settings, not a scale: keep the parent's heading spread, or reset it to Agent-HaSH's initial log kappa 1.85 (contract policy_init). There is no next step.",
+      "reason": "The initial spread (runbook 7.4's initial log std; under the polar head it is the heading concentration). None keeps the parent's learned spread; 1.85 resets the state-dependent head to zero weight and bias 1.85 (PolarHead.reset_spread), so the parent's headings stay and its confidence does not."
+    },
+    {
+      "knob": "epsilon",
+      "levels": [
+        0.0,
+        0.1
+      ],
+      "center": 0.0,
+      "extend": {
+        "low": null,
+        "high": 0.2
+      },
+      "extend_note": "0 is the floor; the high side extends to 0.2, annealed the same way.",
+      "reason": "Epsilon-random actions in store-allowed episodes: a random unit-norm heading at full speed, drawn from the episode's action stream and left out of the surrogate. 0.1 annealed linearly to 0 over 200 store-allowed episodes is Agent-HaSH's setting (run.json epsilon_explore 0.1, epsilon_anneal_updates 200), there applied to explore rollouts. The center is 0: the test-time agent acts from its own policy."
+    }
+  ],
+  "held": {
+    "n_minibatches": {
+      "value": 8,
+      "reason": "Agent-HaSH's. Inert here: ppo_update splits the pool's trajectories into minibatches, and an update holds one episode, one trajectory, so every value gives one minibatch (bit-identical runs at 1 and 8, the B11 review's probe test_ppo_minibatches_are_moot_on_one_episode). Not an axis."
+    },
+    "max_grad_norm": {
+      "value": 1.0,
+      "reason": "Agent-HaSH's gradient clip. Runbook 7.4 lists the value coefficient or the gradient clip; this grid varies the value coefficient."
+    },
+    "target_kl": {
+      "value": 0.1,
+      "reason": "Agent-HaSH's (run_nav_p2.sh). Ends an update's epochs once the mean KL of an epoch passes it."
+    },
+    "epsilon_anneal_episodes": {
+      "value": 200,
+      "reason": "Agent-HaSH's anneal length in updates (200), here in store-allowed episodes, one update each. Used only where epsilon is above 0."
+    },
+    "lr_warmup_updates": {
+      "value": 0,
+      "reason": "Agent-HaSH's run has no warmup (run.json ppo.lr_warmup_updates 0); the learner runs a constant lr with fresh Adam moments per run."
+    },
+    "adv_norm_real_steps": {
+      "value": false,
+      "reason": "B16's padding rule. Moot: an update's episode has no padded steps."
+    },
+    "ppo_ewc_method_args": {
+      "value": {
+        "lam": "100",
+        "gamma": "1.0",
+        "fisher": "true"
+      },
+      "reason": "FOR JACK AT R2. ppo-ewc's online EWC, fixed for every configuration so ppo-naive and ppo-ewc share the grid (runbook 4.2 step 3 counts 12 configurations for both). lam 100 is the cloning grid's C_ewc_lam100, the middle of its six; the cloning tuning has not run, so no selected lam exists to take. The Fisher's speed weight is 1 (PPO's loss weighs the heading and speed log-probabilities equally)."
+    }
+  },
+  "not_knobs": {
+    "freeze_spread": "Runbook 7.4's 'whether it learns'. The contract freezes a state-dependent spread for every model (policy_head state_dependent_std true), and under it train_navigate's freeze_log_std freezes nothing: PolarHead builds the spread as a head of the state and freezes only the global parameters, which a state-dependent head does not have. The adapter keeps that meaning and refuses --freeze-spread where it would do nothing.",
+    "gamma, gae_lambda": "The parent's, which the contract pins at Agent-HaSH's 0.99 and 0.95 (ppo_returns).",
+    "reward": "The contract's ppo_returns, computed as the collector computes it.",
+    "adv_scale_only (pending, FOR JACK AT R2)": "Proposed, not registered: one configuration that divides the advantages by the episode's standard deviation and keeps the mean, against the center's per-episode normalisation (minus the mean, over the sd; updates/ppo.normalize_advantages). On one episode the mean subtraction erases whether the episode went better or worse than the critic expected: a 2-step episode gets +0.707 and -0.707 whatever its returns. It needs a switch in shared code (a PPOConfig field and a scale_only argument to normalize_advantages, default unchanged), which B11 does not own. If Jack wants it, it is one more axis with levels [false, true], and one more configuration, c13."
+  },
+  "configs": [
+    {
+      "id": "c00",
+      "axis": null,
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c01",
+      "axis": "lr",
+      "values": {
+        "lr": 3e-05,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c02",
+      "axis": "lr",
+      "values": {
+        "lr": 0.0003,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c03",
+      "axis": "ppo_epochs",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 5,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c04",
+      "axis": "ppo_epochs",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 20,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c05",
+      "axis": "clip_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.1,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c06",
+      "axis": "clip_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.2,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c07",
+      "axis": "ent_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.00125,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c08",
+      "axis": "ent_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.02,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c09",
+      "axis": "vf_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.25,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c10",
+      "axis": "vf_coef",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 1.0,
+        "init_log_kappa": null,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c11",
+      "axis": "init_log_kappa",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": 1.85,
+        "epsilon": 0.0
+      }
+    },
+    {
+      "id": "c12",
+      "axis": "epsilon",
+      "values": {
+        "lr": 0.0001,
+        "ppo_epochs": 10,
+        "clip_coef": 0.15,
+        "ent_coef": 0.005,
+        "vf_coef": 0.5,
+        "init_log_kappa": null,
+        "epsilon": 0.1
+      }
+    }
+  ],
+  "counts": {
+    "configs": 13,
+    "runs_per_config": 16,
+    "runs": 208,
+    "note": "2 methods x 2 arms x 2 schedules x 2 tuning seeds per configuration; runbook 4.2 step 3 budgets about 190 runs for about 12 configurations, and this grid has 13."
+  }
+}
