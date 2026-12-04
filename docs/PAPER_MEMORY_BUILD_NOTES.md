@@ -289,17 +289,22 @@ block in `config.py` with a comment naming the build, and keep edits to
   `contract/retired/<old sha256>_<UTC>/` (never deleted) and installs the
   tree's copy; it refuses before anything moves if the store's test-set
   registry differs from git's, naming the entries; (b) checks every run
-  whose manifest names another sha256 against the new contract under its
-  recorded kind (`store.contract_recheck`; a registered T1 training against
-  its model's groups; a run with no kind has nothing to check). One that
+  whose manifest names another sha256 with the validator's checks that read
+  the contract, on a copy of its manifest carrying the new sha256
+  (`store.contract_recheck`, round 14 item 2; the checks are one function,
+  `store._contract_problems`, which validate runs too): the config under
+  the run's kind, a decode pretraining's record (values such as grad_clip
+  that the config does not hold), a fork's pretraining and a complete run's
+  environment steps and records; a registered T1 training also against its
+  model's groups. One that
   passes is re-stamped: `manifest.contract.sha256` becomes the new one and a
   history entry at its current status records `contract_restamped` (from,
   to, reason, who, when, where the old contract went); a T1 training keeps
   `registered` and its hashes; a read-only directory gets its write bit for
   the write only. A run that fails is left as it is and listed for a rerun
-  under the new contract (runbook §0.4, 12-02). The contract compares every
-  pinned value a config holds, so passing means each value the run used is
-  still allowed. (c) It validates every ended run it checked again and
+  under the new contract (runbook §0.4, 12-02). Passing means the
+  validator will find nothing the contract refuses once the run is
+  re-stamped. (c) It validates every ended run it checked again and
   writes the verdict (round 14 item 1), so a run listed for a rerun is
   invalid and the loader drops it; so is an ended run re-stamped by an
   earlier pass whose verdict names another contract. The CLI prints each
