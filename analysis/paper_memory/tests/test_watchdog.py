@@ -150,6 +150,7 @@ def wslurm(monkeypatch):
     monkeypatch.setattr(launcher, "snapshot", lambda tag, root=launcher.REPO_ROOT: dict(code))
     monkeypatch.setattr(launcher, "tree_code", lambda root=launcher.REPO_ROOT: dict(code))
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.delenv("SLURM_JOB_NAME", raising=False)
     monkeypatch.delenv("SLURM_JOB_END_TIME", raising=False)
     fake.snapshots = []
     return fake
@@ -1111,10 +1112,37 @@ def test_the_loop_submits_its_successor_unless_it_is_bounded(tmp_path, wslurm, m
     n = len(wslurm.sbatches())
     assert watchdog.run_loop(every_s=0.0, max_cycles=5, out=_quiet) == 0
     assert len(wslurm.sbatches()) == n                  # bounded: no successor
+    monkeypatch.setenv("SLURM_JOB_NAME", "bash")        # by hand, in an interactive job
+    assert watchdog.run_loop(every_s=0.0, out=_quiet) == 0
+    assert len(wslurm.sbatches()) == n
+    monkeypatch.setenv("SLURM_JOB_NAME", "pm-watchdog")
     assert watchdog.run_loop(every_s=0.0, out=_quiet) == 0
     args, script = wslurm.sbatches()[-1]
     assert "--job-name=pm-watchdog" in args and "--dependency=afterany:777" in args
     assert "scripts/pm watchdog --loop" in script
+    assert "--partition=pi_fiete" in args and "--partition" not in script
+    # A job submitted on other partitions hands them, and its limit, on.
+    wslurm.finish(str(wslurm.next))
+    assert watchdog.run_loop(every_s=0.0, partition="pi_fiete,ou_bcs_normal", time_min=1440,
+                             out=_quiet) == 0
+    args, script = wslurm.sbatches()[-1]
+    assert "--partition=pi_fiete,ou_bcs_normal" in args
+    assert "--partition pi_fiete,ou_bcs_normal --time-min 1440" in script
+
+
+def test_the_watchdog_job_takes_other_partitions_within_their_limits(tmp_path, wslurm):
+    far = W0 - 10 * 86400
+    args = watchdog.watchdog_args(name="pm-watchdog", partition="pi_fiete,ou_bcs_normal",
+                                  time_min=1440, now=far)
+    assert "--partition=pi_fiete,ou_bcs_normal" in args and "--time=24:00:00" in args
+    with pytest.raises(launcher.LaunchError, match="not a comma-separated list"):
+        watchdog.watchdog_args(name="pm-watchdog", partition="pi_fiete; scancel -u x", now=far)
+    with pytest.raises(launcher.LaunchError, match="mit_normal_gpu's limit of 360"):
+        watchdog.watchdog_args(name="pm-watchdog", partition="pi_fiete,mit_normal_gpu",
+                               time_min=1440, now=far)
+    assert watchdog.main(["watchdog", "--submit", "--partition", "pi_fiete,mit_normal_gpu",
+                          "--time-min", "1440"]) == 1
+    assert not wslurm.sbatches()
 
 
 def test_the_watchdog_job_fits_the_maintenance_window(tmp_path, wslurm, monkeypatch):
