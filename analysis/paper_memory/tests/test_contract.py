@@ -6,6 +6,7 @@ import json
 import pytest
 
 from analysis.paper_memory import cli, contract, store
+from hopfield_nav.config import TrainConfig
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     STEP_TARGETS, aided_config, agenthash_config, dpre_config, dpre_file, iw_config,
     mint_fake_testset, protocol_config, registered_testset, repo_contract, stream_file,
@@ -905,7 +906,12 @@ def test_the_decode_pretraining_kind_pins_b15s_recipe():
     assert spec["budget"] is False and spec["synthetic_steps_in_budget"] is False
     assert spec["record"]["values"] == {"steps": 20000, "batch": 256, "seq": 400,
                                         "visit": 200, "lr": 0.001, "grad_clip": 1.0}
+    recipe = {"decode_pretrain_steps": 20000, "decode_pretrain_batch": 256,
+              "decode_pretrain_seq": 400, "decode_pretrain_visit": 200,
+              "decode_pretrain_lr": 0.001}
+    assert {k: spec["config"][k] for k in recipe} == recipe
     assert check("ictx-decode-pretrain", "xi-aided", dpre_config())
+    defaults = TrainConfig()
     for key, bad in (("decode_pretrain_steps", 10000), ("decode_pretrain_batch", 128),
                      ("decode_pretrain_seq", 200), ("decode_pretrain_visit", 50),
                      ("decode_pretrain_lr", 3e-4)):
@@ -913,9 +919,14 @@ def test_the_decode_pretraining_kind_pins_b15s_recipe():
         cfg[key] = bad
         assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided",
                                                    cfg)] == [key], key
-        del cfg[key]        # missing today; B15's TrainConfig default once it lands
+        # A missing key reads as B15's TrainConfig default. The batch, seq,
+        # visit and lr defaults are the recipe, so only the steps (default 0)
+        # mismatch.
+        del cfg[key]
+        want = [] if getattr(defaults, key) == recipe[key] else [key]
         assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided",
-                                                   cfg)] == [key], key
+                                                   cfg)] == want, key
+    assert defaults.decode_pretrain_steps == 0
     cfg = dpre_config()
     cfg["agent"]["aux_disp_weight"] = 1.0
     assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided", cfg)] == [
