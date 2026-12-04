@@ -1218,6 +1218,153 @@ def test_a_node_failure_before_link_start_waits_for_a_person(tmp_path, wslurm, s
     assert p["job"] == "5002" and "never started" in p["reason"]
 
 
+def _reported_never_started_once(job: str, passes: int = 5) -> None:
+    """Over ``passes`` passes the watchdog submits nothing, tries no submit
+    (no "submit failed" note), and reports ``job`` once as never started."""
+    subs, notes, persons = len(_wd_submissions()), len(_events("note")), len(_events("person"))
+    for _ in range(passes):
+        _pass()
+    assert len(_wd_submissions()) == subs and len(_events("note")) == notes
+    (p,) = _events("person")[persons:]
+    assert p["job"] == job and "never started" in p["reason"], p
+    assert f"`pm launch B7-test --resume {RID}` continues it" in p["reason"]
+
+
+def test_a_finish_request_after_the_submit_leaves_a_never_started_link_a_persons(
+        tmp_path, wslurm, monkeypatch):
+    """The review's f1 (B7 round 17's S2): link 1 ends LINK_DONE and chains
+    job 5002; pm finish writes ``finish_requested`` while 5002 is pending;
+    5002's node fails before run_link records its link_start. By the
+    launcher's one rule (``last_link_unstarted``) 5002 never started,
+    whatever follows its submit. Until part B the watchdog read the chain's
+    last event, decided resubmit, which submit_link refuses, and after 3
+    refusals reported "the resubmission failed 3 times" and went on trying
+    each pass."""
+    _finish_allowed(monkeypatch)
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    _resume_file()
+    launcher.chain_event(RID, "link_end", job="5001", link=1, outcome="link_done", rc=0)
+    launcher.submit_link(RID, launcher.read_batch(batch), 2, reason="LINK_DONE",
+                         after="5001", out=_quiet)
+    wslurm.finish("5001")
+    _pass()
+    assert launcher.finish_run(RID, "enough (test)", out=_quiet) == 0
+    assert launcher.chain_events(RID)[-1]["event"] == "finish_requested"
+    wslurm.run("5002", start=time.time() - 30)
+    wslurm.finish("5002", "NODE_FAIL", elapsed=5)
+    assert launcher.unstarted_link(RID) == ("5002", "NODE_FAIL")
+    _reported_never_started_once("5002")
+
+
+def test_a_stop_lifted_after_the_submit_leaves_a_never_started_link_a_persons(
+        tmp_path, wslurm):
+    """pm stop while link 1 is pending: its node fails as the scancel
+    arrives, so the link ends NODE_FAIL before its start, and the planned
+    run stays planned. A person lifts the stop with nothing resumed. The
+    chain's ``stopped``, ``scancel`` and ``stop_lifted`` follow the submit;
+    the link never started, and a person hears of it once."""
+    _chain(tmp_path)
+    _pass()
+
+    def node_fails():
+        wslurm.run("5001", start=time.time() - 30)
+        wslurm.finish("5001", "NODE_FAIL", elapsed=5)
+
+    wslurm.on_cancel["5001"] = node_fails
+    assert _stop() == 0
+    assert launcher.lift_stop(RID, "test: lifted, nothing resumed") is not None
+    assert [e["event"] for e in launcher.chain_events(RID)] == [
+        "submitted", launcher.STOPPED, "scancel", "stop_lifted"]
+    assert store.read_manifest(RID)["status"] == "planned"
+    _reported_never_started_once("5001")
+
+
+@pytest.mark.parametrize("between", ["finish_requested", "stop_lifted", "scancel"])
+def test_never_started_reads_the_last_submit_whatever_follows_it(tmp_path, wslurm, between):
+    """The launcher's one rule, through decide_link_end: each event its
+    writer puts between a submit and the end (pm finish, launcher.lift_stop,
+    pm stop's scancel) leaves the last submitted link unstarted, and its
+    end goes to a person. A link_start of it, after any of them, starts it."""
+    batch = _chain(tmp_path)
+    fields = {"finish_requested": {"by": "jk", "reason": "enough", "status": "planned",
+                                   "env_steps": None},
+              "stop_lifted": {"by": "jk", "why": "pm launch --resume", "stopped_by": "jk",
+                              "stopped_at": store.now_iso()},
+              "scancel": {"job": "5001", "by": "jk", "ok": True}}[between]
+    launcher.chain_event(RID, between, **fields)
+    wslurm.finish("5001", "NODE_FAIL")
+    assert watchdog.never_started(RID, "5001") and not watchdog.never_started(RID, "5000")
+    d = watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                 live_link=False)
+    assert d.action == "person" and "never started" in d.why
+    launcher.chain_event(RID, "link_start", job="5001", link=1, batch=batch)
+    assert not watchdog.never_started(RID, "5001")
+    assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "resubmit"
+
+
+@pytest.mark.parametrize("sacct_answers", [True, False])
+def test_the_watchdogs_own_stall_cancel_before_link_start_is_resubmitted(
+        tmp_path, wslurm, monkeypatch, sacct_answers):
+    """Round 17's S1 probe: link 1 runs in Slurm, but its script hangs before
+    run_link writes link_start or a heartbeat. The watchdog cancels it for a
+    stall, and its state file records that cancel. Its resubmit passes the
+    job as ``own_cancel``, so submit_link lets that unstarted end through,
+    and the ``submitted`` event records it. When the launcher's sacct cannot
+    answer (round 18's N1), the submit goes through with no ``own_cancel``
+    in the event; the watchdog's record is its state file either way. A
+    person's cancel of the new link before it starts gets no such pass: it
+    is reported once as never started."""
+    if not sacct_answers:
+        monkeypatch.setattr(launcher, "sacct_state", lambda job: None)
+    _chain(tmp_path)
+    _pass()
+    wslurm.run("5001", start=time.time() - watchdog.HEARTBEAT_STALE_S - 600)
+    _pass()                                # cancels 5001, then resubmits in the same pass
+    assert ["scancel", "5001"] in wslurm.actions()
+    state = json.loads(watchdog.status_path(watchdog.STATE_JSON).read_text())
+    assert state["cancelled"]["5001"]["for"] == "stall"
+    assert [e["event"] for e in launcher.chain_events(RID)] == ["submitted", "submitted"]
+    for _ in range(2):
+        _pass()
+    (sub,) = _wd_submissions()
+    assert sub["job"] == "5002" and "no heartbeat of its own" in sub["reason"]
+    assert sub.get("own_cancel") == ({"job": "5001", "state": "CANCELLED"} if sacct_answers
+                                     else None)
+    assert not _events("note") and not _events("person")
+    wslurm.finish("5002", "CANCELLED by 1234")
+    _reported_never_started_once("5002")
+    assert [e["job"] for e in _wd_submissions()] == ["5002"]
+
+
+def test_resubmit_passes_own_cancel_only_for_its_own_stall_cancel(tmp_path, wslurm):
+    """resubmit_link names a job as ``own_cancel`` only when the watchdog's
+    state file records its own stall cancel of that job, never from sacct,
+    where a person's scancel reads the same. Job 5001 ended CANCELLED before
+    it started: with no record, or a record of a dependency cancel,
+    submit_link refuses it; with a stall record it goes through, in a dry
+    run too."""
+    _chain(tmp_path)
+    wslurm.finish("5001", "CANCELLED by 1234")
+    w = _wd()
+    assert w.resubmit_link("5001", RID, "test", resume=False) is False
+    w.state["cancelled"]["5001"] = {"for": "dependency", "why": "test"}
+    assert w.resubmit_link("5001", RID, "test", resume=False) is False
+    assert [e["reason"].split("submit failed: ")[1][:60] for e in _events("note")] == [
+        f"{RID}: its last link, job 5001, ended CANCELLED before"[:60]] * 2
+    assert not _wd_submissions()
+    dry = _wd(dry_run=True)
+    dry.state["cancelled"]["5001"] = {"for": "stall", "why": "test"}
+    assert dry.resubmit_link("5001", RID, "test", resume=False) is True
+    assert not _wd_submissions() and "would submit link 1" in dry.events[-1]["action"]
+    w.state["cancelled"]["5001"] = {"for": "stall", "why": "test"}
+    assert w.resubmit_link("5001", RID, "test", resume=False) is True
+    (sub,) = _wd_submissions()
+    assert sub["own_cancel"] == {"job": "5001", "state": "CANCELLED"}
+
+
 def test_the_fake_sacct_answers_what_its_o_asks(tmp_path, wslurm):
     """WatchSlurm's sacct prints the fields ``-o`` names, so the launcher's
     sacct_state reads a state and the tests see round 17's refusal of a
