@@ -4622,6 +4622,56 @@ def test_a_running_fork_ends_failed_at_its_next_link_or_its_end(monkeypatch):
     assert store.read_manifest(late)["status"] == "planned"
 
 
+def test_superseded_reads_each_manifest_of_a_chain_once(monkeypatch):
+    """Round 13 item 12: superseded()'s recursion shares superseded_reason's
+    cache, so the index's walk over a chain reads each parent once (here
+    DPRE_ID and FORK for the rows FORK and FORK_RUN: 2 reads, not 3)."""
+    _fork_chain()
+    _pretraining_fails_by_hand()
+    _fresh_pretraining(supersede_dependents=True)
+    rows = [store.read_manifest(rid) for rid in (FORK, FORK_RUN)]
+    real, read = store.read_manifest, []
+
+    def counting(run):
+        read.append(Path(os.fspath(run)).name)
+        return real(run)
+
+    monkeypatch.setattr(store, "read_manifest", counting)
+    parents: dict = {}
+    reasons = [store.superseded_reason(m, parents) for m in rows]
+    assert sorted(read) == sorted([DPRE_ID, FORK])
+    monkeypatch.setattr(store, "read_manifest", real)
+    assert reasons == [store.superseded(m)["reason"] for m in rows]
+    assert reasons[1].startswith(f"its parent {FORK} is superseded: ")
+
+
+def test_a_fork_that_meets_parent_retired_at_its_finish_never_beats_complete(monkeypatch):
+    """Round 13 item 12: TrainingHook.finish writes the complete heartbeat
+    only after the move to complete. A fork whose parent retired the file it
+    forked meets ParentRetired at that move: the run ends failed and its
+    heartbeat says failed, not complete. A finish that succeeds writes the
+    complete heartbeat into the read-only directory and leaves it read-only."""
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    f = make_dpre()
+    d = paths.run_dir(FORK)
+    cfg = aided_config(42, f)
+    cfg["seed"], cfg["arena_stream"], cfg["save_dir"] = 42, stream_file(42), str(d / "ckpts")
+    store.plan_run(FORK, "training", {"config": cfg, "contract_kind": "ictx-aided-train"})
+    hook = store.TrainingHook(d)
+    hook.start(cfg)
+    hook.beat(5, 1_000_000)
+    _pretraining_fails_by_hand()
+    _fresh_pretraining(supersede_dependents=True)
+    with pytest.raises(store.ParentRetired, match=f"{FORK} did not end complete"):
+        hook.finish(env_steps=1_000_000)
+    assert store.read_manifest(FORK)["status"] == "failed"
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert hb["state"] == "failed" and hook.heartbeat._thread is None
+    hook.fail("ParentRetired: as raised above")                  # the trainer's except
+    assert json.loads((d / store.HEARTBEAT).read_text())["state"] == "failed"
+
+
 def test_a_fork_with_a_live_writer_is_left_to_it(monkeypatch):
     """Item 6: a second start of a superseded fork while its live link may
     still be training it is RunBusy and changes nothing; the live link
