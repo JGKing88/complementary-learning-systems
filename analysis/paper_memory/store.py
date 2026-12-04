@@ -62,7 +62,8 @@ Failed and killed take a reason. A failed or killed run may be planned again
 for a training, continued from its resume point
 (``TrainingHook.start(..., resume_from=...)``) once someone decided so
 (``pm resume RUN --reason TEXT``, ``mark_resume``). A run is resubmitted
-after it stopped at most RESUBMIT_LIMIT times (runbook §9). A training
+after it stopped at most RESUBMIT_LIMIT times (runbook §9), and a protocol
+run's moves from killed have a cap of their own, KILL_LIMIT (``_cap``). A training
 link that dies without LINK_DONE leaves the run running, and the next link
 takes it over (``TrainingHook``). A complete run never changes, and its
 directory is made read-only, with one exception: a superseded protocol run.
@@ -729,7 +730,14 @@ STOPPED = ("failed", "killed")
 # Runbook §9: a failed or killed run is resubmitted at most twice (planned
 # again, or continued after pm resume); a code error is reported, not
 # resubmitted, which the caller decides from the cause (``end_cause``).
+# Round 13 item 2: a protocol run killed by a signal (preemption, a worker's
+# time limit, a cancel) has a cap of its own, KILL_LIMIT, which only guards
+# against a crash loop: preemption on ou_bcs_low is routine, and runbook §8.2
+# sends a preempted run back to the queue. A protocol run's moves from failed
+# count toward RESUBMIT_LIMIT and its moves from killed toward KILL_LIMIT; a
+# training's moves from either count toward RESUBMIT_LIMIT together.
 RESUBMIT_LIMIT = 2
+KILL_LIMIT = 6
 
 # Round 13 item 1: why a run ended failed or killed, recorded in the
 # manifest's ``end_cause`` and the history entry's ``cause`` at every such
@@ -799,51 +807,71 @@ def _cause_problem(rid: str, status: str, cause: Any) -> str | None:
     return None
 
 
-def _resubmissions(m: Mapping) -> list[Mapping]:
+def _cap(m: Mapping) -> tuple[str, int, tuple[str, ...]]:
+    """The cap a resubmission of stopped run ``m`` counts toward: its name,
+    its limit and the statuses whose moves count. A protocol run killed by
+    a signal: KILL_LIMIT, its moves from killed. A failed protocol run:
+    RESUBMIT_LIMIT, its moves from failed. Any other run (a training, a
+    probe): RESUBMIT_LIMIT, its moves from failed and killed together."""
+    if shape_of(m) == "protocol":
+        if m.get("status") == "killed":
+            return "KILL_LIMIT", KILL_LIMIT, ("killed",)
+        return "RESUBMIT_LIMIT", RESUBMIT_LIMIT, ("failed",)
+    return "RESUBMIT_LIMIT", RESUBMIT_LIMIT, STOPPED
+
+
+def _resubmissions(m: Mapping, froms: tuple[str, ...] = STOPPED) -> list[Mapping]:
     """The history entries that resubmitted the run after it stopped: a move
-    from failed or killed to planned (planned again) or to running (continued
-    after pm resume). A superseded run planned again (its entry has
-    ``superseded``) is not one: its parent retired the file it read, which is
-    no failure of the run."""
+    from one of ``froms`` (failed or killed) to planned (planned again) or to
+    running (continued after pm resume). A superseded run planned again (its
+    entry has ``superseded``) is not one: its parent retired the file it
+    read, which is no failure of the run."""
     h = m.get("history") or []
     return [b for a, b in zip(h, h[1:])
-            if a.get("status") in STOPPED and b.get("status") in ("planned", "running")
+            if a.get("status") in froms and b.get("status") in ("planned", "running")
             and not b.get("superseded")]
 
 
 def _resubmit_problem(m: Mapping) -> str | None:
     """Why the stopped run ``m`` may not be resubmitted again without a
     human's override (``beyond_limit``), or None."""
-    done = _resubmissions(m)
-    if len(done) < RESUBMIT_LIMIT:
+    name, limit, froms = _cap(m)
+    done = _resubmissions(m, froms)
+    if len(done) < limit:
         return None
     seen = "; ".join(f"{e.get('time')}: {str(e.get('reason'))[:200]}" for e in done)
     rid = m["run_id"]
-    return (f"{rid} was resubmitted {len(done)} times after it stopped ({seen}); "
-            f"runbook §9 allows at most {RESUBMIT_LIMIT}, so this {m.get('status')} is "
-            "reported, not resubmitted. A person who has read the report may go beyond "
-            f"the limit, logged: `pm plan --rerun {rid} --reason TEXT --beyond-limit` "
-            f"(store.plan_run(..., beyond_limit=True)) or `pm resume {rid} --reason TEXT "
-            "--beyond-limit` (store.mark_resume(..., beyond_limit=True)); the watchdog "
-            "never does")
+    after = ("after it was killed" if froms == ("killed",) else
+             "after it failed" if froms == ("failed",) else "after it stopped")
+    resume = ("" if shape_of(m) != "training" else
+              f" or `pm resume {rid} --reason TEXT --beyond-limit` "
+              "(store.mark_resume(..., beyond_limit=True))")
+    return (f"{rid} was resubmitted {len(done)} times {after} ({seen}); {name} allows "
+            f"at most {limit}, so this {m.get('status')} is reported, not resubmitted. A "
+            "person who has read the report may go beyond the limit, logged: `pm plan "
+            f"--rerun {rid} --reason TEXT --beyond-limit` (store.plan_run(..., "
+            f"beyond_limit=True)){resume}; the watchdog never does")
 
 
 def _override(m: Mapping, beyond_limit: bool) -> dict | None:
-    """Check a resubmission of stopped run ``m`` against RESUBMIT_LIMIT.
-    Returns the override record to log when a person goes beyond it, None
-    when the limit is not reached; StoreError when it is reached without
+    """Check a resubmission of stopped run ``m`` against its cap (``_cap``:
+    KILL_LIMIT for a killed protocol run, RESUBMIT_LIMIT otherwise). Returns
+    the override record to log when a person goes beyond it, None when the
+    limit is not reached; StoreError when it is reached without
     ``beyond_limit``, or ``beyond_limit`` is given below it."""
+    name, limit, froms = _cap(m)
     busy = _resubmit_problem(m)
     if busy and not beyond_limit:
         raise StoreError(busy)
     if beyond_limit and not busy:
-        raise StoreError(f"{m['run_id']} was resubmitted {len(_resubmissions(m))} times "
-                         f"after it stopped, under the limit of {RESUBMIT_LIMIT}; "
-                         "--beyond-limit is only for a run at the limit")
+        raise StoreError(f"{m['run_id']} was resubmitted {len(_resubmissions(m, froms))} "
+                         f"times, under its {name} of {limit}; --beyond-limit is only for "
+                         "a run at the limit")
     if not busy:
         return None
     return {"by": _who(), "job": os.environ.get("SLURM_JOB_ID") or None,
-            "resubmission": len(_resubmissions(m)) + 1, "limit": RESUBMIT_LIMIT}
+            "resubmission": len(_resubmissions(m, froms)) + 1, "limit": limit,
+            "cap": name}
 
 
 def _who() -> str:
@@ -1315,8 +1343,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     no-op; planning a failed or killed run again (a rerun after an
     infrastructure failure, ``pm plan --rerun RUN --reason TEXT``) needs the
     caller's ``reason``, sets it back to planned and logs that in its
-    history; a run already resubmitted RESUBMIT_LIMIT times after it stopped
-    is refused (runbook §9) unless a person passes ``beyond_limit``
+    history; a run already at its cap (``_cap``: KILL_LIMIT resubmissions
+    after a protocol run was killed, else RESUBMIT_LIMIT) is refused
+    (runbook §9) unless a person passes ``beyond_limit``
     (`--beyond-limit`, logged with who and when), and so is a running run.
     ``beyond_limit`` and ``supersede_dependents`` on a run never planned are
     refused. Planned again, a training with no resume point retires its
@@ -1329,7 +1358,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     read a checkpoint its parent has since retired) is planned again on the
     parent's new attempt with a reason, complete or not: its files go into
     ``superseded.<UTC time>/`` in its run directory, logged, and the
-    resubmission does not count toward RESUBMIT_LIMIT. The parent must
+    resubmission counts toward neither cap. The parent must
     record the file anew first, as for any plan.
 
     ``fresh`` (`pm plan --rerun RUN --fresh`), for a training planned again or
@@ -1460,7 +1489,8 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                 f"it again is a decision with a reason: `pm plan --rerun {run_id} --reason "
                 "TEXT` (store.plan_run(..., reason=...)). Runbook §9: a code error is "
                 "reported, not resubmitted; an infrastructure failure is resubmitted at "
-                f"most {RESUBMIT_LIMIT} times")
+                f"most {RESUBMIT_LIMIT} times (RESUBMIT_LIMIT), and a protocol run killed by "
+                f"a signal at most {KILL_LIMIT} times (KILL_LIMIT)")
         if sup is None:
             _override(old, beyond_limit)
         # Every recorded checkpoint retires on a fresh plan or a re-plan with
@@ -2156,8 +2186,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     (RetiredFileBusy, logged and counted, and a StoreError once
     RETIRED_RENAME_REFUSALS refusals came in a row: ``_retired_rename_refused``).
 
-    failed or killed -> planned needs a reason and stays within
-    RESUBMIT_LIMIT unless ``beyond_limit``; a training planned again with no
+    failed or killed -> planned needs a reason and stays within its cap
+    (``_cap``: KILL_LIMIT for a protocol run's moves from killed, else
+    RESUBMIT_LIMIT) unless ``beyond_limit``; a training planned again with no
     resume point retires its checkpoints then, not at its later start
     (DependentsExist when protocol runs read them, unless
     ``supersede_dependents``); a protocol run planned again forgets the
@@ -2165,7 +2196,7 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     (``superseded``) may also move from complete to planned: its files go
     into ``superseded.<UTC time>/`` (``_set_results_aside``), its old verdict
     into the history entry, and the entry's ``superseded`` keeps the move out
-    of RESUBMIT_LIMIT.
+    of both caps.
 
     Running records the Slurm job (one per segment), host and GPU and the
     first start, and for a protocol run that reads a checkpoint, the sha256
@@ -2281,8 +2312,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if replan:
         notes = []
         if override is not None:
-            notes.append(f"beyond the runbook §9 limit of {RESUBMIT_LIMIT} resubmissions "
-                         f"(this is number {override['resubmission']}), by {override['by']}")
+            notes.append(f"beyond the limit of {override['limit']} resubmissions "
+                         f"({override['cap']}; this is number {override['resubmission']}), "
+                         f"by {override['by']}")
         if sup is not None:
             mode = os.stat(d).st_mode
             if not mode & stat.S_IWUSR:
