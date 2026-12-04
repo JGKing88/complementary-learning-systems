@@ -169,7 +169,9 @@ class FreshStartRequired(RunBusy):
     """A move to running from a resume point of a training that was set aside
     for a fresh start (``set_aside_resume``) and has not started since: a
     fresh plan is final. Nothing changed (a RunBusy, so train_navigate's main
-    does not fail the run); start it without --continue_from."""
+    does not fail the run); start it without --continue_from, after `pm plan
+    --rerun RUN --fresh --reason TEXT` finishes a set-aside that stopped part
+    way (the message says so)."""
 
 
 class DependentsExist(StoreError):
@@ -1953,7 +1955,11 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
             raise FreshStartRequired(
                 f"{rid} was set aside for a fresh start at {pending.get('time')} "
                 f"({pending.get('reason')}), and no start has followed: a fresh plan is "
-                f"final, so it starts from update 0, not from {where}; nothing changed")
+                f"final, so it starts from update 0, not from {where}; nothing changed. "
+                "Start it without --continue_from; if a resume point is still in place "
+                "(the set-aside stopped part way), finish the set-aside first with "
+                f"`pm plan --rerun {rid} --fresh --reason TEXT` "
+                "(store.plan_run(..., fresh=True))")
     if status == "running" and old in STOPPED:
         mark = _resume_mark_for(d, m, resume_from)
         why = (f"resumed from {where}{at} after it was {old} "

@@ -3902,8 +3902,12 @@ def test_a_fresh_plan_is_final(monkeypatch, tmp_path):
     before = store.read_manifest(rid)
     with pytest.raises(store.FreshStartRequired, match="a fresh plan is final"):
         store.TrainingHook(d).start(cfg, resume_from=resume, update=3)
-    with pytest.raises(store.FreshStartRequired, match="a fresh plan is final"):
+    with pytest.raises(store.FreshStartRequired, match="a fresh plan is final") as exc:
         store.set_status(rid, "running", job="1", resume_from=resume, resume_update=3)
+    assert str(exc.value).endswith(        # round 12 item 3b: it names the remedy
+        "nothing changed. Start it without --continue_from; if a resume point is still in "
+        "place (the set-aside stopped part way), finish the set-aside first with "
+        f"`pm plan --rerun {rid} --fresh --reason TEXT` (store.plan_run(..., fresh=True))")
     assert store.read_manifest(rid) == before
     with pytest.raises(store.ResumeRequired, match="finish the set-aside"):
         store.TrainingHook(d).start(cfg)
