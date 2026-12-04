@@ -2,7 +2,7 @@
 (B7; runbook §8.2, §8.3 and §9).
 
     scripts/pm plan <tranche.yaml>                      # planned manifests, queue entries
-    scripts/pm plan --rerun RUN_ID [--fresh] [--beyond-limit] --reason TEXT
+    scripts/pm plan --rerun RUN_ID [--fresh] [--beyond-limit] [--supersede-dependents] --reason TEXT
     scripts/pm launch <tranche> [--smoke] [--dry-run]   # submit trainings and workers
     scripts/pm worker --tranche T --profile P --batch B # inside a worker job
     scripts/pm worker --link RUN_ID --batch B           # inside a training link's job
@@ -63,10 +63,27 @@ only after someone decided so with ``pm resume RUN --reason TEXT``
 a dead link left running is resumed by ``pm launch --resume RUN``. ``pm plan
 --rerun RUN --fresh --reason TEXT`` (``store.plan_run(..., fresh=True)``)
 plans a training again to start over from update 0: the store sets its
-resume point aside, and the next link starts fresh into the ``ckpts/`` that
-holds the old checkpoints, which the store retired at the rerun. The same
-goes for a training planned again with no resume point, whose recorded
-checkpoints the store retires then (``fresh_start``).
+resume point aside and retires its recorded checkpoints (B4/B5 round 11
+renames each to ``<file>.retired.<UTC time>``), and the next link starts
+fresh, never with ``--continue_from`` (``store.FreshStartRequired``). The
+same goes for a training planned again with no resume point, whose recorded
+checkpoints the store retires then (``fresh_start``). When protocol runs
+read a file such a plan retires, the store refuses (``DependentsExist``)
+and the launcher lists them; ``--supersede-dependents`` is the person's
+acknowledgment that they are superseded.
+
+Superseded runs (B4/B5 round 11). A protocol run whose parent retired the
+file it read (``store.superseded``) is left alone by the queue, in
+``todo/`` or ``done/``, until a person plans it again on the new attempt
+with ``pm plan --rerun RUN --reason TEXT`` (a complete one too; not counted
+toward the resubmit limit), which returns its queue file to ``todo/``. The
+one automatic case: a run whose parent retired its file while it ran ends
+failed (``store.ParentRetired``), which the worker treats as an
+infrastructure end. Its queue file goes back to ``todo/``, it waits while
+the parent records no such file, and a worker plans it again, with the
+reason, once the parent has written the file again. Any queued protocol run
+whose parent retired its file and has not written it again waits the same
+way (``parent_wait``).
 
 Workers. A worker claims a run of its tranche and profile by renaming its
 queue file into ``queue/claimed/<job>/``; a rename succeeds for exactly one
@@ -1081,8 +1098,13 @@ def replan_fields(m: Mapping) -> dict:
     return fields
 
 
+def _readers_lines(readers) -> str:
+    return "\n".join(f"  - {r.get('run_id')} ({r.get('status')}, read {r.get('name')})"
+                     for r in readers)
+
+
 def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool = False,
-          out: Callable[[str], None] = print) -> dict:
+          supersede_dependents: bool = False, out: Callable[[str], None] = print) -> dict:
     """Plan a failed or killed run again, after an infrastructure failure,
     with its own config and code (``store.plan_run`` logs "planned again
     after <status> (<old reason>): <reason>" in its history; it refuses a
@@ -1100,25 +1122,55 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
     ``beyond_limit`` (`--beyond-limit`): a person's override past the
     runbook §9 limit of RESUBMIT_LIMIT resubmissions, which the store logs
     with who and when (B4/B5 round 10). Only `pm plan --rerun` passes it;
-    the worker's own reruns of killed runs never do."""
+    the worker's own reruns of killed runs never do.
+
+    A superseded protocol run (``store.superseded``: its parent retired the
+    file it read) is planned again on the new attempt even when complete;
+    the store sets its old files aside and does not count it toward the
+    limit (B4/B5 round 11). A plan that retires checkpoints protocol runs
+    read (a fresh plan, or a training planned again with no resume point)
+    is refused with the list of those runs unless ``supersede_dependents``
+    (`--supersede-dependents`), the person's acknowledgment."""
     if not reason or not reason.strip():
         raise LaunchError("a rerun needs a reason (runbook §7.3: reruns are logged)")
+    if not store.manifest_path(run_id).exists():
+        raise LaunchError(f"{run_id} is not in the store; a rerun plans again a run that was "
+                          "planned (pm plan its tranche to plan it)")
     m = store.read_manifest(run_id)
     training = store.shape_of(m) == "training"
     if fresh and not training:
         raise LaunchError(f"{run_id} is a protocol run; --fresh starts a training over from "
                           "update 0, and a protocol run is planned again without it")
+    sup = None if training else store.superseded(m)
     allowed = ("failed", "killed", "planned") if fresh else ("failed", "killed")
-    if m["status"] not in allowed:
+    if m["status"] not in allowed and not (sup is not None and m["status"] == "complete"):
         raise LaunchError(f"{run_id} is {m['status']}; only a failed or killed run is "
                           "planned again" + (", or a planned training started over"
-                                             if fresh else ""))
+                                             if fresh else "")
+                          + ", or a superseded protocol run (its parent retired the file "
+                            "it read)")
     q = None if training else find_queue_file(run_id)
     if not training and q is None:
         raise LaunchError(f"{run_id} has no queue file to return; nothing changed (pm plan "
                           "its tranche to queue it)")
-    after = store.plan_run(run_id, m["kind"], replan_fields(m), reason=reason, fresh=fresh,
-                           beyond_limit=beyond_limit)
+    if q is not None and q.parent.parent == claimed_dir():
+        raise LaunchError(f"{run_id}: worker job {q.parent.name} holds its queue file ({q}); "
+                          "nothing changed. Rerun it once the worker has moved it on (`pm "
+                          "worker --return-dead` returns a dead job's claims)")
+    readers = (store.readers_of(run_id, pm=m) if training and supersede_dependents else [])
+    try:
+        after = store.plan_run(run_id, m["kind"], replan_fields(m), reason=reason,
+                               fresh=fresh, beyond_limit=beyond_limit,
+                               supersede_dependents=supersede_dependents)
+    except store.DependentsExist as exc:
+        flags = " --fresh" if fresh else ""
+        raise LaunchError(
+            f"{run_id}: planning it again retires checkpoints that {len(exc.readers)} "
+            f"protocol run(s) read:\n{_readers_lines(exc.readers)}\nRetiring them "
+            "supersedes those runs: their results are left out, and each is planned again "
+            "on the new attempt with `pm plan --rerun RUN --reason TEXT`. Nothing changed. "
+            f"To go ahead: `pm plan --rerun {run_id}{flags} --supersede-dependents "
+            "--reason TEXT`") from None
     if training:
         extra = {}
         if fresh:
@@ -1126,17 +1178,25 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
                      "set_aside": after["history"][-1].get("set_aside") or []}
         if beyond_limit:
             extra["beyond_limit"] = True
+        if supersede_dependents:
+            extra["superseded"] = [r["run_id"] for r in readers]
         chain_event(run_id, "rerun", reason=reason, was=m["status"],
                     was_reason=m.get("reason"), **extra)
     else:
+        rec = _read_json(q)
+        rec["crashes"] = 0
+        rec.setdefault("history", []).append(
+            {"event": "rerun", "time": store.now_iso(), "reason": reason,
+             **({"beyond_limit": True} if beyond_limit else {}),
+             **({"superseded": sup["reason"]} if sup is not None else {})})
+        rec.pop("outcome", None)
+        _write_json(q, rec)
         if q.parent == done_dir():
-            rec = _read_json(q)
-            rec["crashes"] = 0
-            rec["history"].append({"event": "rerun", "time": store.now_iso(), "reason": reason,
-                                   **({"beyond_limit": True} if beyond_limit else {})})
-            _write_json(q, rec)
+            todo_dir().mkdir(parents=True, exist_ok=True)
             os.replace(q, todo_dir() / q.name)
     past = ", beyond the resubmit limit" if beyond_limit else ""
+    if sup is not None:
+        past += f", on the new attempt of its parent (it was superseded: {sup['reason']})"
     if fresh:
         moved = after["history"][-1].get("set_aside") or []
         out(f"rerun      {run_id}: planned to start over from update 0{past} ({reason}); "
@@ -1144,6 +1204,9 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
                if moved else "no resume point to set aside"))
     else:
         out(f"rerun      {run_id}: planned again{past} ({reason})")
+    if readers:
+        out(f"superseded by this rerun ({len(readers)} protocol runs read its retired "
+            f"checkpoints):\n{_readers_lines(readers)}")
     return store.read_manifest(run_id)
 
 
@@ -1152,23 +1215,43 @@ def fresh_start(m: Mapping) -> dict | None:
     update 0, so a link may start fresh into a ``ckpts/`` that holds files
     and no resume file: a set-aside since its last start (``pm plan --rerun
     --fresh``), or its recorded checkpoints all retired (a re-plan with no
-    resume point retires them, B4/B5 round 10). Returns {time, reason} saying
-    which, or None. The launcher defers to the store here; otherwise a fresh
-    start into such a ``ckpts/`` is refused (a requeued link must never
-    train over its own directory, runbook §8.3)."""
+    resume point retires them, B4/B5 round 10). Returns {kind, time,
+    reason} saying which (kind ``set_aside`` or ``retired``), or None. The
+    launcher defers to the store here; otherwise a fresh start into such a
+    ``ckpts/`` is refused (a requeued link must never train over its own
+    directory, runbook §8.3). Since B4/B5 round 11 the store renames retired
+    files aside, so only files it never recorded can be left there. After a
+    set-aside the link never continues (``store.FreshStartRequired``): a
+    resume file still in place means the set-aside stopped part way
+    (``unfinished_set_aside``)."""
     if m.get("status") != "planned" or store.shape_of(m) != "training":
         return None
     for e in reversed(m.get("history") or []):
         if e.get("status") == "running":
             break
         if "set_aside" in e:
-            return {"time": e.get("time"), "reason": e.get("reason")}
+            return {"kind": "set_aside", "time": e.get("time"), "reason": e.get("reason")}
     retired = m.get("retired_checkpoints") or []
     if retired and not m.get("checkpoints"):
         last = retired[-1]
-        return {"time": last.get("retired"),
+        return {"kind": "retired", "time": last.get("retired"),
                 "reason": f"its recorded checkpoints are retired ({last.get('why')})"}
     return None
+
+
+def unfinished_set_aside(run_id: str, m: Mapping) -> str | None:
+    """Why training ``run_id`` can start neither way, or None: a set-aside
+    for a fresh start has no start after it, so the store refuses a
+    continuation (FreshStartRequired), and its resume file is still in
+    place, so the store refuses a fresh start too (ResumeRequired). Running
+    the fresh plan again finishes the set-aside."""
+    fr = fresh_start(m)
+    if fr is None or fr["kind"] != "set_aside" or not resume_path(run_id).exists():
+        return None
+    return (f"it was set aside for a fresh start at {fr['time']} ({fr['reason']}), but its "
+            f"resume file {resume_path(run_id)} is still in place (the set-aside stopped "
+            "part way), so it neither continues nor starts fresh; finish the set-aside "
+            f"with `pm plan --rerun {run_id} --fresh --reason TEXT`")
 
 
 # A protocol run's parent training in these states cannot be read (B6's
@@ -1192,19 +1275,33 @@ def parent_training(run_id: str, m: Mapping | None = None,
     return None
 
 
+def _read_name(m: Mapping | None, rec: Mapping | None) -> str | None:
+    """The file name of the checkpoint a protocol run reads: its manifest's
+    ``parent_checkpoint``, else its queue record's ``--checkpoint``, symlinks
+    resolved as the store resolves them."""
+    ck = (m or {}).get("parent_checkpoint")
+    if not isinstance(ck, str) or not ck:
+        args = [str(a) for a in (rec or {}).get("args") or []]
+        ck = args[args.index("--checkpoint") + 1] if "--checkpoint" in args[:-1] else None
+    return Path(os.path.realpath(ck)).name if ck else None
+
+
 def parent_wait(run_id: str, m: Mapping | None = None,
                 rec: Mapping | None = None) -> str | None:
     """Why protocol run ``run_id`` cannot start yet because of its parent
     training, or None. A parent in the store that is planned, failed or
     killed (or running, for @final) cannot be read until it runs again or
-    completes, so the run waits in ``todo/``: it is not started, not moved
-    to ``done/`` and not counted for workers. A parent the store does not
-    have is the driver's to judge."""
+    completes, and a parent that retired the file the run reads and has not
+    recorded it again (B4/B5 round 11: plan_run and the move to running
+    refuse the run) has to write it first. Such a run waits in ``todo/``: it
+    is not started, not moved to ``done/`` and not counted for workers. A
+    parent the store does not have is the driver's to judge."""
     tid = parent_training(run_id, m, rec)
     if not tid:
         return None
     try:
-        st = store.read_manifest(tid)["status"]
+        pm = store.read_manifest(tid)
+        st = pm["status"]
     except (store.StoreError, OSError, ValueError, KeyError):
         return None
     label = None
@@ -1214,19 +1311,46 @@ def parent_wait(run_id: str, m: Mapping | None = None,
         return f"its parent training {tid} is {st}"
     if label == "final" and st != "complete":
         return f"it reads @final and its parent training {tid} is {st}"
+    name = _read_name(m, rec)
+    if name and store.recorded_checkpoint(pm, name) is None:
+        gone = [e for e in pm.get("retired_checkpoints") or [] if e.get("name") == name]
+        if gone:
+            return (f"its parent training {tid} retired {name} at {gone[-1].get('retired')} "
+                    f"({str(gone[-1].get('why'))[:200]}) and has not recorded it again")
     return None
+
+
+# The reason the store gives a protocol run whose parent retired the file it
+# read while it ran (store.set_status's move to complete, ParentRetired).
+PARENT_RETIRED = "parent checkpoint retired during the run"
+
+
+def parent_retired_end(m: Mapping | None) -> bool:
+    """Whether protocol run ``m`` ended failed because its parent retired the
+    file it read while it ran (``store.ParentRetired``): an infrastructure
+    end, which a worker plans again once the parent records the file again,
+    not a code error."""
+    return (m is not None and m.get("status") == "failed"
+            and str(m.get("reason") or "").startswith(PARENT_RETIRED))
 
 
 def queue_hold(run_id: str, m: Mapping | None = None) -> str | None:
     """Why the queue leaves a run alone (in ``todo/``, never started or moved
-    by a worker), or None: a manifest status the launcher does not know (a
-    round 11 superseded run) or a ``superseded`` marker."""
+    by a worker), or None: a manifest status the launcher does not know, or
+    a superseded run (``store.superseded``: its parent retired the file it
+    read), which only a person plans again (`pm plan --rerun RUN --reason
+    TEXT`). The exception is a ``parent_retired_end``, which the worker
+    plans again itself."""
     if m is None:
         return None
     if m.get("status") not in RUN_STATES:
         return f"its manifest is {m.get('status')!r}, which the launcher leaves alone"
-    if m.get("superseded"):
-        return f"it is superseded ({str(m.get('superseded'))[:200]})"
+    if store.shape_of(m) != "protocol" or parent_retired_end(m):
+        return None
+    sup = store.superseded(m)
+    if sup is not None:
+        return (f"it is superseded ({sup['reason'][:300]}); `pm plan --rerun {run_id} "
+                "--reason TEXT` plans it again on the new attempt")
     return None
 
 
@@ -1783,6 +1907,12 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
                         note=why)
             out(f"{run_id}: {why}")
             return 3
+    half = unfinished_set_aside(run_id, m)
+    if half:
+        chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=4,
+                    note=half)
+        out(f"{run_id}: {half}")
+        return 4
     ran = (m.get("code") or {}).get("sha")
     if ran and ran != batch["code"].get("sha"):
         chain_event(run_id, "link_end", job=job, link=link, outcome="refused", rc=5,
@@ -1976,6 +2106,9 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
                               f"--resume {rid}")
         reason = "chain resumed" if hb == "link_done" else "operator resume (--resume)"
     else:
+        half = unfinished_set_aside(rid, m)
+        if half:
+            raise LaunchError(half)
         fr = fresh_start(m) if not has_resume and checkpoint_files(rid) else None
         if not has_resume and checkpoint_files(rid) and fr is None:
             raise LaunchError(f"planned, but {paths.run_dir(rid) / 'ckpts'} already holds "
@@ -2458,7 +2591,9 @@ def classify_run_end(rc: int, status: str | None, *, stop: str | None,
     worker was stopping its drivers (None, "time limit", or a signal or error).
 
     complete: done. failed (the driver's code error, or marked TOO_LONG by
-    the worker): done, never rerun by a worker. Stopped at the worker's time
+    the worker): done, never rerun by a worker; ``Worker._finish`` returns
+    a ``parent_retired_end`` (its parent retired the file it read while it
+    ran) to todo instead. Stopped at the worker's time
     limit: outcome timed_out, which counts with the crashes, back to todo
     until MAX_CRASHES and then done (the worker marked the run failed before
     stopping it, ``Worker._stop_children``). Stopped for a signal (Slurm
@@ -2600,7 +2735,7 @@ class Worker:
             self.skip.add(rid)
             self._to(mine, rec, "todo")
             return False
-        if st in ("complete", "failed"):
+        if st == "complete" or (st == "failed" and not parent_retired_end(m)):
             rec["outcome"] = st
             rec.setdefault("history", []).append(
                 {"event": "skipped", "time": store.now_iso(), "why": f"manifest is {st}"})
@@ -2624,7 +2759,8 @@ class Worker:
             return False
         wait = parent_wait(rid, m, rec)
         if wait:
-            # Before planning a killed run again: a wait costs no resubmission.
+            # Before planning a killed or ParentRetired run again: a wait
+            # costs no resubmission.
             self.out(f"wait       {rid}: {wait}; it stays in todo")
             self.skip.add(rid)
             self._to(mine, rec, "todo")
@@ -2635,18 +2771,33 @@ class Worker:
         """Plan a killed run again before its driver starts: B6's driver never
         plans a stopped run again, and the store wants the reason. A killed
         run is an infrastructure stop (preemption, a time limit, a dead node
-        or worker), which a worker reruns (runbook §8.3, §9); a failed one
-        never reaches here. The store refuses a third resubmission (B4/B5
-        round 9, every cause counts): the run then goes to done as refused."""
+        or worker), which a worker reruns (runbook §8.3, §9). So is a run
+        that ended failed because its parent retired the file it read while
+        it ran (``parent_retired_end``); ``_runnable`` gets here only once
+        the parent records the file again, and the store, which finds it
+        superseded, does not count it as a resubmission. Any other failed
+        run never reaches here. The store refuses a third resubmission
+        (B4/B5 round 9, every cause counts): the run then goes to done as
+        refused."""
         try:
             m = store.read_manifest(rid)
         except (store.StoreError, ValueError):
             return True
-        if m["status"] != "killed":
+        if m["status"] == "killed":
+            reason = (f"pm worker {self.job} reruns it: it was killed "
+                      f"({str(m.get('reason'))[:200]}), an infrastructure stop that a "
+                      "worker reruns (runbook §8.3, §9)")
+        elif parent_retired_end(m):
+            tid, name, again = parent_training(rid, m, rec), _read_name(m, rec), ""
+            with contextlib.suppress(store.StoreError, OSError, ValueError, KeyError,
+                                     TypeError):
+                if name and store.recorded_checkpoint(store.read_manifest(tid), name):
+                    again = f"; its parent {tid} records {name} again"
+            reason = (f"pm worker {self.job} reruns it on its parent's new attempt: it "
+                      f"ended failed because {str(m.get('reason'))[:300]}, an "
+                      f"infrastructure end (B4/B5 round 11){again}")
+        else:
             return True
-        reason = (f"pm worker {self.job} reruns it: it was killed "
-                  f"({str(m.get('reason'))[:200]}), an infrastructure stop that a worker "
-                  "reruns (runbook §8.3, §9)")
         try:
             # Never beyond_limit: going past the limit is a person's decision.
             store.plan_run(rid, m["kind"], replan_fields(m), reason=reason)
@@ -2704,6 +2855,12 @@ class Worker:
         crashes = int(c.rec.get("crashes", 0))
         where, outcome, mark = classify_run_end(rc, status, stop=self.stop_reason,
                                                 crashes=crashes)
+        if outcome == "failed" and parent_retired_end(m):
+            # Not a code error: its parent retired the file it read while it
+            # ran. It waits in todo until the parent records the file again
+            # (parent_wait), then a worker plans it again (_plan_again).
+            where, outcome = "todo", "parent_retired"
+            self.skip.add(c.run_id)
         if where == "done" and outcome == "refused":
             wait = parent_wait(c.run_id, m, c.rec)
             if wait:
@@ -2875,13 +3032,15 @@ def _gpu_stats() -> dict:
 
 def _cmd_plan(args) -> int:
     try:
-        for flag, given in (("--fresh", args.fresh), ("--beyond-limit", args.beyond_limit)):
+        for flag, given in (("--fresh", args.fresh), ("--beyond-limit", args.beyond_limit),
+                            ("--supersede-dependents", args.supersede_dependents)):
             if given and not args.rerun:
                 raise LaunchError(f"{flag} goes with --rerun RUN_ID")
         if args.rerun:
             for rid in args.rerun:
                 rerun(rid, args.reason or "", fresh=args.fresh,
-                      beyond_limit=args.beyond_limit)
+                      beyond_limit=args.beyond_limit,
+                      supersede_dependents=args.supersede_dependents)
             return 0
         if not args.tranche:
             raise LaunchError("pm plan needs a tranche's YAML file, or --rerun RUN_ID")
@@ -2935,7 +3094,8 @@ def register(subparsers) -> None:
     p.add_argument("tranche", nargs="?", help="the tranche's YAML file")
     p.add_argument("--rerun", action="append", metavar="RUN_ID",
                    help="plan a failed or killed run again after an infrastructure "
-                        "failure (needs --reason)")
+                        "failure, or a superseded protocol run on its parent's new "
+                        "attempt (needs --reason)")
     p.add_argument("--reason", help="why the run is rerun; logged in its manifest")
     p.add_argument("--fresh", action="store_true",
                    help="with --rerun, for a training: start it over from update 0; the "
@@ -2946,6 +3106,12 @@ def register(subparsers) -> None:
                         f"{store.RESUBMIT_LIMIT} times after it stopped (the runbook §9 "
                         "limit); a person's decision, logged with who and when (no "
                         "automatic path passes it)")
+    p.add_argument("--supersede-dependents", action="store_true",
+                   help="with --rerun, for a training: go ahead although protocol runs "
+                        "read checkpoints this plan retires (a fresh plan, or a re-plan with "
+                        "no resume point); those runs are superseded, and each is planned "
+                        "again on the new attempt with pm plan --rerun. Logged with who and "
+                        "when")
     p.set_defaults(func=_cmd_plan)
     l = subparsers.add_parser("launch", help="submit a tranche's trainings and workers")
     l.add_argument("tranche", help="the tranche's YAML file or its planned name")

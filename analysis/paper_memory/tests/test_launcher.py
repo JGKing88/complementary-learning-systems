@@ -1009,17 +1009,26 @@ def test_a_fresh_rerun_starts_a_training_over(tmp_path, slurm, monkeypatch):
     assert entry["retired_checkpoints"] == ["navigate_s500K.pt"]
     assert [c["name"] for c in m["retired_checkpoints"]] == ["navigate_s500K.pt"]
     assert "navigate_s500K.pt" not in (m.get("checkpoints") or {})
+    # Round 11: the retired file is renamed aside, never deleted.
+    kept = Path(m["retired_checkpoints"][-1]["retired_path"])
+    assert not step.exists() and kept.read_bytes() == b"step target (test)"
+    assert kept.name.startswith("navigate_s500K.pt.retired.")
     (moved,) = entry["set_aside"]
     assert moved["from"] == str(resume.parent)
     assert Path(moved["to"]).name.startswith("resume.set_aside.")
     assert (Path(moved["to"]) / "latest.pt").exists()        # renamed, not deleted
     ev = launcher.chain_events(RID)[-1]
     assert ev["event"] == "rerun" and ev["fresh"] is True and ev["set_aside"] == [moved]
-    assert launcher.fresh_start(m) == {"time": entry["time"], "reason": entry["reason"]}
+    assert launcher.fresh_start(m) == {"kind": "set_aside", "time": entry["time"],
+                                       "reason": entry["reason"]}
     rc, lines = _launch(tp)
     sub = [e for e in launcher.chain_events(RID) if e["event"] == "submitted"][-1]
     assert sub["reason"].startswith("fresh start the store set up (set aside for a fresh ")
     assert "bad initialisation" in sub["reason"]
+    # Round 11: the store refuses a continuation until a start follows the
+    # set-aside (FreshStartRequired); the link starts fresh although the
+    # set-aside resume directory is there.
+    assert (Path(moved["to"]) / "latest.pt").exists()
     assert _link(slurm, monkeypatch, batch) == 0             # fresh: u1-u2, LINK_DONE
     start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
     assert start["mode"] == "fresh" and "--continue_from" not in start["argv"]
@@ -1070,9 +1079,10 @@ def test_a_plain_rerun_without_a_resume_file_names_the_fresh_route(tmp_path, slu
 def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, monkeypatch):
     """Round 10 review, item 2: a training whose first link recorded a step
     target before its first resume point, planned again without --fresh, has
-    its recorded checkpoints retired by the store at the re-plan. The
-    launcher defers to the store: its next link starts fresh into the
-    ckpts/ that still holds the old file."""
+    its recorded checkpoints retired by the store at the re-plan. Round 11
+    renames them aside, so only a file the store never recorded can be left
+    in ckpts/; the launcher defers to the store and starts the next link
+    fresh over it."""
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
     _launch(tp)
@@ -1082,6 +1092,8 @@ def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, mon
     step = d / "ckpts" / "navigate_s500K.pt"
     step.write_bytes(b"step target (test)")
     store.record_checkpoint(d, step, update=1)
+    stray = d / "ckpts" / "navigate_s1M.pt"                  # written, never recorded
+    stray.write_bytes(b"unrecorded step target (test)")
     # As if the link had died after the step target and before its resume
     # point: no resume file, and no next link in the queue.
     shutil.rmtree(launcher.resume_path(RID).parent)
@@ -1092,7 +1104,11 @@ def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, mon
     m = store.read_manifest(RID)
     assert m["status"] == "planned" and not m["checkpoints"]
     assert [c["name"] for c in m["retired_checkpoints"]] == ["navigate_s500K.pt"]
+    assert launcher.fresh_start(m)["kind"] == "retired"
     assert "retired" in launcher.fresh_start(m)["reason"]
+    kept = Path(m["retired_checkpoints"][-1]["retired_path"])
+    assert not step.exists() and kept.name.startswith("navigate_s500K.pt.retired.")
+    assert launcher.checkpoint_files(RID) == [stray]
     n = len(slurm.sbatches())
     rc, lines = _launch(tp)
     assert len(slurm.sbatches()) == n + 1, lines
@@ -1101,7 +1117,7 @@ def test_a_replan_that_retired_the_checkpoints_starts_fresh(tmp_path, slurm, mon
     assert _link(slurm, monkeypatch, batch) == 0             # fresh: u1-u2, LINK_DONE
     start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
     assert start["mode"] == "fresh" and "retired" in start["fresh_start"]["reason"]
-    assert step.exists()                                     # the old file, not removed
+    assert kept.read_bytes() == b"step target (test)"        # kept aside, not removed
 
 
 def test_pm_plan_rerun_fresh_on_the_command_line(tmp_path, ckpt, slurm, monkeypatch, capsys):
@@ -1591,14 +1607,15 @@ def test_pm_plan_requeues_a_planned_run_stranded_in_done(tmp_path, ckpt, slurm):
 
 
 def test_the_queue_leaves_a_run_of_an_unknown_status_alone(tmp_path, ckpt, slurm):
-    """Round 11 will supersede some runs; until its names are final, a status
-    the launcher does not know, or a superseded marker, is left in todo/."""
+    """A manifest status the launcher does not know is left in todo/
+    (superseded runs: test_a_superseded_run_is_planned_again_only_by_a_person)."""
     ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0, 1], name="B7-hold")
-    for rid, change in zip(ids, ({"status": "superseded"}, {"superseded": "test"})):
+    for rid, status in zip(ids, ("superseded", "archived")):
         m = store.read_manifest(rid)
-        m.update(change)
+        m["status"] = status
         store.atomic_write_json(store.manifest_path(rid), m)
-        assert launcher.queue_hold(rid, m)
+        assert launcher.queue_hold(rid, m) == (f"its manifest is {status!r}, which the "
+                                               "launcher leaves alone")
     w = _worker("B7-hold")
     assert w.run() == 0 and w.records == []
     assert all((launcher.todo_dir() / f"{r}.json").exists() for r in ids)
@@ -1732,8 +1749,8 @@ def test_rerun_after_an_infrastructure_failure(tmp_path, ckpt, slurm):
     launcher.rerun(ids[0], "node3807 lost its GPU (test)", out=_quiet)
     m = store.read_manifest(ids[0])
     assert m["status"] == "planned" and m["history"][-1]["status"] == "planned"
-    assert m["history"][-1]["reason"] == (f"planned again after failed ({reason}): "
-                                          "node3807 lost its GPU (test)")
+    assert m["history"][-1]["reason"].startswith(f"planned again after failed ({reason}): "
+                                                 "node3807 lost its GPU (test)")
     rec = json.loads((launcher.todo_dir() / f"{ids[0]}.json").read_text())
     assert rec["history"][-1]["reason"] == "node3807 lost its GPU (test)"
 
@@ -1769,3 +1786,296 @@ def test_cli_routes_plan_launch_and_worker():
                  ["worker", "--return-dead"]):
         args = parser.parse_args(argv)
         assert args.func.__module__ == "analysis.paper_memory.launcher"
+
+
+# ---------------------------------------------------------------------------
+# B4/B5 round 11: superseded runs, ParentRetired, retired parent files, the
+# acknowledgment for retiring files protocol runs read, final fresh plans
+# ---------------------------------------------------------------------------
+
+NATIVE = "T2-iw-pre-noxi-s42"
+PAPER16 = "T2-iw-ewc-pre-noxi-s42@16M--10x100--p0"
+
+
+def _paper_reader(started: bool = True, tranche: str = "B7-paper") -> Path:
+    """NATIVE (a paper iw-pretrain training) running with navigate_s16M.pt
+    recorded, and PAPER16, a paper protocol run of it, planned on that file
+    and, if ``started``, running (so it read the file). Its queue file is in
+    todo/, as pm plan writes it. Returns the file."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import (make_parent, protocol_config,
+                                                           registered_testset)
+    sha = registered_testset()
+    f = Path(make_parent(NATIVE, label="16M", status="running"))
+    cfg = protocol_config("iw", store.read_manifest(NATIVE)["config"], sha,
+                          pretraining=f"{NATIVE}@16M", train_kind="iw-pretrain")
+    store.plan_run(PAPER16, "protocol", {"config": cfg, "testset_hash": sha, "final": True,
+                                         "contract_kind": "iw-protocol",
+                                         "parent_checkpoint": str(f)})
+    if started:
+        store.set_status(PAPER16, "running", job="5")
+    launcher.todo_dir().mkdir(parents=True, exist_ok=True)
+    rec = {"run_id": PAPER16, "tranche": tranche, "profile": "smoke-worker",
+           "driver": "fake", "module": "analysis.paper_memory.tests.fake_driver",
+           "args": ["--run-id", PAPER16, "--checkpoint", str(f),
+                    "--pretraining", f"{NATIVE}@16M"],
+           "config_hash": store.read_manifest(PAPER16)["config_hash"],
+           "planned": store.now_iso(), "attempts": 0, "crashes": 0, "history": []}
+    (launcher.todo_dir() / f"{PAPER16}.json").write_text(json.dumps(rec))
+    return f
+
+
+def _complete_paper16() -> None:
+    """PAPER16 complete, its queue file in done/ as a worker leaves it."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import (patterned_blockend,
+                                                           synthetic_per_update)
+    store.write_record(PAPER16, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(PAPER16, store.PER_UPDATE, synthetic_per_update(10, 100))
+    store.set_status(PAPER16, "complete")
+    launcher.done_dir().mkdir(parents=True, exist_ok=True)
+    os.replace(launcher.todo_dir() / f"{PAPER16}.json",
+               launcher.done_dir() / f"{PAPER16}.json")
+
+
+def _new_attempt_writes(f: Path) -> None:
+    """NATIVE's new attempt starts from update 0 and writes the file again."""
+    if store.read_manifest(NATIVE)["status"] == "planned":
+        store.set_status(NATIVE, "running", job="6")
+    f.write_bytes(b"checkpoint of the new attempt (test)")
+    store.record_checkpoint(NATIVE, f)
+
+
+def _pm_plan():
+    import argparse
+    ap = argparse.ArgumentParser()
+    launcher.register(ap.add_subparsers())
+
+    def pm(*argv):
+        args = ap.parse_args(["plan", *argv])
+        return args.func(args)
+    return pm
+
+
+def test_a_fresh_rerun_lists_the_runs_it_would_supersede(tmp_path, slurm, capsys):
+    """A fresh plan that retires a file protocol runs read is refused with
+    the list of those runs (store.DependentsExist) and changes nothing;
+    `pm plan --rerun RUN --fresh --supersede-dependents` goes ahead."""
+    f = _paper_reader()
+    _complete_paper16()
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    pm = _pm_plan()
+    assert pm("--supersede-dependents", "--reason", "x") == 1
+    assert "--supersede-dependents goes with --rerun" in capsys.readouterr().err
+    before = _store_bytes()
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.rerun(NATIVE, "the bug corrupted the run (test)", fresh=True, out=_quiet)
+    msg = str(exc.value)
+    assert f"  - {PAPER16} (complete, read navigate_s16M.pt)" in msg
+    assert (f"`pm plan --rerun {NATIVE} --fresh --supersede-dependents --reason TEXT`"
+            in msg) and "Nothing changed" in msg
+    assert pm("--rerun", NATIVE, "--fresh", "--reason", "bug (test)") == 1
+    assert f"{PAPER16} (complete, read navigate_s16M.pt)" in capsys.readouterr().err
+    assert _store_bytes() == before and f.exists()
+    assert pm("--rerun", NATIVE, "--fresh", "--supersede-dependents", "--reason",
+              "the bug corrupted the run (test)") == 0
+    out = capsys.readouterr().out
+    assert ("superseded by this rerun (1 protocol runs read its retired checkpoints):\n"
+            f"  - {PAPER16} (complete, read navigate_s16M.pt)") in out
+    m = store.read_manifest(NATIVE)
+    acks = [h for h in m["history"] if "supersede_dependents" in h]
+    assert m["status"] == "planned" and len(acks) == 1 and acks[0]["supersede_dependents"]["by"]
+    assert not f.exists() and Path(m["retired_checkpoints"][-1]["retired_path"]).exists()
+    ev = launcher.chain_events(NATIVE)[-1]
+    assert ev["event"] == "rerun" and ev["superseded"] == [PAPER16]
+    # Nothing retired is read now: the acknowledgment is refused, nothing changes.
+    store.set_status(NATIVE, "running", job="7")
+    store.set_status(NATIVE, "failed", reason="node lost (test)")
+    before = _store_bytes()
+    assert pm("--rerun", NATIVE, "--supersede-dependents", "--reason", "x (test)") == 1
+    assert "--supersede-dependents" in capsys.readouterr().err
+    assert _store_bytes() == before
+    # beyond_limit and supersede_dependents need a run that was planned.
+    assert pm("--rerun", "T2-iw-pre-noxi-s43", "--beyond-limit", "--reason", "x") == 1
+    assert "is not in the store" in capsys.readouterr().err
+    assert _store_bytes() == before
+
+
+def test_a_superseded_run_is_planned_again_only_by_a_person(tmp_path, slurm):
+    """A protocol run whose parent retired the file it read is left alone by
+    the queue; `pm plan --rerun RUN --reason TEXT` plans it again, complete
+    or not, once the parent records the file anew, without counting toward
+    the resubmit limit, and returns its queue file to todo/."""
+    f = _paper_reader()
+    _complete_paper16()
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    launcher.rerun(NATIVE, "start over (test)", fresh=True, supersede_dependents=True,
+                   out=_quiet)
+    m = store.read_manifest(PAPER16)
+    assert store.superseded(m) is not None
+    hold = launcher.queue_hold(PAPER16, m)
+    assert hold.startswith("it is superseded (its parent ") and \
+        f"`pm plan --rerun {PAPER16} --reason TEXT`" in hold
+    # In todo/ too, the queue leaves it alone: no worker starts it or counts it.
+    os.replace(launcher.done_dir() / f"{PAPER16}.json",
+               launcher.todo_dir() / f"{PAPER16}.json")
+    lines = []
+    w = launcher.Worker("B7-paper", "smoke-worker", job="860", k=1,
+                        end_time=time.time() + 600, code=None, claim_cutoff_s=1.0,
+                        exit_margin_s=2.0, poll_s=0.2, out=lines.append)
+    assert w.run() == 0 and w.records == []
+    assert any(ln.startswith(f"leave      {PAPER16}: it is superseded") for ln in lines)
+    assert launcher._cannot_start(PAPER16) == hold
+    os.replace(launcher.todo_dir() / f"{PAPER16}.json",
+               launcher.done_dir() / f"{PAPER16}.json")
+    # Planned again before the parent records the file anew: refused.
+    before = store.manifest_path(PAPER16).read_bytes()
+    with pytest.raises(store.StoreError):
+        launcher.rerun(PAPER16, "its parent ran again (test)", out=_quiet)
+    assert store.manifest_path(PAPER16).read_bytes() == before
+    assert (launcher.done_dir() / f"{PAPER16}.json").exists()
+    _new_attempt_writes(f)
+    lines = []
+    launcher.rerun(PAPER16, "its parent ran again (test)", out=lines.append)
+    m = store.read_manifest(PAPER16)
+    assert m["status"] == "planned" and m["history"][-1]["superseded"]
+    assert store._resubmissions(m) == [] and launcher.queue_hold(PAPER16, m) is None
+    assert lines[0].startswith(f"rerun      {PAPER16}: planned again, on the new attempt "
+                               "of its parent (it was superseded: its parent ")
+    rec = json.loads((launcher.todo_dir() / f"{PAPER16}.json").read_text())
+    assert rec["history"][-1]["event"] == "rerun" and rec["history"][-1]["superseded"]
+    assert not (launcher.done_dir() / f"{PAPER16}.json").exists()
+
+
+def test_a_run_whose_parent_retired_its_file_during_the_run_waits_then_reruns(
+        tmp_path, slurm):
+    """store.ParentRetired: the run ends failed, an infrastructure end. It
+    waits in todo/ while its parent records no such file, and a worker plans
+    it again (with the reason, not counted as a resubmission) once the
+    parent has written the file again."""
+    f = _paper_reader()
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    launcher.rerun(NATIVE, "start over (test)", fresh=True, supersede_dependents=True,
+                   out=_quiet)
+    with pytest.raises(store.ParentRetired):
+        store.set_status(PAPER16, "complete")
+    m = store.read_manifest(PAPER16)
+    assert m["status"] == "failed" and launcher.parent_retired_end(m)
+    assert m["reason"].startswith(launcher.PARENT_RETIRED + ": ")
+    assert store.superseded(m) is not None and launcher.queue_hold(PAPER16, m) is None
+    rec = launcher._queued_record(PAPER16)
+    assert launcher.parent_wait(PAPER16, m, rec) == f"its parent training {NATIVE} is planned"
+    store.set_status(NATIVE, "running", job="6")             # the new attempt, from u0
+    wait = launcher.parent_wait(PAPER16, m, rec)
+    assert wait.startswith(f"its parent training {NATIVE} retired navigate_s16M.pt at ") \
+        and wait.endswith("and has not recorded it again")
+    lines = []
+    w = launcher.Worker("B7-paper", "smoke-worker", job="861", k=1,
+                        end_time=time.time() + 600, code=None, claim_cutoff_s=1.0,
+                        exit_margin_s=2.0, poll_s=0.2, out=lines.append)
+    assert w.run() == 0 and w.records == []
+    assert any(ln.startswith(f"wait       {PAPER16}: its parent training") for ln in lines)
+    assert (launcher.todo_dir() / f"{PAPER16}.json").exists()
+    assert store.read_manifest(PAPER16)["status"] == "failed"
+    _new_attempt_writes(f)
+    assert launcher._cannot_start(PAPER16) is None
+    path = _claim("862", PAPER16)
+    rec = json.loads(path.read_text())
+    w = _worker("B7-paper", job="862")
+    assert w._runnable(PAPER16, path, rec) is True           # its driver would start now
+    m = store.read_manifest(PAPER16)
+    assert m["status"] == "planned" and m["history"][-1]["superseded"]
+    assert store._resubmissions(m) == []
+    assert m["history"][-1]["reason"].startswith(
+        f"planned again after failed ({launcher.PARENT_RETIRED}: ")
+    assert "pm worker 862 reruns it on its parent's new attempt" in m["history"][-1]["reason"]
+    assert (f"infrastructure end (B4/B5 round 11); its parent {NATIVE} records "
+            "navigate_s16M.pt again") in m["history"][-1]["reason"]
+    assert rec["history"][-1]["event"] == "planned_again"
+
+
+def test_a_queued_run_waits_while_its_parent_has_not_written_its_file_again(tmp_path,
+                                                                           slurm):
+    """A planned protocol run whose parent retired its file (it never read
+    it, so the fresh plan needs no acknowledgment) waits in todo/: B6's
+    driver would plan it again as a no-op and its move to running would be
+    refused."""
+    f = _paper_reader(started=False)
+    store.set_status(NATIVE, "failed", reason="RuntimeError: a code error (test)")
+    launcher.rerun(NATIVE, "start over (test)", fresh=True, out=_quiet)
+    assert not f.exists()
+    store.set_status(NATIVE, "running", job="6")
+    wait = launcher._cannot_start(PAPER16)
+    assert wait and "retired navigate_s16M.pt" in wait
+    with pytest.raises(store.StoreError, match="does not exist; its training "
+                       f"{NATIVE} says it retired its navigate_s16M.pt"):
+        store.set_status(PAPER16, "running", job="8")
+    assert launcher.parent_wait(PAPER16, None, launcher._queued_record(PAPER16)) == wait
+    _new_attempt_writes(f)
+    assert launcher._cannot_start(PAPER16) is None
+
+
+def test_a_parent_retired_end_goes_back_to_todo_and_its_reruns_are_bounded(
+        tmp_path, ckpt, slurm):
+    """A driver whose run ends failed by ParentRetired (the fake driver's
+    parent-retired mode) returns the queue file to todo/, not done/. A run
+    the store does not find superseded counts toward the limit, so the store
+    refuses its third rerun."""
+    ids = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-pret",
+                         driver_args=["--fake-mode", "parent-retired"])
+    rid = ids[0]
+    for job in ("871", "872", "873"):
+        w = _worker("B7-pret", job=job)
+        assert w.run() == 0
+        assert [(r["outcome"], r["to"]) for r in w.records] == [("parent_retired", "todo")]
+        m = store.read_manifest(rid)
+        assert launcher.parent_retired_end(m)
+    assert len(store._resubmissions(m)) == 2
+    replans = [h["reason"] for h in m["history"] if h["status"] == "planned"][1:]
+    assert [r.split(": ", 1)[0] for r in replans] == ["planned again after failed (parent "
+                                                      "checkpoint retired during the run"] * 2
+    assert all("reruns it on its parent's new attempt" in r for r in replans)
+    w = _worker("B7-pret", job="874")
+    assert w.run() == 0
+    assert [(r["outcome"], r["to"]) for r in w.records] == []
+    rec = json.loads((launcher.done_dir() / f"{rid}.json").read_text())
+    assert rec["outcome"] == "refused" and "resubmitted 2 times" in rec["history"][-1]["why"]
+
+
+def test_a_set_aside_that_stopped_part_way_names_the_fresh_plan(tmp_path, slurm,
+                                                                monkeypatch):
+    """After a set-aside the store refuses a continuation (FreshStartRequired)
+    and, while the resume file is still in place, a fresh start too. pm
+    launch and a stray link refuse and name the fresh plan, which finishes
+    the set-aside; the next link starts fresh."""
+    tp = _tranche(tmp_path, [_training(extra=["--transient_fail_at", "3"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    assert _link(slurm, monkeypatch, batch) != 0             # u3 fails
+    launcher.rerun(RID, "bad initialisation (test)", fresh=True, out=_quiet)
+    m = store.read_manifest(RID)
+    (moved,) = m["history"][-1]["set_aside"]
+    os.rename(moved["to"], moved["from"])                    # as if the rename never ran
+    m["history"][-1]["set_aside"] = []
+    store.atomic_write_json(store.manifest_path(RID), m)
+    resume = launcher.resume_path(RID)
+    assert resume.exists()
+    half = launcher.unfinished_set_aside(RID, store.read_manifest(RID))
+    assert half and f"`pm plan --rerun {RID} --fresh --reason TEXT`" in half
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n
+    assert any("the set-aside stopped part way" in ln for ln in lines), lines
+    starts = len([e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"])
+    assert _link(slurm, monkeypatch, batch) == 4             # a stray link: refused
+    end = launcher.chain_events(RID)[-1]
+    assert end["outcome"] == "refused" and "stopped part way" in end["note"]
+    assert len([e for e in launcher.chain_events(RID)
+                if e["event"] == "trainer_start"]) == starts
+    launcher.rerun(RID, "finish the set-aside (test)", fresh=True, out=_quiet)
+    assert not resume.exists()
+    rc, lines = _launch(tp)
+    assert len(slurm.sbatches()) == n + 1, lines
+    assert _link(slurm, monkeypatch, batch) == 0             # fresh: u1-u2, LINK_DONE
+    start = [e for e in launcher.chain_events(RID) if e["event"] == "trainer_start"][-1]
+    assert start["mode"] == "fresh" and "--continue_from" not in start["argv"]
