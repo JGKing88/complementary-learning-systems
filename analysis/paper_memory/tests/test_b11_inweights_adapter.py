@@ -377,15 +377,13 @@ def test_the_ppo_updates_move_the_policy_and_value_and_ewc_penalises_after_a_blo
 
 def test_ppo_knobs_reach_the_update(model):
     spec = spec_for("ppo-naive", args=["--ppo-lr", "3e-4", "--ppo-epochs", "2",
-                                       "--freeze-spread", "--init-log-kappa", "1.0",
-                                       "--epsilon", "1.0"])
+                                       "--init-log-kappa", "1.0", "--epsilon", "1.0"])
     assert spec["ppo"]["lr"] == 3e-4 and spec["ppo"]["ppo_epochs"] == 2
     assert spec["shaping"]["gamma"] == 0.99 and spec["shaping"]["gae_lambda"] == 0.95
+    assert spec["freeze_spread"] is False and spec["ppo"]["lr_warmup_updates"] == 0
     ad = adapter_for(model, spec)
     polar = ad.policy.polar_head
-    spread = [p for m in (polar.log_kappa_head, polar.speed_nu_head) if m is not None
-              for p in m.parameters()]
-    assert spread and not any(p.requires_grad for p in spread)
+    assert float(polar.log_kappa_head.bias.detach()) == 1.0
     assert ad.learner.optimizer.param_groups[0]["lr"] == 3e-4
     seen = []
     ad.learner.learn = lambda b, k: seen.append(b) or False
@@ -395,6 +393,142 @@ def test_ppo_knobs_reach_the_update(model):
     # epsilon 1: every action is a random unit step, none scored by the surrogate
     assert float(seen[0].policy_action_mask.sum()) == 0.0
     assert np.allclose(seen[0].move_actions[0].norm(dim=-1).numpy(), 1.0, atol=1e-6)
+
+
+def test_freeze_spread_means_what_freeze_log_std_means_in_the_trainer():
+    """train_navigate's freeze_log_std stops the spread's global parameters
+    and leaves a state-dependent head learning. The contract's parents have
+    a state-dependent spread, where the flag would do nothing, so it is
+    refused there; a global spread freezes as the trainer freezes it."""
+    from hopfield_nav.evaluation.checkpoint_io import load_agent
+
+    with pytest.raises(P.ProtocolError, match="does nothing here"):
+        spec_for("ppo-naive", args=["--freeze-spread"])
+    head_cfg = small_cfg()
+    assert head_cfg.agent.state_dependent_std and not head_cfg.agent.freeze_log_std
+    ad = adapter_for(small_model(), spec_for("ppo-naive", cfg=head_cfg))
+    heads = [p for m in (ad.policy.polar_head.log_kappa_head,
+                         ad.policy.polar_head.speed_nu_head) if m is not None
+             for p in m.parameters()]
+    assert heads and all(p.requires_grad for p in heads)
+    cfg = small_cfg()
+    cfg.agent = dataclasses.replace(cfg.agent, state_dependent_std=False)
+    torch.manual_seed(0)
+    m = IW.InWeightsModel(cfg=cfg, agent=load_agent(cfg, None, 0, torch.device("cpu")),
+                          device="cpu", raw_config=dataclasses.asdict(cfg),
+                          checkpoint="fake")
+    for flag, frozen in (("--freeze-spread", True), ("--no-freeze-spread", False)):
+        spec = spec_for("ppo-naive", cfg=cfg, args=[flag])
+        assert spec["freeze_spread"] is frozen
+        polar = adapter_for(m, spec).policy.polar_head
+        globals_ = [p for p in (polar.log_kappa, polar.speed_nu) if p is not None]
+        assert globals_ and all(p.requires_grad is not frozen for p in globals_)
+    # with no flag the learner keeps the parent's own setting
+    cfg.agent = dataclasses.replace(cfg.agent, freeze_log_std=True)
+    assert spec_for("ppo-naive", cfg=cfg)["freeze_spread"] is True
+
+
+def _ppo_tuning_id(token: str, g: str, arm: str = "noxi", seed: int = 9001,
+                   sched: str = "10x100") -> str:
+    return f"smoke--T2-iw-{token}-pre-{arm}-s42@final--{sched}--p{seed}--g{g}"
+
+
+def test_the_ppo_grid_is_registered_one_knob_at_a_time_around_agenthash():
+    from analysis.paper_memory.ppo_grid import ofat
+
+    grid = IW.load_ppo_grid()
+    assert grid["name"] == "iw_ppo_grid_v1" and grid["configs"] == ofat(grid["axes"])
+    c00 = grid["configs"][0]
+    assert c00["id"] == "c00" and c00["axis"] is None
+    assert {k: c00["values"][k] for k in IW.PPO_GRID_KNOBS} == {
+        k: IW.AGENTHASH_PPO[k] for k in IW.PPO_GRID_KNOBS}
+    assert c00["values"]["epsilon"] == 0.0 and c00["values"]["init_log_kappa"] is None
+    held = {k: h["value"] for k, h in grid["held"].items()}
+    for k in ("n_minibatches", "max_grad_norm", "target_kl"):
+        assert held[k] == IW.AGENTHASH_PPO[k]
+    assert held["lr_warmup_updates"] == 0
+    # one axis at a time: every other configuration moves exactly one knob
+    for c in grid["configs"][1:]:
+        moved = [k for k in c["values"] if c["values"][k] != c00["values"][k]]
+        assert moved == [c["axis"]], c
+    lr = {c["values"]["lr"] for c in grid["configs"] if c["axis"] == "lr"}
+    assert lr == {3e-5, 3e-4}
+    assert "n_minibatches" not in {a["knob"] for a in grid["axes"]}
+    assert 11 <= len(grid["configs"]) <= 14
+
+
+@pytest.mark.parametrize("token", ["ppo-naive", "ppo-ewc"])
+def test_every_ppo_tuning_id_the_grid_makes_validates(token):
+    cfg = dataclasses.asdict(small_cfg())
+    grid = IW.load_ppo_grid()
+    seen = set()
+    for i, c in enumerate(grid["configs"]):
+        for seed in (9001, 9002):
+            for sched in ("10x100", "10x200"):
+                rid = _ppo_tuning_id(token, f"{i:02d}", seed=seed, sched=sched)
+                assert store.parse_run_id(rid).grid == f"{i:02d}"
+                s = IW.learner_spec(rid, cfg, protocol_seed=seed, n_arenas=10,
+                                    parent_name=("pre",))
+                assert s["grid"]["config_id"] == c["id"] and s["grid_point"] == i
+                assert s["grid"]["name"] == "iw_ppo_grid_v1"
+                assert s["grid"]["sha256"] == store.file_sha256(IW.PPO_GRID_PATH)
+                assert s["method_seed"] == seed
+                for k in IW.PPO_GRID_KNOBS:
+                    assert s["ppo"][k] == c["values"][k]
+                assert s["epsilon"] == c["values"]["epsilon"]
+                assert s["epsilon_anneal_episodes"] == (
+                    200 if c["values"]["epsilon"] > 0 else 0)
+                assert s["init_log_kappa"] == c["values"]["init_log_kappa"]
+                if token == "ppo-ewc":
+                    assert s["method_args"]["lam"] == 100.0
+                else:
+                    assert s["method_args"] == {}
+                seen.add(json.dumps({k: v for k, v in s.items() if k != "method_seed"},
+                                    sort_keys=True, default=str))
+        # a final run names the same configuration by its id
+        s = IW.learner_spec(f"smoke--T2-iw-{token}-pre-noxi-s42@final--3x2--p0", cfg,
+                            protocol_seed=0, n_arenas=3, parent_name=("pre",),
+                            driver_args=["--grid-config", c["id"]])
+        assert s["grid_point"] == i
+    # no two configurations make the same learner
+    assert len(seen) == len(grid["configs"])
+
+
+@pytest.mark.parametrize("rid,args,match", [
+    # a cloning index past the PPO grid's end
+    (_ppo_tuning_id("ppo-naive", "23"), [], "holds 13"),
+    (_ppo_tuning_id("ppo-ewc", "13"), [], "holds 13"),
+    # a cloning configuration's id on a PPO run, and the reverse
+    ("smoke--T2-iw-ppo-ewc-pre-noxi-s42@final--3x2--p0", ["--grid-config", "C_ewc_lam100"],
+     "0 configurations of iw_ppo_grid_v1"),
+    ("smoke--T2-iw-ewc-pre-noxi-s42@final--3x2--p0", ["--grid-config", "c03"],
+     "0 configurations of inweights_methods_grid_v2"),
+    # a PPO index on a cloning run lands on another method's configuration
+    ("smoke--T2-iw-ewc-pre-noxi-s42@final--10x100--p9001--g03", [], "is 'naive'"),
+    # an index and an id that disagree
+    (_ppo_tuning_id("ppo-naive", "03"), ["--grid-config", "c04"], "but --g03 is c03"),
+    # a grid run takes every knob from its configuration
+    (_ppo_tuning_id("ppo-naive", "00"), ["--ppo-lr", "3e-4"], "takes its knobs"),
+    (_ppo_tuning_id("ppo-ewc", "00"), ["--method-args", "lam=10"], "takes its knobs"),
+    (_ppo_tuning_id("ppo-naive", "00"), ["--epsilon", "0.1"], "takes its knobs"),
+    # a paper run of a PPO learner must name its configuration
+    ("T2-iw-ppo-naive-pre-noxi-s42@final--10x200--p1", [], "names its configuration"),
+])
+def test_a_crossed_ppo_or_cloning_id_is_refused(rid, args, match):
+    cfg = dataclasses.asdict(small_cfg())
+    seed = store.parse_run_id(rid).protocol_seed
+    with pytest.raises(P.ProtocolError, match=match):
+        IW.learner_spec(rid, cfg, protocol_seed=seed, n_arenas=10, parent_name=("pre",),
+                        driver_args=args)
+
+
+def test_a_ppo_grid_whose_configs_drift_from_its_axes_is_refused(tmp_path):
+    grid = json.loads(IW.PPO_GRID_PATH.read_text())
+    grid["configs"][1]["values"]["lr"] = 5e-4
+    f = tmp_path / "g.json"
+    f.write_text(json.dumps(grid))
+    with pytest.raises(P.ProtocolError, match="one-at-a-time expansion"):
+        IW.load_ppo_grid(f)
 
 
 AGENTHASH_RUN = Path("/orcd/pool/003/jackking/cls_runs/agent_ckpts/"
@@ -642,6 +776,11 @@ def test_the_spec_names_the_grid_version_point_and_method(model):
     p = spec_for("ppo-ewc", args=["--method-args", "lam=10"])
     assert p["method"] == "online_ewc" and p["method_args"]["lam"] == 10.0
     assert p["method_args"]["fisher"] == "true" and p["grid"] is None
+    g = spec_for("ppo-ewc", args=["--grid-config", "c03"])
+    assert g["grid"]["config_id"] == "c03" and g["grid_point"] == 3
+    assert g["ppo"]["ppo_epochs"] == 5 and g["method_args"]["lam"] == 100.0
+    d = IW.describe_model(dataclasses.asdict(model.cfg), "x.pt", g)
+    assert d["config_keys"]["grid_point"] == 3
 
 
 @pytest.mark.parametrize("rid_token,args,match", [
@@ -650,7 +789,7 @@ def test_the_spec_names_the_grid_version_point_and_method(model):
     ("naive", ["--grid-config", "R_none", "--ppo-lr", "1e-4"], "PPO knob"),
     ("ewc", ["--grid-config", "J_hnet_b10000"], "not ported"),
     ("ppo-naive", ["--method-args", "lam=1"], "method-args for ppo-naive"),
-    ("ppo-ewc", ["--grid-config", "C_ewc_lam100"], "cloning grid"),
+    ("ppo-ewc", ["--grid-config", "C_ewc_lam100"], "0 configurations of iw_ppo_grid"),
     ("naive", ["--grid-config", "R_none", "--bogus"], "not this driver's flags"),
 ])
 def test_the_spec_refuses_what_the_run_id_does_not_say(rid_token, args, match):
@@ -775,6 +914,18 @@ def test_a_smoke_ppo_run_and_a_wrong_model_through_iw_run(monkeypatch):
     fields = IW.plan_fields(rid, **args)
     assert fields["contract_kind"] is None and fields["method"] == "ppo-ewc"
     assert fields["config"]["learner"] == "ppo"
+    # a PPO tuning id plans its grid configuration; two configurations differ
+    mint_fake_testset(42, "tune", 9001, 10)
+    contract.register_testsets(42)
+    hashes = set()
+    for g in ("05", "06"):
+        tune = f"smoke--T2-iw-ppo-ewc-pre-noxi-s42@final--10x100--p9001--g{g}"
+        f = IW.plan_fields(tune, pretraining=pretraining(PAPER), stream=42,
+                           protocol_seed=9001, n_arenas=10, episodes=100)
+        assert f["config"]["grid_point"] == int(g)
+        assert f["config"]["learner_config"]["grid"]["config_id"] == f"c{g}"
+        hashes.add(store.config_hash(f["config"]))
+    assert len(hashes) == 2
     wrong = small_model(raw_config=parent_config(PAPER), checkpoint="/elsewhere.pt")
     with pytest.raises(P.ProtocolError, match="not .*the file"):
         IW.iw_run(rid, model=wrong, **args)
