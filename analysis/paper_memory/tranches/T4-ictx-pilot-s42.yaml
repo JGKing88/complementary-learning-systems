@@ -8,13 +8,16 @@
 #
 # Stops: the trainer's --stop_at_gate_n 10 ends the run complete (TRAINING_DONE)
 # once the curriculum gate has held at 10 arenas for a full window of 200
-# lifetimes; --stop_at_last_step_target ends it at 160M env steps, which
-# B13's rates put at about 40 to 45 h of training (runbook §0.2). Nothing in
-# the trainer or the launcher stops at 48 h of wall time: if the pilot has
-# done neither by then, a person scancels its live link (pm-<run id>); the
-# link reads that as no time limit and submits no next link, and the run
-# stays running at its resume point, so its step-target checkpoints can
-# still be tested (an @final cannot, since no navigate_final.pt is written).
+# lifetimes (about 85 min of training at 10 arenas, after the gate first
+# reaches 10); --stop_at_last_step_target ends it at 160M env steps, which
+# B13's rates put at about 40 to 45 h of training (runbook §0.2). The plan's
+# "48 hours" reads as 48 h of training, not wall time with queue waits
+# between links (runbook §0.4, 12-04), so the 160M cap comes first and no
+# person needs to stop the pilot. If a person does stop it (scancel of the
+# live link, pm-<run id>), the link reads that as no time limit and submits
+# no next link, and the run stays running at its resume point, so its
+# step-target checkpoints can still be tested (an @final cannot, since no
+# navigate_final.pt is written).
 #
 # Flags: B13's pilot command (smoke/pm_build/B13/pilot_cmd.sh) with the
 # store's stream file for seed 42, without the flags the launcher sets for
@@ -32,7 +35,7 @@ note: T4 pilot, hidden 512 and 2048, with xi, seed 42 (runbook 4.4 runs step 1)
 runs:
   - training: T4-ictx-gru512-pilot-xi-s42
     contract_kind: ictx-train
-    note: pilot at hidden 512; stops at gate 10, 160M, or a person's scancel at 48 h
+    note: pilot at hidden 512; stops at gate 10 or at 160M env steps
     args: >-
       --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
       --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
@@ -62,7 +65,7 @@ runs:
       --seed 42 --print_every 1
   - training: T4-ictx-gru2048-pilot-xi-s42
     contract_kind: ictx-train
-    note: pilot at hidden 2048, accumulation 2; stops at gate 10, 160M, or a person's scancel at 48 h
+    note: pilot at hidden 2048, accumulation 2; stops at gate 10 or at 160M env steps
     env:
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     args: >-
