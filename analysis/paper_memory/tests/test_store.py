@@ -4135,3 +4135,33 @@ def test_a_superseded_run_with_a_subdirectory_is_planned_again(tmp_path):
     assert "traces" in m["history"][-2]["results_set_aside"]["files"]
     assert (aside / "traces" / "deep" / "a.npz").read_bytes() == b"trace"
     assert not (d / "traces").exists() and store.writable_paths(aside) == []
+
+
+def test_the_move_to_complete_reads_the_parent_again_after_a_hiccup(monkeypatch, tmp_path):
+    """Round 12 item 3c: a failed read of the parent's manifest at the move
+    to complete is tried again (PARENT_READ_RETRY_S), so one NFS hiccup at
+    the very end does not fail a finished run. A read that keeps failing is
+    still a StoreError, and the run is left running."""
+    import sys
+    f, rid16, fields = _native_with_16m(tmp_path)
+    store.write_record(rid16, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(rid16, store.PER_UPDATE, synthetic_per_update(10, 100))
+    monkeypatch.setattr(store, "PARENT_READ_RETRY_S", (0.0, 0.0, 0.0))
+    real, fails = store.read_manifest, {"left": 4}
+
+    def flaky(run):
+        if sys._getframe(1).f_code.co_name == "_parent_record_gone" and fails["left"]:
+            fails["left"] -= 1
+            raise OSError(116, "Stale file handle")
+        return real(run)
+
+    monkeypatch.setattr(store, "read_manifest", flaky)
+    before = real(rid16)
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"its parent {NATIVE}'s manifest cannot be read ([Errno 116] Stale file handle; "
+            "tried 4 times)")):
+        store.set_status(rid16, "complete")
+    assert real(rid16) == before
+    fails["left"] = 3
+    assert store.set_status(rid16, "complete")["status"] == "complete"
+    assert fails["left"] == 0

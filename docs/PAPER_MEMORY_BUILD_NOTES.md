@@ -351,7 +351,9 @@ decision for Jack):
   complete. Its move to complete re-checks the parent's record; on a change
   it ends failed with the reason "parent checkpoint retired during the run:
   ..." and raises `store.ParentRetired`. B6's `_stop` finds it failed and
-  leaves it.
+  leaves it. A failed read of the parent's manifest there is tried 4 times
+  (waits 0.5, 1 and 2 s, `store.PARENT_READ_RETRY_S`) before it is a
+  StoreError, so one NFS hiccup does not fail a finished run (round 12).
 - A fresh plan is final: until a start follows a set-aside, a move to
   running from a resume point raises `store.FreshStartRequired` (a
   `RunBusy`, nothing changed), and a start without one whose resume point
