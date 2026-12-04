@@ -1366,6 +1366,12 @@ def train_navigate(
     Exactly one of the two, or neither. See `training/resume.py` for why they
     are different operations rather than two spellings of one.
     """
+    # B16: a PPO lifetime run on a GPU too small for its width and minibatch
+    # count stops here, before it claims a store run or loads anything.
+    _guard = lifetime_ppo.check_gpu_memory(
+        cfg, stages, torch.device(cfg.device if torch.cuda.is_available() else "cpu"))
+    if _guard:
+        print(_guard, flush=True)
     # --pm_run_dir: claim the run before anything can fail, so a second job
     # started while another trains the run stops with RunBusy (main leaves
     # the manifest alone) instead of failing the live run.

@@ -749,9 +749,9 @@ def select(grid: dict, scores: dict, ids=None) -> str:
     ``scores[id]`` holds ``acc`` (ACC at 10 arenas), ``p`` (P), ``success``
     and ``pin`` (``training_scores``), each averaged as the grid's selection
     says. The ids within the margin of the best ACC tie; among them those
-    within the margin of the best P; among them the highest success; among
-    them the lowest pin; then the center if it is left; then the lowest id
-    as a string. Success and pin compare exactly, with no margin.
+    within the margin of the best P; among them those within the margin of
+    the best success; among them the lowest pin, compared exactly; then the
+    center if it is left; then the lowest id as a string.
     """
     ids = sorted(scores if ids is None else ids)
     if not ids:
@@ -765,11 +765,9 @@ def select(grid: dict, scores: dict, ids=None) -> str:
                 raise GridError(f"configuration {i}: {k} = {v!r} is not a finite number")
     m = float(grid["selection"]["margin"])
     tied = list(ids)
-    for k in ("acc", "p"):
+    for k in ("acc", "p", "success"):
         best = max(scores[i][k] for i in tied)
         tied = [i for i in tied if scores[i][k] >= best - m - _EPS]
-    best = max(scores[i]["success"] for i in tied)
-    tied = [i for i in tied if scores[i]["success"] == best]
     low = min(scores[i]["pin"] for i in tied)
     tied = [i for i in tied if scores[i]["pin"] == low]
     center = grid["configs"][0]["id"]
