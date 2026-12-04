@@ -2212,16 +2212,18 @@ def _read_claim_file(path: Path) -> dict:
 
 
 @contextlib.contextmanager
-def _start_claim(d: Path, what: str):
+def _start_claim(d: Path, what: str, role: str = "plan"):
     """Hold run directory ``d``'s start claim for the block: the O_EXCL file
     a link's ``TrainingHook.claim`` takes, through that same method, so a
     link that starts meanwhile is RunBusy and leaves the manifest alone. A
     live writer's claim, or a running heartbeat of a writer that may be
     live, is RunBusy here too, with ``what`` said; a dead writer's claim is
-    taken over. Yields the hook (its ``_claim_why`` says whose claim it took
-    over, if any) and releases the claim after."""
+    taken over. ``role`` (CLAIM_ROLES) says in the claim file what holds
+    it: a fresh plan, or a contract re-stamp. Yields the hook (its
+    ``_claim_why`` says whose claim it took over, if any) and releases the
+    claim after."""
     hook = TrainingHook(d)
-    hook.claim_role = "plan"
+    hook.claim_role = role
     try:
         hook.claim()
     except RunBusy as exc:
@@ -3556,10 +3558,11 @@ def _describe(rec: Mapping) -> str:
 
 
 # What a start claim's holder was doing (the claim file's ``role``): a link
-# starting a training (``TrainingHook.claim``), or a fresh plan setting the
-# resume point aside (``_start_claim``). A claim written before round 13 has
-# no role.
-CLAIM_ROLES = ("start", "plan")
+# starting a training (``TrainingHook.claim``), a fresh plan setting the
+# resume point aside (``_start_claim``), or a contract re-stamp of a run
+# that is not complete (``reinstall_contract``, round 14). A claim written
+# before round 13 has no role.
+CLAIM_ROLES = ("start", "plan", "restamp")
 
 
 def _claim_taken_why(rec: Mapping, why: str) -> str:
@@ -3572,6 +3575,9 @@ def _claim_taken_why(rec: Mapping, why: str) -> str:
     if role == "plan":
         return (f"{_describe(rec)} held the start claim for a fresh plan and ended "
                 f"before it let the claim go ({why})")
+    if role == "restamp":
+        return (f"{_describe(rec)} held the start claim for a contract re-stamp and "
+                f"ended before it let the claim go ({why})")
     return f"{_describe(rec)} held the start claim and ended without letting it go ({why})"
 
 
@@ -4716,6 +4722,52 @@ def _revalidate(run_ids: list[str]) -> list[dict]:
     return out
 
 
+def _queue_claims() -> list[str]:
+    """The launcher's claimed queue files under the store, as paths below
+    ``queue/claimed/`` (B7's layout: ``queue/claimed/<job>/<run_id>.json``,
+    a worker's claim on a run it may start). A path check only: the store
+    does not import the launcher."""
+    base = paths.queue_dir() / "claimed"
+    if not base.is_dir():
+        return []
+    return sorted(p.relative_to(base).as_posix() for p in base.glob("*/*.json"))
+
+
+def _restamp(d: Path, row: Mapping, before: Mapping, entry: Mapping,
+             hook: "TrainingHook | None" = None) -> str | None:
+    """Re-stamp run directory ``d`` (``reinstall_contract``'s ``row``,
+    checked as manifest ``before``) under contract ``entry["new"]``; None
+    when written, else why it was skipped. The manifest is read again and
+    written from that read, so a write made since the check (a verdict) is
+    kept; a run whose status, config or contract changed since is skipped,
+    and so is one whose start claim ``hook`` (held for a run that is not
+    complete) is no longer this call's."""
+    try:
+        now = read_manifest(d)
+    except (StoreError, ValueError, OSError) as exc:
+        return f"its manifest cannot be read now ({exc})"
+    changed = [k for k in ("status", "config_hash", "contract")
+               if now.get(k) != before.get(k)]
+    if changed:
+        return f"its {', '.join(changed)} changed since the check; run the reinstall again"
+    if hook is not None and not hook._holds_claim():
+        return (f"its start claim {hook.claim_path} is no longer this process's; run the "
+                "reinstall again")
+    new = entry["new"]
+    now["contract"] = dict(now["contract"], sha256=new)
+    stamp = {"from": row["from"], "to": new, "reason": entry["reason"], "by": entry["by"],
+             "time": entry["time"], "retired_to": entry["retired_to"]}
+    if hook is not None and hook._claim_why:
+        stamp["start_claim_taken_over"] = hook._claim_why
+    now["history"].append({
+        "status": now["status"], "time": entry["time"], "job": None, "env_steps": None,
+        "reason": (f"contract reinstalled: it passes the validator's checks of contract "
+                   f"{new}, so it is re-stamped from {row['from']}: {entry['reason']}"),
+        "contract_restamped": stamp})
+    write_into_run(d, MANIFEST, lambda p: atomic_write_json(p, now))
+    return None
+
+
 def reinstall_contract(reason: str, apply: bool = False) -> dict:
     """Install the tree's contract in a store that holds another one, and
     re-stamp the runs it still covers (`pm contract reinstall --reason TEXT
@@ -4741,7 +4793,13 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
        it again (``write_into_run``), as the validator's write does. Each
        manifest is read again just before its write and written from that
        read, so a write made since (a verdict) is kept; a run whose status,
-       config or contract changed since the check is skipped and reported.
+       config or contract changed since the check is skipped and reported
+       (``_restamp``). A run that is not complete may start, so its
+       re-stamp holds its start claim (``_start_claim``, role
+       ``restamp``): a training's link that starts meanwhile is RunBusy,
+       and a start that holds the claim first wins, its run skipped. A
+       protocol driver's move to running takes no start claim, which is
+       why --apply also waits for the launcher's workers (below).
        A run that fails is left as it is and listed as needing a rerun
        under the new contract (runbook §0.4, 12-02: a run made under the
        draft is rerun if a value it used changes).
@@ -4753,8 +4811,14 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
     d. The index is rebuilt (with the smoke and regression runs if the old
        index held them), after the verdicts.
 
-    Refused with ``apply`` (StoreError, nothing written) while any run is
-    running, since its trainer or driver writes its manifest. Running it
+    Stop every worker first. Refused with ``apply`` (StoreError, nothing
+    written) while any run is running, since its trainer or driver writes
+    its manifest, and while the launcher's queue under the store holds a
+    claimed run (``queue/claimed/<job>/<run_id>.json``, ``_queue_claims``;
+    the report's ``queue_claimed``), since its worker may start it at any
+    moment. Both checks are snapshots; the start claim covers a training
+    link that starts after them, but not a protocol driver that a worker
+    starts, hence the first rule. Running it
     again after a part-way apply finishes the job: a contract already
     installed is not moved, and runs already re-stamped are not touched.
     An unreadable manifest is reported and left alone.
@@ -4807,6 +4871,7 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
         else:
             report["restamped"].append(row)
             checked[m["run_id"]] = m
+    report["queue_claimed"] = _queue_claims()
     if not apply:
         return report
     if report["running"]:
@@ -4814,38 +4879,41 @@ def reinstall_contract(reason: str, apply: bool = False) -> dict:
                          f"({[r['run_id'] for r in report['running']][:5]}); their "
                          "trainers write their manifests, so reinstall --apply waits until "
                          "none is. Nothing was written")
+    if report["queue_claimed"]:
+        raise StoreError(f"the launcher's queue holds {len(report['queue_claimed'])} claimed "
+                         f"run(s) ({report['queue_claimed'][:5]}) under "
+                         f"{paths.queue_dir() / 'claimed'}: a worker may start one at any "
+                         "moment, so reinstall --apply waits until every worker has stopped "
+                         "and returned its claims. Nothing was written")
     for src, dst in moves:
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         os.rename(src, dst)
     contract.install()                  # writes only what is missing or not the tree's
-    t = now_iso()
-    who = _who()
+    entry = {"time": now_iso(), "by": _who(), "new": new, "reason": reason,
+             "retired_to": None if retired_dir is None else str(retired_dir)}
     done = []
     for row in report["restamped"]:
         d = paths.run_dir(row["run_id"])
         before = checked[row["run_id"]]
         try:
-            now = read_manifest(d)
-        except (StoreError, ValueError, OSError) as exc:
-            report["skipped"].append({**row, "why": f"its manifest cannot be read now ({exc})"})
-            continue
-        changed = [k for k in ("status", "config_hash", "contract")
-                   if now.get(k) != before.get(k)]
-        if changed:
-            report["skipped"].append({**row, "why": f"its {', '.join(changed)} changed since "
-                                      "the check; run the reinstall again"})
-            continue
-        now["contract"] = dict(now["contract"], sha256=new)
-        now["history"].append({
-            "status": now["status"], "time": t, "job": None, "env_steps": None,
-            "reason": (f"contract reinstalled: it passes the validator's checks of "
-                       f"contract {new}, so it is re-stamped from {row['from']}: {reason}"),
-            "contract_restamped": {"from": row["from"], "to": new, "reason": reason,
-                                   "by": who, "time": t,
-                                   "retired_to": None if retired_dir is None
-                                   else str(retired_dir)}})
-        write_into_run(d, MANIFEST, lambda p, m=now: atomic_write_json(p, m))
-        done.append(row)
+            if before["status"] == "complete":
+                why = _restamp(d, row, before, entry)
+            else:
+                # A run that is not complete may start: hold its start claim,
+                # so a link that starts meanwhile is RunBusy and the re-stamp
+                # never writes back the planned manifest over its move.
+                with _start_claim(d, "a contract re-stamp waits until no link is starting",
+                                  role="restamp") as hook:
+                    why = _restamp(d, row, before, entry, hook)
+        except RunBusy as exc:
+            why = (f"a start holds its start claim, so it is left as it is; run the "
+                   f"reinstall again once no start is under way ({exc})")
+        except StoreError as exc:
+            why = f"its start claim could not be taken, so it is left as it is ({exc})"
+        if why is None:
+            done.append(row)
+        else:
+            report["skipped"].append({**row, "why": why})
     report["restamped"] = done
     report["validated"] = _revalidate(
         [r["run_id"] for r in [*done, *report["reruns"]]] + stale_verdicts)
