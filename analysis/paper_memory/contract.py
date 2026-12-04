@@ -724,11 +724,15 @@ def _check_serves(spec: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
     return out
 
 
-def _check_pretraining(pre: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
+def _check_pretraining(pre: Mapping, cfg: Mapping, kind: str,
+                       kept: Mapping[str, str] | None = None) -> list[Mismatch]:
     """A training forked from a pretraining names its file (``config_key``,
     an absolute path to ``file``) and that file's sha256 (``sha256_key``);
     the file must have it. The store ties the file to the pretraining's own
-    record (``store._decode_parent_problems``)."""
+    record (``store._decode_parent_problems``). ``kept`` maps a file the
+    pretraining has since retired (its path, symlinks resolved) to where it
+    is kept now (``store._kept_files``, for a superseded run): that file is
+    read instead."""
     group = f"pretraining ({kind})"
     key, skey, name = pre["config_key"], pre["sha256_key"], pre["file"]
     want = f"the absolute path of a {pre['kind']} training's {name}"
@@ -740,19 +744,22 @@ def _check_pretraining(pre: Mapping, cfg: Mapping, kind: str) -> list[Mismatch]:
                 and os.path.basename(got) == name):
             out.append(Mismatch(group, path, want, got))
             continue
-        sha = _cached_sha256(got)
+        where = (kept or {}).get(os.path.realpath(got), got)
+        sha = _cached_sha256(where)
+        at = "" if where == got else f" (retired, kept at {where})"
         for spath, recorded in shas:
             if not (isinstance(recorded, str) and len(recorded) == 64):
                 out.append(Mismatch(group, spath, f"the sha256 of {got}", recorded))
             elif sha != recorded:
                 out.append(Mismatch(group, spath, recorded, sha, note=(
-                    f"{path} = {got!r} is not a readable file" if sha is None else
-                    f"{path} = {got!r} has sha256 {sha}, not {recorded}, which "
+                    f"{path} = {got!r}{at} is not a readable file" if sha is None else
+                    f"{path} = {got!r}{at} has sha256 {sha}, not {recorded}, which "
                     f"{spath} names")))
     return out
 
 
-def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[Mismatch]:
+def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping,
+                         kept: Mapping[str, str] | None = None) -> list[Mismatch]:
     spec = c["kinds"][kind]
     out = []
     if "arms" in spec and arm not in spec["arms"]:
@@ -769,7 +776,7 @@ def _training_mismatches(c: Mapping, kind: str, arm: str, cfg: Mapping) -> list[
     if "serves_seeds" in spec:
         out += _check_serves(spec, full, kind)
     if "pretraining" in spec:
-        out += _check_pretraining(spec["pretraining"], full, kind)
+        out += _check_pretraining(spec["pretraining"], full, kind, kept)
     out += _check_arenas(c["environment"]["arenas"], full)
     if spec.get("budget", True) is not False:
         out += _check_budget(c["budget"], full)
@@ -813,7 +820,7 @@ def _check_testset_file(td: Mapping, entry: Mapping, sha: str,
 
 
 def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
-                    cfg: Mapping) -> list[Mismatch]:
+                    cfg: Mapping, kept: Mapping[str, str] | None = None) -> list[Mismatch]:
     ev = c["evaluation"]
     out = _check_keys("evaluation", ev["protocol"], cfg)
     if model == "agenthash":
@@ -871,7 +878,7 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
         out += _model_groups(c, model, arm, tc, returns=(learner == "ppo"),
                              learner=c["models"][model]["trained_by"])
     elif tk in train_kinds:
-        out += _training_mismatches(c, tk, arm, tc)
+        out += _training_mismatches(c, tk, arm, tc, kept)
         tspec = c["kinds"][tk]
         if learner == "ppo" and not tspec["returns"]:
             out += _check_fields("ppo_returns", c["ppo_returns"]["config"],
@@ -895,8 +902,10 @@ def model_mismatches(model: str, arm: str, config: Any) -> list[Mismatch]:
                          learner=c["models"][model].get("trained_by"))
 
 
-def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:
-    """Every way ``config`` breaks the contract for ``kind`` and ``arm``."""
+def mismatches(kind: str, arm: str, config: Any, *,
+               kept: Mapping[str, str] | None = None) -> list[Mismatch]:
+    """Every way ``config`` breaks the contract for ``kind`` and ``arm``.
+    ``kept``: see ``_check_pretraining``."""
     c = load()
     if kind not in c["kinds"]:
         raise ContractError([f"unknown kind {kind!r}; the contract's kinds are "
@@ -908,11 +917,12 @@ def mismatches(kind: str, arm: str, config: Any) -> list[Mismatch]:
                              f"{c['models'][model]['arms']}"])
     cfg = _as_mapping(config)
     if spec["stage"] == "train":
-        return _training_mismatches(c, kind, arm, cfg)
-    return _check_protocol(c, kind, model, arm, cfg)
+        return _training_mismatches(c, kind, arm, cfg, kept)
+    return _check_protocol(c, kind, model, arm, cfg, kept)
 
 
-def check(kind: str, arm: str, config: Any, run_model: str) -> str:
+def check(kind: str, arm: str, config: Any, run_model: str, *,
+          kept: Mapping[str, str] | None = None) -> str:
     """Raise ContractError listing every mismatch; return the contract's sha256.
 
     ``run_model`` is the model the run id names (``store.model_family``: the
@@ -922,6 +932,8 @@ def check(kind: str, arm: str, config: Any, run_model: str) -> str:
     Also refuses if the store's installed copy exists and differs from the
     frozen file. A store without one is reported by ``verify`` and
     ``store.validate``, not here, so a trainer's unit tests need no store.
+    ``kept``: the store's map of retired files to where they are kept, for
+    a superseded run (``_check_pretraining``).
     """
     sha = sha256()
     inst = installed_path()
@@ -930,7 +942,7 @@ def check(kind: str, arm: str, config: Any, run_model: str) -> str:
     if kind in kinds and kinds[kind]["model"] != run_model:
         problems.append(f"kind {kind} is a {kinds[kind]['model']} kind, but the "
                         f"run id names model {run_model}")
-    problems += [str(m) for m in mismatches(kind, arm, config)]
+    problems += [str(m) for m in mismatches(kind, arm, config, kept=kept)]
     if problems:
         raise ContractError(problems, f"contract v{VERSION} check for {kind} "
                                       f"({arm}) failed")

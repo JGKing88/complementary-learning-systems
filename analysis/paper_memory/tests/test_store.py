@@ -3261,7 +3261,7 @@ def test_a_fresh_rerun_retires_the_checkpoints_while_it_waits(tmp_path):
     assert entry["retired_checkpoints"] == ["navigate_s16M.pt"]
     assert entry["reason"] == ("set aside for a fresh start; its recorded checkpoints "
                                "['navigate_s16M.pt'] are retired; that supersedes the "
-                               f"protocol runs that read them {NOTE}: ['{rid16}']: the bug "
+                               f"runs that read them {NOTE}: ['{rid16}']: the bug "
                                "corrupted the run")
     assert m["retired_checkpoints"][-1]["why"] == (
         "set aside for a fresh start: the bug corrupted the run")
@@ -3286,7 +3286,7 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
                    lambda: store.set_status(NATIVE, "planned", reason="Ctrl-C by mistake")):
         with pytest.raises(store.DependentsExist, match=re.escape(
                 "planning it again with no resume point retires its recorded checkpoints "
-                f"['navigate_s16M.pt'], and 1 protocol run(s) read them: {rid16} (running, "
+                f"['navigate_s16M.pt'], and 1 run(s) read them: {rid16} (running, "
                 "read navigate_s16M.pt)")):
             replan()
     assert store.read_manifest(NATIVE) == before and f.exists()
@@ -3295,7 +3295,7 @@ def test_a_rerun_without_a_resume_point_retires_when_it_is_planned(tmp_path):
     assert m["checkpoints"] == {} and m["history"][-1]["reason"].endswith(
         "Ctrl-C by mistake; it has no resume point, so it starts from update 0 and its "
         "recorded checkpoints ['navigate_s16M.pt'] are retired; that supersedes the "
-        f"protocol runs that read them {NOTE}: ['{rid16}']")
+        f"runs that read them {NOTE}: ['{rid16}']")
     assert m["history"][-1]["supersede_dependents"]["by"] == \
         m["retired_checkpoints"][-1]["readers_acknowledged"]["by"]
     assert m["retired_checkpoints"][-1]["why"] == (
@@ -3616,7 +3616,7 @@ def test_a_fresh_plan_lists_the_runs_that_read_its_files_and_keeps_the_files(tmp
     before = store.read_manifest(NATIVE)
     with pytest.raises(store.DependentsExist, match=re.escape(
             "a fresh plan retires its recorded checkpoints ['navigate_s16M.pt'], and 1 "
-            f"protocol run(s) read them: {rid16} (complete, read navigate_s16M.pt)")) as exc:
+            f"run(s) read them: {rid16} (complete, read navigate_s16M.pt)")) as exc:
         store.plan_run(NATIVE, "training", _native_fields(), reason="start over", fresh=True)
     assert exc.value.readers == [{"run_id": rid16, "status": "complete",
                                   "name": "navigate_s16M.pt"}]
@@ -3643,7 +3643,7 @@ def test_a_fresh_plan_lists_the_runs_that_read_its_files_and_keeps_the_files(tmp
     # The new file was read by nobody: the flag is refused.
     store.set_status(NATIVE, "failed", reason="RuntimeError: again")
     with pytest.raises(store.StoreError, match=re.escape(
-            "a fresh plan retires ['navigate_s16M.pt'], which no protocol run read; "
+            "a fresh plan retires ['navigate_s16M.pt'], which no run read; "
             "--supersede-dependents is only for")):
         store.plan_run(NATIVE, "training", _native_fields(), reason="x", fresh=True,
                        supersede_dependents=True)
@@ -3846,7 +3846,7 @@ def test_a_resume_from_before_a_recorded_step_target_retires_it(tmp_path):
                         "written at, so the continuation writes it again")
     assert m["history"][-1]["reason"] == (
         f"resumed from {r} at u40; its recorded checkpoints ['navigate_s16M.pt'] are "
-        f"retired, written after u40; that supersedes the protocol runs that read them "
+        f"retired, written after u40; that supersedes the runs that read them "
         f"{NOTE}: ['{rid16}']")
     assert Path(e["retired_path"]).read_bytes() == body and not f.exists()
     with pytest.raises(store.ParentRetired):
@@ -4244,3 +4244,214 @@ def test_a_refused_start_keeps_the_resume_mark_and_the_count_resets(monkeypatch,
     assert m["status"] == "running" and m["history"][-1]["resume"]["reason"] == "node lost"
     assert len(store._resubmissions(m)) == 1 and not target.exists()
     assert Path(m["retired_checkpoints"][-1]["retired_path"]).read_bytes() == b"16M at u10"
+
+
+# ---------------------------------------------------------------------------
+# Round 12 item 6: supersession follows a training that forked a file
+# ---------------------------------------------------------------------------
+
+FORK = AIDED_ID.replace("s43", "s42")
+FORK_RUN = f"{FORK}@16M--10x100--p0"
+
+
+def _fork_run_fields(rid, sha, ff):
+    cfg = protocol_config("ictx", store.read_manifest(FORK)["config"], sha,
+                          train_kind="ictx-aided-train",
+                          protocol_seed=store.parse_run_id(rid).protocol_seed)
+    return {"config": cfg, "testset_hash": sha, "final": True,
+            "contract_kind": "ictx-protocol", "parent_checkpoint": str(ff)}
+
+
+def _fork_chain(fork_status="complete", run_status="complete"):
+    """The two-level chain: the decode pretraining DPRE_ID, complete with its
+    navigate_final.pt recorded; the aided fork FORK of that file, started
+    (so it records the file it forked) with its navigate_s16M.pt recorded,
+    then ``fork_status``; and FORK_RUN, a protocol run of FORK @16M, then
+    ``run_status`` (complete: its records written, scored and validated).
+    Returns (the pretraining's file, the fork's file)."""
+    f = make_dpre()
+    ff = Path(make_parent(FORK, label="16M", status=fork_status, kind="ictx-aided-train",
+                          cfg=aided_config(42, f)))
+    store.plan_run(FORK_RUN, "protocol", _fork_run_fields(FORK_RUN, registered_testset(), ff))
+    store.set_status(FORK_RUN, "running", job="5")
+    if run_status == "complete":
+        store.write_record(FORK_RUN, store.BLOCKEND, patterned_blockend(10, 20))
+        store.write_record(FORK_RUN, store.PER_UPDATE, synthetic_per_update(10, 100))
+        store.set_status(FORK_RUN, "complete")
+        score.score(FORK_RUN)
+        v = store.validate(FORK_RUN)
+        assert v.valid, v.problems
+    return f, ff
+
+
+def _pretraining_fails_by_hand():
+    """DPRE_ID, complete, made failed by editing its manifest. The store never
+    plans a complete run again, and a fork plans, starts and validates only
+    on a complete pretraining, so no store call retires a file a fork read
+    today; the test makes the state a fresh rerun would retire from."""
+    d = store.run_path(DPRE_ID)
+    for p in (d, *d.rglob("*")):
+        if p.is_dir():
+            os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
+    m = store.read_manifest(DPRE_ID)
+    why = "test: failed after it recorded its files"
+    m.update(status="failed", reason=why, ended=store.now_iso())
+    m["history"].append({"status": "failed", "time": store.now_iso(), "reason": why,
+                         "job": None, "env_steps": 0})
+    store.atomic_write_json(d / store.MANIFEST, m)
+
+
+def _fresh_pretraining(**kw):
+    return store.plan_run(DPRE_ID, "training",
+                          {"config": store.read_manifest(DPRE_ID)["config"],
+                           "contract_kind": "ictx-decode-pretrain"},
+                          reason="the decode pretraining had a bug", fresh=True, **kw)
+
+
+def test_supersession_follows_a_fork_to_the_runs_that_read_it():
+    """Item 6, the two-level chain: pretraining, aided fork, protocol run. The
+    fork records the file it forked at its move to running, so it is a
+    reader of the pretraining, and the protocol run that read the fork's
+    checkpoint is one through it. A fresh plan of the pretraining lists both
+    and refuses, changing nothing; acknowledged, the log lists both, the
+    fork is superseded (its parent retired the file it forked) and so is the
+    protocol run (its parent is superseded). Both stay valid, checked against
+    the files as kept; the index and the loader leave both out; the fork is
+    not planned again under its id, and no protocol run plans on it."""
+    f, ff = _fork_chain()
+    sha = contract.file_sha256(f)
+    pm = store.read_manifest(DPRE_ID)
+    m = store.read_manifest(FORK)
+    assert (m["parent"], m["parent_checkpoint"], m["parent_checkpoint_sha256"]) == (
+        DPRE_ID, os.path.realpath(f), sha)
+    assert m["parent_checkpoint_record_time"] == pm["checkpoints"]["navigate_final.pt"]["time"]
+    v = store.validate(FORK, write=False)
+    assert v.valid, v.problems
+    readers = [{"run_id": FORK, "status": "complete", "name": "navigate_final.pt"},
+               {"run_id": FORK_RUN, "status": "complete", "name": "navigate_final.pt",
+                "via": [FORK]}]
+    assert store.readers_of(DPRE_ID) == readers
+    _pretraining_fails_by_hand()
+    before = store.read_manifest(DPRE_ID)
+    with pytest.raises(store.DependentsExist, match=re.escape(
+            "a fresh plan retires its recorded checkpoints ['navigate_final.pt'], and 2 "
+            f"run(s) read them: {FORK} (complete, read navigate_final.pt); {FORK_RUN} "
+            f"(complete, read navigate_final.pt through {FORK}).")) as exc:
+        _fresh_pretraining()
+    assert exc.value.readers == readers
+    assert "a training that forked a retired file" in str(exc.value)
+    assert store.read_manifest(DPRE_ID) == before and f.exists()
+    m = _fresh_pretraining(supersede_dependents=True)
+    e = m["retired_checkpoints"][-1]
+    assert e["readers"] == [{"run_id": FORK, "status": "complete"},
+                            {"run_id": FORK_RUN, "status": "complete", "via": [FORK]}]
+    assert e["readers_acknowledged"]["runs"] == readers
+    entry = next(h for h in reversed(m["history"]) if "supersede_dependents" in h)
+    assert entry["supersede_dependents"]["runs"] == readers
+    assert (f"that supersedes the runs that read them {NOTE}: ['{FORK}', '{FORK_RUN} "
+            f"(through {FORK})']") in entry["reason"]
+    kept = e["retired_path"]
+    assert Path(kept).read_bytes() == b"decode pretraining checkpoint" and not f.exists()
+    sup = store.superseded(store.read_manifest(FORK))
+    why = (f"its parent {DPRE_ID} retired navigate_final.pt (sha256 {sha}), the file it "
+           "read, at ")
+    assert sup["reason"].startswith(why) and sup["via"] == [] and sup["retired_path"] == kept
+    run_sup = store.superseded(store.read_manifest(FORK_RUN))
+    assert run_sup["reason"].startswith(f"its parent {FORK} is superseded: {why}")
+    assert run_sup["via"] == [FORK] and run_sup["retired_path"] == str(ff)
+    assert run_sup["root"] == sup["root"]
+    for rid in (FORK, FORK_RUN):
+        v = store.validate(rid, write=False)
+        assert v.valid, (rid, v.problems)
+        assert any(w.startswith("superseded: ") for w in v.warnings), v.warnings
+    # The kept files are what the validator reads now.
+    os.chmod(kept, 0o644)
+    Path(kept).write_bytes(b"changed")
+    for rid in (FORK, FORK_RUN):
+        problems = store.validate(rid, write=False).problems
+        assert any("decode_pretrain_parent_sha256" in p and "kept at" in p
+                   for p in problems), (rid, problems)
+    Path(kept).write_bytes(b"decode pretraining checkpoint")
+    store.write_index()
+    assert results.runs(run_id=FORK).empty and results.runs(run_id=FORK_RUN).empty
+    assert results.table(model="ictx").empty
+    rows = results.runs(include_superseded=True)
+    assert set(rows.loc[rows["superseded"].notna(), "run_id"]) == {FORK, FORK_RUN}
+    with pytest.raises(store.StoreError, match=f"{FORK} is superseded .*not planned again "
+                       "under its id"):
+        store.plan_run(FORK, "training", {"config": store.read_manifest(FORK)["config"],
+                                          "contract_kind": "ictx-aided-train"},
+                       reason="its parent ran again")
+    rerun = store.read_manifest(FORK_RUN)
+    with pytest.raises(store.StoreError, match=f"the parent training {FORK} is superseded"):
+        store.plan_run(FORK_RUN, "protocol", _fork_run_fields(
+            FORK_RUN, rerun["testset_hash"], ff), reason="its parent's parent ran again")
+
+
+def test_a_running_fork_ends_failed_at_its_next_link_or_its_end(monkeypatch):
+    """Item 6: a fork whose parent's file is retired under it ends failed
+    with ParentRetired at its next link (TrainingHook.start), or at its move
+    to complete if it gets there first; a stopped one is left as it is. A
+    protocol run that read a superseded fork's checkpoint cannot end
+    complete either, and one planned on the fork before cannot start."""
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    f, ff = _fork_chain(fork_status="running", run_status="running")
+    other = AIDED_ID                       # seed 43, a second fork of the same file
+    make_parent(other, label="16M", status="running", kind="ictx-aided-train",
+                cfg=aided_config(43, f))
+    late = FORK_RUN.replace("--p0", "--p1")
+    store.plan_run(late, "protocol", _fork_run_fields(late, registered_testset(seed=1), ff))
+    _pretraining_fails_by_hand()
+    with pytest.raises(store.DependentsExist) as exc:
+        _fresh_pretraining()
+    assert [r["run_id"] for r in exc.value.readers] == [FORK, other, FORK_RUN]
+    _fresh_pretraining(supersede_dependents=True)
+    cfg = store.read_manifest(FORK)["config"]
+    hook = store.TrainingHook(store.run_path(FORK))
+    with pytest.raises(store.ParentRetired, match=re.escape(
+            f"{FORK} did not start: parent checkpoint retired during the run: its parent "
+            f"{DPRE_ID} retired navigate_final.pt")) as exc:
+        hook.start(cfg)
+    assert "It ended failed." in str(exc.value)
+    m = store.read_manifest(FORK)
+    assert m["status"] == "failed" and m["slurm_jobs"][-1] == "100"
+    assert m["reason"].startswith("parent checkpoint retired during the run: its parent "
+                                  f"{DPRE_ID} retired navigate_final.pt")
+    assert not hook.claim_path.exists()
+    with pytest.raises(store.ParentRetired, match="It is left failed"):
+        store.TrainingHook(store.run_path(FORK)).start(cfg)
+    assert store.read_manifest(FORK)["history"] == m["history"]
+    with pytest.raises(store.ParentRetired, match=f"{other} did not end complete: parent "
+                       "checkpoint retired during the run: the run read navigate_final.pt"):
+        store.set_status(other, "complete", env_steps=1_000_000)
+    assert store.read_manifest(other)["status"] == "failed"
+    store.write_record(FORK_RUN, store.BLOCKEND, patterned_blockend(10, 20))
+    store.write_record(FORK_RUN, store.PER_UPDATE, synthetic_per_update(10, 100))
+    with pytest.raises(store.ParentRetired, match=re.escape(
+            "parent checkpoint retired during the run: the run read navigate_s16M.pt of "
+            f"its parent {FORK}, which is superseded: its parent {DPRE_ID} retired")):
+        store.set_status(FORK_RUN, "complete")
+    assert store.read_manifest(FORK_RUN)["status"] == "failed"
+    with pytest.raises(store.StoreError, match=f"its training {FORK} is superseded"):
+        store.set_status(late, "running", job="9")
+    assert store.read_manifest(late)["status"] == "planned"
+
+
+def test_a_fork_with_a_live_writer_is_left_to_it(monkeypatch):
+    """Item 6: a second start of a superseded fork while its live link may
+    still be training it is RunBusy and changes nothing; the live link
+    meets ParentRetired at its end."""
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    f, ff = _fork_chain(fork_status="running", run_status="running")
+    _pretraining_fails_by_hand()
+    _fresh_pretraining(supersede_dependents=True)
+    d = store.run_path(FORK)
+    live = store.TrainingHook(d)
+    monkeypatch.setattr(store.TrainingHook, "_busy",
+                        lambda self: "heartbeat says running, written by job 222")
+    before = store.read_manifest(FORK)
+    with pytest.raises(store.RunBusy, match="written by job 222"):
+        live.start(store.read_manifest(FORK)["config"])
+    assert store.read_manifest(FORK) == before

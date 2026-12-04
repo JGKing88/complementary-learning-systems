@@ -187,9 +187,10 @@ class RetiredFileBusy(RunBusy):
 
 class DependentsExist(StoreError):
     """A retirement a person asked for (a fresh plan, or a re-plan with no
-    resume point) would supersede protocol runs that read the files, and
-    ``supersede_dependents`` was not given. ``readers`` lists them (run_id,
-    status, name); nothing changed."""
+    resume point) would supersede runs that read the files, and
+    ``supersede_dependents`` was not given. ``readers`` lists them
+    (``readers_of``: run_id, status, name, and ``via`` for a run that read a
+    fork's checkpoint); nothing changed."""
 
     def __init__(self, message: str, readers: list[dict]):
         super().__init__(message)
@@ -202,9 +203,13 @@ class Superseded(StoreError):
 
 
 class ParentRetired(StoreError):
-    """A protocol run's move to complete found that its parent no longer
-    records the checkpoint the run read (retired, or written again, during
-    the run). set_status ended the run failed instead, with the reason."""
+    """A run that read a parent's checkpoint (a protocol run, or a training
+    that forked one) cannot go on: at its move to complete, its parent no
+    longer records the checkpoint the run read (retired, or written again,
+    during the run) or is itself superseded, and set_status ended the run
+    failed instead, with the reason; or, at a fork's next link
+    (TrainingHook.start), the fork is superseded, and the hook ended it
+    failed."""
 
 
 def now_iso() -> str:
@@ -822,7 +827,9 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
     still has it and that it is the parent's recorded one. A superseded run
     (``superseded``: its parent retired the file it read) is checked against
     the retired file instead, which must still have the sha256 where it was
-    renamed aside.
+    renamed aside. A protocol run does not plan on a superseded training (a
+    fork whose parent retired the file it forked), and one that read it is
+    superseded too, checked against the training's file where it still is.
     """
     out = []
     want = checkpoint_file(rid.checkpoint, rid.thread)
@@ -894,21 +901,14 @@ def _parent_problems(rid: RunId, cfg: Mapping, m: Mapping, planning: bool = Fals
             return out + ([f"the parent training {parent} recorded no sha256 for "
                            f"{real.name}{note}"] if note else []) + [
                 f"parent_checkpoint {p} does not exist"]
+    if planning:
+        psup = superseded(pm)
+        if psup is not None:
+            out.append(f"the parent training {parent} is superseded ({psup['reason']}); "
+                       "its checkpoints are not tested")
     sup = None if planning else superseded(m, pm)
     if sup is not None:
-        # Its parent retired the file it read: the kept file, renamed aside,
-        # still has the sha256, whatever the parent records now.
-        where = sup["retired_path"]
-        if where is None:
-            out.append(f"the file it read, {sup['name']} (sha256 {sup['sha256']}), was not "
-                       f"kept when {parent} retired it: {sup['retired_path_note']}")
-        else:
-            kept = contract._cached_sha256(str(where))
-            if kept != sup["sha256"]:
-                out.append(f"the retired file it read, {where}, "
-                           + ("no longer exists" if kept is None else
-                              f"has sha256 {kept}, not {sup['sha256']}"))
-        return out
+        return out + _kept_file_problems(sup, parent)
     got = contract._cached_sha256(str(real))
     # The training's side: the sha256 it recorded when it wrote the file (a
     # registered training's, at registration).
@@ -984,6 +984,24 @@ def _save_dir_problems(rid: RunId, config: Any) -> list[str]:
             f"absolute path, not {sd!r}"]
 
 
+def _kept_file_problems(sup: Mapping, parent: str) -> list[str]:
+    """A superseded run (``superseded``) is checked against the file it read
+    as it is kept now, whatever its parent records: the retired file renamed
+    aside, or, for a run whose parent is itself superseded (``via``), the
+    parent's file where it still is. It must still have the sha256 the run
+    read."""
+    where = sup["retired_path"]
+    if where is None:
+        return [f"the file it read, {sup['name']} (sha256 {sup['sha256']}), was not "
+                f"kept when {parent} retired it: {sup['retired_path_note']}"]
+    kept = contract._cached_sha256(str(where))
+    if kept == sup["sha256"]:
+        return []
+    return [f"the {'file' if sup.get('via') else 'retired file'} it read, {where}, "
+            + ("no longer exists" if kept is None else
+               f"has sha256 {kept}, not {sup['sha256']}")]
+
+
 def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
                  resolved: dict | None = None) -> list[str]:
     """Where a paper run's config, manifest or test set says something other
@@ -1021,7 +1039,7 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
         if stream is not None and not _same_path(stream, contract.stream_path(rid.seed)):
             out.append(f"config arena_stream {stream!r} is not the store's stream file "
                        f"for seed {rid.seed}, {contract.stream_path(rid.seed)}")
-        return out + _decode_parent_problems(rid, cfg, m)
+        return out + _decode_parent_problems(rid, cfg, m, planning)
     if not _int_is(cfg.get("stream"), rid.seed):
         out.append(f"config stream {cfg.get('stream', 'missing')!r}, but the run id's "
                    f"seed is {rid.seed}")
@@ -1070,6 +1088,29 @@ def decode_parent_id(rid: RunId, kind_spec: Mapping) -> str:
     return f"{rid.thread}-{rid.model}-{pre['model_suffix']}-{rid.arm}-s{pspec['seed']}"
 
 
+def _fork_file(m: Mapping) -> tuple[str, str, Any] | None:
+    """(parent training, file, sha256) that paper training ``m`` forks, as
+    its config names them, or None: a training of a contract kind with a
+    ``pretraining`` entry (the aided lifetimes) names the file in the
+    entry's ``config_key`` and its sha256 in ``sha256_key``, and its parent
+    is ``decode_parent_id``. That entry is how the store knows a training
+    forks a store training's file; a kind that forks another needs one."""
+    if m.get("kind") != "training":
+        return None
+    ckind = (m.get("contract") or {}).get("kind")
+    spec = contract.load()["kinds"].get(ckind) if ckind else None
+    if not spec or "pretraining" not in spec:
+        return None
+    pre = spec["pretraining"]
+    cfg = m.get("config")
+    cfg = dataclasses.asdict(cfg) if dataclasses.is_dataclass(cfg) else cfg
+    path = cfg.get(pre["config_key"]) if isinstance(cfg, Mapping) else None
+    if not (isinstance(path, str) and os.path.isabs(path)):
+        return None
+    return (decode_parent_id(parse_run_id(m["run_id"]), spec), path,
+            cfg.get(pre["sha256_key"]))
+
+
 def _decode_record_problems(m: Mapping, spec: Mapping) -> list[str]:
     """A decode pretraining's record (B15's decode_pretrain.json in its
     save_dir) shows the recipe the contract names: the values check() reads
@@ -1103,14 +1144,18 @@ def _same_value(want: Any, got: Any) -> bool:
     return want == got
 
 
-def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
+def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping,
+                            planning: bool = False) -> list[str]:
     """A paper training whose contract kind has a ``pretraining`` entry (the
     aided lifetimes) forks the complete store training ``decode_parent_id``,
     of the entry's kind and meeting its recipe record: its config's
     ``config_key`` is that training's recorded navigate_final.pt (symlinks
     resolved) and ``sha256_key`` the sha256 it recorded, which the file still
     has. The id's seed is one the pretraining serves. A pretraining's own
-    model ends in the ``model_suffix`` the trainings it serves look for."""
+    model ends in the ``model_suffix`` the trainings it serves look for. A
+    fork does not plan on a superseded parent. A superseded fork
+    (``superseded``: its parent retired the file it read) is checked against
+    the kept file instead, as a superseded protocol run is."""
     ckind = (m.get("contract") or {}).get("kind")
     kinds = contract.load()["kinds"]
     spec = kinds.get(ckind) if ckind else None
@@ -1134,6 +1179,13 @@ def _decode_parent_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
         pm = read_manifest(parent)
     except (StoreError, OSError, ValueError):
         return out + [f"{ckind} forks the store training {parent}, which does not exist"]
+    sup = None if planning else superseded(m, pm)
+    if sup is not None:
+        return out + _kept_file_problems(sup, parent)
+    psup = superseded(pm)
+    if planning and psup is not None:
+        out.append(f"the decode pretraining {parent} is superseded ({psup['reason']}); a "
+                   "fork does not plan on it")
     pkind = (pm.get("contract") or {}).get("kind")
     if pkind != pre["kind"]:
         out.append(f"{parent} ran under contract kind {pkind!r}, not {pre['kind']!r}")
@@ -1256,6 +1308,12 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     if dataclasses.is_dataclass(config) and not isinstance(config, type):
         config = dataclasses.asdict(config)
     chash = config_hash(config)
+    if rid.shape == "training" and (paths.run_dir(run_id) / MANIFEST).exists():
+        _refuse_superseded_training(read_manifest(run_id))
+    if rid.shape == "protocol":
+        # Before the contract's check, which would only say that the file
+        # the superseded training forked is gone.
+        _refuse_superseded_parent(rid)
     ckind = fields.get("contract_kind")
     problems = _paper_problems(rid, ckind)
     if problems:
@@ -1310,7 +1368,9 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                     if fresh else old)
         if old["status"] == "running":
             raise StoreError(f"{run_id} is running; mark it failed or killed first")
-        if old.get("parent") != resolved["parent"]:
+        # A fork's parent (recorded at its move to running) follows from its
+        # id and config, so only a protocol run's can differ.
+        if rid.shape == "protocol" and old.get("parent") != resolved["parent"]:
             raise StoreError(f"{run_id} was planned to read {old.get('parent')}, not "
                              f"{resolved['parent']}")
         if not (isinstance(reason, str) and reason.strip()):
@@ -1407,6 +1467,37 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     return m
 
 
+def _refuse_superseded_training(m: Mapping) -> None:
+    """A superseded training (a fork whose parent retired the file it read,
+    or whose parent is itself superseded) is not planned again under its id:
+    its config names the file it forked by path and sha256, a different
+    config needs a different id, and the same config names the file of the
+    abandoned attempt."""
+    sup = superseded(m)
+    if sup is not None:
+        raise StoreError(
+            f"{m['run_id']} is superseded ({sup['reason']}); a training is not planned "
+            "again under its id once its parent's file is retired, since its config names "
+            "that file by path and sha256 and a different config needs a different id")
+
+
+def _refuse_superseded_parent(rid: RunId) -> None:
+    """A protocol run is not planned on a superseded training: the store
+    training under its id's training part, or the parent its manifest
+    records (planned again). ``_parent_problems`` checks a parent named
+    otherwise."""
+    tids = {rid.training_id}
+    if (paths.run_dir(rid.run_id) / MANIFEST).exists():
+        tids.add(read_manifest(rid.run_id).get("parent"))
+    for tid in sorted(t for t in tids if isinstance(t, str)):
+        if not (paths.run_dir(tid) / MANIFEST).exists():
+            continue
+        psup = superseded(read_manifest(tid))
+        if psup is not None:
+            raise StoreError(f"{rid.run_id}: the parent training {tid} is superseded "
+                             f"({psup['reason']}); its checkpoints are not tested")
+
+
 def _resume_points(m: Mapping, config: Any = None) -> list[str]:
     """The run's resume points that exist: RESUME_POINT under each of its
     save_dirs (``_save_dirs``)."""
@@ -1436,8 +1527,9 @@ def _retire_checkpoints(m: dict, t: str, why: str, names: list[str] | None = Non
     """Move recorded checkpoints ``names`` of a training (by default all) to
     ``retired_checkpoints``, each with its ``name``, the time ``retired``,
     ``why`` (its next start writes the file again, so no protocol run may
-    plan on it), the protocol runs that read it (``readers``, from
-    ``readers_of``), and ``readers_acknowledged`` when a person passed
+    plan on it), the runs that read it (``readers``, from ``readers_of``:
+    protocol runs and forks, and with ``via`` the runs that read a fork's
+    checkpoints), and ``readers_acknowledged`` when a person passed
     supersede_dependents; return their names. The caller writes the manifest
     and then renames the files aside (``_set_aside_retired``)."""
     cks = dict(m.get("checkpoints") or {})
@@ -1447,7 +1539,8 @@ def _retire_checkpoints(m: dict, t: str, why: str, names: list[str] | None = Non
     m["retired_checkpoints"] = [
         *(m.get("retired_checkpoints") or []),
         *({"name": k, "retired": t, "why": why, **cks[k],
-           "readers": [{"run_id": r["run_id"], "status": r["status"]}
+           "readers": [{"run_id": r["run_id"], "status": r["status"],
+                        **({"via": r["via"]} if r.get("via") else {})}
                        for r in readers if r["name"] == k],
            **({"readers_acknowledged": ack} if ack else {})} for k in names)]
     m["checkpoints"] = {k: v for k, v in cks.items() if k not in names}
@@ -1514,9 +1607,12 @@ def _record_entry(pm: Mapping, name: str) -> dict | None:
 
 def _read_file(m: Mapping) -> tuple[str, str, str, str | None] | None:
     """(parent training, file name, sha256, the parent's record time) of the
-    checkpoint protocol run ``m`` read, or None when it has not moved to
-    running since it was last planned (no parent_checkpoint_sha256) or names
-    no store parent."""
+    checkpoint run ``m`` read, or None: a protocol run's checkpoint, or the
+    file a training forked (``_fork_file``), both recorded at the move to
+    running (``_record_parent_sha``). None when it has not moved to running
+    since it was last planned (no parent_checkpoint_sha256) or names no store
+    parent. A protocol run planned again forgets its read; a fork keeps it,
+    since its config names the file and its resume point descends from it."""
     sha = m.get("parent_checkpoint_sha256")
     parent, ckpt = m.get("parent"), m.get("parent_checkpoint")
     if not sha or not isinstance(parent, str) or not isinstance(ckpt, (str, os.PathLike)):
@@ -1534,13 +1630,21 @@ def _reads(read: tuple, name: str, e: Mapping) -> bool:
             and (read[3] is None or read[3] == e.get("time")))
 
 
-def superseded(m: Mapping, pm: Mapping | None = None) -> dict | None:
-    """Whether protocol run ``m`` read a checkpoint its parent has since
-    retired (``pm``: the parent's manifest, read if not given). Returns
-    training, name, sha256, retired, why, retired_path (where the file was
-    kept; None if it was not, with retired_path_note) and reason, or None. A
-    run that recorded no record time (it started before the store kept one)
-    is matched by sha256, and is not superseded while its parent records the
+def superseded(m: Mapping, pm: Mapping | None = None,
+               _seen: frozenset = frozenset()) -> dict | None:
+    """Whether run ``m`` (a protocol run, or a training that forked a file)
+    read a checkpoint its parent has since retired, or read a checkpoint of
+    a parent that is itself superseded, at any depth (``pm``: the parent's
+    manifest, read if not given). Returns training, name, sha256, retired,
+    why, retired_path (where the file it read is kept now; None if it was
+    not, with retired_path_note), reason, ``via`` (the superseded trainings
+    between the run and the retirement, nearest first; [] when its own
+    parent retired the file) and ``root`` (the retirement itself: training,
+    name, sha256, path, retired_path), or None. A run whose own parent
+    retired the file it read is kept at the renamed file; one superseded
+    through its parent, at the parent's file where it still is. A run that
+    recorded no record time (it started before the store kept one) is
+    matched by sha256, and is not superseded while its parent records the
     same sha256 again. An unreadable parent gives None; the validator
     reports it."""
     read = _read_file(m)
@@ -1552,30 +1656,73 @@ def superseded(m: Mapping, pm: Mapping | None = None) -> dict | None:
         except (StoreError, OSError, ValueError):
             return None
     hits = [e for e in pm.get("retired_checkpoints") or [] if _reads(read, read[1], e)]
-    if not hits:
+    rec = recorded_checkpoint(pm, read[1])
+    again = read[3] is None and rec is not None and rec[1] == read[2]
+    if hits and not again:
+        e = hits[-1]
+        kept = e["retired_path"] if "retired_path" in e else e.get("path")
+        return {"training": read[0], "name": read[1], "sha256": read[2],
+                "retired": e.get("retired"), "why": e.get("why"),
+                "retired_path": kept, "retired_path_note": e.get("retired_path_note"),
+                "via": [],
+                "root": {"training": read[0], "name": read[1], "sha256": read[2],
+                         "path": e.get("path"), "retired_path": kept},
+                "reason": (f"its parent {read[0]} retired {read[1]} (sha256 {read[2]}), "
+                           f"the file it read, at {e.get('retired')} ({e.get('why')})")}
+    seen = _seen | {str(m.get("run_id"))}
+    if pm.get("run_id") in seen:
         return None
-    if read[3] is None:
-        rec = recorded_checkpoint(pm, read[1])
-        if rec is not None and rec[1] == read[2]:
-            return None
-    e = hits[-1]
+    up = superseded(pm, None, seen)
+    if up is None:
+        return None
+    here = None if rec is None or rec[1] != read[2] else str(rec[0])
     return {"training": read[0], "name": read[1], "sha256": read[2],
-            "retired": e.get("retired"), "why": e.get("why"),
-            "retired_path": e["retired_path"] if "retired_path" in e else e.get("path"),
-            "retired_path_note": e.get("retired_path_note"),
-            "reason": (f"its parent {read[0]} retired {read[1]} (sha256 {read[2]}), the "
-                       f"file it read, at {e.get('retired')} ({e.get('why')})")}
+            "retired": up["retired"], "why": up["why"],
+            "retired_path": here,
+            "retired_path_note": (None if here is not None else
+                                  f"{read[0]} no longer records {read[1]} with sha256 "
+                                  f"{read[2]}"),
+            "via": [read[0], *up["via"]], "root": up["root"],
+            "reason": f"its parent {read[0]} is superseded: {up['reason']}"}
+
+
+def _fork_readers(runs: list[tuple[Mapping, tuple]], training: str, want: Mapping,
+                  name: str | None, via: list[str], seen: set) -> list[dict]:
+    """``readers_of``'s walk: the runs in ``runs`` (manifest, ``_read_file``)
+    that read a checkpoint of ``training`` in ``want`` (name -> record), and,
+    under each that is a training (a fork), the runs that read any of its
+    recorded checkpoints, at any depth. ``name`` is the retired file the
+    walk started from (None at the start), ``via`` the forks on the way."""
+    out, forks = [], []
+    for m, read in runs:
+        rid = m.get("run_id")
+        if (rid in seen or read[0] != training or read[1] not in want
+                or not _reads(read, read[1], want[read[1]])):
+            continue
+        seen.add(rid)
+        out.append({"run_id": rid, "status": m.get("status"), "name": name or read[1],
+                    **({"via": list(via)} if via else {})})
+        cks = m.get("checkpoints") or {}
+        if m.get("kind") == "training" and cks:
+            forks.append((rid, cks, name or read[1]))
+    for rid, cks, root in forks:
+        out += _fork_readers(runs, rid, cks, root, [*via, rid], seen)
+    return out
 
 
 def readers_of(training: str, names: list[str] | None = None, pm: Mapping | None = None,
                runs_dir: Path | None = None) -> list[dict]:
-    """The protocol runs that read a recorded checkpoint of ``training``
-    (``names``, by default every one): run_id, status and name of each. A
-    run read a file when its parent_checkpoint_sha256 (and record time) is
-    the record's (``_reads``); a planned run has none. ``pm`` is the
-    training's manifest (read if not given); ``runs_dir`` the store's runs
-    directory (by default PM_ROOT's). Unreadable manifests are skipped (the
-    validator reports them)."""
+    """The runs that read a recorded checkpoint of ``training`` (``names``,
+    by default every one): the protocol runs and the trainings that forked
+    one (``_fork_file``), and, at any depth, the runs that read a recorded
+    checkpoint of such a fork. Each is run_id, status, name (the file of
+    ``training`` it descends from) and, for one that read a fork's
+    checkpoint, ``via`` (the forks on the way, nearest to ``training``
+    first). A run read a file when its parent_checkpoint_sha256 (and record
+    time) is the record's (``_reads``); a planned run that never started
+    has none. ``pm`` is the training's manifest (read if not given);
+    ``runs_dir`` the store's runs directory (by default PM_ROOT's).
+    Unreadable manifests are skipped (the validator reports them)."""
     if pm is None:
         pm = read_manifest(training)
     cks = pm.get("checkpoints") or {}
@@ -1583,60 +1730,71 @@ def readers_of(training: str, names: list[str] | None = None, pm: Mapping | None
     if not want:
         return []
     root = Path(runs_dir) if runs_dir is not None else paths.runs_dir()
-    out = []
+    runs = []
     for d in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
-        if "@" not in d.name:                    # trainings read no checkpoint
-            continue
         try:
             m = read_manifest(d)
         except (StoreError, OSError, ValueError):
             continue
         read = _read_file(m)
-        if (read is not None and read[0] == training and read[1] in want
-                and _reads(read, read[1], want[read[1]])):
-            out.append({"run_id": m["run_id"], "status": m.get("status"), "name": read[1]})
-    return out
+        if read is not None:
+            runs.append((m, read))
+    return _fork_readers(runs, training, want, None, [], {training})
+
+
+def _reader_text(r: Mapping) -> str:
+    return (f"{r['run_id']} ({r['status']}, read {r['name']}"
+            + (f" through {' and '.join(r['via'])}" if r.get("via") else "") + ")")
 
 
 def _supersede_check(m: Mapping, names: list[str], ack: bool, what: str,
                      runs_dir: Path | None = None) -> tuple[list[dict], dict | None]:
     """For a retirement a person asked for (``what``: a fresh plan, a re-plan
     with no resume point) of checkpoints ``names`` of training ``m``: the
-    protocol runs that read them and the acknowledgment to log. Raises
-    DependentsExist, listing them, when some read them and ``ack`` is False,
-    and StoreError when ``ack`` is given and none did."""
+    runs that read them (``readers_of``: protocol runs, forks, and the runs
+    that read a fork's checkpoints) and the acknowledgment to log, which
+    lists them all (``runs``). Raises DependentsExist, listing them, when
+    some read them and ``ack`` is False, and StoreError when ``ack`` is
+    given and none did."""
     rid = m["run_id"]
     readers = readers_of(rid, names, pm=m, runs_dir=runs_dir) if names else []
     if readers and not ack:
-        listed = "; ".join(f"{r['run_id']} ({r['status']}, read {r['name']})"
-                           for r in readers)
+        listed = "; ".join(_reader_text(r) for r in readers)
+        forks = any(r.get("via") for r in readers) or any(
+            "@" not in r["run_id"] for r in readers)
         raise DependentsExist(
             f"{rid}: {what} retires its recorded checkpoints {sorted(names)}, and "
-            f"{len(readers)} protocol run(s) read them: {listed}. Retiring them supersedes "
+            f"{len(readers)} run(s) read them: {listed}. Retiring them supersedes "
             "those runs: the index marks them, the loader and the scorer leave their "
             "results out, a running one ends failed, the file each read is renamed aside "
-            "and kept, and each may be planned again on the new attempt (`pm plan --rerun "
-            "RUN --reason TEXT`). To go ahead, pass --supersede-dependents "
+            "and kept, and each protocol run may be planned again on the new attempt "
+            "(`pm plan --rerun RUN --reason TEXT`)"
+            + ("; a training that forked a retired file (or a superseded fork's file) "
+               "ends failed at its next link or at its end, and is not planned again "
+               "under its id" if forks else "")
+            + ". To go ahead, pass --supersede-dependents "
             "(supersede_dependents=True); it is logged with who and when", readers)
     if ack and not readers:
         raise StoreError(
             f"{rid}: {what} retires "
-            + (f"{sorted(names)}, which no protocol run read" if names else
+            + (f"{sorted(names)}, which no run read" if names else
                "no recorded checkpoint")
             + "; --supersede-dependents is only for a retirement that supersedes "
-            "protocol runs")
+            "runs")
     return readers, ({"by": _who(), "job": os.environ.get("SLURM_JOB_ID") or None,
-                      "time": now_iso()} if ack else None)
+                      "time": now_iso(),
+                      "runs": [{k: r[k] for k in ("run_id", "status", "name", "via")
+                                if k in r} for r in readers]} if ack else None)
 
 
 def _superseded_note(readers: list[dict]) -> str:
-    """The history's note of the protocol runs a retirement supersedes. The
-    list is as of the scan for readers (``readers_of``): a run that moved to
-    running during the scan read the file too, and is superseded, unlisted."""
+    """The history's note of the runs a retirement supersedes. The list is
+    as of the scan for readers (``readers_of``): a run that moved to running
+    during the scan read the file too, and is superseded, unlisted."""
     return ("" if not readers else
-            "; that supersedes the protocol runs that read them (listed as of the scan "
-            "for readers, so one that started during the scan is not listed): "
-            f"{sorted({r['run_id'] for r in readers})}")
+            "; that supersedes the runs that read them (listed as of the scan for "
+            "readers, so one that started during the scan is not listed): "
+            f"{sorted({r['run_id'] + (' (through ' + ' and '.join(r['via']) + ')' if r.get('via') else '') for r in readers})}")
 
 
 SUPERSEDED_DIR = "superseded"
@@ -1688,14 +1846,15 @@ PARENT_READ_RETRY_S = (0.5, 1.0, 2.0)
 
 
 def _parent_record_gone(m: Mapping) -> str | None:
-    """At a paper protocol run's move to complete: how its parent's record
-    of the checkpoint the run read has changed since the run started
-    (retired, or written again), or None if it has not. A failed read of
-    the parent's manifest is tried again after each of PARENT_READ_RETRY_S
-    (an NFS hiccup at the very end must not fail a finished run); StoreError
-    if the last try fails too."""
+    """At the move to complete of a paper protocol run, or of a paper
+    training that forked a file: how its parent's record of the checkpoint
+    the run read has changed since the run started (retired, or written
+    again), or that the parent is itself superseded (``superseded``), or
+    None if neither. A failed read of the parent's manifest is tried again
+    after each of PARENT_READ_RETRY_S (an NFS hiccup at the very end must
+    not fail a finished run); StoreError if the last try fails too."""
     read = _read_file(m)
-    if read is None or m.get("kind") != "protocol":
+    if read is None or m.get("kind") not in ("protocol", "training"):
         return None
     for wait in (*PARENT_READ_RETRY_S, None):
         try:
@@ -1710,7 +1869,10 @@ def _parent_record_gone(m: Mapping) -> str | None:
             time.sleep(wait)
     e = _record_entry(pm, read[1])
     if e is not None and _reads(read, read[1], e):
-        return None
+        up = superseded(pm, None, frozenset({str(m.get("run_id"))}))
+        return None if up is None else (
+            f"the run read {read[1]} of its parent {read[0]}, which is superseded: "
+            f"{up['reason']}")
     now = ("records no sha256 for it" if e is None else
            f"records sha256 {e.get('sha256')} for it, recorded at {e.get('time')}")
     return (f"the run read {read[1]} with sha256 {read[2]}"
@@ -1931,12 +2093,15 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     of the real file (``parent_checkpoint_sha256``) and the time its parent
     recorded it; a later move to running refuses a file whose sha256 or
     record changed, and a paper protocol run whose file is missing or is not
-    the file its parent training recorded. Complete, failed and killed
-    record the end. Complete makes the directory read-only. A paper protocol
-    run's move to complete re-checks its parent's record of the file it
-    read: when it changed (retired during the run), the run ends failed with
-    the reason "parent checkpoint retired during the run" and ParentRetired
-    is raised.
+    the file its parent training recorded, or whose training is superseded.
+    A paper training that forks a file records it the same way
+    (``_record_fork``). Complete, failed and killed record the end. Complete
+    makes the directory read-only. The move to complete of a paper protocol
+    run or fork re-checks its parent's record of the file it read: when it
+    changed (retired during the run), or the parent is itself superseded,
+    the run ends failed with the reason "parent checkpoint retired during
+    the run" and ParentRetired is raised. A superseded training is not
+    planned again (``_refuse_superseded_training``).
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
@@ -1946,6 +2111,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     is_training = shape_of(m) == "training"
     replan = status == "planned" and old in (*STOPPED, "complete")
     sup = superseded(m) if replan else None
+    if is_training and sup is not None:
+        _refuse_superseded_training(m)
     if status not in TRANSITIONS[old] and not (old == "complete" and sup is not None):
         raise StoreError(f"{rid}: {old} -> {status} is not allowed"
                          + ("; a complete run never changes" if old == "complete" else "")
@@ -2250,7 +2417,12 @@ def _record_parent_sha(m: dict) -> None:
     be the one its parent training recorded, with the same sha256; the time
     the parent recorded it goes in ``parent_checkpoint_record_time``, so a
     file the parent retires and writes again with the same bytes is told
-    apart (``superseded``)."""
+    apart (``superseded``). A paper protocol run does not start on a
+    superseded training. A paper training that forks a file (``_fork_file``)
+    records it the same way (``_record_fork``)."""
+    if _fork_file(m) is not None:
+        _record_fork(m)
+        return
     ckpt = m.get("parent_checkpoint")
     if shape_of(m) != "protocol" or not isinstance(ckpt, (str, os.PathLike)):
         return
@@ -2286,8 +2458,50 @@ def _record_parent_sha(m: dict) -> None:
                 f"{m['run_id']}: its training {m['parent']} recorded {name} again at "
                 f"{e.get('time')}; the run first started on the one recorded at {was}"
                 + _retired_note(pm, name))
+        up = superseded(pm)
+        if up is not None:
+            raise StoreError(f"{m['run_id']}: its training {m['parent']} is superseded "
+                             f"({up['reason']}); a protocol run does not start on it")
         m["parent_checkpoint_record_time"] = e.get("time")
     m["parent_checkpoint_sha256"] = sha
+
+
+def _record_fork(m: dict) -> None:
+    """At a paper fork's move to running (``_record_parent_sha``): record the
+    file it forked as a protocol run records the checkpoint it reads, in
+    ``parent``, ``parent_checkpoint`` (the file, symlinks resolved),
+    ``parent_checkpoint_sha256`` (the config's, the sha256 of the bytes the
+    trainer loaded) and ``parent_checkpoint_record_time`` (when the parent
+    recorded the file), so ``readers_of`` and ``superseded`` see the fork.
+    The parent must record that file with that sha256 and not be
+    superseded; a later link refuses a file the parent recorded again. The
+    file's own sha256 is checked before, at TrainingHook.start
+    (``_decode_parent_problems``)."""
+    parent, path, sha = _fork_file(m)
+    real = os.path.realpath(path)
+    name = Path(real).name
+    try:
+        pm = read_manifest(parent)
+    except (StoreError, OSError, ValueError) as exc:
+        raise StoreError(f"{m['run_id']}: the training it forks, {parent}, cannot be read "
+                         f"({exc})") from None
+    e = _record_entry(pm, name)
+    if e is None or e["sha256"] != sha or not _same_path(e.get("path") or "", real):
+        raise StoreError(
+            f"{m['run_id']}: it forks {real} with sha256 {sha}, but {parent} records "
+            + ("no sha256 for it" + _retired_note(pm, name) if e is None else
+               f"{e.get('path')} with sha256 {e['sha256']}"))
+    old, was = m.get("parent_checkpoint_sha256"), m.get("parent_checkpoint_record_time")
+    if old is not None and was is not None and e.get("time") != was:
+        raise StoreError(
+            f"{m['run_id']}: {parent} recorded {name} again at {e.get('time')}; the run "
+            f"first started on the one recorded at {was}" + _retired_note(pm, name))
+    up = superseded(pm)
+    if up is not None:
+        raise StoreError(f"{m['run_id']}: the training it forks, {parent}, is superseded "
+                         f"({up['reason']}); a fork does not start on it")
+    m["parent"], m["parent_checkpoint"] = parent, real
+    m["parent_checkpoint_sha256"], m["parent_checkpoint_record_time"] = sha, e.get("time")
 
 
 # ---------------------------------------------------------------------------
@@ -3407,12 +3621,17 @@ class TrainingHook:
         ``resume_from``) of a run that already ran and has a resume point;
         FreshStartRequired (from set_status) for a continuation of a run set
         aside for a fresh start. set_status retires the recorded checkpoints
-        written after ``update`` and renames them aside before the move."""
+        written after ``update`` and renames them aside before the move.
+        ParentRetired for a superseded fork (``superseded``: its parent
+        retired the file it forked, or is itself superseded): a planned or
+        running one ends failed with the reason "parent checkpoint retired
+        ...", a stopped one is left as it is."""
         read_manifest(self.run_dir)
         self.claim()
         try:
             m = read_manifest(self.run_dir)
             rid = parse_run_id(m["run_id"])
+            self._refuse_superseded(m)
             reason = self._start_reason(m, None if resume_from is None else str(resume_from))
             if resume_from is None and _ran(m):
                 points = _resume_points(m, config)
@@ -3471,6 +3690,30 @@ class TrainingHook:
             self.env_steps = self.heartbeat.latest["env_steps"] = int(env_steps)
         self.heartbeat.beat(force=True, state="running")
         self.heartbeat.start_thread()
+
+    def _refuse_superseded(self, m: Mapping) -> None:
+        """A fork whose parent retired the file it forked (or that is
+        superseded through its parent) does not start: its next link, or
+        its first start after it was planned again, ends it failed. While
+        another process may still be training it (``_busy``), this start is
+        RunBusy and changes nothing; that process meets ParentRetired at its
+        end, or its next link here."""
+        sup = superseded(m)
+        if sup is None:
+            return
+        busy = self._busy()
+        if busy:
+            raise RunBusy(f"{m['run_id']}: {busy}")
+        when = "during the run" if m["status"] == "running" else "since the run last ran"
+        why = f"parent checkpoint retired {when}: {sup['reason']}"
+        ended = m["status"] in ("planned", "running")
+        if ended:
+            set_status(self.run_dir, "failed", reason=why, job=self.me["job"])
+        raise ParentRetired(
+            f"{m['run_id']} did not start: {why}. "
+            + ("It ended failed. " if ended else f"It is left {m['status']}. ")
+            + "Its results are superseded, and the runs that read its checkpoints with "
+            "them; it is not planned again under its id")
 
     def record_checkpoint(self, path: str | os.PathLike, update: int | None = None,
                           if_named: bool = False) -> dict | None:
@@ -3774,6 +4017,20 @@ class Verdict:
                 + warn)
 
 
+def _kept_files(m: Mapping) -> dict[str, str]:
+    """For the contract's check of a superseded run (``superseded``): the
+    retired file at the root of its supersession, by the path its training
+    recorded (symlinks resolved), mapped to where it is kept now, so a
+    config that names the file (a fork's pretraining, or the train_config
+    of a protocol run that read a fork) is checked against the kept file.
+    {} for a run that is not superseded or whose file was not kept."""
+    sup = superseded(m)
+    root = None if sup is None else sup["root"]
+    if not root or not root.get("path") or not root.get("retired_path"):
+        return {}
+    return {os.path.realpath(root["path"]): str(root["retired_path"])}
+
+
 def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     problems = [f"manifest lacks {k}" for k in REQUIRED_KEYS if k not in m]
     if problems:
@@ -3812,7 +4069,7 @@ def _manifest_problems(d: Path, m: Mapping) -> list[str]:
     if c.get("kind") is not None:
         try:
             contract.check(c["kind"], m["arm"], m["config"],
-                           run_model=model_family(rid.model))
+                           run_model=model_family(rid.model), kept=_kept_files(m))
         except contract.ContractError as exc:
             problems += exc.problems
     problems += _id_problems(rid, m)
@@ -3872,13 +4129,17 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
     warnings = _mark_warnings(d, m)
-    sup = superseded(m) if shape == "protocol" else None
-    if sup is not None:
+    sup = superseded(m) if shape in ("protocol", "training") else None
+    if sup is not None and shape == "protocol":
         # Not a problem of the run: its results are left out, and it may be
         # planned again on the parent's new attempt.
         warnings.append(f"superseded: {sup['reason']}; the index, the loader and the "
                         "scorer leave it out, and it may be planned again (`pm plan "
                         f"--rerun {m['run_id']} --reason TEXT`)")
+    elif sup is not None:
+        warnings.append(f"superseded: {sup['reason']}; the index marks it and every run "
+                        "that read its checkpoints is superseded too; it is not planned "
+                        "again under its id")
     if (m.get("code") or {}).get("dirty") is True and shape is not None and \
             parse_run_id(m["run_id"]).kind in NONPAPER_KINDS:
         warnings.append(f"its recorded code {m['code'].get('sha')} is a dirty tree")
