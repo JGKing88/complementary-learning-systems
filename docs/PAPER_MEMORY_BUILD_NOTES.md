@@ -473,6 +473,26 @@ decision for Jack):
   `synthetic_steps_in_budget` (false in the draft), a runbook §0.4 item for
   Jack. The model token may not hold an arm token, so the ids are
   `...-dpre-xi-aided-s42` and `...-xi-aided-s<seed>`, not `...-aided-xi-...`.
+- Round 12 item 7 pins. `ictx-decode-pretrain` pins `decode_pretrain_visit`
+  200 in config and `visit` 200 in the record (pretrain_decode.py's §7.6
+  recipe). `ictx-aided-train` pins the lifetimes' Adam step: `ppo.lr` 3e-4,
+  `ppo.lr_warmup_updates` 0, `ppo.adaptive_kl` null, and a schedule with no
+  `lr=` stage override (the supervised lifetimes read `ppo.lr`, not
+  `bc.lr`). `ictx-ppo-train` pins the main arm's lifetimes: training_mode
+  ppo, a schedule matching `lifetime:[1-9][0-9]*,envs=10,k=10` (the
+  canonical form format_schedule writes, so no sup, lr, beta or iters
+  override), steps_per_rollout 200, batch_envs 8, the gate (0.9 over 200
+  lifetimes from 2 arenas), and stop_at_env_steps null. The update count is
+  free; the budget ends the run. Tuning runs are a kind of their own,
+  `ictx-ppo-tune`: the same pins with stop_at_env_steps 16000000, and the
+  kind flag `"tuning": true`, which makes `ictx-protocol` refuse a test set
+  (or final not false) for its protocol runs. A config value may now be
+  `{"pattern": "..."}`, a regular expression the whole string must match.
+  Every configuration of B16's grid (origin/pm-B16-ppo-r5, 11 points,
+  tuning and final, both sizes, both arms) passes its kind and fails the
+  other only on stop_at_env_steps. B16 must send its tuning runs under
+  `ictx-ppo-tune`, and its tuning and final runs need different training
+  ids (the model part), since a complete training is never planned again.
 
 ## Where code runs
 

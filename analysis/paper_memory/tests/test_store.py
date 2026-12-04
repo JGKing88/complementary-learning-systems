@@ -2976,12 +2976,13 @@ def test_a_decode_pretraining_completes_at_zero_steps_with_its_record():
     assert store.validate(DPRE_ID, write=False).valid
     # A record that says another recipe fails it.
     tid = DPRE_ID.replace("gru512", "gru2048")
-    bad = dict(DPRE_RECORD, grad_clip=5.0, steps=10000)
+    bad = dict(DPRE_RECORD, grad_clip=5.0, steps=10000, visit=50)
     del bad["view_columns_zeroed"]
     make_dpre(tid, record=bad)
     problems = store.validate(tid, write=False).problems
     assert any("grad_clip is 5.0, not 1.0" in x for x in problems), problems
     assert any("steps is 10000, not 20000" in x for x in problems), problems
+    assert any("visit is 50, not 200" in x for x in problems), problems   # round 12 7a
     assert any("view_columns_zeroed is None" in x for x in problems), problems
     # Any other step count fails it.
     tid = DPRE_ID.replace("gru512", "gru64")

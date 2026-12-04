@@ -9,7 +9,7 @@ from analysis.paper_memory import cli, contract, store
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     STEP_TARGETS, aided_config, agenthash_config, dpre_config, dpre_file, iw_config,
     mint_fake_testset, protocol_config, registered_testset, repo_contract, stream_file,
-    train_config,
+    train_config, kind_config, ppo_config, PPO_SCHEDULE,
 )
 
 pytestmark = pytest.mark.usefixtures("repo_contract")
@@ -80,7 +80,7 @@ def test_install_is_safe_to_run_twice():
 # ---------------------------------------------------------------------------
 
 KIND_MODEL = {"iw-pretrain": "iw", "meta-train": "meta", "ictx-train": "ictx",
-              "ictx-ppo-train": "ictx"}
+              "ictx-ppo-train": "ictx", "ictx-ppo-tune": "ictx"}
 NOT_PPO = ("iw-pretrain", "meta-train", "ictx-train")
 
 
@@ -95,7 +95,8 @@ def kind_cases():
             continue
         model = spec["model"]
         for arm in spec.get("arms", c["models"][model]["arms"]):
-            cfg = dpre_config() if kind == "ictx-decode-pretrain" else train_config(model, arm)
+            cfg = (dpre_config() if kind == "ictx-decode-pretrain"
+                   else kind_config(kind, model, arm))
             out.append((kind, arm, cfg))
     return out
 
@@ -136,9 +137,10 @@ def test_every_models_config_passes_for_each_of_its_arms():
     cases = kind_cases()
     for kind, arm, cfg in cases:
         assert check(kind, arm, cfg), (kind, arm)
-    # iw and meta: noxi, xi; ictx-train and ictx-ppo-train: noxi, xi,
-    # grid-aided; the decode pretraining and the aided lifetimes: xi-aided.
-    assert len(cases) == 2 + 2 + 3 + 3 + 1 + 1
+    # iw and meta: noxi, xi; ictx-train, ictx-ppo-train and ictx-ppo-tune:
+    # noxi, xi, grid-aided; the decode pretraining and the aided lifetimes:
+    # xi-aided.
+    assert len(cases) == 2 + 2 + 3 + 3 + 3 + 1 + 1
     assert {(k, a) for k, a, _ in cases if a == "xi-aided"} == {
         ("ictx-decode-pretrain", "xi-aided"), ("ictx-aided-train", "xi-aided")}
 
@@ -146,8 +148,8 @@ def test_every_models_config_passes_for_each_of_its_arms():
 def test_xi_aided_trains_only_under_its_own_kinds():
     """The aided arm cannot skip its pretraining checks by naming ictx-train
     or ictx-ppo-train, and the aided kinds take no other arm."""
-    cfg = train_config("ictx", "xi-aided")
-    for kind in ("ictx-train", "ictx-ppo-train"):
+    for kind in ("ictx-train", "ictx-ppo-train", "ictx-ppo-tune"):
+        cfg = kind_config(kind, "ictx", "xi-aided")
         ms = contract.mismatches(kind, "xi-aided", cfg)
         assert [(m.group, m.key) for m in ms][:1] == [(f"kind ({kind})", "arm")], kind
         assert "does not train as" in str(ms[0])
@@ -270,7 +272,7 @@ def test_memory_imposing_auxiliary_losses_only_in_the_aided_arms():
 
 def test_the_policy_head_is_frozen_for_every_model():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["agent"].update(action_polar=False, state_dependent_std=False,
                             log_kappa_max=5.0, log_kappa_max_end=3.0)
         keys = {m.key for m in contract.mismatches(kind, "noxi", cfg)}
@@ -280,7 +282,7 @@ def test_the_policy_head_is_frozen_for_every_model():
 
 def test_the_initial_spread_is_tunable_only_for_ppo():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["agent"].update(init_log_kappa=1.0, init_log_std=-0.5, freeze_log_std=True)
         keys = {m.key for m in contract.mismatches(kind, "noxi", cfg)}
         if kind in NOT_PPO:
@@ -292,7 +294,7 @@ def test_the_initial_spread_is_tunable_only_for_ppo():
 
 def test_epsilon_is_never_checked():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg.update(epsilon_explore=0.3, epsilon_anneal_updates=0)
         assert contract.mismatches(kind, "noxi", cfg) == [], kind
 
@@ -307,7 +309,7 @@ def test_each_model_has_its_network():
         cfg = train_config("ictx")
         cfg["agent"]["hidden_size"] = width
         assert check("ictx-train", "noxi", cfg)
-    cfg = train_config("ictx")
+    cfg = ppo_config()
     cfg["agent"].update(hidden_size=1024, num_rnn_layers=1, rnn_cell="rnn")
     ms = contract.mismatches("ictx-ppo-train", "noxi", cfg)
     assert {m.key for m in ms} == {"agent.hidden_size", "agent.num_rnn_layers",
@@ -317,7 +319,7 @@ def test_each_model_has_its_network():
 
 def test_input_dropouts_are_frozen_for_every_model():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg.update(obs_dropout=0.1, exploit_heading_dropout=0.0)
         cfg["hopfield"]["place_dropout"] = 0.1
         keys = {m.key for m in contract.mismatches(kind, "noxi", cfg)}
@@ -327,7 +329,7 @@ def test_input_dropouts_are_frozen_for_every_model():
 
 def test_the_label_speed_is_checked_once_a_field_carries_it():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         assert contract.mismatches(kind, "noxi", cfg) == []       # no field yet
         cfg["label_speed_frac"] = 0.9
         assert contract.mismatches(kind, "noxi", cfg) == []
@@ -338,11 +340,11 @@ def test_the_label_speed_is_checked_once_a_field_carries_it():
 
 def test_ppo_returns_are_checked_only_where_returns_are_computed():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["hopfield"]["persistence_realized"] = True
         cfg["ppo"]["gamma"] = 0.95
         keys = {m.key for m in contract.mismatches(kind, "noxi", cfg)}
-        if kind in ("iw-pretrain", "ictx-ppo-train"):
+        if kind in ("iw-pretrain", "ictx-ppo-train", "ictx-ppo-tune"):
             assert keys == {"hopfield.persistence_realized", "ppo.gamma"}, kind
         else:
             assert keys == set(), kind
@@ -357,7 +359,7 @@ def test_bools_are_not_numbers():
 
 def test_the_arena_source_is_a_stream_and_the_generator_flags():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         del cfg["arena_stream"]
         # Missing before B2 is integrated; TrainConfig's None after.
         assert [(m.group, m.key) for m in contract.mismatches(kind, "noxi", cfg)] == [
@@ -366,7 +368,7 @@ def test_the_arena_source_is_a_stream_and_the_generator_flags():
             cfg["arena_stream"] = bad
             assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == [
                 "arena_stream"], (kind, bad)
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg.update(place_margin=50, envs_per_world=4, env_generator=False)
         assert {m.key for m in contract.mismatches(kind, "noxi", cfg)} == {
             "place_margin", "envs_per_world", "env_generator"}, kind
@@ -386,7 +388,7 @@ def test_step_targets():
 
 def test_the_run_must_stop_at_the_last_target():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["stop_at_last_step_target"] = False
         assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == [
             "stop_at_last_step_target"], kind
@@ -475,10 +477,12 @@ def test_the_training_kind_names_how_the_model_was_made():
     assert {m.key for m in contract.mismatches("iw-protocol", "noxi", cfg)} == {
         "arena_stream", "stop_at_last_step_target"}
     # The in-context agent's PPO arm may move its initial spread; its DAgger arm may not.
-    tc = train_config("ictx", "xi")
+    tc = ppo_config("xi")
     tc["agent"]["init_log_std"] = -0.5
     ppo = protocol_config("ictx", tc, sha, train_kind="ictx-ppo-train")
     assert check("ictx-protocol", "xi", ppo)
+    tc = train_config("ictx", "xi")
+    tc["agent"]["init_log_std"] = -0.5
     dagger = protocol_config("ictx", tc, sha, train_kind="ictx-train")
     assert [m.key for m in contract.mismatches("ictx-protocol", "xi", dagger)] == [
         "agent.init_log_std"]
@@ -593,15 +597,16 @@ def test_contract_kinds_cover_the_brief():
     kinds = c["kinds"]
     assert set(kinds) == {"agenthash-protocol", "iw-pretrain", "iw-transplant",
                           "iw-protocol", "meta-train", "meta-protocol", "ictx-train",
-                          "ictx-ppo-train", "ictx-decode-pretrain", "ictx-aided-train",
+                          "ictx-ppo-train", "ictx-ppo-tune", "ictx-decode-pretrain",
+                          "ictx-aided-train",
                           "ictx-protocol"}
     assert {k: v["learner"] for k, v in kinds.items() if v["stage"] == "train"} == {
         "iw-pretrain": "cloning", "iw-transplant": None, "meta-train": "cloning",
-        "ictx-train": "dagger", "ictx-ppo-train": "ppo",
+        "ictx-train": "dagger", "ictx-ppo-train": "ppo", "ictx-ppo-tune": "ppo",
         "ictx-decode-pretrain": "synthetic", "ictx-aided-train": "dagger"}
     assert kinds["iw-protocol"]["train_kinds"] == ["iw-pretrain", "iw-transplant"]
     assert kinds["ictx-protocol"]["train_kinds"] == ["ictx-train", "ictx-ppo-train",
-                                                     "ictx-aided-train"]
+                                                     "ictx-ppo-tune", "ictx-aided-train"]
     assert c["budget"]["step_targets"] == STEP_TARGETS
     assert c["evaluation"]["protocol"]["store_cap"] == 200
     assert c["ppo_returns"]["config"]["novelty_reward"] == 0.3
@@ -641,7 +646,7 @@ def test_agenthash_values_come_from_its_run():
 
 def test_the_place_region_is_frozen_with_the_generator_flags():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["place_region"] = "rect:0,0,500,500"
         assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == [
             "place_region"], kind
@@ -649,7 +654,7 @@ def test_the_place_region_is_frozen_with_the_generator_flags():
 
 def test_the_oracles_are_off_for_every_kind():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg.update(hopfield_oracle=True, action_oracle=True)
         assert {(m.group, m.key) for m in contract.mismatches(kind, "noxi", cfg)} == {
             ("oracles", "hopfield_oracle"), ("oracles", "action_oracle")}, kind
@@ -700,7 +705,7 @@ def test_the_xi_encoder_is_e4(tmp_path):
 
 def test_the_head_values_from_seed_42_are_frozen():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["agent"].update(dir_soft=0.01, log_kappa_min=-2.0, log_std_min=-3.0,
                             log_std_max=1.0, init_speed_mu=0.4, init_speed_nu=2.0,
                             speed_nu_min=1.0, speed_nu_max=100.0, speed_mu_eps=0.1,
@@ -726,8 +731,8 @@ def test_input_q_magnitude_is_off_for_agenthash():
 
 
 def test_the_in_context_kinds_read_lifetimes_in_stream_order():
-    for kind in ("ictx-train", "ictx-ppo-train"):
-        cfg = train_config("ictx")
+    for kind in ("ictx-train", "ictx-ppo-train", "ictx-ppo-tune"):
+        cfg = kind_config(kind, "ictx")
         assert contract.mismatches(kind, "noxi", cfg) == []
         cfg["lifetime_order"] = "random"
         assert [(m.group, m.key) for m in contract.mismatches(kind, "noxi", cfg)] == [
@@ -770,7 +775,7 @@ def test_agenthash_recall_is_seed_42s():
 
 def test_the_arena_stream_is_the_config_seeds():
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         cfg["arena_stream"] = stream_file(43)
         ms = contract.mismatches(kind, "noxi", cfg)
         assert [m.key for m in ms] == ["arena_stream"], kind
@@ -783,7 +788,7 @@ def test_the_arena_stream_is_the_stores_file_not_just_its_name(tmp_path):
     """A stream_42.jsonl.gz outside the store (a scratch copy, an older
     export) is not the store's stream file."""
     for kind, model in KIND_MODEL.items():
-        cfg = train_config(model)
+        cfg = kind_config(kind, model)
         assert contract.mismatches(kind, "noxi", cfg) == [], kind
         cfg["arena_stream"] = str(tmp_path / "elsewhere" / "streams" / "stream_42.jsonl.gz")
         assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == \
@@ -896,10 +901,11 @@ def test_the_decode_pretraining_kind_pins_b15s_recipe():
     assert (spec["seed"], spec["serves_seeds"], spec["env_steps"]) == (42, [42, 43], 0)
     assert spec["budget"] is False and spec["synthetic_steps_in_budget"] is False
     assert spec["record"]["values"] == {"steps": 20000, "batch": 256, "seq": 400,
-                                        "lr": 0.001, "grad_clip": 1.0}
+                                        "visit": 200, "lr": 0.001, "grad_clip": 1.0}
     assert check("ictx-decode-pretrain", "xi-aided", dpre_config())
     for key, bad in (("decode_pretrain_steps", 10000), ("decode_pretrain_batch", 128),
-                     ("decode_pretrain_seq", 200), ("decode_pretrain_lr", 3e-4)):
+                     ("decode_pretrain_seq", 200), ("decode_pretrain_visit", 50),
+                     ("decode_pretrain_lr", 3e-4)):
         cfg = dpre_config()
         cfg[key] = bad
         assert [m.key for m in contract.mismatches("ictx-decode-pretrain", "xi-aided",
@@ -1007,3 +1013,94 @@ def test_an_aided_protocol_run_reads_the_aided_lifetimes():
                           train_kind="ictx-aided-train")
     assert [m.key for m in contract.mismatches("ictx-protocol", "xi-aided", cfg)] == [
         "decode_pretrain_parent_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# Round 12 item 7: the PPO arm's lifetimes, its tuning runs, the aided lr
+# ---------------------------------------------------------------------------
+
+def test_the_ppo_arm_trains_the_main_arms_lifetimes_by_ppo():
+    """Item 7c: ictx-ppo-train pins one lifetime stage with envs=10 and k=10
+    and no other override (no sup, so a DAgger schedule fails), PPO's
+    training mode, the 200-step trial cap, 8 rows per lifetime, the gate,
+    and no early stop. The update count is free."""
+    for arm in ("noxi", "xi", "grid-aided"):
+        assert check("ictx-ppo-train", arm, ppo_config(arm))
+    cfg = ppo_config()
+    for ok in ("lifetime:3000,envs=10,k=10", PPO_SCHEDULE):
+        cfg["schedule"] = ok
+        assert contract.mismatches("ictx-ppo-train", "noxi", cfg) == [], ok
+    for bad in ("lifetime:20000,envs=10,k=10,sup=1,beta=0",       # DAgger
+                "lifetime:20000,envs=10,k=4", "lifetime:20000,envs=6,k=10",
+                "lifetime:20000,lr=0.001,envs=10,k=10",
+                "lifetime:20000,envs=10,iters=2,k=10",
+                "lifetime:100,envs=10,k=10 ; lifetime:100,envs=10,k=10",
+                "interleave:1000,empty_frac=0.5", None):
+        cfg = ppo_config()
+        cfg["schedule"] = bad
+        ms = contract.mismatches("ictx-ppo-train", "noxi", cfg)
+        assert [m.key for m in ms] == ["schedule"], bad
+        assert "a string matching 'lifetime:[1-9][0-9]*,envs=10,k=10'" in str(ms[0])
+    for key, bad in (("training_mode", "bc"), ("steps_per_rollout", 100),
+                     ("batch_envs", 16), ("lifetime_gate", 0.8), ("lifetime_gate", None),
+                     ("lifetime_gate_window", 100), ("lifetime_gate_start", 3),
+                     ("stop_at_env_steps", 16_000_000)):
+        cfg = ppo_config()
+        cfg[key] = bad
+        assert [(m.group, m.key) for m in contract.mismatches("ictx-ppo-train", "noxi",
+                                                              cfg)] == [
+            ("kind (ictx-ppo-train)", key)], (key, bad)
+    cfg = ppo_config()
+    del cfg["stop_at_env_steps"]        # missing before B16; TrainConfig's None after
+    assert [m.key for m in contract.mismatches("ictx-ppo-train", "noxi", cfg)] == [
+        "stop_at_env_steps"]
+
+
+def test_tuning_and_final_ppo_runs_are_apart():
+    """Item 7c: a tuning run (ictx-ppo-tune) stops at exactly 16M and is
+    scored on tuning sets only; a final run (ictx-ppo-train) has no early
+    stop. Neither passes the other's kind."""
+    tune, final = ppo_config("xi", tuning=True), ppo_config("xi")
+    assert check("ictx-ppo-tune", "xi", tune)
+    assert [m.key for m in contract.mismatches("ictx-ppo-train", "xi", tune)] == [
+        "stop_at_env_steps"]
+    assert [m.key for m in contract.mismatches("ictx-ppo-tune", "xi", final)] == [
+        "stop_at_env_steps"]
+    for bad in (8_000_000, 160_000_000):
+        assert [m.key for m in contract.mismatches(
+            "ictx-ppo-tune", "xi", dict(tune, stop_at_env_steps=bad))] == [
+            "stop_at_env_steps"], bad
+    test_sha = registered_testset()
+    tune_sha = registered_testset(kind="tune", seed=9001, n=10)
+    ok = protocol_config("ictx", tune, tune_sha, train_kind="ictx-ppo-tune", final=False)
+    assert check("ictx-protocol", "xi", ok)
+    on_test = protocol_config("ictx", tune, test_sha, train_kind="ictx-ppo-tune")
+    ms = contract.mismatches("ictx-protocol", "xi", on_test)
+    assert [m.key for m in ms] == ["testset_hash"]
+    assert "train_kind ictx-ppo-tune is a tuning run, so its protocol runs read a " \
+           "tuning set with final False, not the test set" in str(ms[0])
+    # A final run's protocol runs read either, as every other kind's do.
+    assert check("ictx-protocol", "xi", protocol_config(
+        "ictx", final, test_sha, train_kind="ictx-ppo-train"))
+    assert check("ictx-protocol", "xi", protocol_config(
+        "ictx", final, tune_sha, train_kind="ictx-ppo-train", final=False))
+
+
+def test_the_aided_lifetimes_learn_at_3e4():
+    """Item 7b: the aided lifetimes' Adam lr is 3e-4 (ppo.lr), with no
+    warmup, no KL-adaptive multiplier and no stage override in the
+    schedule. bc.lr is another trainer's and is not read."""
+    cfg = aided_config()
+    assert cfg["ppo"]["lr"] == 3e-4 and check("ictx-aided-train", "xi-aided", cfg)
+    for block, key, bad in (("ppo", "lr", 1e-4), ("ppo", "lr_warmup_updates", 10),
+                            ("ppo", "adaptive_kl", 0.02), (None, "schedule",
+                            "lifetime:100,lr=0.001,envs=10,k=10,sup=1,beta=0")):
+        cfg = aided_config()
+        (cfg[block] if block else cfg)[key] = bad
+        want = f"{block}.{key}" if block else key
+        assert [m.key for m in contract.mismatches("ictx-aided-train", "xi-aided",
+                                                   cfg)] == [want], want
+    cfg = aided_config()
+    cfg["schedule"] = "lifetime:100,envs=10,k=10,sup=1,beta=0"
+    cfg["bc"]["lr"] = 1e-3
+    assert contract.mismatches("ictx-aided-train", "xi-aided", cfg) == []
