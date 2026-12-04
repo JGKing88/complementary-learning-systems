@@ -1134,6 +1134,32 @@ def test_runs_name_every_tuning_and_final_training():
             for x in pids} == {(100, 9001), (100, 9002), (200, 9001), (200, 9002)}
 
 
+@pytest.mark.parametrize("hidden", [512, 2048])
+def test_every_run_id_names_its_own_ppo_kind_to_the_store(hidden):
+    """B4/B5 round 13: the store ties a PPO training's model part to its kind
+    (store.KIND_MODEL_PARTS). Every id the grid can train, each candidate
+    id of the tuning (extensions and cmb included) and each final id,
+    passes the store's check under its own kind and fails under the other
+    PPO kind and under a non-PPO kind."""
+    from analysis.paper_memory import store
+    g = _grid()
+    kinds = g["contract_kind"]
+    ids = {}
+    for arm in g["arms"]:
+        for cid in ppo_grid.candidate_ids(g):
+            ids[ppo_grid.run_id(g, hidden=hidden, arm=arm, seed=44, config_id=cid)] = "tuning"
+        for seed in g["runs"]["final_seeds"]:
+            ids[ppo_grid.run_id(g, hidden=hidden, arm=arm, seed=seed)] = "final"
+    assert len(ids) == 2 * (len(ppo_grid.candidate_ids(g)) + 2)
+    for i, stage in ids.items():
+        rid = store.validate_run_id(i, "training")
+        other = kinds["final" if stage == "tuning" else "tuning"]
+        assert store._kind_id_problems(rid, kinds[stage]) == [], i
+        assert store._paper_problems(rid, kinds[stage]) == [], i
+        assert store._kind_id_problems(rid, other), (i, other)
+        assert store._kind_id_problems(rid, "ictx-train"), i
+
+
 def _every_run(hidden, arm):
     g = _grid()
     ext, cmb = _stage2_configs(g)
