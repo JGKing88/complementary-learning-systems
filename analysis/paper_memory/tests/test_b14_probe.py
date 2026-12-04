@@ -8,6 +8,8 @@ agent of ``test_b14_incontext``.
 from __future__ import annotations
 
 import json
+import os
+import signal
 
 import numpy as np
 import pytest
@@ -31,10 +33,11 @@ def _set(model, n=3, seed=0, pseed=0):
     return PR.ProbeSet(protocol_seed=pseed, arenas=arenas, xi=xi)
 
 
-def _adapter_lifetime(model, s, lifetime, schedule):
+def _adapter_lifetime(model, s, lifetime, schedule, last_x=None):
     """One probe lifetime through the driver: InContextAdapter and
     protocol._play, store-allowed episodes keyed as the probe keys them.
-    Returns the block-end states, the results and the forward-pass inputs."""
+    Returns the block-end states, the results and the forward-pass inputs;
+    ``last_x`` (a dict) gets each block's last forward-pass input."""
     ad = adapter_for(model, s.arenas)
     ad.xi = s.xi
     order = PR.lifetime_order(STREAM, s.protocol_seed, lifetime, len(s.arenas))
@@ -56,6 +59,8 @@ def _adapter_lifetime(model, s, lifetime, schedule):
         results += P._play(ad, [row], P.STORE_CAP, P.STORE, batch=False)
         if last[b] == t:
             states[b] = ad.state().reshape(-1).numpy().copy()
+            if last_x is not None:
+                last_x[b] = xs[-1].reshape(-1).numpy().copy()
     return states, results, xs
 
 
@@ -258,7 +263,7 @@ def _synthetic(S=2, Lt=24, K=30, D=40, signal=1.0, seed=0):
                        for si in range(S)]) + rng.normal(size=(S, Lt, K, D))
     return {"states": states.astype(np.float32), "labels": orders, "orders": orders,
             "protocol_seeds": np.arange(S), "reached": np.ones((S, Lt, K)),
-            "steps": np.ones((S, Lt, K))}
+            "steps": np.ones((S, Lt, K)), "stream": np.array(STREAM)}
 
 
 def test_the_probe_finds_a_linear_code_and_not_noise():
@@ -344,8 +349,20 @@ def test_a_probe_refuses_what_it_is_not(monkeypatch):
     model = _stand_in(TRAINING, ckpt)
     monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
     with pytest.raises(PR.ProbeError, match="pre-registered design"):
+        PR.probe_run(f"{TRAINING}@final--probe-arenaid-2-p0", schedule=2,
+                     n_arenas=10, device="cpu", model=model)
+    with pytest.raises(PR.ProbeError, match="one part per test set"):
         PR.probe_run(f"{TRAINING}@final--probe-arenaid-2", schedule=2, protocol_seeds=(0,),
                      n_arenas=10, device="cpu", model=model)
+    with pytest.raises(PR.ProbeError, match="pre-registered design"):
+        PR.probe_run(f"{TRAINING}@final--probe-arenaid-2-p8", schedule=2, n_arenas=30,
+                     device="cpu", model=model)
+    with pytest.raises(PR.ProbeError, match="pre-registered design"):
+        PR.probe_run(f"{TRAINING}@final--probe-arenaid-2-p0", schedule=2, n_arenas=30,
+                     device="cpu", model=model, primary="recognition")
+    with pytest.raises(PR.ProbeError, match="the part of test set 0"):
+        PR.probe_run(f"smoke--{TRAINING}@final--probe-arenaid-2-p0", schedule=2,
+                     protocol_seeds=(1,), n_arenas=10, device="cpu", model=model)
     with pytest.raises(PR.ProbeError, match="names 'arenaid-100'"):
         PR.probe_run(f"smoke--{TRAINING}@final--probe-arenaid-2", schedule=100,
                      device="cpu", model=model)
@@ -403,3 +420,420 @@ def test_a_smoke_parent_records_a_copy_that_a_smoke_probe_reads(tmp_path):
     assert store.read_manifest(m["run_id"])["config"]["checkpoint"] == copy
     with pytest.raises(SystemExit, match="not a smoke id"):
         ictx_jobs.smoke_parent("T4-ictx-gru16-noxi-s42", str(f))
+
+
+# ---------------------------------------------------------------------------
+# Round 2: keys, the split, the stream, the checks, parts and pool, readouts
+# ---------------------------------------------------------------------------
+
+def test_probe_lifetimes_key_their_episodes_by_the_lifetime_index(monkeypatch):
+    """S3 (mutant E8): trial t of lifetime l in arena a starts at
+    testsets.start_cell(stream, p, "store", t, a, EPISODE_BASE + l) and draws
+    its actions from episode_rng of the same key, for l = 2."""
+    from analysis.paper_memory import testsets
+
+    model = small_model("noxi", "ictx-train", 4)
+    s = _set(model, 3, seed=4, pseed=2)
+    rngs, cells = [], []
+    real_rng, real_cell = P.episode_rng, testsets.start_cell
+
+    def rng_spy(*key):
+        rngs.append(tuple(key))
+        return real_rng(*key)
+
+    def cell_spy(*key, **kw):
+        cells.append(tuple(key))
+        return real_cell(*key, **kw)
+    monkeypatch.setattr(P, "episode_rng", rng_spy)
+    monkeypatch.setattr(testsets, "start_cell", cell_spy)
+    PR.run_lifetimes(model, [s], stream=STREAM, schedule=2, n_lifetimes=3,
+                     recognition_blocks=())
+    trials = PR.lifetime_trials(PR.lifetime_order(STREAM, 2, 2, 3), 2)
+    want = [(STREAM, 2, P.PHASE_STORE, t, s.arenas[a].index, PR.EPISODE_BASE + 2)
+            for t, (_, a) in enumerate(trials, start=1)]
+    assert [k for k in rngs if k[5] == PR.EPISODE_BASE + 2] == want
+    assert [k for k in cells if k[5] == PR.EPISODE_BASE + 2] == want
+    assert {k[5] for k in rngs} == {PR.EPISODE_BASE + lt for lt in range(3)}
+
+
+def test_the_classifier_standardises_on_the_training_split_alone(monkeypatch):
+    """S4 (mutant E2): standardise gets exactly the training lifetimes' rows
+    as its training split and the scored rows as its test split."""
+    seen = []
+    real = PR.standardise
+
+    def spy(train, test):
+        seen.append((np.array(train), np.array(test)))
+        return real(train, test)
+    monkeypatch.setattr(PR, "standardise", spy)
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(20, 3)) + np.repeat(np.arange(4), 5)[:, None]
+    y = np.tile(np.arange(5), 4)
+    lt = np.repeat(np.arange(4), 5)
+    PR.decode(X, y, lt, lt, 5, range(3))
+    ((tr, te),) = seen
+    assert np.array_equal(tr, X[lt < 3]) and np.array_equal(te, X[lt == 3])
+
+
+def test_the_states_file_names_its_stream_and_analyse_reads_it(tmp_path, capsys):
+    """S5: --analyse takes the stream from the file; a file without one
+    needs --stream, and a --stream that disagrees is refused."""
+    a = _synthetic(S=1, Lt=4, K=5, D=8)
+    f = tmp_path / "s.npz"
+    np.savez(f, **a)
+    assert PR.main(["--analyse", str(f), "--train-lifetimes", "3",
+                    "--permutations", "3"]) == 0
+    assert json.loads(capsys.readouterr().out)["stream"] == STREAM
+    with pytest.raises(PR.ProbeError, match="not 43"):
+        PR.main(["--analyse", str(f), "--train-lifetimes", "3", "--stream", "43"])
+    del a["stream"]
+    np.savez(f, **a)
+    with pytest.raises(PR.ProbeError, match="records no stream"):
+        PR.main(["--analyse", str(f), "--train-lifetimes", "3"])
+    assert PR.main(["--analyse", str(f), "--train-lifetimes", "3", "--permutations", "3",
+                    "--stream", "43"]) == 0
+    assert json.loads(capsys.readouterr().out)["stream"] == 43
+
+
+def _registered_sets(seeds=(0, 1), n=10):
+    """Fake test sets for several protocol seeds of stream 42, registered."""
+    from analysis.paper_memory import contract
+    from analysis.paper_memory.tests.fake_agenthash import fake_specs
+    from analysis.paper_memory.tests.fixtures_b4b5 import mint_fake_testset
+
+    contract.install()
+    out = {}
+    for p in seeds:
+        specs = fake_specs(n, p)
+        mint_fake_testset(42, "test", p, 30, body=json.dumps({
+            "stream": 42, "kind": "test", "protocol_seed": p, "n": n,
+            "arenas": [sp.to_json() for sp in specs]}))
+        out[p] = specs
+    contract.register_testsets(42)
+    return out
+
+
+def _part_kw(model, sets, **kw):
+    return dict(dict(schedule=2, n_arenas=10, n_lifetimes=4, n_train=3, n_perm=5,
+                     device="cpu", model=model,
+                     xi={p: stub_xi(sp) for p, sp in sets.items()}), **kw)
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_probe_checks_the_models_config_scaffold_and_weights(monkeypatch):
+    """S8: the model's config must be the parent's recorded one; S1: the xi
+    tables' scaffold must be the config's; S7: weights that change during
+    the probe end it failed."""
+    sets = _registered_sets((0,))
+    ckpt = _parent()
+    model = _stand_in(TRAINING, ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    rid = f"smoke--{TRAINING}@final--probe-arenaid-2-p0"
+    other = _stand_in(TRAINING, ckpt)
+    other.raw_config = dict(other.raw_config, lr=0.123)
+    with pytest.raises(PR.ProbeError, match="config differs.*lr"):
+        PR.probe_run(rid, **_part_kw(other, sets))
+    bad = stub_xi(sets[0])
+    bad.meta["scaffold"] = dict(bad.meta["scaffold"], encoder_gain=1.0)
+    with pytest.raises(P.ProtocolError, match="encoder_gain"):
+        PR.probe_run(rid, **_part_kw(model, sets, xi={0: bad}))
+    assert not (paths.run_dir(rid) / store.MANIFEST).exists()
+    real = PR.run_lifetimes
+
+    def nudges(m, *a, **k):
+        out = real(m, *a, **k)
+        with torch.no_grad():
+            next(m.agent.parameters()).view(-1)[0] += 1e-3
+        return out
+    monkeypatch.setattr(PR, "run_lifetimes", nudges)
+    with pytest.raises(P.FingerprintChanged, match="the probe's end"):
+        PR.probe_run(rid, **_part_kw(model, sets))
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed" and "FingerprintChanged" in m["reason"]
+    assert not (paths.run_dir(rid) / PR.STATES).exists()
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_sigterm_ends_a_probe_killed_with_cause_signal(monkeypatch):
+    """G3: a probe installs protocol.execute's SIGTERM handler, so a
+    preemption ends it killed with a recorded cause and exit 143."""
+    sets = _registered_sets((0,))
+    ckpt = _parent()
+    model = _stand_in(TRAINING, ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+
+    def term(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM did not interrupt the run")
+    monkeypatch.setattr(PR, "run_lifetimes", term)
+
+    def no_handler(signum, frame):
+        raise RuntimeError("the probe installed no SIGTERM handler")
+    guard = signal.signal(signal.SIGTERM, no_handler)
+    try:
+        rid = f"smoke--{TRAINING}@final--probe-arenaid-2-p0"
+        with pytest.raises(SystemExit) as e:
+            PR.probe_run(rid, **_part_kw(model, sets))
+        assert e.value.code == 143
+        assert signal.getsignal(signal.SIGTERM) is no_handler      # restored
+    finally:
+        signal.signal(signal.SIGTERM, guard)
+    m = store.read_manifest(rid)
+    assert m["status"] == "killed" and store.end_cause(m) == "signal"
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_parts_pool_into_one_probe_and_the_pool_checks_them(monkeypatch):
+    """G3: one part per test set, then pool_run: the pooled states are the
+    parts' concatenated (rec_meta's set column renumbered), the pooled
+    analysis is analyse() of them, and a missing, unfinished or different
+    part is refused before anything is planned."""
+    sets = _registered_sets((0, 1))
+    ckpt = _parent()
+    model = _stand_in(TRAINING, ckpt)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    pool = f"smoke--{TRAINING}@final--probe-arenaid-2"
+    for p in (0, 1):
+        assert PR.probe_run(PR.part_id(pool, p), **_part_kw(model, sets))["status"] == \
+            "complete"
+    with pytest.raises(PR.ProbeError, match="-p2 is not in the store"):
+        PR.pool_run(pool, protocol_seeds=(0, 1, 2))
+    with pytest.raises(PR.ProbeError, match="is a part"):
+        PR.pool_run(PR.part_id(pool, 0), protocol_seeds=(0,))
+    with pytest.raises(PR.ProbeError, match="covers all of"):
+        PR.pool_run(f"{TRAINING}@final--probe-arenaid-2", protocol_seeds=(0, 1))
+    assert not (paths.run_dir(pool) / store.MANIFEST).exists()
+    m = PR.pool_run(pool, protocol_seeds=(0, 1))
+    assert m["status"] == "complete" and store.validate(pool).valid
+    d = paths.run_dir(pool)
+    with np.load(d / PR.STATES) as z:
+        pooled = {k: z[k] for k in z.files}
+    parts = []
+    for p in (0, 1):
+        with np.load(paths.run_dir(PR.part_id(pool, p)) / PR.STATES) as z:
+            parts.append({k: z[k] for k in z.files})
+    assert pooled["protocol_seeds"].tolist() == [0, 1] and int(pooled["stream"]) == 42
+    for k in ("states", "labels", "blockend_control", "rec_states"):
+        assert np.array_equal(pooled[k], np.concatenate([a[k] for a in parts])), k
+    n0 = len(parts[0]["rec_meta"])
+    assert (pooled["rec_meta"][:n0, 0] == 0).all() and (pooled["rec_meta"][n0:, 0] == 1).all()
+    assert np.array_equal(pooled["rec_meta"][n0:, 1:], parts[1]["rec_meta"][:, 1:])
+    res = json.loads((d / PR.RESULT).read_text())
+    want = PR.analyse(pooled, n_train=3, n_perm=5)
+    assert res["result"]["n_sets"] == 2 and res["result"]["primary"]["n"] == 2 * 10
+    assert res["result"]["primary"]["acc"] == want["primary"]["acc"]
+    assert res["result"]["primary"]["null_q99"] == want["primary"]["null_q99"]
+    cfg = store.read_manifest(pool)["config"]
+    assert cfg["pooled"] is True and cfg["protocol_seeds"] == [0, 1]
+    assert set(cfg["parts"]) == {PR.part_id(pool, 0), PR.part_id(pool, 1)}
+    assert set(cfg["testset_hashes"]) == {"0", "1"}
+    # parts that differ in design do not pool
+    pool3 = f"smoke--{TRAINING}@final--probe-arenaid-3"
+    PR.probe_run(PR.part_id(pool3, 0), **_part_kw(model, sets, schedule=3))
+    PR.probe_run(PR.part_id(pool3, 1), **_part_kw(model, sets, schedule=3, n_lifetimes=5))
+    with pytest.raises(PR.ProbeError, match="lifetimes_per_set"):
+        PR.pool_run(pool3, protocol_seeds=(0, 1))
+    assert not (paths.run_dir(pool3) / store.MANIFEST).exists()
+
+
+def test_pool_arrays_renumbers_sets_and_refuses_mismatches():
+    a = _synthetic(S=1, Lt=2, K=3, D=4)
+    b = _synthetic(S=1, Lt=2, K=3, D=4, seed=1)
+    b["protocol_seeds"] = np.array([5])
+    for x in (a, b):
+        x["rec_meta"] = np.array([[0, 0, 1, 2], [0, 1, 1, 0]])
+        x["rec_states"] = np.zeros((2, 1, 4), dtype=np.float32)
+        x["rec_early"] = np.zeros((2, 1), dtype=bool)
+        x["rec_passes"] = np.array([1])
+    out = PR.pool_arrays([a, b])
+    assert out["rec_meta"][:, 0].tolist() == [0, 0, 1, 1]
+    assert out["protocol_seeds"].tolist() == [0, 5]
+    with pytest.raises(PR.ProbeError, match="same test set"):
+        PR.pool_arrays([a, a])
+    c = dict(b, rec_passes=np.array([2]))
+    with pytest.raises(PR.ProbeError, match="differ in rec_passes"):
+        PR.pool_arrays([a, c])
+    d = dict(b, stream=np.array(43))
+    with pytest.raises(PR.ProbeError, match="differ in stream"):
+        PR.pool_arrays([a, d])
+
+
+def test_the_probe_keeps_each_readouts_input_and_its_zero_state_control():
+    """G2: the block-end input is the block's last forward-pass input (the
+    adapter's, bit for bit), a revisit's input is its first pass's (one pass
+    from the block-end state on it gives the pass-1 state), and each control
+    is one pass from the zero state on that input."""
+    model = small_model("xi", "ictx-train", 1)
+    s = _set(model, 3, seed=1)
+    last_x = {}
+    # lifetime 5: its order brings the arenas in as the adapter accepts them
+    want, _, _ = _adapter_lifetime(model, s, 5, 2, last_x=last_x)
+    out = PR.play_rows(model, [_probe_lifetime(model, s, 5, 2)], [P.Keys(STREAM, 0)],
+                       [s.xi], keep_inputs=True)
+    for b in range(3):
+        assert np.array_equal(out["states"][("b", b)], want[b])
+        assert np.array_equal(out["inputs"][("b", b)], last_x[b])
+    a = PR.run_lifetimes(model, [s], stream=STREAM, schedule=2, n_lifetimes=1,
+                         recognition_blocks=(1, 2), recognition_passes=(1, 2))
+    one = PR.play_rows(model, [_probe_lifetime(model, s, 0, 2)], [P.Keys(STREAM, 0)],
+                       [s.xi], keep_inputs=True)
+    for b in range(3):
+        assert np.array_equal(a["states"][0, 0, b], one["states"][("b", b)])
+        assert np.array_equal(a["blockend_inputs"][0, 0, b], one["inputs"][("b", b)])
+    L, Hd = 3, 16
+
+    def one_pass(x, h):
+        with torch.no_grad():
+            return model.agent(torch.from_numpy(x).view(1, 1, -1), h)[3].reshape(-1).numpy()
+    zero = torch.zeros(L, 1, Hd)
+    for b in range(3):
+        np.testing.assert_allclose(a["blockend_control"][0, 0, b],
+                                   one_pass(a["blockend_inputs"][0, 0, b], zero), atol=1e-6)
+    m = a["rec_meta"]
+    assert len(m) == 2 + 3 and a["rec_inputs"].shape[0] == len(m)
+    for i, (_, lt, b, _) in enumerate(m):
+        h0 = torch.from_numpy(a["states"][0, lt, b]).view(L, 1, Hd)
+        np.testing.assert_allclose(a["rec_states"][i, 0], one_pass(a["rec_inputs"][i], h0),
+                                   atol=1e-5)
+        np.testing.assert_allclose(a["rec_control"][i], one_pass(a["rec_inputs"][i], zero),
+                                   atol=1e-6)
+
+
+def _with_recognition(a, *, echo: bool, seed: int = 1, blocks=(9, 29)):
+    """Recognition states for ``_synthetic``'s arrays at ``blocks``: each the
+    prototype of the episode's arena (recognition) or of the block-end arena
+    (an echo, which says nothing of the revisited arena), plus noise."""
+    S, Lt, K, D = a["states"].shape
+    rng = np.random.default_rng(seed)
+    proto = rng.normal(size=(S, K, D)) * 3
+    meta, rs = [], []
+    for si in range(S):
+        for lt in range(Lt):
+            for b in blocks:
+                end = int(a["orders"][si, lt, b])
+                for j in range(b + 1):
+                    arena = int(a["orders"][si, lt, j])
+                    meta.append((si, lt, b, arena))
+                    rs.append([proto[si, end if echo else arena] + rng.normal(size=D)])
+    a = dict(a, rec_meta=np.array(meta), rec_states=np.array(rs, dtype=np.float32),
+             rec_early=np.zeros((len(meta), 1), dtype=bool), rec_passes=np.array([1]))
+    return a
+
+
+def test_recognition_chance_includes_the_echo_of_the_block_end_arena():
+    """G2 (a): at blocks 9 and 29 of 30 arenas the chance is 1/10 and 1/30
+    per episode, 0.05 pooled; a pure echo of the block-end arena scores that
+    chance, is mostly the block-end arena, and is not decodable; a state
+    that names the revisited arena is."""
+    a = _synthetic(S=1, Lt=24, K=30, D=40)
+    echo = PR.analyse(_with_recognition(a, echo=True), n_perm=20)["recognition"]["pass1"]
+    assert echo["chance_echo"] == pytest.approx(0.05)
+    n = 8 * 40
+    pc = np.array([0.1] * 80 + [1 / 30] * 240)
+    assert echo["chance_echo_se"] == pytest.approx(np.sqrt((pc * (1 - pc)).sum()) / n)
+    assert echo["chance_echo_q99"] == pytest.approx(0.05 + PR.Z99 * echo["chance_echo_se"])
+    assert echo["n"] == n and echo["n_revisits"] == 8 * (9 + 29)
+    assert echo["acc"] < echo["chance_echo_q99"] and not echo["decodable"]
+    assert echo["acc_revisits"] < 0.2
+    real = PR.analyse(_with_recognition(a, echo=False), n_perm=20)["recognition"]["pass1"]
+    assert real["acc"] > 0.9 and real["decodable"] and real["acc_revisits"] > 0.9
+    # a state that names the revisited arena predicts the block-end arena only
+    # in the episode that revisits it: 1/(b+1) of them
+    assert real["echo_rate"] == pytest.approx(0.05, abs=0.01)
+
+
+def test_recognition_needs_the_echo_bound_as_well_as_the_null(monkeypatch):
+    """G2 (a): an accuracy above the null's 99th percentile but under the echo
+    chance's 99% bound is not decodable; the block-end rule is the null's."""
+    real = PR._pooled
+
+    def above_the_null(per_set, K):
+        out = real(per_set, K)
+        if "decodable" in out:
+            out.update(decodable=True, acc=0.055)
+        return out
+    monkeypatch.setattr(PR, "_pooled", above_the_null)
+    r = PR.analyse(_with_recognition(_synthetic(S=1, Lt=24, K=30, D=40), echo=False),
+                   n_perm=5)
+    rec = r["recognition"]["pass1"]
+    assert rec["acc"] == 0.055 < rec["chance_echo_q99"] and not rec["decodable"]
+    assert r["readouts"]["blockend"]["decodable"]
+
+
+def test_the_gain_test_is_a_paired_sign_flip_over_scored_lifetimes():
+    """G2 (b): the state's accuracy minus the control's per scored lifetime,
+    its mean, and a one-sided sign-flip p over GAIN_FLIPS seeded flips."""
+    a = _synthetic(S=2, Lt=24, K=30, D=40)
+    rng = np.random.default_rng(5)
+    a["blockend_inputs"] = a["states"].copy()
+    a["blockend_control"] = a["states"].copy()               # the input names the arena
+    same = PR.analyse(a, n_perm=5)["readouts"]["blockend"]["gain_over_control"]
+    assert same["gain"] == 0.0 and same["p_sign_flip"] == 1.0 and not same["significant"]
+    assert same["n_lifetimes"] == 2 * 8 and same["input_only_acc"] > 0.9
+    a["blockend_control"] = rng.normal(size=a["states"].shape).astype(np.float32)
+    g = PR.analyse(a, n_perm=5)["readouts"]["blockend"]["gain_over_control"]
+    assert g["gain"] > 0.8 and g["significant"]
+    assert g["p_sign_flip"] == pytest.approx(1 / (1 + PR.GAIN_FLIPS) * (1 + 0), abs=2e-4)
+    assert g["state_acc"] - g["control_acc"] == pytest.approx(g["gain"])
+    # the test by hand
+    ident = [PR.decode(a["states"][si].reshape(-1, 40), a["labels"][si].reshape(-1),
+                       np.repeat(np.arange(24), 30), np.repeat(np.arange(24), 30), 30,
+                       range(16)) for si in range(2)]
+    ctrl = [PR.decode(a["blockend_control"][si].reshape(-1, 40), a["labels"][si].reshape(-1),
+                      np.repeat(np.arange(24), 30), np.repeat(np.arange(24), 30), 30,
+                      range(16)) for si in range(2)]
+    d = np.array([ident[si]["per_lifetime"][lt] - ctrl[si]["per_lifetime"][lt]
+                  for si in range(2) for lt in range(16, 24)])
+    assert g["gain"] == pytest.approx(d.mean())
+    assert g["gain_se"] == pytest.approx(d.std(ddof=1) / np.sqrt(16))
+
+
+def test_the_primary_readout_and_its_test_are_switchable():
+    """G2: both readouts are always reported; ``primary`` picks the one whose
+    verdict counts and ``gain_test_on`` adds design (b) to it. The default
+    is round 1's: the block-end readout, decodable, no gain test."""
+    assert (PR.PRIMARY_READOUT, PR.PRIMARY_GAIN_TEST) == ("blockend", False)
+    a = _with_recognition(_synthetic(S=1, Lt=24, K=30, D=40), echo=False)
+    a["blockend_inputs"] = a["states"].copy()
+    a["blockend_control"] = a["states"].copy()
+    m = a["rec_meta"]
+    a["rec_inputs"] = a["rec_states"][:, 0].copy()
+    a["rec_control"] = a["rec_states"][:, 0].copy()
+    r = PR.analyse(a, n_perm=10)
+    assert set(r["readouts"]) == {"blockend", "recognition"}
+    assert r["primary_readout"] == "blockend" and r["primary"]["verdict"] is True
+    assert r["primary"]["acc"] == r["readouts"]["blockend"]["acc"]
+    b = PR.analyse(a, n_perm=10, gain_test_on=True)
+    assert b["primary"]["verdict"] is False                  # no gain over the input
+    c = PR.analyse(a, n_perm=10, primary="recognition")
+    assert c["primary"]["readout_pass"] == 1 and c["primary"]["verdict"] is True
+    assert c["primary"]["chance_echo"] == pytest.approx(0.05)
+    assert len(m) == 24 * 40
+    d = PR.analyse(a, n_perm=10, primary="recognition", gain_test_on=True)
+    assert d["primary"]["verdict"] is False
+    with pytest.raises(PR.ProbeError, match="primary readout"):
+        PR.analyse(a, primary="nonsense")
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_smoke_parent_whose_checkpoint_names_another_save_dir_runs_protocol_runs(
+        tmp_path):
+    """S8: smoke_parent records the copied checkpoint's derived fields as a
+    first link would, so ictx_run accepts the checkpoint's own save_dir."""
+    from analysis.paper_memory import ictx_jobs
+    from analysis.paper_memory import incontext_adapter as IC
+
+    _registered_fake_set(10)
+    f = _saved_checkpoint(tmp_path, "noxi")
+    tid = "smoke--T4-ictx-gru16-noxi-s42"
+    ictx_jobs.smoke_parent(tid, str(f))
+    m = store.read_manifest(tid)
+    ck = torch.load(f, map_location="cpu", weights_only=False)
+    assert ck["config"]["save_dir"] != m["config"]["save_dir"]
+    assert m["derived"] == {k: store._flatten(ck["config"]).get(k)
+                            for k in store.DERIVED_FIELDS}
+    rid = f"{tid}@final--3x2--p0"
+    out = IC.ictx_run(rid, pretraining=f"{tid}@final", stream=42, protocol_seed=0,
+                      n_arenas=3, episodes=2, driver_args=["--device", "cpu"])
+    assert out["status"] == "complete" and store.validate(rid).valid
+

@@ -513,7 +513,7 @@ DRIVERS: dict[str, Driver] = {
     # A stand-in that writes valid records without a model, for smoke runs.
     "fake": Driver("analysis.paper_memory.tests.fake_driver", smoke_only=True),
 }
-DEFAULT_DRIVER = {"agenthash": "agenthash", "iw": "iw"}
+DEFAULT_DRIVER = {"agenthash": "agenthash", "iw": "iw", "ictx": "ictx"}
 PLAN_FUNCTION = "plan_fields"
 # A protocol run's method token: letters and digits, in parts joined by single
 # hyphens, as B11's ppo-naive and ppo-ewc are.

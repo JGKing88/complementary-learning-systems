@@ -446,6 +446,12 @@ class Adapter:
     def block_boundary(self, k: int) -> None:
         """Block k's last update is done; its block-end evaluation comes next."""
 
+    def finish(self) -> None:
+        """The last block-end evaluation is done and the records come next.
+        An adapter may check here that nothing it holds changed during the
+        run (B14's in-context adapter: its weights against their digest at
+        the load). Nothing by default."""
+
     def fingerprint(self) -> str:
         raise NotImplementedError
 
@@ -687,6 +693,7 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
             be["optimal_len"][k, j, e] = res.optimal_len
             be["start_cell"][k, j, e] = res.start
             env_steps += res.steps
+    adapter.finish()
     return {"blockend": be, "per_update": pu, "env_steps": int(env_steps),
             "n_stored": int(n_stored)}
 
@@ -764,9 +771,29 @@ def run_k10pass(adapter: Adapter, arenas: list[Arena], *, keys: Keys,
             be["optimal_len"][k, j, e] = res.optimal_len
             be["start_cell"][k, j, e] = res.start
             env_steps += res.steps
+    adapter.finish()
     return {"blockend": be, "per_update": pu, "env_steps": int(env_steps),
             "n_stored": int(n_stored), "n_updates": T,
             "trial_arena": np.asarray([arenas[j].index for _, j in trials], dtype=np.int32)}
+
+
+def k10pass_store_problems(fields: dict) -> list[str]:
+    """What the store refuses in the per_update record a k10pass run with
+    these planned manifest fields writes; [] if it accepts the record.
+
+    The record is the one ``run_k10pass`` writes: one row per trial
+    (``k10pass_trials``) and every eval entry at its fill value. The store
+    checks it as ``store.write_record`` checks the real record, with
+    ``store.record_problems`` under ``store.record_dims`` of the fields. A
+    driver's plan calls this so that a store without the k10pass change
+    (tests/b14_store_proposal.py) refuses the run before its GPU time."""
+    K = int(fields["n_arenas"])
+    k = int((fields.get("config") or {}).get("trials_per_new_arena",
+                                             K10PASS_TRIALS_PER_NEW_ARENA))
+    trials = k10pass_trials(K, k)
+    rec = store.empty_record(store.PER_UPDATE, K, T=len(trials))
+    rec["block"][:] = [b for b, _ in trials]
+    return store.record_problems(store.PER_UPDATE, rec, **store.record_dims(fields))
 
 
 # ---------------------------------------------------------------------------
