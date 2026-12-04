@@ -77,7 +77,10 @@ lists the ``pm-`` names it left alone, and why.
      training; ``launcher.rerun`` for a protocol run), within the store's
      limits and at most WATCHDOG_RESUBMITS times in a row without the
      resume point advancing (the store does not count a dead link's
-     takeover, so the watchdog's own count bounds it).
+     takeover, so the watchdog's own count bounds it). After its own stall
+     cancel of a link that hung before its link_start, it passes that job
+     as ``own_cancel``, from its state file, so submit_link lets the
+     unstarted end through (B7 round 18).
    - A code error is reported; a training whose trainer died before it
      could record its failure is marked failed (``launcher.set_stopped``,
      cause ``raised``).
@@ -86,7 +89,9 @@ lists the ``pm-`` names it left alone, and why.
      at a store limit and anything unclear wait for a person. So do a link
      the launcher ended ``unclear`` with ``wait_for: person`` (a scancel
      without pm stop) unless the watchdog sent that scancel, and a chain
-     whose last link never started (its ``submitted`` is the last event).
+     whose last link never started (``launcher.last_link_unstarted``: no
+     link_start or link_end of the last submitted job, whatever else
+     follows its submit) unless the watchdog cancelled that link itself.
    - A run a person stopped (``pm stop``: a record in queue/stops/, an end
      with outcome ``stopped``, or a killed run whose cause is ``stopped``,
      ``stop_end``) is a person's decision: it is logged and never
@@ -823,16 +828,16 @@ def stop_end(m: Mapping, events: Sequence[Mapping], job: str) -> bool | None:
     return not (subs and subs[-1] > marks[-1])
 
 
-def never_started(events: Sequence[Mapping], job: str) -> bool:
-    """Whether ``job`` is the chain's last link and never started: the last
-    chain event is its ``submitted`` and it has no ``link_start``. pm launch
-    refuses such a chain without --resume (B7 round 17), as a person's
-    case: a pending link cancelled by hand."""
-    if not events or events[-1].get("event") != "submitted" or \
-            str(events[-1].get("job")) != job:
-        return False
-    return not [e for e in events if e.get("event") == "link_start"
-                and str(e.get("job")) == job]
+def never_started(rid: str, job: str) -> bool:
+    """Whether ``job`` is the chain's last link and never started, by the
+    launcher's one rule (``launcher.last_link_unstarted``, B7 round 18): the
+    chain's last ``submitted`` is the job's, and no ``link_start`` or
+    ``link_end`` of it follows, whatever else does (a ``finish_requested``,
+    a ``stop_lifted``, pm stop's ``scancel``). pm launch and submit_link
+    refuse such a chain without --resume, as a person's case: a pending
+    link cancelled by hand, or a node that failed before the link started.
+    The rule calls no Slurm command."""
+    return launcher.last_link_unstarted(rid) == job
 
 
 def _successors(events: Sequence[Mapping], job: str) -> tuple[Mapping | None, list[Mapping]]:
@@ -881,7 +886,7 @@ def decide_link_end(rid: str, job: str, *, state: str | None, cancelled: Mapping
                                   f"the watchdog cannot tell whether job {job} is the stop's "
                                   f"link or a resumed one (Slurm: {state}). "
                                   f"{launcher.resume_cmd(rid)} continues it")
-    if cancelled is None and never_started(events, job):
+    if cancelled is None and never_started(rid, job):
         return Decision("person", f"the chain's last link (job {job}) never started and no "
                                   f"link of the run is live (Slurm: {state}); a person "
                                   f"cancelled it or it died before its start. "
@@ -1723,12 +1728,19 @@ class Watchdog:
             self.event("person", job=job, run_id=rid, reason=f"{why}; {problem}",
                        action="left for a person; nothing resubmitted")
             return True
+        # The watchdog's own stall cancel of this job, from its state file
+        # (never from sacct, where a person's scancel reads the same, nor
+        # from a submitted event's own_cancel, which a failed sacct leaves
+        # out): submit_link lets that job's unstarted end through.
+        own = self.state["cancelled"].get(job) or {}
+        own_cancel = job if own.get("for") == "stall" else None
         if self.dry_run:
             self.event("resubmit", job=job, run_id=rid, reason=why, action=(
                 ("would record pm resume (store.mark_resume), then " if resume else "would ")
                 + f"submit link {launcher.links_run(rid) + 1} from batch {batch['batch']}"))
             launcher.submit_link(rid, batch, launcher.links_run(rid) + 1,
-                                 reason=REASON_PREFIX + why, dry_run=True, out=self.out)
+                                 reason=REASON_PREFIX + why, dry_run=True, out=self.out,
+                                 own_cancel=own_cancel)
             return True
         lock_path = paths.queue_dir() / launcher.LAUNCH_LOCK
         try:
@@ -1766,7 +1778,7 @@ class Watchdog:
             link = launcher.links_run(rid) + 1
             try:
                 new = launcher.submit_link(rid, batch, link, reason=REASON_PREFIX + why,
-                                           out=self.out)
+                                           out=self.out, own_cancel=own_cancel)
             except (launcher.LaunchError, store.StoreError) as exc:
                 self._submit_failed(job, rid, why, exc)
                 return False
