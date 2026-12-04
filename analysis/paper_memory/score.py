@@ -20,7 +20,9 @@ An episode that reached the goal with optimal and path length both 0 (a start
 inside the goal radius) counts 1 in SPL.
 
 Every protocol-shaped run is scored, smoke and regression runs too: the
-regression test compares scores.
+regression test compares scores. A superseded run (its parent retired the
+checkpoint it read, ``store.superseded``) is not: ``score`` refuses it and
+``--all`` lists it as left out.
 """
 from __future__ import annotations
 
@@ -93,8 +95,13 @@ def summarise(run_dir) -> dict:
     return out
 
 
+# A superseded run is not scored (``store.superseded``).
+Superseded = store.Superseded
+
+
 def score(run_id: str) -> dict:
-    """Score a complete protocol-shaped run and write its summary.json; return it."""
+    """Score a complete protocol-shaped run and write its summary.json; return
+    it. A superseded run is refused (Superseded)."""
     d = store.run_path(run_id)
     m = store.read_manifest(d)
     if store.shape_of(m) != "protocol":
@@ -102,6 +109,11 @@ def score(run_id: str) -> dict:
                                "protocol runs are scored")
     if m["status"] != "complete":
         raise store.StoreError(f"{m['run_id']} is {m['status']}; only complete runs are scored")
+    sup = store.superseded(m)
+    if sup is not None:
+        raise Superseded(f"{m['run_id']} is superseded ({sup['reason']}); its results are "
+                         "not counted, so it is not scored. Plan it again on the new "
+                         f"attempt: `pm plan --rerun {m['run_id']} --reason TEXT`")
     problems = store.record_problems(store.BLOCKEND, store.load_record(d, store.BLOCKEND),
                                      **dict(store.record_dims(m), T=None))
     if problems:
@@ -151,10 +163,18 @@ def _cmd_score(args) -> int:
                 todo.append(d.name)
     else:
         todo = [args.run_id]
-    bad = 0
+    bad = left_out = 0
     for rid in todo:
         try:
             s = score(rid)
+        except Superseded as exc:
+            if not args.all:
+                bad += 1
+                print(f"FAILED   {rid}: {exc}", file=sys.stderr)
+            else:
+                left_out += 1
+                print(f"left out {rid}: {exc}")
+            continue
         except store.StoreError as exc:
             bad += 1
             print(f"FAILED   {rid}: {exc}", file=sys.stderr)
@@ -162,7 +182,8 @@ def _cmd_score(args) -> int:
         print(f"scored   {rid}  P={s['P']:.3f} ACC={s['ACC']:.3f} "
               f"forgetting={s['forgetting']:.3f} spl_own={s['spl_own']:.3f} "
               f"spl_final={s['spl_final']:.3f}")
-    print(f"{len(todo) - bad} scored, {bad} failed")
+    print(f"{len(todo) - bad - left_out} scored, {bad} failed"
+          + (f", {left_out} superseded and left out" if left_out else ""))
     return 1 if bad else 0
 
 
