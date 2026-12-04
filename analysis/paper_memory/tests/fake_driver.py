@@ -12,7 +12,9 @@ random outcomes, so they say nothing about any agent.
 
 Extra flags, for the tests: ``--fake-seconds`` (the run's length),
 ``--fake-mode`` (``ok``; ``fail``, an error after start; ``refuse``, exit 2
-before start; ``crash``, SIGKILL itself after start), ``--fake-gpu`` (a small
+before start; ``crash``, SIGKILL itself after start; ``parent-retired``, end
+failed as the store ends a paper run whose parent retired its file during the
+run, ``store.ParentRetired``, which a smoke run never meets), ``--fake-gpu`` (a small
 matrix product on the GPU every update, so a smoke shows the GPU is reached),
 ``--fake-blockend`` (block-end episodes per arena, 4 by default).
 
@@ -48,7 +50,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--scaffold-cache", default=None)
     p.add_argument("--log", default=None)
     p.add_argument("--fake-seconds", type=float, default=0.5)
-    p.add_argument("--fake-mode", choices=("ok", "fail", "refuse", "crash"), default="ok")
+    p.add_argument("--fake-mode", choices=("ok", "fail", "refuse", "crash", "parent-retired"), default="ok")
     p.add_argument("--fake-gpu", action="store_true")
     p.add_argument("--fake-blockend", type=int, default=4)
     return p
@@ -176,6 +178,11 @@ def main(argv=None) -> int:
         store.write_record(d, store.PER_UPDATE, pu)
         store.write_record(d, store.BLOCKEND, be)
         hb.beat(update=T, env_steps=steps, force=True, phase="done")
+        if a.fake_mode == "parent-retired":
+            why = ("parent checkpoint retired during the run: (fake driver) the run read "
+                   f"{os.path.basename(a.checkpoint)}, and its parent no longer records it")
+            store.set_status(d, "failed", reason=why, env_steps=steps)
+            raise store.ParentRetired(f"{a.run_id} did not end complete: {why}")
         m = store.set_status(d, "complete", env_steps=steps)
     except _Killed as exc:
         store.set_status(d, "killed", reason=str(exc), env_steps=steps)
