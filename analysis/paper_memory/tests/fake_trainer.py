@@ -131,7 +131,7 @@ def _finish(cfg: FakeConfig, hook, u: int, why: str) -> int:
     with open(final, "w") as f:
         f.write("{}")
     hook.record_checkpoint(final, u)
-    hook.finish()
+    hook.finish(end_reason=why)
     print(f"TRAINING_DONE reason={why} u={u}", flush=True)
     return 0
 

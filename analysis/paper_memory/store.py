@@ -429,6 +429,22 @@ def writable_paths(run_dir: Path) -> list[str]:
     return out
 
 
+def writable_warning(run_dir: Path) -> str | None:
+    """A warning for a complete run whose directory or files still carry a
+    write bit (``writable_paths``), or None. Round 16 item 6: a warning, not
+    a refusal, in the validator's report and in `pm index`. A mode is not
+    content: the validator's other checks compare what the files hold. On
+    12-04 a test teardown left six complete run directories of the real
+    store user-writable (their files stayed read-only); restoring them
+    waits for a person, and nothing here changes a mode."""
+    w = writable_paths(Path(run_dir))
+    if not w:
+        return None
+    return (f"complete but writable ({len(w)} path(s) with a write bit: "
+            f"{w[:3]}{' ...' if len(w) > 3 else ''}); a complete run is read-only, so "
+            "a person restores the modes (store.make_readonly)")
+
+
 def write_into_run(run: str | os.PathLike, name: str, write) -> Path:
     """Write ``name`` into a run directory, read-only or not.
 
@@ -983,22 +999,97 @@ def _uncounted_note(cause: str) -> str:
             f"({rnd}), so it counts toward no cap")
 
 
+# Round 16 item 1 (the round 15 review's S4): a backstop on parent_changed
+# re-plans, which count toward neither cap. One rewrite of a parent's file
+# ends a protocol run parent_changed once, and the re-plan takes the sha256
+# the parent records now (``_refresh_config_sha``, round 15), so the next
+# start reads the new file. Two more cover a parent that writes the file
+# again while the run waits (a continuation that dies between its write and
+# its record, then the one after it). A fourth parent_changed end in a row
+# means something loops, and each lap loads the model again (minutes for
+# Agent-HaSH's scaffold): the store then plans the run again only on a
+# person's `--beyond-limit`, logged.
+PARENT_CHANGED_LIMIT = 3
+
+
+def parent_changed_streak(m: Mapping) -> int:
+    """How many of run ``m``'s ends in a row, counting back from its last,
+    have cause parent_changed: back to an end with any other cause (an end
+    from before round 13, which has none, included), a superseded re-plan
+    (a new attempt of the parent), or a person's re-plan beyond
+    PARENT_CHANGED_LIMIT, whichever comes first. Note entries
+    (NOTE_ENTRIES) are passed over."""
+    n = 0
+    for e in reversed(m.get("history") or []):
+        if any(e.get(k) for k in NOTE_ENTRIES):
+            continue
+        over = e.get("beyond_limit")
+        if e.get("superseded") or (isinstance(over, Mapping)
+                                   and over.get("cap") == "PARENT_CHANGED_LIMIT"):
+            break
+        if e.get("status") in STOPPED:
+            if e.get("cause") != "parent_changed":
+                break
+            n += 1
+    return n
+
+
+def _parent_changed_cap_note(m: Mapping, n: int) -> str:
+    rid = m["run_id"]
+    return (f"this is its parent_changed end number {n} in a row (cause parent_changed: "
+            f"{_UNCOUNTED_WHY['parent_changed']}), and the store plans a run again "
+            f"automatically after at most {PARENT_CHANGED_LIMIT} such ends in a row "
+            "(PARENT_CHANGED_LIMIT), so something may loop: a person who has read the "
+            f"history decides, logged (`pm plan --rerun {rid} --reason TEXT "
+            "--beyond-limit`, store.plan_run(..., beyond_limit=True))")
+
+
 def _uncounted_end(m: Mapping, beyond_limit: bool) -> str | None:
     """The cause, when moving stopped run ``m`` out of its end (planned
     again, or a training resumed) answers an end in UNCOUNTED_CAUSES: a
     parent_changed end (round 14 item 11, Jack's decision: its parent wrote
     the file again, which is no failure of the run) or a person's stop
-    (round 15 item 1). Such a move is checked against no cap and counts
-    toward none (its entry is marked with the cause's name); StoreError if
-    ``beyond_limit`` is given for it. None for any other end."""
+    (round 15 item 1). Such a move counts toward neither cap (its entry is
+    marked with the cause's name). A person's stop is checked against no
+    cap, and ``beyond_limit`` is refused for it. A parent_changed end is
+    checked against its own backstop (round 16 item 1): past
+    PARENT_CHANGED_LIMIT such ends in a row (``parent_changed_streak``) the
+    move needs ``beyond_limit`` (StoreError without it, naming the cause and
+    the limit), and below it ``beyond_limit`` is refused. None for any other
+    end."""
     cause = end_cause(m)
     if cause not in UNCOUNTED_CAUSES:
         return None
+    if cause == "parent_changed":
+        n = parent_changed_streak(m)
+        if n > PARENT_CHANGED_LIMIT:
+            if not beyond_limit:
+                raise StoreError(f"{m['run_id']} is not planned again: "
+                                 + _parent_changed_cap_note(m, n))
+            return cause
+        if beyond_limit:
+            raise StoreError(f"{m['run_id']} ended with cause parent_changed "
+                             f"({_UNCOUNTED_WHY[cause]}), its end number {n} in a row, "
+                             f"within PARENT_CHANGED_LIMIT ({PARENT_CHANGED_LIMIT}); "
+                             "running it again counts toward no cap, so --beyond-limit "
+                             "does not apply")
+        return cause
     if beyond_limit:
         raise StoreError(f"{m['run_id']} ended with cause {cause} ({_UNCOUNTED_WHY[cause]}); "
                          "running it again counts toward no cap, so --beyond-limit does not "
                          "apply")
     return cause
+
+
+def _parent_changed_override(m: Mapping, cause: str | None,
+                             beyond_limit: bool) -> dict | None:
+    """The override record of a person's re-plan past PARENT_CHANGED_LIMIT
+    (``_uncounted_end`` let it through with ``beyond_limit``), else None."""
+    if cause != "parent_changed" or not beyond_limit:
+        return None
+    return {"by": _who(), "job": os.environ.get("SLURM_JOB_ID") or None,
+            "ends": parent_changed_streak(m), "limit": PARENT_CHANGED_LIMIT,
+            "cap": "PARENT_CHANGED_LIMIT"}
 
 
 def _resubmit_problem(m: Mapping) -> str | None:
@@ -2540,7 +2631,7 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                resume_from: str | os.PathLike | None = None,
                resume_update: int | None = None, beyond_limit: bool = False,
                supersede_dependents: bool = False, cause: str | None = None,
-               finish: Mapping | None = None) -> dict:
+               finish: Mapping | None = None, end_reason: str | None = None) -> dict:
     """Move a run to ``status`` and return the new manifest.
 
     Refuses a move TRANSITIONS does not allow, and failed or killed without a
@@ -2606,10 +2697,18 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     with a training's move to complete (``TrainingHook.finish``): the
     manifest's ``finish`` and the entry's record who asked, when and why,
     and the environment steps and update at the end, and the reason says
-    so (round 15 item 2). A training's start from update 0 (running with no
-    ``resume_from``) removes a finish request left in its directory, which
-    was about an earlier attempt; the entry's ``finish_request_cleared``
-    keeps it.
+    so (round 15 item 2). A training's start from update 0 out of planned
+    (running with no ``resume_from``) removes a finish request left in its
+    directory, which was about an earlier attempt; the entry's
+    ``finish_request_cleared`` keeps it. A link that takes over a running
+    training from update 0 keeps it (round 16 item 4).
+
+    ``end_reason``, the trainer's reason for ending (train_navigate's
+    TRAINING_DONE reason: ``last_step_target``, ``gate_held_<N>``,
+    ``env_step_budget``, ``finish_requested``, ``schedule_end``), goes only
+    with a training's move to complete, into the manifest's and the entry's
+    ``end_reason`` (round 16 item 3). A manifest from before round 16 has
+    none.
     """
     if status not in STATUSES:
         raise StoreError(f"status {status!r} is not one of {STATUSES}")
@@ -2631,6 +2730,9 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     if finish is not None and not (status == "complete" and is_training):
         raise StoreError(f"{rid}: a finish record goes only with a training's move to "
                          f"complete, not a {shape_of(m)}'s move to {status}")
+    if end_reason is not None and not (status == "complete" and is_training):
+        raise StoreError(f"{rid}: an end reason goes only with a training's move to "
+                         f"complete, not a {shape_of(m)}'s move to {status}")
     bad_cause = _cause_problem(rid, status, cause)
     if bad_cause:
         raise StoreError(bad_cause)
@@ -2651,7 +2753,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     answered = resume_mark_answers(m) if uncounted is not None else None
     override = (_override(m, beyond_limit)
                 if replan and old in STOPPED and sup is None and uncounted is None
-                else None)
+                else _parent_changed_override(m, uncounted, beyond_limit)
+                if replan and old in STOPPED and sup is None else None)
     if beyond_limit and override is None and not (replan and old in STOPPED):
         raise StoreError(f"{rid}: beyond_limit applies to failed or killed -> planned")
     retire_at_plan = replan and is_training and not _resume_points(m)
@@ -2725,10 +2828,15 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         if unrecorded:
             why += (f"; checkpoint files it never recorded are renamed aside: "
                     f"{[Path(r['from']).name for r in unrecorded]}")
-    # A start from update 0 is a new attempt: a finish request left from an
-    # earlier one would end it after its first update (round 15 item 2).
+    # A start from update 0 out of planned is a new attempt: a finish request
+    # left from an earlier one would end it after its first update (round 15
+    # item 2). A request cannot be written while a run is planned, so every
+    # request found then is from an earlier attempt. A link that takes over
+    # a running training from update 0 (its last link died before a resume
+    # point) is the same attempt, and its request stays (round 16 item 4).
     stale_finish = (_stale_finish_request(d)
-                    if status == "running" and is_training and where is None else None)
+                    if status == "running" and is_training and where is None
+                    and old == "planned" else None)
     if stale_finish is not None:
         note = (f"its finish request (by {stale_finish.get('who')} at "
                 f"{stale_finish.get('time')}) was about an earlier attempt and is removed")
@@ -2736,7 +2844,11 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
     cleared = aside = refreshed = None
     if replan:
         notes = []
-        if override is not None:
+        if override is not None and override["cap"] == "PARENT_CHANGED_LIMIT":
+            notes.append(f"beyond PARENT_CHANGED_LIMIT ({override['limit']} re-plans after "
+                         f"parent_changed ends in a row; this follows end number "
+                         f"{override['ends']}), by {override['by']}")
+        elif override is not None:
             notes.append(f"beyond the limit of {override['limit']} resubmissions "
                          f"({override['cap']}; this is number {override['resubmission']}), "
                          f"by {override['by']}")
@@ -2794,14 +2906,27 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
                 f"environment steps")
         reason = f"{reason}; {note}" if reason else note
         m["finish"] = fin
+    if status == "complete" and is_training:
+        m["end_reason"] = None if end_reason is None else str(end_reason)
+    # Round 16 item 1: the parent_changed end past the backstop says so.
+    pc_ends = (parent_changed_streak({"history": [*m["history"],
+                                                  {"status": status, "cause": cause}]})
+               if status in STOPPED and cause == "parent_changed" else 0)
+    if pc_ends > PARENT_CHANGED_LIMIT:
+        note = _parent_changed_cap_note(m, pc_ends)
+        reason = f"{reason}; {note}" if reason else note
     m["status"], m["reason"], m["end_cause"] = status, reason, cause
     entry = {"status": status, "time": t, "reason": reason,
              "job": str(job) if job else None,
              "env_steps": None if env_steps is None else int(env_steps)}
     if cause is not None:
         entry["cause"] = cause
+    if pc_ends > PARENT_CHANGED_LIMIT:
+        entry["parent_changed_limit"] = {"ends": pc_ends, "limit": PARENT_CHANGED_LIMIT}
     if fin is not None:
         entry["finish"] = fin
+    if end_reason is not None:
+        entry["end_reason"] = str(end_reason)
     if stale_finish is not None:
         entry["finish_request_cleared"] = stale_finish
     if status == "running" and where is not None:
@@ -2958,12 +3083,15 @@ def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) ->
 
 # History entries that record something at the run's current status
 # without moving it: a refused start's rename (``retired_rename_refused``),
-# a contract re-stamp (``contract_restamped``, ``reinstall_contract``) and a
+# a contract re-stamp (``contract_restamped``, ``reinstall_contract``), a
 # signal end relabelled as a person's stop (``stop_relabeled``,
-# ``relabel_stopped``, B7 round 17). resume_mark_answers passes over them,
-# and so do the refusal counts (``_streak``: start_refusals and the
-# retired-rename count).
-NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped", "stop_relabeled")
+# ``relabel_stopped``, B7 round 17) and a finish request file a running
+# training could not read (``finish_request_unreadable``,
+# ``TrainingHook.finish_requested``, round 16 item 5). resume_mark_answers
+# passes over them, and so do the refusal counts (``_streak``:
+# start_refusals and the retired-rename count) and parent_changed_streak.
+NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped", "stop_relabeled",
+                "finish_request_unreadable")
 
 
 def resume_mark_answers(m: Mapping) -> dict:
@@ -3095,6 +3223,9 @@ def relabel_stopped(run: str | os.PathLike, reason: str, job: str | None = None)
 # the move to complete. The request stays in the run directory as the record
 # the validator compares with (``_finish_problems``).
 FINISH_REQUEST = "finish_request.json"
+# The trainer's end reason when a finish request ended it (train_navigate's
+# done_reason); only then does TrainingHook.finish record the finish.
+FINISH_END_REASON = "finish_requested"
 # What a finish record copies from the request; the validator compares them.
 FINISH_FIELDS = ("who", "time", "reason")
 
@@ -3165,9 +3296,14 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     ends it (train_navigate). On a training between links, or a failed or
     killed one that is resumed later (``mark_resume``), the request waits:
     the next link that continues the run from its resume point ends it at
-    once, with no further update. A start from update 0 (a fresh plan, or a
-    re-plan with no resume point) removes the request, and its history entry
-    keeps it (``finish_request_cleared``).
+    once, with no further update. A start from update 0 out of planned (a
+    fresh plan, or a re-plan with no resume point) removes the request, and
+    its history entry keeps it (``finish_request_cleared``). A link that
+    takes over a running training from update 0 (its last link died before
+    a resume point) keeps it, and that link ends the run at its first update
+    boundary (round 16 item 4). A request ends the run only if the trainer
+    acts on it: a run that ends on its own records no finish (round 16
+    item 3).
 
     Refuses: a run that is not a training; an empty ``who`` or ``reason``; a
     planned training (nothing to finish) or a complete one; a training whose
@@ -4307,8 +4443,10 @@ class TrainingHook:
         # What this hook's claim is for, written into the claim file
         # (CLAIM_ROLES): a link's start, or a fresh plan (``_start_claim``).
         self.claim_role = "start"
-        # A person's finish request, once read (``finish_requested``).
+        # A person's finish request, once read (``finish_requested``), and
+        # the sha256 of each unreadable request file already recorded.
         self._finish: dict | None = None
+        self._unreadable_seen: set[str] = set()
 
     @property
     def open(self) -> bool:
@@ -4713,15 +4851,52 @@ class TrainingHook:
         None. Cheap enough for every update boundary: one failed open until a
         request exists, then the record this hook read. An OSError other than
         a missing file (a network file system's hiccup) is printed and reads
-        as no request; the next call tries again. A file that is not a
-        request raises StoreError."""
+        as no request; the next call tries again.
+
+        A file that is not a request (not JSON, or without who, time and
+        reason as text) never fails the training (round 16 item 5): it is
+        printed, recorded once per content in the manifest's history (a note
+        entry at the current status, ``finish_request_unreadable``, with the
+        error and the file's first 500 characters), and reads as no request.
+        The next call reads the file again, so a person can write a good
+        request over it."""
         if self._finish is None:
             try:
                 self._finish = finish_request(self.run_dir)
             except OSError as exc:
                 print(f"pm: could not read {self.run_dir / FINISH_REQUEST} ({exc!r}); "
                       "trying again at the next update", file=sys.stderr, flush=True)
+            except StoreError as exc:
+                self._unreadable_request(exc)
         return self._finish
+
+    def _unreadable_request(self, exc: StoreError) -> None:
+        """Print and record (once per content) a finish request file that is
+        not a request; the training goes on."""
+        p = self.run_dir / FINISH_REQUEST
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            text = ""
+        key = hashlib.sha256(text.encode()).hexdigest()
+        if key in self._unreadable_seen:
+            return
+        self._unreadable_seen.add(key)
+        print(f"pm: {exc}; the training goes on as if no finish was requested, and reads "
+              "the file again at the next update", file=sys.stderr, flush=True)
+        try:
+            m = read_manifest(self.run_dir)
+            m["history"].append({
+                "status": m["status"], "time": now_iso(),
+                "job": self.me.get("job"), "env_steps": self.env_steps,
+                "reason": (f"{FINISH_REQUEST} is not a finish request ({exc}); the "
+                           "training goes on"),
+                "finish_request_unreadable": {"error": str(exc)[:500], "sha256": key,
+                                              "text": text[:500]}})
+            atomic_write_json(self.run_dir / MANIFEST, m)
+        except (StoreError, OSError, ValueError) as rec_exc:
+            print(f"pm: could not record that in the manifest ({rec_exc!r})",
+                  file=sys.stderr, flush=True)
 
     def _end(self, state: str) -> None:
         self.ended = True
@@ -4729,7 +4904,7 @@ class TrainingHook:
         self.heartbeat.beat(force=True, state=state)
         self._release_claim()
 
-    def finish(self, env_steps: int | None = None) -> None:
+    def finish(self, env_steps: int | None = None, end_reason: str | None = None) -> None:
         """Mark the run complete. ``env_steps`` is the run's count when no
         update reported one (``env_steps=0`` for a run that trains nothing,
         B12's --warm_start_only); StoreError, with nothing changed, for a
@@ -4740,11 +4915,14 @@ class TrainingHook:
         raised and the store ended the run itself (ParentRetired: failed),
         the heartbeat says that status.
 
-        A run that ends after a person's finish request (``request_finish``;
-        read here again, so a request since the last update boundary counts)
-        records the finish: who, when and why, and the environment steps and
-        update at the end, in the manifest's ``finish`` and the entry of the
-        move to complete (round 15 item 2)."""
+        ``end_reason`` is why the trainer ended (train_navigate's TRAINING_DONE
+        reason), recorded in the manifest's ``end_reason``. A run that the
+        finish request ended (``end_reason`` FINISH_END_REASON) records the
+        finish: who, when and why, and the environment steps and update at
+        the end, in the manifest's ``finish`` and the entry of the move to
+        complete (round 15 item 2). A run that ended for any other reason
+        records no finish, even with a request on file (round 16 item 3);
+        the validator then warns that the request is left over."""
         if env_steps is not None:
             self.env_steps = int(env_steps)
             self.heartbeat.latest["env_steps"] = int(env_steps)
@@ -4753,14 +4931,23 @@ class TrainingHook:
         problems = _env_steps_problems({**m, "env_steps": steps})
         if problems:
             raise StoreError(f"{m['run_id']} is not marked complete: " + "; ".join(problems))
-        req = self.finish_requested()
+        req = self.finish_requested() if end_reason == FINISH_END_REASON else None
+        if end_reason == FINISH_END_REASON and req is None:
+            # The trainer reads the request through this hook, which keeps
+            # it once read, so this end reason came without one: the run
+            # ends complete with end reason finish_requested and no finish
+            # record, and the log says so.
+            print(f"pm: {m['run_id']} ended on a finish request, but "
+                  f"{self.run_dir / FINISH_REQUEST} holds no request now; it ends "
+                  "complete without a finish record", file=sys.stderr, flush=True)
         # No thread beat may land while the move makes the directory
         # read-only; the heartbeat says complete only once the run is.
         self.heartbeat.stop_thread()
         self._release_claim()
         try:
             set_status(self.run_dir, "complete", env_steps=self.env_steps,
-                       finish=None if req is None else {**req, "update": self.update})
+                       finish=None if req is None else {**req, "update": self.update},
+                       end_reason=end_reason)
         except BaseException:
             # The store may have ended the run itself (ParentRetired moves a
             # fork to failed): the heartbeat says that end. A run left
@@ -5179,9 +5366,6 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
         # and a protocol run's records are checked in _contract_problems.
         if not m["ended"]:
             problems.append("complete without an end time")
-        w = writable_paths(d)
-        if w:
-            problems.append(f"complete but writable: {w[:3]}{' ...' if len(w) > 3 else ''}")
     if shape == "protocol" and complete:
         s = d / SUMMARY
         if s.exists() and (d / BLOCKEND).exists():
@@ -5189,7 +5373,19 @@ def validate(run: str | os.PathLike, write: bool = True) -> Verdict:
             problems += score_mod.summary_problems(d)
     elif (d / SUMMARY).exists():
         problems.append(f"{SUMMARY} exists but the run is {m['status']}, not complete")
+    if shape == "probe" and complete and (m.get("config") or {}).get("pooled"):
+        # Round 16 item 2 (B14 round 3's proposal): a pool whose parts
+        # changed after it is stale. ictx_probe imports the store and torch
+        # at module scope, so it is imported here, at call time, and only
+        # for a complete pooled probe: no cycle at import, and no torch in a
+        # process that validates anything else.
+        from . import ictx_probe
+        problems += ictx_probe.pool_problems(d, m)
     warnings = _mark_warnings(d, m) + _finish_warnings(d, m)
+    if complete:
+        writable = writable_warning(d)
+        if writable:
+            warnings.append(writable)
     sup = superseded(m) if shape in ("protocol", "training") else None
     if sup is not None and shape == "protocol":
         # Not a problem of the run: its results are left out, and it may be
@@ -5780,7 +5976,27 @@ def _cmd_index(args) -> int:
         print(f"  superseded (left out of the loader and the scorer): {len(sup)}")
         for rid, why in zip(sup["run_id"], sup["superseded"]):
             print(f"    {rid}: {why}")
+    writable = writable_complete_runs(df["run_id"][df["status"] == "complete"])
+    if writable:
+        print(f"  WARNING: {len(writable)} complete run(s) are not read-only (the index "
+              "and the loader still count them; a person restores the modes):")
+        for rid, why in writable.items():
+            print(f"    {rid}: {why}")
     return 0
+
+
+def writable_complete_runs(run_ids) -> dict[str, str]:
+    """Round 16 item 6: the complete runs among ``run_ids`` whose directory
+    or files carry a write bit, each with its warning (``writable_warning``).
+    `pm index` prints them; nothing refuses on them."""
+    out = {}
+    for rid in run_ids:
+        d = paths.run_dir(str(rid))
+        with contextlib.suppress(OSError):
+            w = writable_warning(d)
+            if w:
+                out[str(rid)] = w
+    return out
 
 
 def register(subparsers) -> None:

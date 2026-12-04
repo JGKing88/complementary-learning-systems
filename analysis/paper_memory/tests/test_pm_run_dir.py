@@ -106,6 +106,9 @@ def test_a_run_moves_its_manifest_and_writes_heartbeats(env):
     hb = json.loads((d / store.HEARTBEAT).read_text())
     assert m["status"] == "complete"
     assert [h["status"] for h in m["history"]] == ["planned", "running", "complete"]
+    # Round 16 item 3: the trainer's end reason; this run ran out of schedule.
+    assert m["end_reason"] == m["history"][-1]["end_reason"] == "schedule_end"
+    assert m.get("finish") is None
     assert m["slurm_jobs"] == ["777"] and m["host"]
     assert m["env_steps"] == hb["env_steps"] > 0
     assert hb["update"] == 3 and hb["job"] == "777" and hb["state"] == "complete"
@@ -546,6 +549,7 @@ def _finished_as_requested(rid, d, req, out):
     assert fin["update"] == resume["update"] == hb["update"]
     assert fin["env_steps"] == m["env_steps"] == resume["cum_env_steps"] > 0
     assert hb["state"] == "complete" and m["history"][-1]["finish"] == fin
+    assert m["end_reason"] == "finish_requested"                # round 16 item 3
     assert f"TRAINING_DONE reason=finish_requested u={fin['update']} " in out
     assert (d / "ckpts" / "navigate_final.pt").exists()
     assert "navigate_final.pt" in m["checkpoints"]

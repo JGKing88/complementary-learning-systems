@@ -1681,8 +1681,10 @@ def train_navigate(
     if pm is not None:
         pm.record_checkpoint(os.path.join(cfg.save_dir, "navigate_final.pt"),
                              outcome.get("update"))
-        # The outcome's count: a link that ran no update never beat.
-        pm.finish(env_steps=outcome.get("cum_env_steps"))
+        # The outcome's count: a link that ran no update never beat. The end
+        # reason goes into the manifest, and only "finish_requested" records
+        # a person's finish (paper memory round 16 item 3).
+        pm.finish(env_steps=outcome.get("cum_env_steps"), end_reason=outcome.get("reason"))
     print(f"\nDone. Saved to {cfg.save_dir}/navigate_final.pt", flush=True)
     print(f"{link.TRAINING_DONE} reason={outcome.get('reason')} "
           f"u={outcome.get('update')} cum_env_steps={outcome.get('cum_env_steps')}",
