@@ -4970,6 +4970,68 @@ def test_end_cause_of_maps_an_error_to_its_cause():
         assert got == want and got in store.END_CAUSES, (exc, status, got)
 
 
+def _replan_fields(run):
+    """plan_run's fields for a protocol run planned before, from its manifest."""
+    m = store.read_manifest(run)
+    return {"config": m["config"], "testset_hash": m["testset_hash"], "final": m["final"],
+            "method": m.get("method"), "contract_kind": (m.get("contract") or {}).get("kind"),
+            "parent_checkpoint": m["parent_checkpoint"]}
+
+
+def test_parent_changed_re_plans_count_toward_no_cap():
+    """Round 14 item 11 (Jack's decision): a run that ended with cause
+    parent_changed (its parent file written again) is planned again without
+    counting toward RESUBMIT_LIMIT, by plan_run and by set_status, however
+    often; the planned entry is marked ``parent_changed``, which
+    _resubmissions skips, so a note entry between the end and the re-plan
+    changes nothing. --beyond-limit is refused for such a re-plan. A
+    failure with another cause still counts, and the earlier counted ones
+    are kept."""
+    rid = contract_protocol_run(complete=False)
+    fields = _replan_fields(rid)
+
+    def ends(cause, job):
+        store.set_status(rid, "running", job=job)
+        return store.set_status(rid, "failed", reason=f"ended: {cause}", cause=cause)
+
+    for n in range(store.RESUBMIT_LIMIT + 2):           # 4 re-plans, over the cap
+        m = ends("parent_changed", str(10 + n))
+        if n == 1:
+            _restamp_note(rid)                                  # a note between
+        for beyond in (lambda: store.plan_run(rid, "protocol", fields, reason="again",
+                                              beyond_limit=True),
+                       lambda: store.set_status(rid, "planned", reason="again",
+                                                beyond_limit=True)):
+            with pytest.raises(store.StoreError, match=re.escape(
+                    f"{rid} ended with cause parent_changed (its parent file was written "
+                    "again); planning it again counts toward no cap, so --beyond-limit "
+                    "does not apply")):
+                beyond()
+        m = (store.plan_run(rid, "protocol", fields, reason=f"re-plan {n}") if n % 2 else
+             store.set_status(rid, "planned", reason=f"re-plan {n}"))
+        last = m["history"][-1]
+        assert last["status"] == "planned" and last["parent_changed"]["status"] == "failed"
+        assert last["parent_changed"]["reason"] == "ended: parent_changed"
+        assert "beyond_limit" not in last
+        assert "not a resubmission (round 14 item 11)" in last["reason"]
+        assert store._resubmissions(m, ("failed",)) == []
+    # Failures with another cause count as before.
+    for n in range(store.RESUBMIT_LIMIT):
+        ends("raised", str(20 + n))
+        m = store.plan_run(rid, "protocol", fields, reason=f"code fixed {n}")
+        assert "parent_changed" not in m["history"][-1]
+    assert len(store._resubmissions(m, ("failed",))) == store.RESUBMIT_LIMIT
+    ends("raised", "30")
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{rid} was resubmitted {store.RESUBMIT_LIMIT} times after it failed")):
+        store.plan_run(rid, "protocol", fields, reason="again")
+    # A parent_changed end after the cap is reached is still free.
+    store.plan_run(rid, "protocol", fields, reason="past the cap", beyond_limit=True)
+    ends("parent_changed", "31")
+    m = store.set_status(rid, "planned", reason="parent file rewritten")
+    assert m["history"][-1]["parent_changed"] and "beyond_limit" not in m["history"][-1]
+
+
 def test_the_hook_records_the_cause_of_the_error_in_hand():
     """TrainingHook.fail, called from train_navigate's except block with the
     error in hand, records the cause end_cause_of gives it; outside an
