@@ -23,7 +23,12 @@ holds the run. With PM_FAKE_TRAINER_RETIRED_BUSY=1 the store's rename of
 retired checkpoints aside fails (an OSError from ``_set_aside_retired``),
 so the store's own start logs the refusal and raises RetiredFileBusy, or,
 after RETIRED_RENAME_REFUSALS refusals in a row, the StoreError that fails
-the run.
+the run. ``--catch_sigterm 1`` records SIGTERM as killed, cause signal, and
+exits 143, as a trainer that catches it would (train_navigate does not). As
+train_navigate since B4/B5 round 15, a person's finish request
+(``store.request_finish``, `pm finish`) ends the run complete at the next
+update boundary, or at once at a continuation's start: navigate_final.pt,
+``finish`` and TRAINING_DONE reason=finish_requested.
 """
 from __future__ import annotations
 
@@ -55,6 +60,7 @@ class FakeConfig:
     device: str = "cpu"
     exit_before_slurm_end_min: float | None = None
     resume_every: int | None = None
+    catch_sigterm: int = 0
 
 
 SEGMENT = ("device", "exit_before_slurm_end_min", "resume_every")
@@ -64,7 +70,7 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fake_trainer")
     for f in dataclasses.fields(FakeConfig):
         typ = {"seed": int, "updates": int, "link_after": int, "fail_at": int, "bad_bytes": int,
-               "transient_fail_at": int, "die_at": int,
+               "transient_fail_at": int, "die_at": int, "catch_sigterm": int,
                "resume_every": int, "exit_before_slurm_end_min": float,
                "update_s": float}.get(f.name, str)
         p.add_argument(f"--{f.name}", type=typ, default=None)
@@ -112,6 +118,16 @@ def _link_end(cfg: FakeConfig) -> float | None:
     return t if t == t and t > time.time() else None
 
 
+def _finish(cfg: FakeConfig, hook, u: int, why: str) -> int:
+    final = os.path.join(cfg.save_dir, "navigate_final.pt")
+    with open(final, "w") as f:
+        f.write("{}")
+    hook.record_checkpoint(final, u)
+    hook.finish()
+    print(f"TRAINING_DONE reason={why} u={u}", flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     cfg, _, args, resume = build_run(argv)
     hook = store.TrainingHook.for_dir(cfg.pm_run_dir)
@@ -127,12 +143,22 @@ def main(argv=None) -> int:
         hook.start(dataclasses.asdict(cfg), resume_from=args.continue_from,
                    update=start if resume else None,
                    env_steps=100 * start if resume else None)
+        if cfg.catch_sigterm:
+            def on_sigterm(signum, frame):
+                hook.fail(f"signal {signum} (fake trainer caught SIGTERM)", status="killed",
+                          cause="signal")
+                os._exit(128 + signum)
+
+            signal.signal(signal.SIGTERM, on_sigterm)
         os.makedirs(cfg.save_dir, exist_ok=True)
         print(f"fake trainer: {'continuing from u' + str(start) if resume else 'fresh'}",
               flush=True)
         # The launcher's tests read the training's env from this line.
         print(f"fake trainer: PYTORCH_CUDA_ALLOC_CONF="
               f"{os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}", flush=True)
+        if resume and hook.finish_requested() is not None:
+            # A person's finish between links: no further update.
+            return _finish(cfg, hook, start, "finish_requested")
         if cfg.bad_bytes:
             sys.stdout.buffer.write(b"fake trainer: bytes that are not UTF-8: \xff\xfe\x80\n")
             sys.stdout.buffer.flush()
@@ -151,13 +177,11 @@ def main(argv=None) -> int:
                 _write_resume(cfg, u)
                 os.kill(os.getpid(), signal.SIGKILL)
             if u == cfg.updates:
-                final = os.path.join(cfg.save_dir, "navigate_final.pt")
-                with open(final, "w") as f:
-                    f.write("{}")
-                hook.record_checkpoint(final, u)
-                hook.finish()
-                print(f"TRAINING_DONE reason=schedule_end u={u}", flush=True)
-                return 0
+                return _finish(cfg, hook, u, "schedule_end")
+            if hook.finish_requested() is not None:
+                # A person's finish: the run ends at this update boundary.
+                _write_resume(cfg, u)
+                return _finish(cfg, hook, u, "finish_requested")
             timed = (link_end is not None
                      and link_end - time.time() < 60.0 * cfg.exit_before_slurm_end_min)
             if u - start >= cfg.link_after or timed:

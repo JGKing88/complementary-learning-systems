@@ -4,7 +4,8 @@
     scripts/pm plan <tranche.yaml>                      # planned manifests, queue entries
     scripts/pm plan --rerun RUN_ID [--fresh] [--beyond-limit] [--supersede-dependents] --reason TEXT
     scripts/pm launch <tranche> [--smoke] [--dry-run] [--resume RUN ...]
-    scripts/pm stop RUN_ID --reason TEXT                # a person stops a run
+    scripts/pm stop RUN_ID --reason TEXT                # a person abandons a run
+    scripts/pm finish RUN_ID --reason TEXT              # a person ends a training early, complete
     scripts/pm worker --tranche T --profile P --batch B # inside a worker job
     scripts/pm worker --link RUN_ID --batch B           # inside a training link's job
     scripts/pm worker --return-dead                     # return dead workers' claims
@@ -123,10 +124,31 @@ marks it killed with the stop's reason, or sends a protocol run's queue file
 to ``done/`` (a worker running its driver stops it within its poll
 interval). While the record exists nothing continues the run: links refuse
 to start and never chain, ``submit_link`` refuses, pm launch skips it and
-workers leave it in ``done/`` with outcome ``stopped``. ``pm launch
+workers leave it in ``done/`` with outcome ``stopped``. ``pm launch TRANCHE
 --resume RUN`` (or ``pm plan --rerun``) lifts it (``person_stop``,
-``lift_stop``). A link SIGTERMed before its time limit with no record (a
-scancel without pm stop) ends ``unclear`` with ``wait_for: person``.
+``lift_stop``); a failed training, or one killed before the stop, then
+still needs ``pm resume`` (B7 round 17). A stop abandons the run: a stopped
+training is killed, and the store tests none of a killed training's
+checkpoints until it is resumed. Every stop ends with cause ``stopped``,
+which counts toward no cap: a driver that recorded the stop's SIGTERM as
+``signal`` has that end relabelled (``end_stopped``,
+``store.relabel_stopped``). A run that completes before the stop reaches it
+reads complete, and its stop is lifted as moot (``moot_stop``). A link
+SIGTERMed before its time limit with no record (a scancel without pm stop)
+ends ``unclear`` with ``wait_for: person``, and a link cancelled (or whose
+node failed) before it started is never resubmitted without ``--resume``
+(``unstarted_link``).
+
+A person's finish (B7 round 17, on B4/B5 round 15's store). ``pm finish RUN
+--reason TEXT`` ends a training early on purpose, complete, with its
+resume point and navigate_final.pt, so its checkpoints are tested
+(``finish_run``, ``store.request_finish``). The trainer reads the request
+at its next update boundary, or at the start of its next link. It is
+refused for the contract kinds that pin their stop, and for a run whose
+code predates the request (``FINISH_SINCE``): a plain scancel of its live
+link is that run's way to end with testable step targets. A finish is never
+a stop: no stop record, a ``finish_requested`` chain event, and the last
+link's outcome ``training_done`` with the finish.
 
 Maintenance. ``fit_window`` shortens or holds any job whose limit would cross
 2026-12-15 00:00 to 21:00 (runbook §8.2); a held job carries ``--begin`` at
@@ -1638,22 +1660,34 @@ def _file_sha(p: Path) -> str | None:
 def parent_wait(run_id: str, m: Mapping | None = None,
                 rec: Mapping | None = None) -> str | None:
     """Why protocol run ``run_id`` cannot start yet because of its parent
-    training, or None. A parent in the store that is planned, failed or
-    killed (or running, for @final) cannot be read until it runs again or
-    completes, and a parent that retired the file the run reads and has not
-    recorded it again (B4/B5 round 11: plan_run and the move to running
-    refuse the run) has to write it first. So does a running parent whose
-    file now differs from the sha256 it recorded: a continuation writing a
-    step-target file in place records it only after the write (store
-    ``record_checkpoint``), and in that window plan_run refuses the run and
-    its start ends failed with cause parent_changed (B7 round 15). If the
-    parent's job is gone (``_writer_alive``), it wrote the file and died
-    before recording it: the run still waits, and the reason says so, since
-    only the parent's continuation records the file (B7 round 16). Such a
-    run waits in ``todo/``: it is not started, not moved to ``done/`` and not
-    counted for workers. A parent the store does not have is the driver's to
-    judge, and a stopped or complete parent whose file differs from its
-    record is a person's."""
+    training, or None (``parent_wait_class``'s text)."""
+    w = parent_wait_class(run_id, m, rec)
+    return None if w is None else w[1]
+
+
+def parent_wait_class(run_id: str, m: Mapping | None = None,
+                      rec: Mapping | None = None) -> tuple[str, str] | None:
+    """(class, why) when protocol run ``run_id`` cannot start yet because of
+    its parent training, or None. A parent in the store that is planned,
+    failed or killed (or running, for @final) cannot be read until it runs
+    again or completes, and a parent that retired the file the run reads and
+    has not recorded it again (B4/B5 round 11: plan_run and the move to
+    running refuse the run) has to write it first. So does a running parent
+    whose file now differs from the sha256 it recorded: a continuation
+    writing a step-target file in place records it only after the write
+    (store ``record_checkpoint``), and in that window plan_run refuses the
+    run and its start ends failed with cause parent_changed (B7 round 15).
+    If the parent's job is gone (``_writer_alive``), it wrote the file and
+    died before recording it: the run still waits, and the reason says so,
+    since only the parent's continuation records the file (B7 round 16).
+    A parent a person stopped (``person_stop``) is named as such, since
+    nothing continues it but a person, and the reason gives the command
+    with its tranche (``resume_cmd``, B7 round 17 items 1 and 5). Such a run
+    waits in ``todo/``: it is not started, not moved to ``done/`` and not
+    counted for workers. A parent the store does not have is the driver's
+    to judge, and a stopped or complete parent whose file differs from its
+    record is a person's. The class (WAIT_CLASSES) groups pm launch's wait
+    lines."""
     tid = parent_training(run_id, m, rec)
     if not tid:
         return None
@@ -1665,18 +1699,26 @@ def parent_wait(run_id: str, m: Mapping | None = None,
     label = None
     with contextlib.suppress(store.StoreError, ValueError):
         label = store.parse_run_id(run_id).checkpoint
+    pstop = person_stop(tid)
+    stopped = ("" if pstop is None else
+               f": {stop_reason(pstop)}. Nothing continues the parent but a person "
+               f"({resume_cmd(tid)})")
     if st in PARENT_WAITS:
-        return f"its parent training {tid} is {st}"
+        return ("parent_stopped" if pstop else "parent_status",
+                f"its parent training {tid} is {st}{stopped}")
     if label == "final" and st != "complete":
-        return f"it reads @final and its parent training {tid} is {st}"
+        return ("parent_stopped" if pstop else "parent_final",
+                f"it reads @final and its parent training {tid} is {st}{stopped}")
     path = _read_path(m, rec)
     name = path.name if path else None
     rec_ck = store.recorded_checkpoint(pm, name) if name else None
     if name and rec_ck is None:
         gone = [e for e in pm.get("retired_checkpoints") or [] if e.get("name") == name]
         if gone:
-            return (f"its parent training {tid} retired {name} at {gone[-1].get('retired')} "
-                    f"({str(gone[-1].get('why'))[:200]}) and has not recorded it again")
+            return ("parent_stopped" if pstop else "parent_retired",
+                    f"its parent training {tid} retired {name} at {gone[-1].get('retired')} "
+                    f"({str(gone[-1].get('why'))[:200]}) and has not recorded it again"
+                    f"{stopped}")
     if rec_ck is not None and st == "running":
         sha = _file_sha(path)
         if sha is not None and sha != rec_ck[1]:
@@ -1684,18 +1726,22 @@ def parent_wait(run_id: str, m: Mapping | None = None,
                        "recorded")
             alive, who = _writer_alive(_heartbeat(tid))
             if alive:
-                return (f"its parent training {tid} is running and {differs}: it is writing "
-                        "the file again and records it after the write")
+                return ("parent_stopped" if pstop else "parent_writing",
+                        f"its parent training {tid} is running and {differs}: it is "
+                        f"writing the file again and records it after the write{stopped}")
             # B7 round 16 (round 15 review): the parent's link died between
             # the write and the record. The run still waits: the store
             # refuses it on that file (plan_run, and the start ends failed
             # with cause parent_changed), and the parent's continuation
             # writes and records the file again, after which it starts by
-            # itself. Only a person or the watchdog continues the parent.
-            return (f"its parent training {tid} is running in the store, but {who}, and "
-                    f"{differs}: it wrote the file without recording it. It waits for the "
-                    f"parent's continuation (`pm launch --resume {tid}`, or the watchdog's "
-                    "resubmit), which writes and records the file again")
+            # itself. Only a person or the watchdog continues the parent; a
+            # person alone once a person stopped it.
+            then = (f"{stopped}, which writes and records the file again" if pstop else
+                    f". It waits for the parent's continuation ({resume_cmd(tid)}, or the "
+                    "watchdog's resubmit), which writes and records the file again")
+            return ("parent_dead",
+                    f"its parent training {tid} is running in the store, but {who}, and "
+                    f"{differs}: it wrote the file without recording it{then}")
     return None
 
 
@@ -2210,17 +2256,73 @@ def retired_refusal(run_id: str, n_history: int) -> int | None:
     return None
 
 
+# sacct states of a link job that ended before its link started (no
+# link_start in the chain after its submit): a person's scancel of a pending
+# link, or a node that failed or did not boot. Each goes to a person, never
+# to an automatic resubmit (B7 round 17 item 11; B8's delta review).
+UNSTARTED_ENDS = {
+    "CANCELLED": "a scancel before it started, which reads as a person's decision",
+    "NODE_FAIL": "its node failed before the link started, which a person looks at",
+    "BOOT_FAIL": "its node did not boot, which a person looks at",
+}
+
+
+def sacct_state(job: str) -> str | None:
+    """The job's state as sacct reports it (its first word: "CANCELLED by
+    123" reads CANCELLED), or None when sacct cannot say."""
+    try:
+        r = slurm_run(["sacct", "-j", str(job), "-X", "-n", "-P", "-o", "State"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    for line in (r.stdout or "").splitlines():
+        if line.strip():
+            return line.split()[0].strip()
+    return None
+
+
+def unstarted_link(run_id: str) -> tuple[str, str] | None:
+    """(job, sacct state) when the chain's last submitted link ended before
+    it started: no ``link_start`` of that job after its ``submitted`` event,
+    and sacct says one of UNSTARTED_ENDS. None otherwise: it started, there
+    is no submit, or sacct says anything else (still pending, say) or
+    cannot answer."""
+    ev = chain_events(run_id)
+    sub = next((i for i in range(len(ev) - 1, -1, -1) if ev[i]["event"] == "submitted"), None)
+    if sub is None or not ev[sub].get("job"):
+        return None
+    job = str(ev[sub]["job"])
+    if any(e["event"] in ("link_start", "link_end") and str(e.get("job")) == job
+           for e in ev[sub + 1:]):
+        return None
+    state = sacct_state(job)
+    return (job, state) if state in UNSTARTED_ENDS else None
+
+
 def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
                 after: str | None = None, dry_run: bool = False,
-                out: Callable[[str], None] = print) -> str | None:
+                out: Callable[[str], None] = print, resume: bool = False) -> str | None:
     """Submit link ``link`` of a training under its batch's snapshot and
     profile, fitted around the maintenance window. ``after``: the job that
     submits it (the previous link), which it starts after (afterany).
     Refuses a run a person stopped (``person_stop``), whoever submits it: a
-    link's chain, pm launch, or the watchdog's resubmit."""
+    link's chain, pm launch, or the watchdog's resubmit. Refuses too, unless
+    ``resume`` (a person's ``pm launch --resume``), a chain whose last
+    submitted link ended before it started (``unstarted_link``: cancelled,
+    or a node that failed or did not boot), so the watchdog cannot retry it
+    forever (B7 round 17 item 11). A link's own successor (``after``) is not
+    checked: its link started."""
     stop = None if dry_run else person_stop(run_id)
     if stop is not None:
         raise LaunchError(f"{run_id}: {_stopped_note(run_id, stop)}")
+    gone = None if (after or resume) else unstarted_link(run_id)
+    if gone is not None:
+        raise LaunchError(
+            f"{run_id}: its last link, job {gone[0]}, ended {gone[1]} before it started (no "
+            f"link_start in its chain): {UNSTARTED_ENDS[gone[1]]}. Nothing is submitted: "
+            f"{resume_cmd(run_id)} continues the chain, `pm stop {run_id} --reason TEXT` "
+            "records the stop")
     spec = read_training_spec(run_id)
     prof = batch_profile(batch, spec["profile"])
     fit = fit_window(prof.time_min, prof.min_time_min)
@@ -2431,6 +2533,8 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
                 gpu=_gpu_name(), batch=batch_id, code=batch["code"].get("sha"))
     m = store.read_manifest(run_id)
     if m["status"] == "complete":
+        # A stop recorded after the run's last update is moot (round 17 item 7).
+        moot_stop(run_id, f"it was complete when link {link} (job {job}) started")
         chain_event(run_id, "link_end", job=job, link=link, outcome="training_done",
                     rc=0, note="already complete; nothing run")
         out(f"{run_id} is complete (TRAINING_DONE); nothing to run")
@@ -2578,12 +2682,20 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
                     "advance during the link; a person or the watchdog decides")
     wait = {}
     stop = person_stop(run_id)
-    if stop is not None and outcome != "training_done":
+    fin = m.get("finish") if m["status"] == "complete" else None
+    if stop is not None and outcome == "training_done":
+        # The run completed before the stop reached it: it reads complete,
+        # and the stop is moot (B7 round 17 item 7).
+        moot_stop(run_id, f"link {link} (job {job}) ended it complete")
+        note = f"completed although a person stopped it ({stop_reason(stop)}); the stop is moot"
+    elif stop is not None:
         # pm stop cancelled this link (or was recorded while it ran): a
         # person's decision, which never chains (B7 round 16). The run ends
-        # killed with the stop's reason if the trainer left it running.
+        # killed with the stop's reason if the trainer left it running, and
+        # a signal end the trainer recorded for the stop's SIGTERM reads
+        # stopped (B7 round 17 item 10).
         outcome, note = STOPPED, _stopped_note(run_id, stop)
-        err = set_stopped(run_id, "killed", stop_reason(stop), stop_cause())
+        err = end_stopped(run_id, stop, sent=t.sigterm, job=job)
         if err:
             note += f"; {err}"
         m = store.read_manifest(run_id)
@@ -2593,11 +2705,19 @@ def run_link(run_id: str, batch_id: str, *, out: Callable[[str], None] = print) 
         # node's stop. Nothing chains; it waits for a person (B7 round 16).
         wait = {"wait_for": "person"}
         note = ("the link got SIGTERM before its time limit and no pm stop was recorded "
-                "(a scancel without pm stop); it waits for a person: `pm launch --resume "
-                f"{run_id}` continues it, `pm stop {run_id} --reason TEXT` records the stop")
+                f"(a scancel without pm stop); it waits for a person: {resume_cmd(run_id)} "
+                f"continues it, `pm stop {run_id} --reason TEXT` records the stop")
+    if fin is not None:
+        # A person's finish (pm finish), never a stop: outcome training_done
+        # with the finish (B7 round 17 item 9).
+        fnote = (f"ended on a person's finish (pm finish, {fin.get('who')} at "
+                 f"{fin.get('time')}): {fin.get('reason')}")
+        note = fnote if note is None else f"{fnote}; {note}"
     chain_event(run_id, "link_end", job=job, link=link, outcome=outcome, rc=rc,
                 status=m["status"], link_done_line=saw_link, training_done_line=saw_done,
                 **({"sigterm": True, "job_end": end} if t.sigterm else {}),
+                **({"finish": {k: fin.get(k) for k in ("who", "time", "reason")}}
+                   if fin is not None else {}),
                 **({"note": note} if note else {}), **wait)
     out(f"pm link {link} of {run_id}: exit {rc}, {outcome}" + (f" ({note})" if note else ""))
     if outcome in ("link_done", "time_limit"):
@@ -2693,46 +2813,178 @@ def stop_cause() -> str:
     return STOPPED if STOPPED in store.END_CAUSES else "signal"
 
 
+def run_tranche(run_id: str) -> str | None:
+    """The tranche run ``run_id`` belongs to: its training record's, else
+    its queue file's; None when neither can be read."""
+    with contextlib.suppress(LaunchError, OSError, ValueError, KeyError, TypeError):
+        return str(read_training_spec(run_id)["tranche"])
+    f = find_queue_file(run_id)
+    if f is not None:
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            return str(_read_json(f)["tranche"])
+    return None
+
+
+def resume_cmd(run_id: str) -> str:
+    """The command a person runs to continue run ``run_id``: `pm launch
+    TRANCHE --resume RUN`, with the run's tranche (``run_tranche``), or the
+    word TRANCHE when no record names it (B7 round 17 item 5: pm launch
+    takes the tranche first)."""
+    return f"`pm launch {run_tranche(run_id) or 'TRANCHE'} --resume {run_id}`"
+
+
 def _stopped_note(run_id: str, stop: Mapping) -> str:
-    return f"{stop_reason(stop)}; `pm launch --resume {run_id}` lifts the stop"
+    return f"{stop_reason(stop)}; {resume_cmd(run_id)} lifts the stop"
 
 
-def lift_stop(run_id: str, why: str) -> dict | None:
+def lift_stop(run_id: str, why: str, *, moot: bool = False) -> dict | None:
     """Lift a person's stop: the record moves to ``stops/lifted/`` with who
-    lifted it, when and why, and the chain of a training notes it. Returns
-    the record, or None if there was none."""
+    lifted it, when and why, and the chain of a training notes it. ``moot``:
+    the run completed anyway, so the stop no longer applies (``moot_stop``);
+    the lifted record and the chain event say so. Returns the record, or
+    None if there was none."""
     stop = person_stop(run_id)
     if stop is None:
         return None
-    lifted = dict(stop, lifted={"by": store._who(), "time": store.now_iso(), "why": why})
+    lifted = dict(stop, lifted={"by": store._who(), "time": store.now_iso(), "why": why,
+                                **({"moot": True} if moot else {})})
     dest = stops_dir() / "lifted" / f"{run_id}.{_now().strftime('%Y%m%d-%H%M%S')}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     _write_json(dest, lifted)
     stop_path(run_id).unlink()
     if stop.get("shape") == "training":
         chain_event(run_id, "stop_lifted", by=lifted["lifted"]["by"], why=why,
-                    stopped_by=stop.get("by"), stopped_at=stop.get("time"))
+                    stopped_by=stop.get("by"), stopped_at=stop.get("time"),
+                    **({"moot": True} if moot else {}))
     return lifted
+
+
+def moot_stop(run_id: str, how: str) -> dict | None:
+    """Run ``run_id`` completed although a person stopped it: its last update
+    or its driver finished before the stop reached it. The run reads
+    complete, and its stop record is lifted as moot (B7 round 17 item 7), so
+    no reader (pm launch, the watchdog) finds a stop on a complete run.
+    Returns the lifted record, or None if there was none or it could not be
+    moved (printed on stderr: a worker or link goes on, and the next reader
+    of the complete run tries again)."""
+    try:
+        return lift_stop(run_id, f"the run completed anyway ({how}), so the stop is moot",
+                         moot=True)
+    except OSError as exc:
+        print(f"pm queue: could not lift the moot stop of complete run {run_id}: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def _after(t: Any, since: Any) -> bool:
+    """Whether ISO time ``t`` is at or after ``since`` (False when either
+    cannot be read or compared)."""
+    try:
+        return datetime.fromisoformat(str(t)) >= datetime.fromisoformat(str(since))
+    except (TypeError, ValueError):
+        return False
+
+
+def stop_ended(m: Mapping, stop: Mapping, sent: bool = False) -> bool:
+    """Whether a person's stop ``stop`` ended run ``m``: killed with cause
+    stopped, or killed with cause signal where the stop sent that signal
+    (``sent``: the caller sent it for the stop) or the end was recorded at
+    or after the stop. An end from before the stop is not the stop's."""
+    if m.get("status") != "killed":
+        return False
+    cause = store.end_cause(m)
+    if cause == STOPPED:
+        return True
+    return cause == "signal" and (
+        sent or _after(store.resume_mark_answers(m).get("time"), stop.get("time")))
+
+
+def end_stopped(run_id: str, stop: Mapping, *, sent: bool = False,
+                job: str | None = None) -> str | None:
+    """Record that a person's stop ended run ``run_id``. A run still running
+    moves to killed with the stop's reason and cause stopped
+    (``set_stopped``). A run killed with cause signal is relabelled stopped
+    (``store.relabel_stopped``, B7 round 17 item 10) when the stop sent that
+    signal (``stop_ended``): its driver or trainer caught the SIGTERM and
+    recorded it first, and as signal the end would count toward KILL_LIMIT.
+    Anything else stays as it is: an end from before the stop is not the
+    stop's. Returns None, or the store's refusal, which is also printed on
+    stderr (as set_stopped does)."""
+    err = set_stopped(run_id, "killed", stop_reason(stop), stop_cause())
+    if err:
+        return err
+    try:
+        m = store.read_manifest(run_id)
+        if not (stop_ended(m, stop, sent) and store.end_cause(m) == "signal"):
+            return None
+        store.relabel_stopped(run_id, stop_reason(stop), job=job)
+        return None
+    except (store.StoreError, OSError, ValueError) as exc:
+        msg = (f"could not record {run_id}'s signal end as its pm stop (cause stopped): "
+               f"{type(exc).__name__}: {exc}")
+        print(f"pm queue: {msg}", file=sys.stderr, flush=True)
+        return msg
+
+
+# The first commits whose code reads a person's stop record (B7 round 16:
+# a link refuses to start or chain, submit_link refuses) and a person's
+# finish request (B4/B5 round 15 item 2: train_navigate ends at the next
+# update boundary, TrainingHook records the finish). A run's links run the
+# code it first ran (``run_link`` refuses another), so the run's recorded
+# commit says what its live and later links read (``code_has``).
+STOP_SINCE = "3c5645134a4a6687eee2c6319e110a5237125dd6"
+FINISH_SINCE = "b024b0b2e2b75d6c8f1a484db8997b20837558fa"
+# The trainers that read a finish request; any other entry trains on.
+FINISH_ENTRIES = frozenset({"hopfield_nav.train_navigate"})
+
+
+def code_has(sha: str | None, since: str,
+             repo: str | os.PathLike = REPO_ROOT) -> tuple[bool | None, str]:
+    """(whether code ``sha`` contains commit ``since``, what the answer rests
+    on), from ``git merge-base --is-ancestor since sha`` in ``repo``. True:
+    ``since`` is ``sha`` or one of its ancestors. False: it is not. None:
+    git cannot tell (no commit recorded, a commit the repository does not
+    have, git missing or failing)."""
+    if not sha:
+        return None, "no code commit is recorded for it"
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", since,
+                            str(sha)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, (f"git could not compare {str(sha)[:12]} with {since[:12]} "
+                      f"({type(exc).__name__}: {exc})")
+    if r.returncode == 0:
+        return True, f"its code {str(sha)[:12]} contains {since[:12]}"
+    if r.returncode == 1:
+        return False, f"its code {str(sha)[:12]} is from before {since[:12]}"
+    return None, (f"git could not compare {str(sha)[:12]} with {since[:12]} "
+                  f"({(r.stderr or r.stdout).strip()[:200]})")
 
 
 def stop_run(run_id: str, reason: str, *, out: Callable[[str], None] = print,
              wait_s: float = STOP_WAIT_S, poll_s: float = 2.0) -> int:
     """``pm stop RUN --reason TEXT``: record a person's decision to stop a
-    run, then stop what runs it.
+    run, then stop what runs it. A stop abandons the run: a stopped training
+    is killed, and the store tests none of a killed training's checkpoints
+    (protocol runs wait for the parent) until it is resumed. Ending a
+    training on purpose with testable checkpoints is ``pm finish``
+    (``finish_run``), never a stop (B7 round 17 item 1).
 
     The record (``queue/stops/<run>.json``: who, when, why, the status at
     the stop) is written first, so nothing continues the run from then on
     (``person_stop``). A training: its live link jobs are cancelled
-    (scancel); once they have left squeue (up to ``wait_s``) a run still
-    running is marked killed with the stop's reason (``stop_cause``); a
-    link that ends first marks it the same way (``run_link``). A planned
-    training stays planned and a failed or killed one keeps its end. A
-    protocol run: a queue file in todo/ goes to done/ with outcome stopped,
-    and a worker running its driver sends it SIGTERM within its poll
-    interval and ends it the same way; no job is cancelled, as a worker
-    runs other runs too. ``pm launch --resume RUN`` lifts the stop. A
-    second pm stop of a stopped run keeps the first record and cancels any
-    live link again."""
+    (scancel); once they have left squeue (up to ``wait_s``) squeue is read
+    again, and a link of the run that was not there before (one a link on
+    code before round 16 chained, ``STOP_SINCE``) is cancelled too, until
+    none appears; then a run still running is marked killed with the stop's
+    reason (``end_stopped``); a link that ends first marks it the same way
+    (``run_link``). A planned training stays planned and a failed or killed
+    one keeps its end. A protocol run: a queue file in todo/ goes to done/
+    with outcome stopped, and a worker running its driver sends it SIGTERM
+    within its poll interval and ends it the same way; no job is cancelled,
+    as a worker runs other runs too. ``pm launch TRANCHE --resume RUN``
+    lifts the stop. A second pm stop of a stopped run keeps the first
+    record and cancels any live link again."""
     if not (isinstance(reason, str) and reason.strip()):
         raise LaunchError("pm stop needs --reason (runbook §7.3: a stop is logged)")
     try:
@@ -2755,43 +3007,69 @@ def stop_run(run_id: str, reason: str, *, out: Callable[[str], None] = print,
     else:
         out(f"stopped    {run_id}: already ({stop_reason(stop)}); the first record stays")
     if shape == "training":
-        return _stop_training(run_id, stop, wait_s=wait_s, poll_s=poll_s, out=out)
+        out(f"note       {run_id}: a stop abandons the training: it ends killed, and the "
+            "store tests none of a killed training's checkpoints until it is resumed "
+            f"({resume_cmd(run_id)}). To end it on purpose with testable checkpoints, "
+            f"lift the stop and use `pm finish {run_id} --reason TEXT`")
+        return _stop_training(run_id, m, stop, wait_s=wait_s, poll_s=poll_s, out=out)
     return _stop_protocol(run_id, stop, out=out)
 
 
-def _stop_training(run_id: str, stop: Mapping, *, wait_s: float, poll_s: float,
-                   out: Callable[[str], None]) -> int:
-    jobs = my_jobs()
-    if jobs is None:
-        out(f"pm stop: squeue did not answer, so no link of {run_id} was cancelled; the "
-            "stop is recorded and nothing continues the run, but run pm stop again to "
-            "cancel a live link")
-        return 1
-    live = live_named(jobs, link_name(run_id))
-    failed = []
-    for j in live:
-        try:
-            r = slurm_run(["scancel", j])
-            ok, msg = r.returncode == 0, (r.stderr or r.stdout).strip()
-        except (OSError, subprocess.SubprocessError) as exc:
-            ok, msg = False, f"{type(exc).__name__}: {exc}"
-        chain_event(run_id, "scancel", job=j, by=stop.get("by"), ok=ok,
-                    **({} if ok else {"error": msg[:300]}))
-        out(f"scancel    {link_name(run_id)} job {j}" + ("" if ok else f": failed ({msg})"))
-        if not ok:
-            failed.append(j)
+def _stop_training(run_id: str, m: Mapping, stop: Mapping, *, wait_s: float,
+                   poll_s: float, out: Callable[[str], None]) -> int:
+    has, how = code_has((m.get("code") or {}).get("sha"), STOP_SINCE)
+    if not has:
+        out(f"note       {run_id}: "
+            + ("" if has is None else "its code predates B7 round 16: ")
+            + f"{how}, so its links may not read the stop record: one that ends with "
+            "LINK_DONE submits the next link anyway. pm stop cancels each link of the run "
+            f"it finds until none appears; check `squeue -n {link_name(run_id)}` once more "
+            "later")
+    seen: list[str] = []
+    failed: list[str] = []
     deadline = time.time() + wait_s
-    left = list(live)
-    while left and time.time() < deadline:
-        states = job_states(left)
-        left = [j for j in left if states.get(j) in LIVE_STATES or states.get(j) == UNKNOWN_STATE]
+    while True:
+        jobs = my_jobs()
+        if jobs is None:
+            out(f"pm stop: squeue did not answer, so "
+                + (f"no link of {run_id} was cancelled" if not seen else
+                   f"a link of {run_id} submitted after the cancels of {seen} cannot be "
+                   "ruled out, and the run is not marked killed")
+                + "; the stop is recorded and nothing continues the run, but run pm stop "
+                "again to cancel a live link")
+            return 1
+        new = [j for j in live_named(jobs, link_name(run_id)) if j not in seen]
+        if not new:
+            break
+        if seen:
+            # B7 round 17 item 2: a link that chained before it could read
+            # the stop (code before round 16, or a submit racing the record).
+            out(f"pm stop: link jobs {new} of {run_id} appeared after the cancels of "
+                f"{seen}; cancelling them too")
+        for j in new:
+            try:
+                r = slurm_run(["scancel", j])
+                ok, msg = r.returncode == 0, (r.stderr or r.stdout).strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+            chain_event(run_id, "scancel", job=j, by=stop.get("by"), ok=ok,
+                        **({} if ok else {"error": msg[:300]}))
+            out(f"scancel    {link_name(run_id)} job {j}" + ("" if ok else f": failed ({msg})"))
+            seen.append(j)
+            if not ok:
+                failed.append(j)
+        left = list(new)
+        while left and time.time() < deadline:
+            states = job_states(left)
+            left = [j for j in left
+                    if states.get(j) in LIVE_STATES or states.get(j) == UNKNOWN_STATE]
+            if left:
+                time.sleep(poll_s)
         if left:
-            time.sleep(poll_s)
-    if left:
-        out(f"pm stop: jobs {left} are still in squeue after {wait_s:.0f} s; the link marks "
-            f"{run_id} killed when it ends, or run pm stop again")
-        return 1
-    err = set_stopped(run_id, "killed", stop_reason(stop), stop_cause())
+            out(f"pm stop: jobs {left} are still in squeue after {wait_s:.0f} s; the link "
+                f"marks {run_id} killed when it ends, or run pm stop again")
+            return 1
+    err = end_stopped(run_id, stop)
     if err:
         out(f"pm stop: {err}; the stop is recorded, and nothing continues the run")
         return 1
@@ -2859,6 +3137,115 @@ def _stop_dead_attempt(run_id: str, stop: Mapping, out: Callable[[str], None]) -
 
 
 # ---------------------------------------------------------------------------
+# pm finish: a person's decision to end a training early, complete (B7 round
+# 17 item 9, on B4/B5 round 15's store.request_finish)
+# ---------------------------------------------------------------------------
+
+def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> int:
+    """``pm finish RUN --reason TEXT``: a person decides that training
+    ``run_id`` ends early, complete, with testable checkpoints
+    (``store.request_finish``; runbook §0.4 12-04). The trainer reads the
+    request at its next update boundary and ends there with its resume
+    point and navigate_final.pt, as --stop_at_gate_n ends it; a training
+    with no running link ends at the start of its next link, with no further
+    update. A finish is never a stop: nothing goes to ``queue/stops/``, the
+    chain records ``finish_requested``, the link that ends the run records
+    outcome ``training_done`` with the finish (``run_link``), and pm launch
+    names it as a finish.
+
+    Refused, with nothing recorded: a run that is not a training; a training
+    that is planned or complete; a training whose contract kind pins its
+    stop (``store.finish_refusal``: ictx-ppo-train, ictx-ppo-tune,
+    ictx-decode-pretrain, iw-transplant); a
+    trainer that never reads a request (FINISH_ENTRIES); a run whose code
+    does not contain FINISH_SINCE, or whose code git cannot place
+    (``code_has``): its links never read a request, so the run would train
+    on to its cap, and the message names a plain scancel of its live link as
+    the way to end it with its step targets testable; a training with no
+    running link and no resume point, whose next link starts from update 0
+    and removes the request; and any refusal of the store (planned,
+    complete, a second request)."""
+    if not (isinstance(reason, str) and reason.strip()):
+        raise LaunchError("pm finish needs --reason (runbook §7.3: a decision is logged)")
+    try:
+        m = store.read_manifest(run_id)
+    except (store.StoreError, OSError, ValueError) as exc:
+        raise LaunchError(f"{run_id}: no manifest to finish ({exc})") from None
+    shape = store.shape_of(m)
+    if shape != "training":
+        raise LaunchError(f"{run_id} is a {shape} run; pm finish ends a training early "
+                          f"(`pm stop {run_id} --reason TEXT` abandons a protocol run)")
+    if m["status"] not in ("running", "failed", "killed"):
+        raise LaunchError(f"{run_id} is {m['status']}; a finish ends a training that has "
+                          "started and not yet ended complete; nothing recorded")
+    why = store.finish_refusal((m.get("contract") or {}).get("kind"))
+    if why is not None:
+        raise LaunchError(f"{run_id} cannot be finished early: {why}; nothing recorded")
+    entry = read_training_spec(run_id).get("entry")
+    if entry not in FINISH_ENTRIES:
+        raise LaunchError(f"{run_id} runs {entry}, which never reads a finish request "
+                          f"(only {sorted(FINISH_ENTRIES)} do); nothing recorded")
+    sha = (m.get("code") or {}).get("sha")
+    has, how = code_has(sha, FINISH_SINCE)
+    if not has:
+        raise LaunchError(
+            f"{run_id}: {how}, "
+            + ("so its links never read a finish request: one would be ignored and the run "
+               "would train on to its cap" if has is False else
+               "so whether its links read a finish request cannot be told, and one may be "
+               "ignored while the run trains on to its cap")
+            + ". Nothing recorded. To end it "
+            f"now, cancel its live link with a plain scancel (`squeue -n {link_name(run_id)}` "
+            "finds the job): that leaves the run running at its resume point, so its "
+            "recorded step targets stay testable (runbook §0.4 12-04). `pm stop` would "
+            "mark it killed instead, and the store tests none of a killed training's "
+            "checkpoints")
+    jobs = my_jobs()
+    if jobs is None:
+        raise LaunchError(f"squeue did not answer, so {run_id}'s live link cannot be "
+                          "checked; nothing recorded, run pm finish again")
+    live = {j: st for j, n, st in jobs if n == link_name(run_id) and st in LIVE_STATES}
+    running = sorted(j for j, st in live.items() if st in HOLDING_STATES)
+    has_resume = resume_path(run_id).exists()
+    if not running and not has_resume:
+        raise LaunchError(
+            f"{run_id} has no running link and no resume point ({resume_path(run_id)}), so "
+            "its next link starts from update 0, and a start from update 0 removes a finish "
+            "request; nothing recorded. There is nothing to finish before its first resume "
+            "point")
+    rec = store.request_finish(run_id, who=store._who(), reason=reason)
+    chain_event(run_id, "finish_requested", by=rec["who"], reason=rec["reason"],
+                status=m["status"], env_steps=m.get("env_steps"))
+    out(f"finish     {run_id}: request recorded by {rec['who']} at {rec['time']} "
+        f"({paths.run_dir(run_id) / store.FINISH_REQUEST}), {how}")
+    stop = person_stop(run_id)
+    pending = sorted(set(live) - set(running))
+    nxt = ("ends it at once, complete, with no further update (its resume point and "
+           "navigate_final.pt)")
+    if stop is not None:
+        when = (f"a person stopped it ({stop_reason(stop)}), so no link starts until "
+                f"{resume_cmd(run_id)} lifts the stop; the next link then {nxt}")
+        if m["status"] == "failed" or (m["status"] == "killed" and not stop_ended(m, stop)):
+            when += (f", after `pm resume {run_id} --reason TEXT` answers its "
+                     f"{m['status']} end (runbook §9.3)")
+    elif running:
+        when = (f"link job {running[0]} is running it: the trainer reads the request at its "
+                "next update boundary and ends there, complete, with its resume point and "
+                "navigate_final.pt")
+    elif pending:
+        when = f"link job {pending[0]} has not started; when it does, it {nxt}"
+    elif m["status"] in ("failed", "killed"):
+        when = (f"it is {m['status']}: after `pm resume {run_id} --reason TEXT` (runbook "
+                f"§9.3), its next link (`pm launch {run_tranche(run_id) or 'TRANCHE'}`) {nxt}")
+    else:
+        when = (f"no link is live: its next link {nxt}; `pm launch "
+                f"{run_tranche(run_id) or 'TRANCHE'}` submits it (with `--resume "
+                f"{run_id}` if its last link did not end with LINK_DONE)")
+    out(f"finish     {run_id}: {when}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # pm launch
 # ---------------------------------------------------------------------------
 
@@ -2882,16 +3269,42 @@ def _queued_record(run_id: str) -> dict | None:
 
 
 def _cannot_start(run_id: str) -> str | None:
-    """Why a queued run cannot start yet (``person_stop``, ``queue_hold``,
-    ``parent_wait``)."""
+    """Why a queued run cannot start yet (``cannot_start_class``'s text)."""
+    w = cannot_start_class(run_id)
+    return None if w is None else w[1]
+
+
+# pm launch's wait lines: one per class with its count and an example, in
+# this order, so a wait that needs a person (a parent whose link died after
+# writing its file, a stopped parent) never hides behind the others (B7
+# round 17 item 4). The classes come from ``cannot_start_class``.
+WAIT_CLASSES = {
+    "parent_dead": "wait for a parent whose link died after writing their file",
+    "parent_stopped": "wait for a parent a person stopped",
+    "stopped": "are stopped by a person (pm stop)",
+    "held": "are held",
+    "parent_retired": "wait for a parent to record a retired file again",
+    "parent_writing": "wait while a running parent writes their file again",
+    "parent_final": "read @final of a parent that is not complete",
+    "parent_status": "wait for a parent to run again or complete",
+}
+
+
+def cannot_start_class(run_id: str) -> tuple[str, str] | None:
+    """(class, why) when a queued run cannot start yet: a person's stop
+    (``person_stop``), a hold (``queue_hold``) or its parent
+    (``parent_wait_class``); the class is one of WAIT_CLASSES."""
     stop = person_stop(run_id)
     if stop is not None:
-        return _stopped_note(run_id, stop)
+        return "stopped", _stopped_note(run_id, stop)
     try:
         m = store.read_manifest(run_id)
     except (store.StoreError, OSError, ValueError):
         return None
-    return queue_hold(run_id, m) or parent_wait(run_id, m, _queued_record(run_id))
+    hold = queue_hold(run_id, m)
+    if hold:
+        return "held", hold
+    return parent_wait_class(run_id, m, _queued_record(run_id))
 
 
 def _todo_runs(tranche: str, profile: str) -> list[str]:
@@ -2925,8 +3338,18 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     rid = s.run_id
     m = store.read_manifest(rid)
     if m["status"] == "complete":
-        out(f"skip       {rid}: complete (TRAINING_DONE)")
+        if not dry_run:
+            moot_stop(rid, "it was complete at pm launch")
+        fin = m.get("finish")
+        out(f"skip       {rid}: complete " + (
+            f"(ended on a person's finish, pm finish by {fin.get('who')} at "
+            f"{fin.get('time')})" if fin else "(TRAINING_DONE)"))
         return False
+    with contextlib.suppress(store.StoreError, OSError):
+        req = store.finish_request(rid)
+        if req is not None:
+            out(f"note       {rid}: a person asked to finish it (pm finish, {req['who']} at "
+                f"{req['time']}: {req['reason']}); its next link ends it complete")
     stop = person_stop(rid)
     if stop is not None and rid not in resume:
         out(f"skip       {rid}: {_stopped_note(rid, stop)}")
@@ -2940,13 +3363,30 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
     mark = None
     if m["status"] in ("failed", "killed"):
         mark = resume_mark(rid, m)
+        if mark is None and stop is not None and not stop_ended(m, stop):
+            # B7 round 17 item 6: the stop did not end this run (it failed,
+            # or was killed before the stop), so lifting the stop answers
+            # nothing; its end takes pm resume (runbook §9.3).
+            then = (f"it is {m['status']} ({str(m.get('reason'))[:200]}), an end the stop "
+                    f"did not cause, so it continues only after `pm resume {rid} --reason "
+                    f"TEXT` answers that end (runbook §9.3), then `pm launch {s.tranche}`")
+            if dry_run:
+                out(f"# {rid}: --resume would lift its pm stop; {then}")
+                return False
+            lift_stop(rid, "pm launch --resume")
+            out(f"lifted     {rid}: its pm stop ({stop_reason(stop)}); {then}")
+            return False
         if mark is None and stop is not None:
             if dry_run:
                 out(f"# {rid}: --resume would record its pm resume mark, lift its pm stop "
                     "and submit its next link")
                 return False
-            # --resume of a run a person stopped is that person's decision
-            # to continue it, which the store records as its resume mark.
+            # --resume of a run a person's stop ended is that person's
+            # decision to continue it, which the store records as its resume
+            # mark. A signal end the stop sent reads stopped first.
+            err = end_stopped(rid, stop)
+            if err:
+                raise LaunchError(err)
             mark = store.mark_resume(
                 rid, f"pm launch --resume by {store._who()}: lifts the pm stop of "
                      f"{stop.get('time')} ({stop.get('reason')})")
@@ -3035,7 +3475,8 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
         lift_stop(rid, "pm launch --resume")
         reason = f"{reason}; pm launch --resume lifted the pm stop of {stop.get('time')}"
         out(f"lifted     {rid}: its pm stop ({stop_reason(stop)})")
-    job = submit_link(rid, batch, link, reason=reason, dry_run=dry_run, out=out)
+    job = submit_link(rid, batch, link, reason=reason, dry_run=dry_run, out=out,
+                      resume=rid in resume)
     if not dry_run:
         # Only now: a failed submit must not pin the run to code it never ran.
         # The link records the same sha itself if it starts first.
@@ -3177,9 +3618,11 @@ def _launch(tranche: str, *, smoke: bool, dry_run: bool, k: int | None,
 
 def _resume_stopped_protocol(run_id: str, out: Callable[[str], None]) -> None:
     """``pm launch --resume`` of a protocol run a person stopped: lift the
-    stop, and move a queue file the stop sent to done/ back to todo/. A
-    killed run is then planned again by the worker that claims it, as any
-    killed run is (``Worker._plan_again``)."""
+    stop, and move a queue file the stop sent to done/ (outcome stopped)
+    back to todo/; a file in done/ with any other outcome (complete, failed,
+    refused) stays, since the stop did not put it there. A killed run is
+    then planned again by the worker that claims it, as any killed run is
+    (``Worker._plan_again``), with a reason that names the stop."""
     stop = lift_stop(run_id, "pm launch --resume")
     out(f"lifted     {run_id}: its pm stop ({stop_reason(stop or {})})")
     q = find_queue_file(run_id)
@@ -3187,11 +3630,14 @@ def _resume_stopped_protocol(run_id: str, out: Callable[[str], None]) -> None:
         return
     rec = _read_json(q)
     if rec.get("outcome") != STOPPED:
+        out(f"left       {run_id}: its queue file stays in done/ (outcome "
+            f"{rec.get('outcome')}): the stop did not end it")
         return
     rec.pop("outcome", None)
     rec.setdefault("history", []).append(
         {"event": "requeued", "time": store.now_iso(), "by": store._who(),
-         "why": "pm launch --resume lifted its pm stop"})
+         "why": "pm launch --resume lifted its pm stop",
+         "lifted_stop": {k: (stop or {}).get(k) for k in ("by", "time", "reason")}})
     if move_claim(q, rec, todo_dir() / q.name):
         out(f"requeued   {run_id}: its pm stop is lifted")
 
@@ -3336,11 +3782,16 @@ def _launch_workers(name: str, pname: str, batch: dict, by_id: Mapping[str, RunS
                 f"example {rids[0]}): no batch of {name} with that code and profile {pname} "
                 "has its snapshot on disk; they wait in todo")
             continue
-        waits = [(r, w) for r in rids if (w := _cannot_start(r))]
+        waits = [(r, w) for r in rids if (w := cannot_start_class(r))]
         if waits:
-            out(f"wait       {len(waits)} queued runs of {name} cannot start yet (for "
-                f"example {waits[0][0]}: {waits[0][1]}); they stay in todo, no workers "
-                "for them")
+            # One line per class with its count and an example (round 17 item 4).
+            for cls in [*WAIT_CLASSES, *sorted({w[0] for _r, w in waits} - set(WAIT_CLASSES))]:
+                some = [(r, w[1]) for r, w in waits if w[0] == cls]
+                if some:
+                    out(f"wait       {len(some)} queued runs of {name} "
+                        f"{WAIT_CLASSES.get(cls, 'cannot start yet')} "
+                        f"({cls}; for example {some[0][0]}: {some[0][1]}); they stay in "
+                        "todo, no workers for them")
             rids = [r for r in rids if r not in dict(waits)]
         stray = [r for r in rids if r not in by_id]
         if stray:
@@ -3531,6 +3982,19 @@ def _pending_end(rec: Mapping) -> dict | None:
         if e.get("event") == "ended":
             p = e.get(PENDING_END)
             return dict(p) if isinstance(p, Mapping) else None
+    return None
+
+
+def _lifted_requeue(rec: Mapping) -> dict | None:
+    """The queue file's "requeued" entry that ``pm launch --resume`` wrote
+    when it lifted a person's stop (``lifted_stop``), if no end or plan came
+    after it; None otherwise. ``Worker._plan_again`` names the stop in its
+    reason from it (B7 round 17 item 8)."""
+    for e in reversed(rec.get("history") or []):
+        if e.get("event") == "requeued" and e.get("lifted_stop") is not None:
+            return dict(e)
+        if e.get("event") in ("ended", "planned_again", "rerun", "requeued", STOPPED):
+            return None
     return None
 
 
@@ -3959,17 +4423,23 @@ class Worker:
             return False
         st = m["status"]
         stop = person_stop(rid)
+        if stop is not None and st == "complete":
+            # It completed before the stop reached it: complete, and the
+            # stop is moot (B7 round 17 item 7).
+            moot_stop(rid, f"it was complete when worker {self.job} claimed it")
+            stop = None
         if stop is not None:
             # A person stopped it (pm stop): to done/, never started. A run
-            # still running whose job is gone ends killed with the stop.
+            # still running whose job is gone ends killed with the stop, and
+            # a signal end recorded after the stop reads stopped (round 17).
             if st == "running":
                 alive, _hb_job = _heartbeat_job_alive(rid)
                 if alive:
                     self.skip.add(rid)
                     self._to(mine, rec, "todo")
                     return False
-            err = (set_stopped(rid, "killed", stop_reason(stop), stop_cause())
-                   if st == "running" else None)
+            err = (end_stopped(rid, stop, job=self.job)
+                   if st in ("running", "killed") else None)
             rec["outcome"] = STOPPED
             rec.setdefault("history", []).append(
                 {"event": STOPPED, "time": store.now_iso(), "job": self.job,
@@ -4090,7 +4560,15 @@ class Worker:
             m = store.read_manifest(rid)
         except (store.StoreError, ValueError):
             return True
-        if m["status"] == "killed":
+        lifted = _lifted_requeue(rec)
+        if m["status"] == "killed" and (store.end_cause(m) == STOPPED or lifted):
+            # B7 round 17 item 8: a person stopped it and a person lifted
+            # the stop (pm launch --resume); not an infrastructure stop.
+            reason = (f"pm worker {self.job} plans it again after a person's stop: it was "
+                      f"killed by pm stop ({str(m.get('reason'))[:200]})"
+                      + (f", and {lifted.get('by')} lifted the stop at {lifted.get('time')} "
+                         f"({lifted.get('why')})" if lifted else ""))
+        elif m["status"] == "killed":
             reason = (f"pm worker {self.job} reruns it: it was killed "
                       f"({str(m.get('reason'))[:200]}), an infrastructure stop that a "
                       "worker reruns (runbook §8.3, §9)")
@@ -4168,14 +4646,27 @@ class Worker:
         where, outcome, mark = classify_run_end(rc, status, stop=self.stop_reason,
                                                 crashes=crashes)
         extra = {}
-        stop = person_stop(c.run_id) if status != "complete" else None
+        stop = person_stop(c.run_id)
+        if stop is not None and status == "complete":
+            # The driver completed before the stop reached it: the run reads
+            # complete, and the stop is moot (B7 round 17 item 7).
+            moot_stop(c.run_id, f"its driver completed under worker {self.job}")
+            extra["stop_moot"] = stop_reason(stop)
+            stop = None
         if stop is not None:
             # A person stopped it (pm stop; _signal_stopped sent the SIGTERM):
             # done/, no crash counted, and a run its driver left running ends
-            # killed with the stop's reason (B7 round 16).
+            # killed with the stop's reason (B7 round 16). A driver that
+            # recorded the stop's SIGTERM as killed, cause signal, has that
+            # end relabelled stopped, so it counts toward no cap (round 17
+            # item 10).
             where, outcome = "done", STOPPED
             mark = "killed" if status == "running" else None
             extra["stopped"] = stop_reason(stop)
+            if status == "killed":
+                relabel = end_stopped(c.run_id, stop, sent=c.stop_sent, job=self.job)
+                if relabel:
+                    extra["stop_not_relabeled"] = relabel
         elif outcome == "failed" and parent_end(m):
             # Not a code error: its parent retired or wrote again the file it
             # read. It waits in todo until the parent records the file
@@ -4469,6 +4960,14 @@ def _cmd_stop(args) -> int:
         return 1
 
 
+def _cmd_finish(args) -> int:
+    try:
+        return finish_run(args.run_id, args.reason or "")
+    except (LaunchError, store.StoreError) as exc:
+        print(f"pm finish: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_worker(args) -> int:
     me = os.environ.get("SLURM_JOB_ID") or args.job_id or f"local-{socket.gethostname()}-{os.getpid()}"
     try:
@@ -4534,16 +5033,29 @@ def register(subparsers) -> None:
     l.add_argument("--workers", type=int, help="at most this many workers per profile")
     l.add_argument("--resume", action="append", metavar="RUN_ID",
                    help="resume a running training with no live job whose last link "
-                        "did not end with LINK_DONE, or lift a person's pm stop of a "
-                        "training (recording its pm resume mark if it is killed) or of a "
-                        "protocol run (requeued)")
+                        "did not end with LINK_DONE, or a chain whose last link ended "
+                        "before it started (cancelled, or its node failed), or lift a "
+                        "person's pm stop of a training (recording its pm resume mark if "
+                        "the stop killed it; a failed training still needs pm resume) or "
+                        "of a protocol run (requeued)")
     l.set_defaults(func=_cmd_launch)
-    s = subparsers.add_parser("stop", help="record a person's decision to stop a run, then "
-                              "cancel its live link (a training) or have its worker stop "
-                              "its driver (a protocol run)")
+    s = subparsers.add_parser("stop", help="record a person's decision to abandon a run, "
+                              "then cancel its live link (a training, which ends killed: "
+                              "the store tests none of its checkpoints until it is "
+                              "resumed) or have its worker stop its driver (a protocol "
+                              "run); pm finish ends a training early with testable "
+                              "checkpoints")
     s.add_argument("run_id")
     s.add_argument("--reason", required=True, help="why it is stopped; logged")
     s.set_defaults(func=_cmd_stop)
+    f = subparsers.add_parser("finish", help="record a person's decision to end a training "
+                              "early, complete, at its next update boundary or the start "
+                              "of its next link (its resume point and navigate_final.pt); "
+                              "refused for the contract kinds that pin their stop and for "
+                              "code before the finish request")
+    f.add_argument("run_id")
+    f.add_argument("--reason", required=True, help="why it ends now; logged")
+    f.set_defaults(func=_cmd_finish)
     w = subparsers.add_parser("worker", help="inside a job: the packed worker loop, or "
                               "one training link")
     w.add_argument("--tranche")
