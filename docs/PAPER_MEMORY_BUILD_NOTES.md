@@ -1786,6 +1786,161 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 18 (branch `pm-B7-launcher-r18`, from 3d26ade on worktree-pm-wave1):
+the round 17 delta review's items. Each change has a test in
+`tests/test_launcher.py` that fails when the change is reverted;
+`smoke/pm_build/B7/tools/mutants_r18.py` reverts each one in turn.
+
+- S1, `own_cancel`. `submit_link(..., own_cancel: str | None = None)` takes
+  the id of a job the caller cancelled itself. B8's watchdog cancels a link
+  that hung before its link_start (a stall) and records it in
+  `cancelled[job]`. sacct then says CANCELLED and the chain has no
+  link_start of the job, so round 17's check refused the watchdog's own
+  resubmit at every pass. When `unstarted_link` names exactly the
+  `own_cancel` job, submit_link submits, and the new `submitted` event
+  records `own_cancel: {job, state}`. Any other unstarted job still
+  refuses, and so does the old job's id once the new link is the chain's
+  last. `resume` is unchanged.
+- S2, one rule. `last_link_unstarted(run_id) -> str | None` is public and
+  calls no Slurm command. It returns the job of the chain's last
+  `submitted` event when no `link_start` or `link_end` of that job comes
+  after it, whatever else does. `unstarted_link` adds sacct's answer to it,
+  and its docstring says the watchdog uses it. The test records a
+  `finish_requested` between the submit and the cancel (pm finish while
+  link 2 is pending). The link stays the unstarted last link: pm launch
+  refuses it without --resume, and with --resume the next link ends the
+  run complete with the finish. watchdog.py is unchanged, so its
+  `never_started` (which wants the submit to be the chain's last event)
+  disagrees with this rule until B8 round 6.
+- S3, pm finish before the trainer starts. With no resume point, pm finish
+  accepts only a running link whose trainer has started. `trainer_job(m)`
+  gives the job that the run's last move to running names, while the run is
+  running (TrainingHook.start records the link's SLURM_JOB_ID; the store's
+  note entries are no move). Otherwise pm finish refuses, records nothing,
+  and says to run it again once the trainer has started. A `trainer_start`
+  chain event does not count as a start: run_link writes it before it runs
+  the trainer, so a request recorded between the event and
+  TrainingHook.start would still be removed. One test is the review's
+  probe: refused while job 1's start is the last move, still refused after
+  a contract re-stamp entry for job 2, accepted after job 2's start, and
+  the request stays. In the other, a real link from update 0 is finished
+  before its first resume point and ends complete at update 1.
+- N1. `_plan_again` gives a run killed before a person's stop (cause
+  signal, then pm stop, then --resume) the infrastructure reason with the
+  lift: "pm worker J reruns it: it was killed (REASON, cause signal) before
+  a person's stop, an infrastructure stop that a worker reruns (runbook
+  §8.3, §9); WHO lifted the stop at TIME (pm launch --resume lifted its pm
+  stop)". It used to say "killed by pm stop (REASON)". The re-plan counts
+  toward KILL_LIMIT, as before.
+- N2. pm finish's old-code refusal now says, after the plain scancel: "Then
+  check `squeue -n NAME` once more: a link that gets the SIGTERM within 30 s
+  of its time limit, after its resume point advanced, reads it as its time
+  limit and submits the next link, which needs a scancel too."
+- N3. pm finish with no live link names `pm launch TRANCHE --resume RUN`
+  when `unstarted_link` says the last link ended before it started (a
+  successor cancelled while pending after a LINK_DONE).
+- N4. Tests for the review's surviving mutants:
+  - A1: `sacct_state` gives None when sacct exits non-zero, times out or
+    prints nothing (FakeSlurm's new `sacct_fail`), and submit_link submits;
+  - A8: a dry pm launch keeps a moot stop (in the r14 test);
+  - A11: the running-link stop test has a third case in which the stop's
+    time is an hour after the trainer's end, so only the link's
+    `t.sigterm` relabels the end;
+  - A24: a link that starts on a complete run lifts a stop as moot (in the
+    r14 test).
+- N5. `lift_stop` moves the stop record to `stops/lifted/` with one
+  `os.rename`, then writes the lifted fields into it. Of two readers that
+  read the same record, the second finds it gone and returns None: no
+  second lifted record, no second `stop_lifted` chain event, nothing on
+  stderr. Before, the second wrote a lifted record and then failed to
+  unlink, which `moot_stop` printed as "could not lift the moot stop".
+- Trees without .git (B14 round 4's review; its job 31661646 measured it
+  on 3d26ade). `code_has` asked git about REPO_ROOT, and a code snapshot
+  has no .git. So two round 17 tests failed in every snapshot, and pm
+  finish from a snapshot refused with only "git could not compare".
+  `git_checkout(repo)` now says whether a tree has `.git` (a directory in
+  the main checkout, a file in a worktree). `code_has` answers None with
+  "REPO is no git checkout (no .git: a code snapshot, say)" for a tree
+  without one, and its default repo is REPO_ROOT read at the call. pm
+  finish from a snapshot refuses, records nothing, and says "pm finish must
+  run from a git checkout of the repository (scripts/pm in the main
+  checkout or a worktree), not from a code snapshot". pm stop from a
+  snapshot goes on: its note names the missing .git and asks for one more
+  look at squeue, and it still cancels every link it finds.
+  `test_code_has_reads_the_commit_graph` and
+  `test_pm_finish_refuses_what_never_reads_a_request` now build a small
+  repository in tmp_path, so the logic is tested in a snapshot too. The
+  facts about this repository's history moved to
+  `test_the_stop_and_finish_commits_are_the_ones_that_added_them`, which
+  skips when REPO_ROOT has no .git. Those facts are that STOP_SINCE and
+  FINISH_SINCE are the commits that added what they stand for, and that
+  9ff3b74 has neither.
+- Automatic paths and code_has. Only pm stop (`_stop_training`) and pm
+  finish (`finish_run`) call `code_has`, and both are a person's commands.
+  run_link, the worker and the watchdog never call it, so running them
+  from a snapshot changes nothing they do.
+- For B8 round 6: pass `own_cancel=job` to submit_link for your own stall
+  cancels, and use `launcher.last_link_unstarted(run)` in place of
+  `never_started`.
+
+Tests (Slurm CPU jobs on ou_bcs_normal, 2 CPUs each, with PM_ROOT and
+CLS_RUNS in temp directories; the checkouts are local clones of the branch
+with its full history, so the worktree was never touched):
+
+- 2f167d0 (S1 to N5), checkout, job 31662686: the fast suite
+  (`analysis/paper_memory/tests`) ran 1485 tests: 0 failures, 0 errors, 11
+  skipped. Each skip needs a GPU, the real scaffold, or Agent-HaSH files
+  that are not on the node. test_layering ran 33 with the 4 known failures,
+  none in a paper_memory file.
+- 80dcc24 (adds trees without .git), checkout, job 31664634: 1487 tests,
+  0 failures, 0 errors, 11 skipped (the same 11); test_layering 33 with
+  the 4 known failures.
+- 80dcc24, code snapshot `smoke/pm_build/B7/r18/snap_80dcc24` (made by
+  `scripts/snapshot_code.sh`: git archive plus GIT_COMMIT, no .git), job
+  31664641: 1487 tests, 0 failures, 0 errors, 12 skipped: the same 11, and
+  `test_the_stop_and_finish_commits_are_the_ones_that_added_them`, which
+  says REPO_ROOT has no .git. test_layering 33 with the 4 known failures.
+  B14's control on 3d26ade (job 31661646) had the two code_has tests
+  failing in a snapshot; both pass there now.
+
+Mutants, each must fail its tests (files under `smoke/pm_build/B7/tools/`):
+
+- `mutants_r18.py`: 17 mutants of the round 18 changes, all caught, and
+  the restored file passes (job 31664642, `mutants_r18b.out`). At 2f167d0,
+  before the .git item, 14 of 14 (job 31662687).
+- Round 17's 40 mutants on the round 18 code (`mutants_r17_on_r18.py`, which
+  is `mutants_r17.py` with the three anchors round 18 moved): all caught,
+  and the restored file passes (job 31664643; at 2f167d0, job 31662688).
+- The reviewer's 11 round 17 mutants (`rv_mkmutants.py`, a copy of
+  `/tmp/jk_b7r17_review/mkmutants.py`): all caught (job 31664644; at
+  2f167d0, job 31662689). Round 18 removed the line A10 bent, so the copy
+  bends `lifted = _lifted_requeue(rec)` to None, which is the same
+  mutation. The copy's lists for A1 and A10 also run the round 18 tests
+  written for them.
+- The reviewer's five survivors (A1, A8, A10, A11, A24) against the
+  reviewer's broad -k selection, after a clean baseline of that selection
+  (`rv_mkmutants_broad.py`): all five caught (job 31664657; at 2f167d0,
+  job 31662691).
+
+Decisions the review did not settle:
+
+1. S3 counts only the manifest's last move to running as the trainer's
+   start, not a `trainer_start` chain event, because run_link writes that
+   event before the trainer runs.
+2. S1's submitted event records `own_cancel: {job, state}`, so the chain
+   says which cancel the submit passed over.
+3. N5's second reader prints nothing: a record another reader moved reads
+   as already lifted, the same as no record.
+4. From a snapshot, pm finish refuses whatever the run's code, and pm stop
+   goes on with a note. A stop needs no commit to cancel links, and a
+   finish request that old code never reads would leave the run training.
+5. `code_has` reads its default repository (REPO_ROOT) at the call, so a
+   test can point REPO_ROOT at a repository it builds.
+
+Proposed §0.4 row:
+
+| 12-04 | launcher (B7 round 18): `submit_link(..., own_cancel=JOB)` lets the watchdog resubmit after its own cancel of a link that never started, and only for that job; the new submit records it. `launcher.last_link_unstarted(run)` is the one rule for a chain's last link that never started (no Slurm call), and the watchdog adopts it in B8 round 6. pm finish of a training with no resume point refuses until the running link's trainer has started (the run's last move to running names that link's job). pm finish runs only from a git checkout; from a code snapshot it refuses and says so. | the watchdog's own stall cancel must not wait for a person, while a person's cancel must; one fact had two rules and two messages; a start from update 0 removes a finish request; a snapshot has no history to place a run's commit | none |
+
 Round 17 (branch `pm-B7-launcher-r17`, from 40387f7). Each change has a test
 in `tests/test_launcher.py` (the store call in `tests/test_store.py`) that
 fails when the change is reverted; `smoke/pm_build/B7/tools/mutants_r17.py`
