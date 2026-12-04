@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -848,27 +849,74 @@ def test_a_refused_move_to_running_leaves_the_run_planned(tmp_path, model, monke
     """Round 12 item 4a: when execute's own move to running raises (here the
     store refuses the parent's file, whose sha256 is no longer the one its
     training recorded), the run stays planned: nothing ran, nothing is
-    counted against it, and B7's PARENT_WAITS keeps it in todo/."""
+    counted against its caps, and B7's PARENT_WAITS keeps it in todo/.
+    Round 13 item 8: each refusal is logged in the history with its count
+    (``start_refused``), and the refusal after START_REFUSALS in a row ends
+    the run failed with cause ``refused``."""
     args, final, stand_in = _paper_stand_in(tmp_path, model, monkeypatch)
     before = store.read_manifest(PAPER)
     real = store.set_status
     moves = []
+    saved = Path(final).read_bytes()
+    os.chmod(final, 0o644)
 
     def set_status(run, status, **kw):
         moves.append(status)
         if status == "running":
-            os.chmod(final, 0o644)
             with open(final, "ab") as f:              # written again after the plan
                 f.write(b"more")
         return real(run, status, **kw)
 
-    monkeypatch.setattr(store, "set_status", set_status)
-    with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+    def start():
+        Path(final).write_bytes(saved)                # the recorded bytes at the load
         P.agenthash_run(PAPER, model=stand_in, **args)
-    assert moves == ["running"]                         # no move to failed
-    m = store.read_manifest(PAPER)
-    assert m["status"] == "planned" and m["history"] == before["history"]
+
+    monkeypatch.setattr(store, "set_status", set_status)
+    for n in range(1, store.START_REFUSALS + 1):
+        with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+            start()
+        m = store.read_manifest(PAPER)
+        assert m["status"] == "planned" and store.start_refusals(m) == n
+        assert m["history"][:len(before["history"])] == before["history"]
+        last = m["history"][-1]
+        assert last["status"] == "planned" and last["start_refused"] == n
+        assert last["reason"].startswith(f"a start was refused: StoreError: {PAPER}: ")
+        assert last["reason"].endswith(
+            f"(refusal {n} of {store.START_REFUSALS} in a row before a refusal fails the run)")
+    assert moves == ["running"] * store.START_REFUSALS  # no move to failed yet
     assert store._resubmissions(m) == []
+    with pytest.raises(store.StoreError, match=f"{S42} recorded "):
+        start()
+    m = store.read_manifest(PAPER)
+    assert moves[-2:] == ["running", "failed"]
+    assert m["status"] == "failed" and store.end_cause(m) == "refused"
+    assert m["reason"].startswith(
+        f"its move to running was refused {store.START_REFUSALS + 1} times in a row "
+        f"(START_REFUSALS = {store.START_REFUSALS})")
+    assert f"The last refusal: StoreError: {PAPER}: " in m["reason"]
+    assert store.start_refusals(m) == 0
+
+
+def test_an_interrupted_or_busy_start_logs_no_refusal(tmp_path):
+    """Round 13 item 8: only a check's refusal is counted. A start that a
+    signal interrupted, a RunBusy, or another error leaves the run planned
+    with nothing logged."""
+    rid = "smoke--T2-iw-ewc-noxi-s42@final--3x2--p0"
+    contract.install()
+    store.plan_run(rid, "smoke", {"config": {}})
+    d = paths.run_dir(rid)
+    before = store.read_manifest(rid)
+    for status, cause, exc in (("killed", "signal", P._Killed("signal 15")),
+                               ("failed", "refused", store.RunBusy("busy")),
+                               ("failed", "raised", OSError("stale handle"))):
+        P._stop(d, status, f"{type(exc).__name__}: {exc}", 0, cause, exc)
+        assert store.read_manifest(rid) == before
+    P._stop(d, "failed", "StoreError: refused", 0, "refused", store.StoreError("refused"))
+    assert store.start_refusals(store.read_manifest(rid)) == 1
+    training = "smoke--T2-iw-pre-noxi-s42"
+    store.plan_run(training, "smoke", {"config": {}})
+    with pytest.raises(store.StoreError, match="only a planned protocol run's refused start"):
+        store.refuse_start(training, "StoreError: refused")
 
 
 @pytest.mark.usefixtures("repo_contract")

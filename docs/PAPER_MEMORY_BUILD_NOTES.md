@@ -247,6 +247,20 @@ block in `config.py` with a comment naming the build, and keep edits to
   while it writes "killed" (exit 1 and a running manifest before the fix),
   and 8 trials of two SIGTERMs 0 to 50 ms apart (slow). B7's fake driver
   should copy the new handler.
+- A refused protocol start is logged and counted (round 13 item 8). When a
+  check refuses a planned protocol run's move to running (a StoreError
+  other than RunBusy, or a ContractError, from set_status: the parent file
+  is not the one its training recorded, a superseded training), B6's
+  driver calls `store.refuse_start(run, reason, job)`. The history gains an
+  entry at planned with `start_refused`, the count of refusals in a row,
+  and the run stays planned for the next start. The refusal after
+  `store.START_REFUSALS` (3) in a row moves it to failed with cause
+  `refused`, and only a person plans it again. `store.start_refusals(m)`
+  reads the count (0 after any other entry). A start that a signal
+  interrupted, a RunBusy, or any other error leaves the run planned with
+  nothing logged. B7 reads `start_refusals(m)` to report a run that keeps
+  being refused, and `end_cause(m) == "refused"` for the failed end, which
+  is reported, not resubmitted.
 - The limit binds automated resubmissions. Past it the run is reported, and
   a person who read the report may go on with an explicit override:
   `pm resume RUN --reason TEXT --beyond-limit`
@@ -392,13 +406,19 @@ decision for Jack):
   always leaves it out. Since a complete run can become superseded after the
   index was written, `runs()` reads the manifest of each row that matches
   its filters and re-checks the `superseded` column against the parent's
-  manifest now (round 12); `table()` also checks that each run it counts is
-  still complete, validated valid and with a summary.json (a superseded run
-  planned again has moved its summary into `superseded.<UTC>/`). Either
-  raises `results.StaleIndex`, naming `pm index` and every run that
-  differs, before it loads anything, so a figure fails at its first call and
-  never silently loses or gains a run. `runs()` also raises it for an index
-  without the column. `score.score` refuses a superseded run
+  manifest now (round 12). For a row the index says is complete it also
+  compares the status, the validation verdict and has_summary with the
+  store (round 13 item 6; the summary costs one stat, the rest come from the
+  manifest it already read; other statuses are not checked again), so
+  neither `runs()` nor `table()` returns a run that is no longer complete,
+  valid and scored (a superseded run planned again has moved its summary
+  into `superseded.<UTC>/`). Either raises `results.StaleIndex`, naming
+  `pm index` and every run that differs, before it loads anything, so a
+  figure fails at its first call and never silently loses or gains a run.
+  `runs()` also raises it for an index without the column. Each matching
+  manifest costs about 4.6 ms on the pool (the coordinator's measure, round
+  13), so `table()` drops tuning runs before the re-check (round 13 item
+  7), and an unfiltered `runs()` over 3,000 runs takes about 14 s. `score.score` refuses a superseded run
   (`store.Superseded`), and `pm score --all` lists it as left out. The validator gives a warning
   (`superseded: ...`), not a problem, and checks the kept file the run read.
 - Each superseded run, complete, failed or killed, may be planned again on
