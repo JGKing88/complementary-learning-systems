@@ -108,7 +108,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "adc8c55835ec776576e50916cb6e2e603670674491eb768404377cbeb79acafd"
+CONTRACT_V1_SHA256 = "488bdf3af9b235ff21ffb969d61e751dcd8d85dca5eeb6cc7781d8d66b8684ed"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"

@@ -1112,7 +1112,28 @@ def test_the_aided_lifetimes_learn_at_3e4():
         want = f"{block}.{key}" if block else key
         assert [m.key for m in contract.mismatches("ictx-aided-train", "xi-aided",
                                                    cfg)] == [want], want
+    # Round 13 item 11: spaces before the = do not get an lr override past it.
+    for bad in ("lifetime:100,lr =0.001,envs=10,k=10,sup=1,beta=0",
+                "lifetime:100,lr  =0.001,envs=10,k=10,sup=1,beta=0",
+                "lifetime:100,envs=10,k=10,sup=1,beta=0 ; lifetime:100,lr\t=1e-3,sup=1"):
+        cfg = aided_config()
+        cfg["schedule"] = bad
+        ms = contract.mismatches("ictx-aided-train", "xi-aided", cfg)
+        assert [m.key for m in ms] == ["schedule"], bad
     cfg = aided_config()
     cfg["schedule"] = "lifetime:100,envs=10,k=10,sup=1,beta=0"
     cfg["bc"]["lr"] = 1e-3
     assert contract.mismatches("ictx-aided-train", "xi-aided", cfg) == []
+
+
+def test_the_ppo_schedule_pattern_admits_no_override_with_spaces():
+    """Round 13 item 11: the PPO kinds' schedule pattern matches the whole
+    string (re.fullmatch), so an override with or without spaces fails."""
+    for kind in ("ictx-ppo-train", "ictx-ppo-tune"):
+        for bad in ("lifetime:3000,envs=10,k=10,lr =0.001",
+                    "lifetime:3000, envs=10,k=10", "lifetime:3000,envs=10,k=10 ",
+                    "lifetime:3000,lr=0.001,envs=10,k=10"):
+            cfg = ppo_config(tuning=kind == "ictx-ppo-tune")
+            cfg["schedule"] = bad
+            assert [m.key for m in contract.mismatches(kind, "noxi", cfg)] == \
+                ["schedule"], (kind, bad)
