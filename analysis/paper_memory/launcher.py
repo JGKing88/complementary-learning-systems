@@ -508,6 +508,9 @@ DRIVERS: dict[str, Driver] = {
     # one, or ppo-naive / ppo-ewc) picks the grid that --gNN or --grid-config
     # indexes (B7 round 16).
     "iw": Driver("analysis.paper_memory.inweights_adapter", models=("iw",)),
+    # B14's in-context driver (analysis/paper_memory/incontext_adapter.py): the
+    # same command line and plan_fields; --episodes also takes k10pass.
+    "ictx": Driver("analysis.paper_memory.incontext_adapter", models=("ictx",)),
     # A stand-in that writes valid records without a model, for smoke runs.
     "fake": Driver("analysis.paper_memory.tests.fake_driver", smoke_only=True),
 }

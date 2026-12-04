@@ -49,6 +49,13 @@ episode that never arrives ends after ``cap`` actions. This is the old
 protocol's ENDS_ON_ARRIVAL contract (``world/episode.py``,
 ``evaluation/protocols.run_mini_episode``).
 
+The k10pass schedule (B14; plan §2.6, one-variable test 2). The in-context
+agent's training lifetime structure run out to K arenas: block i is 10
+store-allowed trials in the new arena i, then one in each earlier arena in
+arrival order, with no per-update evaluation, then the block-end evaluation
+as above (``run_k10pass``, ``K10PASS_TRIAL_RULE``). Only an adapter that sets
+``supports_k10pass`` runs it.
+
 Numerics. Before it builds a config or plays an episode, the driver turns
 TF32 off in cuDNN and in CUDA matmuls and keeps cuDNN's autotuner off
 (``set_numerics``; runbook 0.4), and the config records those flags and the
@@ -146,6 +153,21 @@ EPISODE_START_RULE = ("start cell from testsets.start_cell; the driver zeroes, f
                       "the previous action (0, 0) and the previous reward (0), and the first "
                       "view is from the start cell facing north; a recurrent state or memory "
                       "carried between episodes is the adapter's")
+
+# The in-context agent's training structure run out to many arenas (B14; plan
+# §2.6, one-variable test 2; contract evaluation.k10pass). A named schedule,
+# run by ``run_k10pass`` instead of ``run_protocol``.
+K10PASS = "k10pass"
+SCHEDULE_NAMES = (K10PASS,)
+K10PASS_TRIALS_PER_NEW_ARENA = 10
+K10PASS_TRIAL_RULE = (
+    "block i: trials_per_new_arena trials in the new arena i, then one trial in each "
+    "earlier arena 0 .. i-1 in arrival order (hopfield_nav.rollout.lifetime.block_order); "
+    "every trial is a store-allowed episode capped at store_cap; trial t (1-based, counted "
+    "over the run) has the key (store, t, arena, 0); no per-update evaluation, so "
+    "per_update.npz holds one row per trial with its eval arrays at their fill values")
+K10PASS_BLOCKEND_RULE = ("block-end episodes after block i take update = the 1-based index "
+                         "of block i's last trial, and episodes 0 to blockend_episodes - 1")
 
 
 class ProtocolError(RuntimeError):
@@ -669,6 +691,84 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
             "n_stored": int(n_stored)}
 
 
+def k10pass_trials(n_arenas: int, k: int = K10PASS_TRIALS_PER_NEW_ARENA
+                   ) -> list[tuple[int, int]]:
+    """``(block, arena)`` of every trial of a k10pass run, in order: block i
+    is ``k`` trials in arena i, then one in each of 0 .. i-1
+    (``lifetime.block_order``, whose arena sequence this is)."""
+    out: list[tuple[int, int]] = []
+    for i in range(int(n_arenas)):
+        out += [(i, i)] * int(k)
+        out += [(i, j) for j in range(i)]
+    return out
+
+
+def run_k10pass(adapter: Adapter, arenas: list[Arena], *, keys: Keys,
+                store_cap: int = STORE_CAP, eval_cap: int = EVAL_CAP,
+                blockend_episodes: int = BLOCKEND_EPISODES, batched: bool = True,
+                trials_per_new_arena: int = K10PASS_TRIALS_PER_NEW_ARENA,
+                on_update: Callable[[dict], None] | None = None,
+                action_log: ActionLog | None = None) -> dict:
+    """The k10pass schedule (``K10PASS_TRIAL_RULE``): every trial a
+    store-allowed episode, no per-update evaluation, the protocol's
+    block-end evaluation after each block (``K10PASS_BLOCKEND_RULE``).
+
+    Returns ``run_protocol``'s dict plus ``trial_arena`` (the arena index of
+    every trial) and ``n_updates`` (the trial count, the per_update record's
+    T). Only an adapter that sets ``supports_k10pass`` runs it: a store-allowed
+    episode in an earlier arena makes sense only for a model whose state
+    carries across episodes (the in-context agent)."""
+    set_numerics()
+    if not getattr(adapter, "supports_k10pass", False):
+        raise ProtocolError(f"{adapter.name} does not run the {K10PASS} schedule (a "
+                            "store-allowed episode in an earlier arena)")
+    K, E = len(arenas), int(blockend_episodes)
+    if K < 1 or E < 1 or int(trials_per_new_arena) < 1:
+        raise ValueError("need at least one arena, one trial per new arena and one "
+                         "block-end episode")
+    if [a.index for a in arenas] != sorted({a.index for a in arenas}):
+        raise ProtocolError("arenas must come in file order with distinct indices")
+    trials = k10pass_trials(K, trials_per_new_arena)
+    T = len(trials)
+    pu = store.empty_record(store.PER_UPDATE, K, T=T)
+    be = store.empty_record(store.BLOCKEND, K, E=E)
+    be["arena_ids"][:] = [a.index for a in arenas]
+    env_steps = 0
+    n_stored = 0
+    t = 0
+    for k in range(K):
+        adapter.begin_block(k, arenas[k])
+        for _, j in (tr for tr in trials if tr[0] == k):
+            t += 1
+            row = t - 1
+            pu["block"][row] = k
+            res = _play(adapter, [keys.row(arenas[j], PHASE_STORE, t, 0)], store_cap,
+                        STORE, batch=False, action_log=action_log)[0]
+            pu["store_reached"][row] = res.reached
+            pu["store_steps"][row] = res.steps
+            pu["store_stored"][row] = res.stored
+            pu["store_start_cell"][row] = res.start
+            env_steps += res.steps
+            n_stored += int(res.stored)
+            if on_update is not None:
+                on_update({"update": t, "block": k, "env_steps": env_steps,
+                           "n_stored": n_stored})
+        adapter.block_boundary(k)
+        cells = [(j, e) for j in range(k + 1) for e in range(E)]
+        rows = [keys.row(arenas[j], PHASE_BLOCKEND, t, e) for j, e in cells]
+        for (j, e), res in zip(cells, evaluate(adapter, rows, eval_cap, batched=batched,
+                                               action_log=action_log)):
+            be["reached"][k, j, e] = res.reached
+            be["steps"][k, j, e] = res.steps
+            be["path_len"][k, j, e] = res.path_len
+            be["optimal_len"][k, j, e] = res.optimal_len
+            be["start_cell"][k, j, e] = res.start
+            env_steps += res.steps
+    return {"blockend": be, "per_update": pu, "env_steps": int(env_steps),
+            "n_stored": int(n_stored), "n_updates": T,
+            "trial_arena": np.asarray([arenas[j].index for _, j in trials], dtype=np.int32)}
+
+
 # ---------------------------------------------------------------------------
 # The checkpoint a run reads
 # ---------------------------------------------------------------------------
@@ -800,9 +900,20 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
     runs: the parent training's config and contract kind, and
     ``{training id}@{label}`` (``plan_fields`` takes all three from the
     parent's record). ``checkpoint_sha256`` defaults to the file's hash.
+
+    ``schedule`` is a number of store-allowed episodes per arena or a named
+    schedule (``SCHEDULE_NAMES``). ``k10pass`` adds the contract's
+    evaluation.k10pass keys the driver owns (``trials_per_new_arena``,
+    ``pass_over_earlier``) and its trial rule, and its block-end update rule
+    replaces ``BLOCKEND_UPDATE_RULE``; the adapter's ``config_keys`` give the
+    rest (``carry_state``, ``blockend_from_state_copies``).
     """
     if regression not in (None, "fig3"):
         raise ValueError(f"unknown regression {regression!r}")
+    if isinstance(schedule, str) and schedule not in SCHEDULE_NAMES:
+        raise ValueError(f"schedule {schedule!r} is a number or one of {SCHEDULE_NAMES}")
+    if schedule == K10PASS and regression is not None:
+        raise ValueError(f"the {regression} regression has no {K10PASS} schedule")
     numerics = set_numerics()
     if regression == "fig3":
         sha, final, testset_file = None, False, None
@@ -827,7 +938,7 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         "ends_on_arrival": True,
         "start_cells": "testsets.start_cell",
         "n_arenas": int(n_arenas),
-        "schedule": int(schedule),
+        "schedule": schedule if schedule in SCHEDULE_NAMES else int(schedule),
         "stream": int(stream),
         "protocol_seed": int(protocol_seed),
         "testset_hash": sha,
@@ -853,6 +964,10 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         "episode_start_rule": EPISODE_START_RULE,
         **numerics,
     }
+    if schedule == K10PASS:
+        cfg.update({"trials_per_new_arena": K10PASS_TRIALS_PER_NEW_ARENA,
+                    "pass_over_earlier": True, "trial_rule": K10PASS_TRIAL_RULE,
+                    "blockend_update_rule": K10PASS_BLOCKEND_RULE})
     cfg.update(adapter.get("config_keys", {}))
     return cfg
 
@@ -1244,15 +1359,24 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
                     block=info["block"], n_stored=info["n_stored"],
                     elapsed_s=round(time.time() - t0, 1))
 
-        rec = run_protocol(adapter, arenas, schedule=config["schedule"],
-                           keys=Keys(config["stream"], config["protocol_seed"]),
-                           store_cap=config["store_cap"], eval_cap=config["eval_cap"],
-                           blockend_episodes=config["blockend_episodes"],
-                           batched=batched, on_update=on_update, action_log=action_log)
+        if config["schedule"] == K10PASS:
+            rec = run_k10pass(adapter, arenas,
+                              keys=Keys(config["stream"], config["protocol_seed"]),
+                              store_cap=config["store_cap"], eval_cap=config["eval_cap"],
+                              blockend_episodes=config["blockend_episodes"],
+                              trials_per_new_arena=config["trials_per_new_arena"],
+                              batched=batched, on_update=on_update, action_log=action_log)
+        else:
+            rec = run_protocol(adapter, arenas, schedule=config["schedule"],
+                               keys=Keys(config["stream"], config["protocol_seed"]),
+                               store_cap=config["store_cap"], eval_cap=config["eval_cap"],
+                               blockend_episodes=config["blockend_episodes"],
+                               batched=batched, on_update=on_update, action_log=action_log)
         state["env_steps"] = rec["env_steps"]
         store.write_record(d, store.PER_UPDATE, rec["per_update"])
         store.write_record(d, store.BLOCKEND, rec["blockend"])
-        hb.beat(update=len(arenas) * config["schedule"], env_steps=rec["env_steps"],
+        hb.beat(update=rec.get("n_updates", len(arenas) * config["schedule"]),
+                env_steps=rec["env_steps"],
                 force=True, phase="done", n_stored=rec["n_stored"],
                 elapsed_s=round(time.time() - t0, 1))
         stopping["ending"] = True          # a SIGTERM from here on waits for the record
