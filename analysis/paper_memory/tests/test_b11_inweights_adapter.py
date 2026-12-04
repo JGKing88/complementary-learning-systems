@@ -585,7 +585,8 @@ def test_the_learner_record_has_a_line_per_update_and_eval_batch(model, tmp_path
     rec = P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0),
                          batched=batched)
     ad.close()
-    lines = [json.loads(s) for s in path.read_text().splitlines()]
+    header, *lines = [json.loads(s) for s in path.read_text().splitlines()]
+    assert set(header) == {"attempt", "adapter", "learner", "method"}
     assert lines == ad.log
     store_lines = [x for x in lines if x["phase"] == P.PHASE_STORE]
     eval_lines = [x for x in lines if x["phase"] != P.PHASE_STORE]
@@ -597,11 +598,87 @@ def test_the_learner_record_has_a_line_per_update_and_eval_batch(model, tmp_path
         assert x["learned"] and x["learner"] == spec["learner"] and keys <= set(x["stats"])
     n_eval = sum(int(k) + 1 for k in pu["block"]) + (1 + 2) * P.BLOCKEND_EPISODES
     assert sum(x["rows"] for x in eval_lines) == n_eval
+    assert sum(x["n_reached"] for x in eval_lines) == (
+        int(pu["eval_reached"].sum()) + int(be["reached"].sum()))
+    for x in lines:
+        assert set(x["motion"]) == set(IW.MOTION_FIELDS)
     if batched:
         assert len(eval_lines) == len(pu["block"]) + 2
     ev = sum(int(pu["eval_steps"][t, :int(k) + 1].sum()) for t, k in enumerate(pu["block"]))
     ev += int(sum(be["steps"][k, :k + 1].sum() for k in range(2)))
     assert sum(x["motion"]["steps"] for x in eval_lines) == ev
+
+
+def test_an_attempt_sets_an_earlier_record_aside_and_names_itself(model, tmp_path,
+                                                                 monkeypatch):
+    """A rerun after a kill: the killed attempt's record is renamed aside,
+    never truncated, and each attempt's file starts with a header naming it.
+    Every line is on disk as soon as it is written."""
+    path = tmp_path / IW.LEARNER_LOG
+    arena = arenas_for(model.cfg, 1)[0]
+    files = []
+    for job in ("111", "222"):
+        monkeypatch.setenv("SLURM_JOB_ID", job)
+        monkeypatch.delenv("SLURM_ARRAY_TASK_ID", raising=False)
+        ad = IW.InWeightsAdapter(model, clone_spec("none"), stream=42, protocol_seed=0,
+                                 log_path=path)
+        ad.begin_block(0, arena)
+        play_store(ad, arena)
+        # not closed: the attempt is killed here, and its line is already on disk
+        header, *lines = [json.loads(x) for x in path.read_text().splitlines()]
+        assert header["attempt"]["job_id"] == job and lines == ad.log
+        files.append((header, path.read_text()))
+    aside = sorted(tmp_path.glob(IW.LEARNER_LOG + ".*"))
+    assert len(aside) == 1 and aside[0].read_text() == files[0][1]
+    assert files[1][0]["attempt"]["earlier_record"] == aside[0].name
+    assert files[0][0]["attempt"]["earlier_record"] is None
+
+
+def test_a_ppo_block_cannot_end_without_its_learner_record(model, monkeypatch):
+    """block_boundary checks every store line of the block for KL, clip
+    fraction, entropy, value loss, success and the pin shares, so a PPO run
+    whose record lacks one ends failed instead of complete."""
+    arenas = arenas_for(model.cfg, 2)
+    rec = P.run_protocol(adapter_for(model, spec_for("ppo-naive")), arenas, schedule=2,
+                         keys=P.Keys(42, 0))
+    assert rec["n_stored"] == 4
+    real = IW.PPOLearner.learn
+
+    def without_value_loss(self, rollout, k):
+        out = real(self, rollout, k)
+        self.last_stats = {x: v for x, v in self.last_stats.items() if x != "value_loss"}
+        return out
+
+    monkeypatch.setattr(IW.PPOLearner, "learn", without_value_loss)
+    with pytest.raises(P.ProtocolError, match=r"lacks \['stats.value_loss'\]"):
+        P.run_protocol(adapter_for(model, spec_for("ppo-naive")), arenas, schedule=2,
+                       keys=P.Keys(42, 0))
+    monkeypatch.setattr(IW.PPOLearner, "learn", real)
+    ad = adapter_for(model, spec_for("ppo-naive"))
+    ad.begin_block(0, arenas[0])
+    play_store(ad, arenas[0])
+    ad.log[-1]["motion"]["pin_step_frac"] = None
+    with pytest.raises(P.ProtocolError, match="motion.pin_step_frac"):
+        ad.block_boundary(0)
+    del ad.log[-1]
+    with pytest.raises(P.ProtocolError, match="no store line"):
+        ad.block_boundary(0)
+
+
+def test_a_grid_configs_given_arena_id_must_match_the_policy_it_builds(model, monkeypatch):
+    import copy as copy_
+
+    for key, given in (("multihead", True), ("xdg", True), ("none", False)):
+        spec = clone_spec(key)
+        assert spec["config"]["given_arena_id"] is given
+        assert adapter_for(model, spec).learner.needs_task is given
+        grid = copy_.deepcopy(IW._load_grid(spec["grid"]))
+        grid["configs"][spec["grid_point"]]["given_arena_id"] = not given
+        spec["config"]["given_arena_id"] = not given
+        monkeypatch.setattr(IW, "_load_grid", lambda rec, g=grid: g)
+        with pytest.raises(P.ProtocolError, match="given_arena_id"):
+            adapter_for(model, spec)
+        monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------
@@ -684,11 +761,27 @@ class _MethodChangesWhileEvaluated(IW.InWeightsAdapter):
         self.learner.method.rng.randint(10)
 
 
-@pytest.mark.parametrize("cls", [_LearnsWhileEvaluated, _MethodChangesWhileEvaluated])
-def test_learning_or_method_state_changing_during_evaluation_fails_the_run(model, cls):
+class _WritesTheBufferWhileEvaluated(IW.InWeightsAdapter):
+    def end_eval_batch(self, results):
+        super().end_eval_batch(results)
+        buf = self.learner.method._buf
+        if buf:
+            with torch.no_grad():
+                buf[-1].obs.view(-1)[0] += 1.0
+
+
+@pytest.mark.parametrize("store_min", [1, IW.STORE_MIN])
+@pytest.mark.parametrize("cls", [_LearnsWhileEvaluated, _MethodChangesWhileEvaluated,
+                                 _WritesTheBufferWhileEvaluated])
+def test_learning_or_method_state_changing_during_evaluation_fails_the_run(
+        model, cls, store_min, monkeypatch):
+    """STORE_MIN 1 sends every list of the method state down the store path
+    (no copies, version gate), the default the short buffers of a small run
+    down the copy path."""
+    monkeypatch.setattr(IW, "STORE_MIN", store_min)
     ad = cls(model, clone_spec("er"), stream=42, protocol_seed=0)
     with pytest.raises(P.FingerprintChanged):
-        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=1, keys=P.Keys(42, 0))
+        P.run_protocol(ad, arenas_for(model.cfg, 2), schedule=2, keys=P.Keys(42, 0))
 
 
 def test_the_state_digest_equals_a_fresh_one_after_any_change():
@@ -704,7 +797,96 @@ def test_the_state_digest_equals_a_fresh_one_after_any_change():
     assert d(list(t.items()), [("s", 1)]) == IW.StateDigest()(list(t.items()), [("s", 1)])
 
 
-def test_the_fingerprint_sees_every_methods_state(model):
+def _clone_batch(i: float, steps: int = 3):
+    from hopfield_nav.continual.policy_io import CloneBatch
+
+    return CloneBatch(obs=torch.full((1, steps, 2), float(i)),
+                      teacher_move_action=torch.full((1, steps, 2), -float(i)),
+                      move_label_mask=torch.ones(1, steps))
+
+
+class _Held:
+    """A method-like object with two stores, a scalar store and a weight."""
+
+    def __init__(self, n: int):
+        self.buf = [_clone_batch(i) for i in range(n)]
+        self.targets = [(torch.full((1, 3), float(i)), torch.zeros(1, 3)) for i in range(n)]
+        self.block_of = list(range(n))
+        self.w = torch.arange(4.0)
+
+
+def _digest_of(obj, d) -> str:
+    tensors, scalars = [], []
+    IW._state_items(obj, "m", tensors, scalars, {})
+    return d(tensors, scalars)
+
+
+def test_a_store_digest_equals_a_fresh_one_after_any_change():
+    m = _Held(40)
+    d = IW.StateDigest()
+    first = _digest_of(m, d)
+    assert first == _digest_of(m, IW.StateDigest())
+    changes = {
+        "in place": lambda: m.buf[5].obs.add_(1.0),
+        "through a view": lambda: m.buf[6].move_label_mask[0, 1:].fill_(0.0),
+        "attribute replaced": lambda: setattr(m.buf[7], "obs", torch.zeros(1, 3, 2)),
+        "attribute set to None": lambda: setattr(m.buf[8], "teacher_move_action", None),
+        "item replaced": lambda: m.buf.__setitem__(3, _clone_batch(99)),
+        "item appended": lambda: m.buf.append(_clone_batch(100)),
+        "item removed": lambda: m.buf.pop(0),
+        "items swapped": lambda: m.buf.__setitem__(slice(1, 3), [m.buf[2], m.buf[1]]),
+        "tuple target in place": lambda: m.targets[4][1].add_(2.0),
+        "target replaced": lambda: m.targets.__setitem__(9, (torch.ones(1, 3),
+                                                            torch.zeros(1, 3))),
+        "scalar store": lambda: m.block_of.__setitem__(0, 9),
+        "weight": lambda: m.w.mul_(2.0),
+    }
+    seen = {first}
+    for what, change in changes.items():
+        change()
+        got = _digest_of(m, d)
+        assert got == _digest_of(m, IW.StateDigest()), what
+        assert got not in seen, what
+        seen.add(got)
+
+
+def test_a_store_has_no_copy_and_an_unchanged_item_is_not_hashed_again(monkeypatch):
+    m = _Held(40)
+    d = IW.StateDigest(audit_bytes=0)
+    _digest_of(m, d)
+    # the copies are the weight's alone; the stores' items are held, not copied
+    assert set(d._cache) == {"m.w"}
+    stored = {id(t) for b in m.buf for t in (b.obs, b.teacher_move_action,
+                                               b.move_label_mask)}
+    stored |= {id(t) for pair in m.targets for t in pair}
+    held = [t for e in d._items.values() for t in e[2] if torch.is_tensor(t)]
+    assert len(held) == len(stored) == 200 and {id(t) for t in held} == stored
+    hashed = []
+    real = IW._bytes_digest
+    monkeypatch.setattr(IW, "_bytes_digest", lambda t: hashed.append(t) or real(t))
+    _digest_of(m, d)
+    assert hashed == []
+    m.buf[5].obs.add_(1.0)
+    _digest_of(m, d)
+    assert len(hashed) == 3 and any(t is m.buf[5].obs for t in hashed), hashed
+
+
+def test_a_write_behind_the_version_counter_is_caught_by_the_audit():
+    """.data and numpy writes do not bump a tensor's version counter, so the
+    gate reuses the item's digest; the audit rehashes the stored bytes in
+    turn and fails on the first call that reaches the item."""
+    for write in (lambda b: b.obs.data.view(-1).__setitem__(0, 123.0),
+                  lambda b: b.obs.numpy().reshape(-1).__setitem__(0, 123.0)):
+        m = _Held(40)
+        d = IW.StateDigest(audit_bytes=1)  # one item per call
+        _digest_of(m, d)
+        write(m.buf[30])
+        with pytest.raises(IW.StateDigestAudit, match="version counters"):
+            for _ in range(len(m.buf) + len(m.targets) + 1):
+                _digest_of(m, d)
+
+
+def test_the_fingerprint_sees_every_methods_state(model, monkeypatch):
     """Each method's state after a block is in the fingerprint: changing any
     tensor the method holds changes it."""
     for key in ("online_ewc", "si", "er", "clear", "derpp", "lwf"):
@@ -717,14 +899,19 @@ def test_the_fingerprint_sees_every_methods_state(model):
         ad.begin_block(1, arenas[1])
         play_store(ad, arenas[1], update=3)
         tensors, scalars = [], []
+        monkeypatch.setattr(IW, "STORE_MIN", 10**9)
         IW._state_items(ad.learner.method, "method", tensors, scalars, {id(ad.policy): "p"})
         live = [(n, t) for n, t in tensors if t is not None and t.numel()
                 and t.dtype.is_floating_point]
         assert live, key
-        f0 = ad.fingerprint()
-        with torch.no_grad():
-            live[0][1].view(-1)[0] += 1.0
-        assert ad.fingerprint() != f0, (key, live[0][0])
+        for store_min in (1, 10**9):
+            # every list a store (version gate, no copies), then none
+            monkeypatch.setattr(IW, "STORE_MIN", store_min)
+            for name, t in live:
+                f0 = ad.fingerprint()
+                with torch.no_grad():
+                    t.view(-1)[0] += 1.0
+                assert ad.fingerprint() != f0, (key, name, store_min)
 
 
 # ---------------------------------------------------------------------------
@@ -933,9 +1120,20 @@ def test_a_smoke_ppo_run_and_a_wrong_model_through_iw_run(monkeypatch):
     other["ppo"]["lr"] = 1.0
     with pytest.raises(P.ProtocolError, match="differs"):
         IW.iw_run(rid, model=small_model(raw_config=other, checkpoint=ckpt), **args)
-    m = IW.iw_run(rid, model=small_model(raw_config=parent_config(PAPER), checkpoint=ckpt),
-                  **args)
+    seen, real = [], P.execute
+    monkeypatch.setattr(P, "execute",
+                        lambda *a, **k: seen.append(torch.get_num_threads()) or real(*a, **k))
+    threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        m = IW.iw_run(rid, model=small_model(raw_config=parent_config(PAPER),
+                                             checkpoint=ckpt), **args)
+        # a CPU run computes with CPU_THREADS threads, recorded in its config
+        assert seen == [IW.CPU_THREADS] and torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(threads)
     assert m["status"] == "complete" and m["method"] == "ppo-ewc"
+    assert m["config"]["adapter"]["cpu_threads"] == IW.CPU_THREADS == 1
     with pytest.raises(P.ProtocolError, match="names its parent"):
         IW.plan_fields(rid, **{**args, "pretraining": None})
 
@@ -978,8 +1176,9 @@ def test_iw_run_loads_the_recorded_checkpoint_file(arm):
     assert rec["record"]["checkpoint"] == f
     assert ("xi_tables" in rec["record"]) == (arm == "xi")
     # the learner record: 6 store-allowed episodes and 6 + 3 evaluation batches
-    log = [json.loads(s) for s in
-           (paths.run_dir(rid) / IW.LEARNER_LOG).read_text().splitlines()]
+    header, *log = [json.loads(s) for s in
+                    (paths.run_dir(rid) / IW.LEARNER_LOG).read_text().splitlines()]
+    assert header["attempt"]["earlier_record"] is None
     assert sum(x["phase"] == P.PHASE_STORE for x in log) == 6 and len(log) == 15
     assert store.validate(rid).valid
 

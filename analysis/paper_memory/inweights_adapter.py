@@ -18,9 +18,15 @@ store-allowed episode it takes one learning update:
   ``prior`` hook and the method's block hooks at the boundaries. The reward is
   the contract's shaped reward (``ppo_returns``), computed here as
   ``rollout/collector.py`` computes it, from the parent's config. The knobs
-  runbook §7.4 lets the tuner move start at Agent-HaSH's run
-  (``AGENTHASH_PPO``) and change only by driver flags; the discount and GAE
-  lambda are the parent's, which the contract pins.
+  runbook §7.4 lets the tuner move come from one configuration of the
+  in-weights PPO grid (``grids/iw_ppo_grid_v1.json``, one knob at a time
+  around Agent-HaSH's run, ``AGENTHASH_PPO``), named by a tuning id's --gNN
+  or by --grid-config cNN; only a smoke run may set them by flags. The
+  discount and GAE lambda are the parent's, which the contract pins. The lr
+  is constant (Agent-HaSH's run had no warmup), and freeze_spread means what
+  train_navigate's freeze_log_std means: the spread's global parameters stop
+  learning and a state-dependent spread head does not, so the flag is
+  refused for the contract's parents, whose spread is such a head.
 
 At each block boundary the method's block hooks run (``CloneRunner.block_end``
 or ``ContinualMethod.on_block_end``). Evaluation episodes never learn.
@@ -57,19 +63,28 @@ methods' own generators are seeded with the protocol seed (B10's grid,
 flags, its train/eval mode, the optimizer's state and hyperparameters, the
 method's whole state (buffers, Fisher and anchors, SI's accumulators, LwF's
 snapshot, numpy and torch generator states, counters; ``_state_items``), the
-learner's counters and the run's spec. ``StateDigest`` keeps a copy of each
-tensor and rehashes only the tensors whose bytes changed, so a large replay
-buffer costs one comparison per call, and a copy, not a rehash.
+learner's counters and the run's spec. ``StateDigest`` compares each tensor
+outside a replay store with a copy and rehashes only those that changed;
+a replay store (gigabytes in a 30 x 200 xi run) has no copy, and an item's
+digest is reused while its tensors' version counters stand, with a rolling
+audit of the stored bytes behind them.
 
 **The learner record** (``learner.jsonl`` in the run directory, written as
 the run goes, since the directory goes read-only when the run completes).
 One line per store-allowed episode: whether the weights took an update and
 the learner's stats (PPO: ``ppo_update``'s, among them approx_kl, clip_frac,
 move_entropy, value_loss and epochs_run; cloning: ``CloneRunner.learn``'s).
-One line per evaluation batch (per episode when evaluation runs unbatched).
-Every line carries the motion of its episodes (``_Motion``): runbook D7's
-wall-pinning measure with ``train_navigate``'s definitions. The store does
-not read the record; the run's results are the driver's records.
+One line per evaluation batch (per episode when evaluation runs unbatched),
+with the number of rows that reached the goal. Every line carries the motion
+of its episodes (``_Motion``): runbook D7's wall-pinning measure with
+``train_navigate``'s definitions (pin_frac per episode, pin_step_frac per
+step). Each attempt's file starts with a header line naming it (Slurm job
+id, host, pid, start time); a record an earlier attempt left is renamed to
+``learner.jsonl.<UTC time>``, and every line is flushed as it is written. A
+PPO block may not end until each of its store lines holds KL, clip fraction,
+movement entropy, value loss, success and both pin shares
+(``check_ppo_record``), so a PPO run without them ends failed. The store
+does not read the record; the run's results are the driver's records.
 
     python -m analysis.paper_memory.inweights_adapter \\
         --run-id T2-iw-ewc-pre-noxi-s42@final--10x200--p3 \\
@@ -81,7 +96,10 @@ token being the grid configuration's (``clone_token``: naive, er, clear,
 derpp, ewc, si, lwf, multihead, xdg, xdgsi) or ``ppo-naive`` / ``ppo-ewc``.
 A tuning id's grid point ``--gNN`` is the configuration's 0-based index in
 the grid file's ``configs``, two digits; a final run names its configuration
-with ``--grid-config``.
+with ``--grid-config``. The grid file is the method's: B10's cloning grid
+(``inweights_methods_grid_v2.json``, ids like C_ewc_lam100) for a cloning
+token, the PPO grid (``iw_ppo_grid_v1.json``, ids c00 to c12) for a PPO
+token, so an id of the other grid is refused.
 """
 from __future__ import annotations
 
@@ -93,7 +111,9 @@ import hashlib
 import inspect
 import io
 import json
+import operator
 import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -141,7 +161,17 @@ PPO_GRID_KNOBS = ("lr", "ppo_epochs", "clip_coef", "ent_coef", "vf_coef")
 #: The learner record a run directory gets (``InWeightsAdapter.log``).
 LEARNER_LOG = "learner.jsonl"
 #: The motion summary's fields (``rollout/diagnostics.RegimeDiagnostics``).
-MOTION_FIELDS = ("steps", "edge_frac", "clip_frac", "pin_frac", "cmd_mag", "realized_mag")
+MOTION_FIELDS = ("steps", "edge_frac", "clip_frac", "pin_frac", "pin_step_frac",
+                 "cmd_mag", "realized_mag")
+#: What every store line of a PPO run's learner record must hold before its
+#: block may end (round 2 item 4): ppo_update's KL, clip fraction, movement
+#: entropy and value loss, the episode's success, and the pin shares.
+PPO_RECORD_STATS = ("approx_kl", "clip_frac", "move_entropy", "value_loss")
+PPO_RECORD_MOTION = ("pin_frac", "pin_step_frac")
+#: torch's intra-op threads in a run whose model computes on the CPU
+#: (iw_run sets them for the run): a reduction's rounding depends on how
+#: many threads split it, so a CPU run repeats on any node.
+CPU_THREADS = 1
 
 LABEL_RULE = (
     "store-allowed episodes only: at a step taken from outside the goal radius the "
@@ -405,6 +435,12 @@ def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
     if ppo.get("adaptive_kl") is not None:
         raise P.ProtocolError("ppo.adaptive_kl is a trainer schedule this learner does "
                               "not run")
+    # train_navigate warms the lr up over lr_warmup_updates; ppo_update does
+    # not, and Agent-HaSH's run had none (run.json ppo.lr_warmup_updates 0),
+    # so the learner runs a constant lr and the spec says 0.
+    if int(ppo.get("lr_warmup_updates") or 0) != 0:
+        raise P.ProtocolError("ppo.lr_warmup_updates is a trainer schedule this learner "
+                              "does not run")
     if not 0.0 <= eps <= 1.0:
         raise P.ProtocolError(f"epsilon {eps}")
     # train_navigate's meaning of freeze_log_std: the spread's global
@@ -494,6 +530,7 @@ def describe_model(train_config, checkpoint, spec: dict) -> dict:
                             "protocol seed"),
             "evaluation": "never learns; the fingerprint covers weights, grads, "
                           "optimizer, method state and learner counters",
+            "cpu_threads": CPU_THREADS,
             "config_keys": {"learner": spec["learner"], "method": spec["method_token"],
                             "grid_point": spec["grid_point"], "arm": spec["arm"],
                             "learner_config": spec}}
@@ -575,37 +612,204 @@ def _u8(t: torch.Tensor) -> torch.Tensor:
     return t.detach().contiguous().reshape(-1).view(torch.uint8)
 
 
+def _bytes_digest(t: torch.Tensor) -> str:
+    """sha256 of a tensor's bytes (SHA-NI makes it about twice blake2b's speed)."""
+    return hashlib.sha256(_u8(t).cpu().numpy()).hexdigest()
+
+
+#: A list, tuple or deque this long or longer is a store (a replay buffer,
+#: DER++'s targets, a Fisher reservoir): StateDigest hashes it item by item
+#: and keeps no copy of it.
+STORE_MIN = 16
+#: Bytes of stored items StateDigest hashes again at each call, in turn, to
+#: check that no stored byte changed behind its tensor's version counter.
+#: An item counts as at least AUDIT_ITEM_FLOOR bytes, for its fixed cost.
+AUDIT_BYTES = 2**20
+AUDIT_ITEM_FLOOR = 2**14
+_SCALARS = (bool, int, float, str)
+
+
+class _Store:
+    """A long sequence in the learner state (``_state_items`` marks it),
+    which StateDigest hashes item by item."""
+
+    __slots__ = ("seq",)
+
+    def __init__(self, seq):
+        self.seq = seq
+
+
+class StateDigestAudit(RuntimeError):
+    """A stored item's bytes changed while its tensors kept their version
+    counters: something wrote to it through ``.data`` or a numpy view."""
+
+
+_NOT_FLAT = (torch.nn.Module, np.random.RandomState, np.random.Generator)
+
+
+def _item_parts(item):
+    """``(keys, values)`` of a stored item that may be flat, or None.
+
+    A flat item is a tensor, or a tuple, list or plain object whose values
+    are tensors, None or plain scalars (``CloneBatch``, a DER++ target)."""
+    if isinstance(item, torch.Tensor):
+        return None, (item,)
+    t = type(item)
+    if t is tuple:
+        return None, item
+    if t is list:
+        return None, tuple(item)
+    d = getattr(item, "__dict__", None)
+    if d is None or isinstance(item, _NOT_FLAT):
+        return None
+    return tuple(d), tuple(d.values())
+
+
+def _versions(tensors) -> list:
+    return [t._version for t in tensors]
+
+
 class StateDigest:
-    """blake2b over named tensors and a repr of scalars.
+    """A digest of named tensors, stores and a repr of scalars that always
+    equals a fresh StateDigest's on the same state.
 
-    Each tensor's own digest is kept with a copy of the tensor; a call
-    compares every tensor with its copy bit for bit (on its device) and
-    rehashes only those that changed, so the result is always a function of
-    every byte now, at a comparison's cost."""
+    A tensor outside a store (weights, gradients, optimizer moments, method
+    statistics: bytes in proportion to the parameters) is kept with a copy
+    on its device. Each call compares every such tensor with its copy bit
+    for bit, with one sync per device, and rehashes only those that changed.
 
-    def __init__(self):
+    A store (``_Store``: replay buffers and the like, whose bytes grow with
+    the run to gigabytes in the xi arm) has no copy. It is hashed item by
+    item, and an item's digest is reused while the item, its tensors and
+    their version counters are the ones of the last call: every in-place
+    write through torch bumps a tensor's counter. A write that bypasses the
+    counter (through ``.data`` or a numpy view) would pass that gate, so each
+    call also rehashes ``audit_bytes`` of stored items in turn and raises
+    ``StateDigestAudit`` when one no longer matches its digest. No learner
+    code writes a stored tensor at all (B11 build notes)."""
+
+    def __init__(self, audit_bytes: int | None = None):
         self._cache: dict[str, tuple[torch.Tensor, str]] = {}
+        self._items: dict[int, tuple] = {}
+        self._audit_at = 0
+        self.audit_bytes = AUDIT_BYTES if audit_bytes is None else int(audit_bytes)
 
     def __call__(self, named, scalars) -> str:
+        named = [(n, t if t is None or isinstance(t, _Store) else t.detach())
+                 for n, t in named]
+        same = self._unchanged(named)
         h = hashlib.blake2b(digest_size=32)
         h.update(repr(scalars).encode())
-        cache = {}
+        cache, items = {}, {}
         for name, t in named:
             if t is None:
                 h.update(f"{name}=None;".encode())
-                continue
-            t = t.detach()
-            old = self._cache.get(name)
-            if (old is not None and old[0].dtype == t.dtype and old[0].shape == t.shape
-                    and old[0].device == t.device and torch.equal(_u8(old[0]), _u8(t))):
-                cache[name] = old
+            elif isinstance(t, _Store):
+                self._store(h, name, t.seq, items)
             else:
-                d = hashlib.blake2b(_u8(t).cpu().numpy().tobytes(),
-                                    digest_size=32).hexdigest()
-                cache[name] = (t.clone(), d)
-            h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{cache[name][1]};".encode())
-        self._cache = cache
+                cache[name] = (self._cache[name] if name in same
+                               else (t.clone(), _bytes_digest(t)))
+                h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{cache[name][1]};".encode())
+        self._cache, self._items = cache, items
+        self._audit()
         return h.hexdigest()
+
+    def _unchanged(self, named) -> set:
+        """Names of tensors equal, bit for bit, to their copies."""
+        groups: dict = {}
+        for name, t in named:
+            old = self._cache.get(name)
+            if (t is None or isinstance(t, _Store) or old is None
+                    or old[0].dtype != t.dtype or old[0].shape != t.shape
+                    or old[0].device != t.device):
+                continue
+            groups.setdefault(t.device, []).append(
+                (name, (_u8(old[0]) == _u8(t)).all()))
+        same = set()
+        for group in groups.values():
+            flags = torch.stack([f for _, f in group]).tolist()
+            same.update(name for (name, _), ok in zip(group, flags) if ok)
+        return same
+
+    def _store(self, h, name: str, seq, items: dict) -> None:
+        """A store's items in order. An item's cache entry is ``(item, keys,
+        values, tensors, versions, digest, nbytes)``; it is reused while the
+        item is the same object with the same keys, the same value objects
+        and the same version counters. The entry keeps the values alive, so
+        no new tensor can take an old one's id."""
+        h.update(f"{name}|store|{len(seq)};".encode())
+        if all(x is None or type(x) in _SCALARS for x in seq):
+            h.update(("scalars" + repr([(type(x).__name__, x) for x in seq])).encode())
+            return
+        prev, is_ = self._items, operator.is_
+        for item in seq:
+            parts = _item_parts(item)
+            if parts is None:
+                h.update(self._item_digest(item, items)[0])
+                continue
+            keys, vals = parts
+            key = id(item)
+            old = items.get(key) or prev.get(key)
+            if (old is None or old[0] is not item or old[1] != keys
+                    or len(old[2]) != len(vals) or not all(map(is_, old[2], vals))
+                    or _versions(old[3]) != old[4]):
+                old = self._entry(item, keys, vals, items)
+                if old is None:
+                    h.update(self._item_digest(item, items)[0])
+                    continue
+            items[key] = old
+            h.update(old[5])
+
+    def _entry(self, item, keys, vals, items: dict):
+        """A flat item's cache entry, or None if it is not flat or holds an
+        inference tensor (which keeps no version counter)."""
+        tensors = []
+        for v in vals:
+            if isinstance(v, torch.Tensor):
+                tensors.append(v)
+            elif not (v is None or type(v) in _SCALARS):
+                return None
+        try:
+            versions = _versions(tensors)
+        except RuntimeError:
+            return None
+        d, nbytes = self._item_digest(item, items)
+        return (item, keys, vals, tensors, versions, d, nbytes)
+
+    def _item_digest(self, item, items: dict) -> tuple[bytes, int]:
+        """An item's digest from all its bytes, and their number."""
+        named, scalars = [], []
+        _state_items(item, "", named, scalars, {})
+        h = hashlib.blake2b(digest_size=32)
+        h.update(repr(scalars).encode())
+        nbytes = 0
+        for name, t in named:
+            if t is None:
+                h.update(f"{name}=None;".encode())
+            elif isinstance(t, _Store):
+                self._store(h, name, t.seq, items)
+            else:
+                h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{_bytes_digest(t)};".encode())
+                nbytes += t.numel() * t.element_size()
+        return h.digest(), nbytes
+
+    def _audit(self) -> None:
+        entries = list(self._items.values())
+        if not entries or self.audit_bytes <= 0:
+            return
+        i, spent = self._audit_at % len(entries), 0
+        for _ in range(len(entries)):
+            item, d, nbytes = entries[i][0], entries[i][5], entries[i][6]
+            if self._item_digest(item, {})[0] != d:
+                raise StateDigestAudit(
+                    f"a stored {type(item).__name__}'s bytes changed while its "
+                    "tensors' version counters did not: something wrote to it "
+                    "through .data or a numpy view")
+            i = (i + 1) % len(entries)
+            spent += max(nbytes, AUDIT_ITEM_FLOOR)
+            if spent >= self.audit_bytes:
+                break
+        self._audit_at = i
 
 
 def _state_items(obj, prefix: str, tensors: list, scalars: list, seen: dict,
@@ -653,6 +857,9 @@ def _state_items(obj, prefix: str, tensors: list, scalars: list, seen: dict,
             _state_items(v, f"{prefix}[{k!r}]", tensors, scalars, seen, depth + 1)
     elif isinstance(obj, (list, tuple)) or type(obj).__name__ == "deque":
         scalars.append((prefix, type(obj).__name__, len(obj)))
+        if len(obj) >= STORE_MIN:
+            tensors.append((prefix, _Store(obj)))
+            return
         for i, v in enumerate(obj):
             _state_items(v, f"{prefix}[{i}]", tensors, scalars, seen, depth + 1)
     elif isinstance(obj, (set, frozenset)):
@@ -726,6 +933,11 @@ class CloneLearner:
         self.optimizer = self.runner.optimizer
         self.method = self.runner.method
         self.needs_task = getattr(self.policy, "set_task", None) is not None
+        if self.needs_task != bool(config["given_arena_id"]):
+            raise P.ProtocolError(
+                f"{config['id']}: given_arena_id is {config['given_arena_id']}, but the "
+                f"policy B10 builds for it {'takes' if self.needs_task else 'takes no'} "
+                "arena id")
         self.n_updates = 0
         self.n_skipped = 0
         self.last_stats: dict = {}
@@ -784,7 +996,11 @@ class _MethodPrior:
 
 class PPOLearner:
     """Agent-HaSH's PPO update on each store-allowed episode, with the
-    method's penalty and block hooks (naive: none)."""
+    method's penalty and block hooks (naive: none).
+
+    Adam starts with fresh moments and keeps a constant lr: train_navigate's
+    lr warmup is its own schedule, which Agent-HaSH's run did not use
+    (run.json ppo.lr_warmup_updates 0), and the spec records 0."""
 
     kind = "ppo"
 
@@ -994,17 +1210,65 @@ class InWeightsAdapter(Adapter):
             out["xi_tables"] = meta
         return out
 
+    def open_log(self) -> None:
+        """Start this attempt's learner record at ``log_path``: a record an
+        earlier attempt left is renamed aside to ``learner.jsonl.<UTC time>``
+        (never deleted), and the new file starts with a header line naming
+        the attempt (Slurm job id, host, pid, start time)."""
+        if self.log_path is None or self._log_file is not None:
+            return
+        aside = None
+        if self.log_path.exists():
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            dst, n = self.log_path.with_name(f"{self.log_path.name}.{stamp}"), 1
+            while dst.exists():
+                dst, n = self.log_path.with_name(f"{self.log_path.name}.{stamp}.{n}"), n + 1
+            os.rename(self.log_path, dst)
+            aside = dst.name
+        self._log_file = open(self.log_path, "x")
+        job = os.environ.get("SLURM_JOB_ID")
+        task = os.environ.get("SLURM_ARRAY_TASK_ID")
+        self._write_line({"attempt": {
+            "job_id": job if task is None else f"{job}_{task}",
+            "host": socket.gethostname(), "pid": os.getpid(),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "earlier_record": aside},
+            "adapter": {"name": self.name, "version": ADAPTER_VERSION},
+            "learner": self.spec["learner"], "method": self.spec["method_token"]})
+
+    def _write_line(self, rec: dict) -> None:
+        self._log_file.write(json.dumps(rec, sort_keys=True, allow_nan=False) + "\n")
+        self._log_file.flush()
+
     def _emit(self, rec: dict) -> None:
         """One line of the learner record: kept in ``log`` and, given a
-        ``log_path``, written there as it happens (the run directory goes
-        read-only when the run completes). The first line truncates a file
-        an earlier attempt left."""
+        ``log_path``, written and flushed there as it happens (the run
+        directory goes read-only when the run completes)."""
         self.log.append(rec)
         if self.log_path is None:
             return
-        if self._log_file is None:
-            self._log_file = open(self.log_path, "w", buffering=1)
-        self._log_file.write(json.dumps(rec, sort_keys=True, allow_nan=False) + "\n")
+        self.open_log()
+        self._write_line(rec)
+
+    def check_ppo_record(self, k: int) -> None:
+        """A PPO run's learner record must hold, for every store-allowed
+        episode of block ``k``, ppo_update's KL, clip fraction, movement
+        entropy and value loss, the episode's success and its pin shares;
+        ``block_boundary`` checks it, so a run without them ends failed."""
+        lines = [r for r in self.log if r.get("block") == k and "learned" in r]
+        if not lines:
+            raise P.ProtocolError(f"block {k}: the learner record has no store line")
+        for r in lines:
+            missing = [f"stats.{key}" for key in PPO_RECORD_STATS
+                       if not r["learned"] or r["stats"].get(key) is None]
+            missing += [f"motion.{key}" for key in PPO_RECORD_MOTION
+                        if r["motion"].get(key) is None]
+            if not isinstance(r.get("reached"), bool):
+                missing.append("reached")
+            if missing:
+                raise P.ProtocolError(
+                    f"block {k}, update {r['update']}: the PPO learner record lacks "
+                    f"{missing}")
 
     def close(self) -> None:
         if self._log_file is not None:
@@ -1064,6 +1328,8 @@ class InWeightsAdapter(Adapter):
             self.learner.block_start(k)
 
     def block_boundary(self, k: int) -> None:
+        if self.spec["learner"] == "ppo":
+            self.check_ppo_record(k)
         with seeded_torch(derived_seed(self.stream, self.protocol_seed, "block_end", k),
                           self.device):
             self.learner.block_end(k)
@@ -1191,7 +1457,8 @@ class InWeightsAdapter(Adapter):
         ep.motion.final([0], [result], [ep.last_action], [ep.env])
         if mode != STORE:
             self._emit({"phase": result.phase, "update": int(result.update),
-                        "block": self.block, "rows": 1, "motion": ep.motion.summary()})
+                        "block": self.block, "rows": 1, "n_reached": int(result.reached),
+                        "motion": ep.motion.summary()})
             return False
         n = int(result.steps) + (1 if result.reached else 0)
         if len(ep.actions) != n or (n and ep.at_goal[-1] != bool(result.reached)):
@@ -1293,7 +1560,8 @@ class InWeightsAdapter(Adapter):
         b["motion"].final(range(len(results)), results, b["last"], b["envs"])
         r0 = results[0]
         self._emit({"phase": r0.phase, "update": int(r0.update), "block": self.block,
-                    "rows": len(results), "motion": b["motion"].summary()})
+                    "rows": len(results), "n_reached": sum(int(r.reached) for r in results),
+                    "motion": b["motion"].summary()})
 
 
 def _state_items_policy(policy, tensors: list, scalars: list) -> None:
@@ -1329,8 +1597,10 @@ def _driver_parser(**kw) -> argparse.ArgumentParser:
     p.add_argument("--init-log-kappa", type=float, default=None,
                    help="ppo: reset the heading spread to this before the run")
     p.add_argument("--freeze-spread", action=argparse.BooleanOptionalAction,
-                   default=None, help="ppo: whether the spread learns (default: the "
-                                      "parent's freeze_log_std)")
+                   default=None, help="ppo, smoke runs: freeze the spread's global "
+                                      "parameters, as train_navigate's freeze_log_std "
+                                      "does (default: the parent's); refused for a "
+                                      "state-dependent spread, which it cannot freeze")
     p.add_argument("--epsilon", type=float, default=None,
                    help="ppo: chance per store-allowed step of a random heading at speed 1")
     p.add_argument("--epsilon-anneal", type=int, default=None,
@@ -1476,6 +1746,9 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                             cfg["goal_radius"])
+    threads = torch.get_num_threads()
+    if model.device.type == "cpu":
+        torch.set_num_threads(cfg["adapter"]["cpu_threads"])
     try:
         return P.execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],
                          model=fields["model"], method=fields["method"], note=fields["note"],
@@ -1484,6 +1757,7 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
                          loaded_sha256=model.checkpoint_sha256)
     finally:
         adapter.close()
+        torch.set_num_threads(threads)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1536,8 +1810,9 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = ["ADAPTER_VERSION", "AGENTHASH_PPO", "CLONE_TOKENS", "CloneLearner",
            "INPUT_CHANNELS", "InWeightsAdapter", "InWeightsModel", "LABEL_RULE",
-           "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner", "PPO_TOKENS",
-           "StateDigest", "check_iw_model_is_planned",
+           "CPU_THREADS", "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner",
+           "PPO_RECORD_MOTION", "PPO_RECORD_STATS", "PPO_TOKENS",
+           "STORE_MIN", "StateDigest", "StateDigestAudit", "check_iw_model_is_planned",
            "check_supported", "clone_token", "derived_seed", "describe_model", "iw_run",
            "learner_spec", "main", "plan_fields", "seeded_torch"]
 
