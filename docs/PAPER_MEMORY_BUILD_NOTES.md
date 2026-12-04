@@ -45,6 +45,10 @@ temporary directory so no test touches the real store.
 | `hopfield_nav/training/clone_methods.py` | B10 | `CloneRunner(policy, method, lr=, epochs=, ...)`: `block_start(k)`, `set_task(k, or one id per row)`, `learn(rollout, k)` after each store-allowed episode, `block_end(k)`; `load_inweights_agent(path, device, expect=)` refuses a checkpoint that differs from a stated field |
 | `hopfield_nav/policy/isolate.py` (`isolate_nav`) | B10 | multi-head and XdG around a loaded in-weights `NavAgent` |
 | `inweights_adapter.py`, `grids/iw_ppo_grid_v1.json` | B11 | the in-weights agent at test: `InWeightsAdapter` with `CloneLearner` (B10's grid) and `PPOLearner` (the PPO grid); `learner_spec(run_id, train_config, ...)`, `plan_fields(run_id, ...)` for the launcher, `iw_run(run_id, ...)` and the CLI; `load_ppo_grid()`; the tuning selection `select_config`, `select_ppo_config` |
+| `incontext_adapter.py` | B14 | the in-context agent at test: `InContextModel.load(path, device)`, `InContextAdapter(model, xi=)` (state carried by store-allowed episodes, copies for evaluation), `plan_fields(run_id, ...)` for the launcher, `ictx_run(run_id, ...)` and the CLI; launcher driver `ictx` |
+| `ictx_equivalence.py` | B14 | the acceptance test against B13's lifetimes: `record_lifetime`, `replay`, `compare`, `run_checkpoint` and a CLI for real checkpoints on a GPU |
+| `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` and a CLI (`--analyse` reads a states file again) |
+| `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -301,6 +305,171 @@ learners and records are in its module docstring.
   `test_multihead_starts_as_the_agent_bit_for_bit` compares each routed row
   bit for bit with its head on the same sub-batch, and the trunk's outputs
   with the agent's.
+
+**B14: the in-context agent at test.** `incontext_adapter.py`,
+`ictx_equivalence.py`, `ictx_probe.py`, `ictx_jobs.py`, and the k10pass
+schedule in `protocol.py`. The module docstrings hold the rules; this section
+holds what other builds and Jack need.
+
+- Where the branch lives. Branch `pm-B14-ictx-adapter`, cut from 9ff3b74, is
+  a worktree at `/orcd/pool/003/jackking/pm_wt/pm-B14-ictx-adapter`, outside
+  `.claude/worktrees/`. The permission check refused three things: git
+  operations in the shared checkout, writing into `.claude/worktrees`, and
+  EnterWorktree from a subagent.
+- The adapter (runbook §3.3, in-context column). One recurrent state per run,
+  None (zeros) before the first store-allowed step, as `run_lifetime(h0=None)`
+  starts a lifetime. `begin_episode` runs a store-allowed episode on the true
+  state and an evaluation episode on a copy; `end_episode` keeps a
+  store-allowed episode's final state and drops the copy; `block_boundary`
+  does nothing; batched evaluation starts every row from its own copy, one
+  forward pass per step. `fingerprint` hashes the true state, the weights and
+  everything B11 guards (gradients, requires-grad flags, train or eval mode,
+  the plain attributes of every submodule, which hold the polar head's spread
+  clamps), and the adapter's block and counters. Inputs follow B13's
+  lifetimes: `channels.build_policy_input` over the checkpoint's channels, ξ
+  from B18's tables unscaled (`NavAgent.forward` applies
+  `encoded_state_scale`). The teacher, ε-greedy exploration and the aided
+  arm's decode head do not run at test. `check_supported` refuses a config
+  the adapter would not reproduce (another memory backend, discrete movement,
+  the grid-code input, a recurrent or trainable memory, a κ anneal, input
+  dropout, alias_mod), and `check_arm` refuses an arm whose ξ input or decode
+  loss differs from the run id's. One model serves several runs in a process.
+- Equivalence with B13's lifetimes, the acceptance test (CPU,
+  `tests/test_b14_incontext.py`). `ictx_equivalence.record_lifetime` records
+  a `run_lifetime` lifetime with B13's collector settings (state carried,
+  ends_on_goal, freeze_done_state, task mode) and `replay` drives the adapter
+  through `protocol._play` with the recorded starts and actions. For each of
+  the five families (noxi and ξ main arms, the aided arm, the PPO arm in both
+  arms) and two seeds, a 3-arena lifetime in block order (k = 2, 9 trials):
+  every input, state read, θ, κ, speed parameters, value and next state is
+  bit for bit the collector's, and the adapter's state after each trial is
+  the trial's h_final. Trials ending at the goal and at the cap both occur,
+  and a lifetime with teacher β 0.5 compares the same. The test fails when a
+  rule is reverted (the state reset at a trial start, a stale previous
+  action, ξ scaled twice). With 8 rows per lifetime the inputs stay bit for
+  bit and the rest agree within 1e-5 (largest 9.5e-7 on κ; 2.4e-7 on h and
+  θ), from GEMM rounding at another batch shape.
+- Numerics. B13's training leaves cuDNN TF32 at torch's default (on); the
+  protocol turns TF32 off (`protocol.set_numerics`) for every model. On a GPU
+  the adapter therefore differs from a training lifetime at float level by
+  design. The GPU job records lifetimes both ways and reports both.
+- Store integration, as B11. Protocol run ids
+  `T4-ictx-gru{H}-{arm}-s{seed}@{label}--{n}x{schedule}--p{seed}`; the parent
+  at a step target or @final, read from the parent's record; the train kinds
+  ictx-protocol lists (ictx-train, ictx-aided-train, ictx-ppo-train,
+  ictx-ppo-tune), so the aided arm's decode pretraining is refused as a
+  parent; a parent file written again ends the run failed with cause
+  `parent_changed` (B11's `_end_if_parent_changed_since_plan`, then
+  `execute`'s `loaded_sha256`); a fingerprint change ends it failed with
+  cause `refused` (`end_cause_of` maps every ProtocolError there). The
+  launcher has `DRIVERS["ictx"]`; `DEFAULT_DRIVER` is unchanged (row below).
+- The k10pass schedule (plan §2.6, test 2; 32 runs: the two main arms, two
+  seeds, eight test sets, 30 arenas). It is a schedule in the driver,
+  `protocol.run_k10pass`, and the change to `protocol.py` is additive. Block
+  i plays 10 trials in the new arena i, then one trial in each earlier arena
+  0 to i-1 in arrival order (`lifetime.block_order`): 145 trials at 10 arenas,
+  735 at 30. Every trial is a store-allowed episode capped at 200 with the
+  key (store, t, arena, 0), t counted from 1 over the run. The block-end
+  evaluation is the numbered schedules', from state copies, with update = the
+  1-based index of the block's last trial. No per-update evaluation runs, so
+  per_update.npz has one row per trial with the eval entries at their fill
+  values. Why the driver and not a separate script: the contract defines
+  k10pass as an ictx-protocol schedule (evaluation.k10pass), the run id and
+  the launcher carry it in the schedule slot (`--30xk10pass--p0`), and the
+  driver already owns the keys, caps, fingerprint checks, block-end records
+  and the store; a script would repeat all of them. Only `InContextAdapter`
+  declares `supports_k10pass`.
+- The store change k10pass needs (for B4/B5; I did not edit `store.py`).
+  `record_problems` refuses a k10pass per_update record: it reads every eval
+  entry of an arrived arena as a result, so the fill values fail its range
+  checks. The exact change is `CHANGES` in
+  `tests/b14_store_proposal.py`, three text replacements:
+  `record_dims` gives a k10pass run its trial count, its block sizes
+  (`trials_per_new_arena + k` in block k) and `per_update_eval` False, and
+  `record_problems` checks the block sizes and requires every eval entry at
+  its fill value. Numbered schedules are unchanged. The tests run a k10pass
+  paper run end to end (plan, run, validate, score) under the change
+  (`b14_store_proposal.install`), and a strict xfail marks the store as it
+  is; when B4/B5 apply it, that module and the xfail go.
+
+**B14: the arena-identity probe, pre-registered** (plan §2.7, runbook §4.4:
+"a linear classifier on block-end states, trained on held-out lifetimes and
+scored on others"). The constants of `ictx_probe.py` fix it, and a paper probe
+refuses any other value. It was committed before any probe ran on a real
+checkpoint.
+
+- Runs. One probe per main-arm final checkpoint (noxi and ξ, seeds 42 and
+  43, the chosen width) on the default schedule (100 or 200, fixed by plan
+  §2.6 from run set 1): 4 probes. Run id
+  `T4-ictx-gru{H}-{arm}-s{seed}@final--probe-arenaid-{schedule}`; files
+  `probe_states.npz` (states, labels, orders, recognition states) and
+  `probe.json` (the readouts). The other schedule and k10pass take the same
+  code and design, in the supplement only if Jack asks.
+- Lifetimes. For each of the eight test sets of the training's stream (30
+  arenas), 24 lifetimes of the probe's own. Lifetime l plays the arenas in
+  its own order, a permutation seeded by blake2b of
+  ("pm.ictx.probe.order.v1", stream, protocol seed, l, 30), so an arena's
+  identity is not its block index as in the protocol. Each lifetime runs the
+  schedule's store-allowed episodes on one carried state, exactly as the
+  adapter runs them (a test checks bit for bit on CPU): store cap 200,
+  episode start rule, at-goal rule, sampled actions. Trial t in arena a has
+  the key (stream, p, store, t, a, 1000 + l) for its start cell and action
+  noise, which no protocol episode uses. Nothing else touches the state: no
+  evaluation runs inside a probe lifetime.
+- States and labels. The full state (3 layers x hidden) after each block's
+  last store-allowed episode, its arrival pass included; the label is the
+  arena of the block's last trial (the block's own arena on the default
+  schedule).
+- Split and classifier. Per set (the classes are its 30 arenas): lifetimes 0
+  to 15 train, 16 to 23 score. Features are standardised by the training
+  split's mean and standard deviation. Ridge regression onto one-hot labels
+  with an intercept, in the dual, with λ = the number of features (3H, the
+  mean squared norm of a standardised training state), fixed in advance;
+  the prediction is the argmax.
+- The statistic, chance and the test. Accuracy pooled over the eight sets'
+  scored block ends, n = 8 x 30 x 8 = 1920. Chance is 1/30 = 0.0333, with
+  binomial standard error 0.0116 for one set (n = 240) and 0.0041 pooled.
+  The null is 100 refits with the labels shuffled among the block ends of
+  each training lifetime (seeded by "pm.ictx.probe.perm.v1"), scored on the
+  true labels and pooled the same way. Arena identity is decodable if the
+  pooled accuracy is above the null's 99th percentile. `probe.json` also
+  gives the null's mean, the permutation p value and the standard error over
+  the 64 scored lifetimes.
+- Secondary readouts, reported and not tested: accuracy at λ/10 and 10λ;
+  accuracy by block; the block index decoded from the same states (identity
+  and position are decoupled by the random orders); the store-allowed
+  success and steps by block; and recognition on revisits. For recognition,
+  from a copy of the state at the end of blocks 9 and 29 (after 10 and 30
+  arenas), one episode in each arena seen so far, keyed (stream, p,
+  blockend, the 1-based index of the block's last trial, arena, 1000 + l);
+  the state after the first and after the fifth forward pass; the arena
+  decoded by the same classifier, trained on the training lifetimes'
+  episodes pooled over both blocks (null: shuffles within each lifetime and
+  block). An episode that arrives before its fifth pass gives its arrival
+  pass's state; `probe.json` counts them.
+- Reading it. If identity is not decodable, the in-context agent's failures
+  may be recognition rather than storage (plan §2.7). If it is decodable at
+  block ends but recognition after one or five passes is near chance, the
+  agent knows where it is while it stays, and the plan's question moves to
+  whether it recognises an arena on return.
+- Cost. A probe plays 192 lifetimes of 30 x S episodes in one batch of 192
+  rows, and the recognition episodes (40 per lifetime, 5 passes) in a second
+  batch. The probe smoke below gives the rate.
+
+**B14: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | the in-context agent runs at test without the teacher and without ε-greedy exploration, and its decode head (aided arm) is computed by the forward pass but never read | both are training aids (`NOT_AT_TEST`); the action never reads the decode head | none |
+| 12-04 | the state is None before the first store-allowed step and the GRU reads it as zeros | `run_lifetime(h0=None)` starts every training lifetime so | none |
+| 12-04 | a store-allowed episode is allowed only in an arena that has arrived (index at most the current block) | catches a driver that plays an arena early; k10pass's pass over earlier arenas needs the earlier ones | none |
+| 12-04 | evaluation copies the state and drops the copy, and per-update and block-end evaluation run batched from copies | plan §2.6: "every episode starts from a copy of its state at the end of the block, and the copy is discarded afterwards" | none |
+| 12-04 | k10pass is a schedule in the B6 driver (`run_k10pass`), not a separate script: trial t keyed (store, t, arena, 0), block-end update = the 1-based index of the block's last trial, no per-update evaluation, per_update.npz one row per trial with eval entries at their fill values | the contract and the run id already treat it as a schedule; one driver keeps keys, caps, fingerprints and the store in one place | a store change for B4/B5 (`tests/b14_store_proposal.py`); until then k10pass runs fail validation |
+| 12-04 | TF32 stays off at test for the in-context agent, although B13's training ran with cuDNN TF32 on (torch's default) | one numerics setting for every model (`set_numerics`); the difference is float-level | none |
+| 12-04 | `DEFAULT_DRIVER` gets `"ictx": "ictx"` (proposed, not applied) | the brief asked only for the DRIVERS line; without the default, a tranche row names `driver: ictx` | one line in `launcher.py` |
+| 12-04 | the noxi arm's equivalence is tested on CPU only | no noxi in-context checkpoint exists yet; the CPU test covers both arms at every family | rerun the GPU job on the first noxi checkpoint |
+| 12-04 | the arena-identity probe as pre-registered above: its own 24 lifetimes per test set in random orders, keys with episode 1000 + lifetime, 16 to train and 8 to score, ridge with λ = number of features, 100 within-lifetime permutations, decodable above the null's 99th percentile, recognition at blocks 9 and 29 after 1 and 5 passes | identity must be decoupled from block index, the regularisation fixed before any test-set state is seen, and the probe's episodes must not reuse protocol keys | none until a probe runs |
+| 12-04 | the probe uses the test sets (it is a readout, not a selection) and runs on the default schedule only | plan §2.7 asks it of the in-context agent's test behaviour; nothing is tuned on it | none |
 
 ## Run ids, parents and the store (B4, B5)
 
