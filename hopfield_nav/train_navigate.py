@@ -210,6 +210,37 @@ def _missing_parent_message(path: str, pm_run_dir: str | None) -> str:
     return out
 
 
+def _load_fork_parent(path: str, cfg: TrainConfig, device) -> dict:
+    """The checkpoint a fork's weights come from.
+
+    B15: when the config names a decode pretraining by sha256 (set by
+    ``decode_pretrain.note_parent`` in ``build_run``), the file is read once,
+    those bytes are hashed and compared with the recorded sha256, and the
+    weights load from the same bytes. The sha256 in the run's record is then
+    the sha256 of the weights that train, even if the file changed between
+    ``build_run`` and here. A file that is gone by then (the store renamed it
+    aside) stops the run with ``_missing_parent_message``."""
+    want = getattr(cfg, "decode_pretrain_parent_sha256", None)
+    if not want:
+        return torch.load(path, map_location=device, weights_only=False)
+    import hashlib
+    import io
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        raise SystemExit("--load_checkpoint "
+                         + _missing_parent_message(path, cfg.pm_run_dir)) from None
+    got = hashlib.sha256(data).hexdigest()
+    if got != want:
+        raise SystemExit(
+            f"--load_checkpoint {path}: the file's sha256 is {got} now, not the "
+            f"{want} this run recorded as decode_pretrain_parent_sha256 when it "
+            "started; it changed between the check and the load, so the run stops "
+            "rather than train weights its record does not name")
+    return torch.load(io.BytesIO(data), map_location=device, weights_only=False)
+
+
 def _decode_parent_problems(cfg: TrainConfig, parent_cfg: dict) -> list[str]:
     """B15: what is wrong with the decode pretraining a fork reads, judged as
     the results store judges a protocol run's parent (store._parent_problems).
@@ -1368,7 +1399,8 @@ def train_navigate(
         print(inweights.describe(cfg), flush=True)
 
     if load_checkpoint is not None:
-        ck = torch.load(load_checkpoint, map_location=device, weights_only=False)
+        # B15: a fork of a decode pretraining loads the bytes it hashes.
+        ck = _load_fork_parent(load_checkpoint, cfg, device)
         sd = ck["agent_state_dict"]
         if (getattr(agent, "has_trainable_memory", False)
                 and not any(k.startswith("memory.") for k in sd)):
