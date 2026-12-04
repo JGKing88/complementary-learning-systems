@@ -477,10 +477,13 @@ decision for Jack):
   A test that needs the scaffold or a GPU is marked `@pytest.mark.slow` and
   run in a job.
 - The existing suite is `pytest hopfield_nav/tests`. These fail on main at
-  6904f30 and are not yours to fix: `test_continue.py`'s two `train_store`
-  tests (errors), `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
+  6904f30 and are not yours to fix:
+  `test_gwn_l1_online.py::test_exact_shift_matches_walk_data`,
   `test_layering.py`'s four tests, and `test_trunk_cost.py`'s three tests.
-  Any other failure after your change is yours.
+  Any other failure after your change is yours. `test_continue.py`'s two
+  `train_store` tests errored on GPU nodes until round 12 item 5a (a
+  continuation now takes its device from the resume point); B5's job
+  31541053 on an A100 passed all 28 of `test_continue.py`.
 - Agent-HaSH's training must stay bit-identical. After any change to
   `train_navigate.py`, `config.py`, the collector, the refresher, the world
   code or the agent, run `hopfield_nav/tests/test_golden_agenthash_run.py`
