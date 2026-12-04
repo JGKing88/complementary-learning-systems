@@ -18,8 +18,10 @@ test_store's teardown.
   ``runs_root()``) at the temporary directory, so logs and the default
   store root stay there too, and fails a test whose runs root leaves it.
   Its one opt-out, ``@pytest.mark.reads_real_store("VAR")``, lets the slow
-  xi parity test read a built store and the real runs root, and fails it
-  at any write there.
+  xi parity test read a built store and the real runs root. An audit hook
+  fails it at any write there (an open for writing, a rename, unlink,
+  rmdir, mkdir, link, chmod, utime or truncate), whatever function makes
+  it; its child processes are not covered.
 - ``_slurm_stays_fake`` puts a stub in place of ``launcher.slurm_run`` that
   runs nothing and records the call, which fails the test at teardown. A
   test's fake Slurm goes on top of it, so ``monkeypatch.undo()`` lands on the
@@ -68,16 +70,16 @@ def _store_stays_temporary(tmp_path, request):
     Every store path this process computes comes from ``paths.root()``, read
     at call time, and a subprocess a test starts inherits PM_ROOT and
     CLS_RUNS. The path is computed, never touched, so the failure comes
-    before any write. Yields the list of roots it refused.
+    before any write.
 
     The one opt-out is ``@pytest.mark.reads_real_store("VAR")``, for a test
     that checks files built in a real store (the slow xi parity test reads
     tables, streams and the scaffold's source run). Its store root may also
     lie under the directory the environment variable VAR names when the root
     is read, and its runs root is the real one, cls_paths.DEFAULT_RUNS_ROOT,
-    whatever the shell exports. It writes nothing under either: the store's
-    and xi_tables' writes and ``os.chmod`` fail the test for a path there
-    (``_refuse_writes``)."""
+    whatever the shell exports. Any write under either fails the test
+    before it happens (``_refuse_writes``, an audit hook). Yields the roots
+    it refused and the paths it refused writes to."""
     left: list[Path] = []
     mark = request.node.get_closest_marker("reads_real_store")
     runs = tmp_path / "cls_runs" if mark is None else cls_paths.DEFAULT_RUNS_ROOT
@@ -109,44 +111,119 @@ def _store_stays_temporary(tmp_path, request):
     guard.setattr(paths, "runs_root", runs_root)
     guard.setattr(paths, "root", root)
     if mark is not None:
-        _refuse_writes(guard, real)
+        _refuse_writes(real, tmp_path, left)
     try:
         yield left
         if not any(_inside(Path(cls_paths.RUNS_ROOT), a) for a in [tmp_path, *real()]):
             left.append(Path(cls_paths.RUNS_ROOT))
     finally:
+        _AUDIT["on"] = None
         guard.undo()
-    assert not left, f"a root resolved outside the test's directory: {left}"
+    assert not left, ("a root resolved outside the test's directory, or a reads_real_store "
+                      f"test wrote under a real root: {left}")
 
 
-def _refuse_writes(guard: pytest.MonkeyPatch, real) -> None:
-    """For a ``reads_real_store`` test: the store's writes (``store._atomic``,
-    under every atomic_write_*, ``write_into_run``, ``link_log``,
-    ``make_readonly``), xi_tables' ``write_atomic`` and ``os.chmod`` fail the
-    test for a path under one of the roots ``real()`` returns, before they
-    touch it."""
-    from analysis.paper_memory import xi_tables
+# The write guard of a reads_real_store test is a Python audit hook
+# (sys.addaudithook), so it sees every write this process makes, whatever
+# function makes it. Python cannot remove an audit hook: conftest adds one
+# at the first marked test, and it acts only while _AUDIT["on"] holds that
+# test's roots. _WRITE_EVENTS maps each audit event that writes to the
+# arguments that name a written path, each with the dir_fd argument that a
+# relative path is read against.
+_AUDIT: dict = {"on": None, "added": False, "busy": False}
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_WRITE_EVENTS = {
+    "os.rename": ((0, 2), (1, 3)),       # os.replace raises os.rename too
+    "os.remove": ((0, 1),),              # os.unlink too
+    "os.rmdir": ((0, 1),),
+    "os.mkdir": ((0, 2),),
+    "os.symlink": ((1, 2),),             # the link it makes, not its target
+    "os.link": ((0, 2), (1, 3)),         # a hard link shares the file it links
+    "os.chmod": ((0, 2),),
+    "os.chown": ((0, 3),),
+    "os.utime": ((0, 3),),
+    "os.truncate": ((0, None),),
+    "shutil.rmtree": ((0, 1),),
+}
 
-    def wrap(owner, name: str, where=lambda t: t):
-        real_fn = getattr(owner, name)
 
-        def refused(target, *args, **kwargs):
-            p = where(target)
-            if isinstance(p, (str, bytes, os.PathLike)):
-                p = Path(os.path.abspath(os.fsdecode(p)))
-                if any(_inside(p, r) for r in real()):
-                    pytest.fail(f"a reads_real_store test called {name}({target}), a write "
-                                f"under the real roots {real()}", pytrace=True)
-            return real_fn(target, *args, **kwargs)
+def _written(event: str, args: tuple) -> list[str]:
+    """The absolute paths audit event ``event`` writes; [] for a read, a
+    file descriptor or any other event."""
+    if event == "open":
+        path, mode, flags = (tuple(args) + (None, None, None))[:3]
+        write = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
+            (isinstance(flags, int) and bool(flags & _WRITE_FLAGS))
+        spots = [(path, None)] if write else []
+    else:
+        spots = [(args[i], args[fd] if fd is not None and fd < len(args) else None)
+                 for i, fd in _WRITE_EVENTS.get(event, ()) if i < len(args)]
+    out = []
+    for p, fd in spots:
+        if not isinstance(p, (str, bytes, os.PathLike)):
+            continue
+        p = os.fsdecode(p)
+        if not os.path.isabs(p) and isinstance(fd, int) and fd >= 0:
+            try:
+                p = os.path.join(os.readlink(f"/proc/self/fd/{fd}"), p)
+            except OSError:
+                pass
+        if event == "os.mkdir" and os.path.isdir(p):
+            continue                     # it fails with FileExistsError and changes nothing
+        out.append(os.path.abspath(p))
+    return out
 
-        guard.setattr(owner, name, refused)
 
-    for name in ("_atomic", "make_readonly"):
-        wrap(store, name)
-    for name in ("write_into_run", "link_log"):           # their first argument is a run
-        wrap(store, name, store.run_path)
-    wrap(xi_tables, "write_atomic")
-    wrap(os, "chmod")
+def _real_write(p: str, real: list[Path], own: Path) -> str | None:
+    """Where a write to ``p`` lands under one of the real roots, or None:
+    by its path as given or with links resolved, the nearest root that
+    holds it is a real one, not the test's own ``tmp_path``. A write to
+    Python's bytecode cache (``__pycache__``) goes through: the import
+    system makes it, not the test."""
+    if "__pycache__" in Path(p).parts:
+        return None
+    roots = [(Path(form), kind) for kind, rs in (("own", [own]), ("real", real)) for r in rs
+             for form in {os.path.abspath(r), os.path.realpath(r)}]
+    for q in dict.fromkeys([p, os.path.realpath(p)]):
+        hits = [(len(r.parts), kind) for r, kind in roots if _inside(Path(q), r)]
+        if hits and max(hits)[1] == "real":
+            return p if q == p else f"{p} -> {q}"
+    return None
+
+
+def _audit(event: str, args: tuple) -> None:
+    on = _AUDIT["on"]
+    if on is None or _AUDIT["busy"] or (event != "open" and event not in _WRITE_EVENTS):
+        return
+    _AUDIT["busy"] = True
+    try:
+        real = on["real"]()
+        hits = [(p, _real_write(p, real, on["own"])) for p in _written(event, args)]
+        bad = [where for _p, where in hits if where]
+    finally:
+        _AUDIT["busy"] = False
+    if bad:
+        on["refused"].extend(Path(p) for p, where in hits if where)
+        pytest.fail(f"a reads_real_store test tried {event} on {', '.join(bad)}, a write "
+                    f"under the real roots {[str(r) for r in real]}", pytrace=True)
+
+
+def _refuse_writes(real, own: Path, refused: list[Path]) -> None:
+    """For a ``reads_real_store`` test: every write this process makes
+    under one of the roots ``real()`` returns fails the test before it
+    happens (``pytest.fail``, which an ``except OSError`` or ``except
+    Exception`` cannot swallow), and the path goes in ``refused``, which
+    fails the test at teardown even if something caught the failure. A
+    write is an open for writing (open, os.open, an append), os.rename and
+    os.replace, os.remove and os.unlink, os.rmdir, a mkdir that would create
+    a directory, os.symlink, os.link, os.chmod, os.chown, os.utime,
+    os.truncate and shutil.rmtree. Its own ``tmp_path`` stays writable.
+    The hook does not see child processes."""
+    if not _AUDIT["added"]:
+        import sys
+        sys.addaudithook(_audit)
+        _AUDIT["added"] = True
+    _AUDIT["on"] = {"real": real, "own": own, "refused": refused}
 
 
 class RefusedSlurm:
