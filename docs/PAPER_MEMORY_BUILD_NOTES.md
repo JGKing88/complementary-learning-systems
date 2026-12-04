@@ -196,8 +196,9 @@ block in `config.py` with a comment naming the build, and keep edits to
   caller decides that from the cause), and a run is resubmitted at most
   twice (`RESUBMIT_LIMIT`). The store counts every move from failed or
   killed back to planned (planned again) or to running (after `pm resume`),
-  whatever the cause, and plan_run, set_status and mark_resume refuse a
-  third. It cannot tell an infrastructure failure from a code error in a
+  whatever the cause (since rounds 13 and 14 but superseded and
+  parent_changed re-plans: Separate caps, below), and plan_run, set_status
+  and mark_resume refuse a third. It cannot tell an infrastructure failure from a code error in a
   failed status: both are an exception in the trainer, and the reason is
   free text. A dead link's takeover (SIGKILL, node failure, preemption, a
   link's timeout) continues a running run and is not counted here; the
@@ -211,7 +212,16 @@ block in `config.py` with a comment naming the build, and keep edits to
   `RESUBMIT_LIMIT` together, as before. Which cap applies follows the
   run's status now (`_cap`), so a killed protocol run is refused only after
   6 re-plans from killed, whatever its failures. Superseded re-plans count
-  toward neither. Both refusals name the cap and `--beyond-limit`; the
+  toward neither, and neither do parent_changed re-plans (round 14 item 11,
+  Jack's decision): planning again a run whose end cause is
+  `parent_changed` skips `_override` in plan_run and set_status
+  (`_parent_changed_replan`), refuses `--beyond-limit`, and marks the
+  planned entry `parent_changed` (the end it answers: status, time,
+  reason), which `_resubmissions` skips as it skips `superseded`. The mark
+  is on the entry itself, not read from the entry before it, since a note
+  entry (NOTE_ENTRIES) can sit between. Earlier counted resubmissions still
+  count. Both refusals name the cap and `--beyond-limit`, and say that
+  neither kind of re-plan is counted; the
   override record in the history entry (and a resume mark) carries `cap`
   and `limit`.
 - Every end has a cause (round 13 item 1). A move to failed or killed needs
@@ -254,8 +264,9 @@ block in `config.py` with a comment naming the build, and keep edits to
   (`_record_fork`) are all still `refused`, and a file retired or recorded
   again during a run is `parent_retired` at the move to complete.
   A parent_changed run is not superseded (the store records the new file's
-  sha256 at the move), so a re-plan of it counts toward RESUBMIT_LIMIT,
-  unlike a superseded re-plan. The store's own ends:
+  sha256 at the move), but since round 14 item 11 a re-plan of it counts
+  toward no cap, like a superseded re-plan (see Separate caps). The store's
+  own ends:
   ParentRetired at the move to complete and at a fork's next link are
   `parent_retired`.
 - B6's driver ignores every SIGTERM after the first (round 13 item 4).
@@ -556,7 +567,8 @@ decision for Jack):
 - RESUBMIT_LIMIT: planning a superseded run again is not a resubmission
   (its entry has `superseded`, which `_resubmissions` skips), and
   `--beyond-limit` is refused for it. Earlier resubmissions still count; the
-  count does not reset.
+  count does not reset. The same holds for a run that ended parent_changed
+  (round 14 item 11: its planned entry has `parent_changed`).
 - A retirement a person asks for, a fresh plan or a re-plan with no resume
   point, lists the protocol runs that read the files it retires
   (`store.readers_of(training)`) and refuses with `store.DependentsExist`

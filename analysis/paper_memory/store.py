@@ -827,7 +827,10 @@ STOPPED = ("failed", "killed")
 # against a crash loop: preemption on ou_bcs_low is routine, and runbook §8.2
 # sends a preempted run back to the queue. A protocol run's moves from failed
 # count toward RESUBMIT_LIMIT and its moves from killed toward KILL_LIMIT; a
-# training's moves from either count toward RESUBMIT_LIMIT together.
+# training's moves from either count toward RESUBMIT_LIMIT together. Neither
+# cap counts a superseded re-plan or (round 14 item 11, Jack's decision) a
+# re-plan after a parent_changed end: the parent wrote its file again, which
+# is no failure of the run (``_resubmissions``).
 RESUBMIT_LIMIT = 2
 KILL_LIMIT = 6
 
@@ -853,7 +856,8 @@ KILL_LIMIT = 6
 #                   file the run first started on) or between the model's
 #                   load and that move (B6's driver, protocol.ParentChanged):
 #                   a parent-side race, as parent_retired is (round 14 item
-#                   10: one cause at both moments).
+#                   10: one cause at both moments). Planning the run again
+#                   counts toward no cap (round 14 item 11).
 #   retired_rename  a training's start could not rename a retired file, or
 #                   a file it never recorded, aside RETIRED_RENAME_REFUSALS
 #                   times in a row (RetiredRenameFailed).
@@ -917,7 +921,11 @@ def _cap(m: Mapping) -> tuple[str, int, tuple[str, ...]]:
     its limit and the statuses whose moves count. A protocol run killed by
     a signal: KILL_LIMIT, its moves from killed. A failed protocol run:
     RESUBMIT_LIMIT, its moves from failed. Any other run (a training, a
-    probe): RESUBMIT_LIMIT, its moves from failed and killed together."""
+    probe): RESUBMIT_LIMIT, its moves from failed and killed together.
+    Superseded re-plans and re-plans after a parent_changed end count
+    toward neither (``_resubmissions``), and a re-plan after a
+    parent_changed end is not checked against a cap at all
+    (``_parent_changed_replan``)."""
     if shape_of(m) == "protocol":
         if m.get("status") == "killed":
             return "KILL_LIMIT", KILL_LIMIT, ("killed",)
@@ -930,11 +938,29 @@ def _resubmissions(m: Mapping, froms: tuple[str, ...] = STOPPED) -> list[Mapping
     from one of ``froms`` (failed or killed) to planned (planned again) or to
     running (continued after pm resume). A superseded run planned again (its
     entry has ``superseded``) is not one: its parent retired the file it
-    read, which is no failure of the run."""
+    read, which is no failure of the run. Nor is a run planned again after
+    a parent_changed end (round 14 item 11: its entry has
+    ``parent_changed``, so a note entry between the end and the re-plan
+    changes nothing)."""
     h = m.get("history") or []
     return [b for a, b in zip(h, h[1:])
             if a.get("status") in froms and b.get("status") in ("planned", "running")
-            and not b.get("superseded")]
+            and not b.get("superseded") and not b.get("parent_changed")]
+
+
+def _parent_changed_replan(m: Mapping, beyond_limit: bool) -> bool:
+    """Whether planning stopped run ``m`` again answers a parent_changed end
+    (round 14 item 11, Jack's decision: its parent wrote the file again,
+    which is no failure of the run). Such a re-plan is checked against no
+    cap, counts toward none (its entry is marked ``parent_changed``), and
+    StoreError if ``beyond_limit`` is given for it."""
+    if end_cause(m) != "parent_changed":
+        return False
+    if beyond_limit:
+        raise StoreError(f"{m['run_id']} ended with cause parent_changed (its parent file "
+                         "was written again); planning it again counts toward no cap, so "
+                         "--beyond-limit does not apply")
+    return True
 
 
 def _resubmit_problem(m: Mapping) -> str | None:
@@ -952,7 +978,9 @@ def _resubmit_problem(m: Mapping) -> str | None:
               f" or `pm resume {rid} --reason TEXT --beyond-limit` "
               "(store.mark_resume(..., beyond_limit=True))")
     return (f"{rid} was resubmitted {len(done)} times {after} ({seen}); {name} allows "
-            f"at most {limit}, so this {m.get('status')} is reported, not resubmitted. A "
+            f"at most {limit}, so this {m.get('status')} is reported, not resubmitted "
+            "(superseded re-plans and re-plans after a parent_changed end are not "
+            "counted). A "
             "person who has read the report may go beyond the limit, logged: `pm plan "
             f"--rerun {rid} --reason TEXT --beyond-limit` (store.plan_run(..., "
             f"beyond_limit=True)){resume}; the watchdog never does")
@@ -1456,6 +1484,8 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
     after a protocol run was killed, else RESUBMIT_LIMIT) is refused
     (runbook §9) unless a person passes ``beyond_limit``
     (`--beyond-limit`, logged with who and when), and so is a running run.
+    A run that ended with cause parent_changed is planned again whatever
+    its count, and ``beyond_limit`` is refused for it (round 14 item 11).
     ``beyond_limit`` and ``supersede_dependents`` on a run never planned are
     refused. Planned again, a training with no resume point retires its
     recorded checkpoints, and a protocol run forgets the sha256 its last
@@ -1600,7 +1630,7 @@ def plan_run(run_id: str, kind: str, fields: Mapping, reason: str | None = None,
                 "reported, not resubmitted; an infrastructure failure is resubmitted at "
                 f"most {RESUBMIT_LIMIT} times (RESUBMIT_LIMIT), and a protocol run killed by "
                 f"a signal at most {KILL_LIMIT} times (KILL_LIMIT)")
-        if sup is None:
+        if sup is None and not _parent_changed_replan(old, beyond_limit):
             _override(old, beyond_limit)
         # Every recorded checkpoint retires on a fresh plan or a re-plan with
         # no resume point: refuse here, before anything changes, if protocol
@@ -2405,7 +2435,10 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
 
     failed or killed -> planned needs a reason and stays within its cap
     (``_cap``: KILL_LIMIT for a protocol run's moves from killed, else
-    RESUBMIT_LIMIT) unless ``beyond_limit``; a training planned again with no
+    RESUBMIT_LIMIT) unless ``beyond_limit``; after a parent_changed end it
+    is checked against no cap, ``beyond_limit`` is refused, and the entry's
+    ``parent_changed`` (the end it answers) keeps it out of both caps
+    (round 14 item 11); a training planned again with no
     resume point retires its checkpoints then, not at its later start
     (DependentsExist when protocol runs read them, unless
     ``supersede_dependents``); a protocol run planned again forgets the
@@ -2458,7 +2491,12 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         raise StoreError(f"{rid} is superseded ({sup['reason']}); planning it again is "
                          "not a resubmission after a failure, so --beyond-limit does not "
                          "apply")
-    override = (_override(m, beyond_limit) if replan and old in STOPPED and sup is None
+    # A re-plan after a parent_changed end is checked against no cap and
+    # marked so no cap counts it (round 14 item 11).
+    pchanged = (resume_mark_answers(m) if replan and old in STOPPED and sup is None
+                and _parent_changed_replan(m, beyond_limit) else None)
+    override = (_override(m, beyond_limit)
+                if replan and old in STOPPED and sup is None and pchanged is None
                 else None)
     if beyond_limit and override is None and not (replan and old in STOPPED):
         raise StoreError(f"{rid}: beyond_limit applies to failed or killed -> planned")
@@ -2539,6 +2577,10 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
             notes.append(f"beyond the limit of {override['limit']} resubmissions "
                          f"({override['cap']}; this is number {override['resubmission']}), "
                          f"by {override['by']}")
+        if pchanged is not None:
+            notes.append("it ended because its parent file was written again (cause "
+                         "parent_changed); not a resubmission (round 14 item 11), so it "
+                         "counts toward no cap")
         if sup is not None:
             mode = os.stat(d).st_mode
             if not mode & stat.S_IWUSR:
@@ -2594,6 +2636,8 @@ def set_status(run: str | os.PathLike, status: str, reason: str | None = None,
         entry["unrecorded_set_aside"] = unrecorded
     if override is not None:
         entry["beyond_limit"] = override
+    if pchanged is not None:
+        entry["parent_changed"] = {**pchanged, "reason": str(pchanged["reason"])[:300]}
     if sup is not None:
         entry["superseded"] = {k: sup[k] for k in ("training", "name", "sha256", "retired",
                                                    "why")}
