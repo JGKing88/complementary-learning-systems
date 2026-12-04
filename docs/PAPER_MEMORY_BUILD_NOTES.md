@@ -924,6 +924,141 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
 | `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
+Round 17 (branch `pm-B45-r17`, from 07b8495, rebased onto
+worktree-pm-wave1). No contract change: contract.yaml, contract.py and the
+contract kinds are untouched. The finish request gains two fields
+(`update_at_request`, `heartbeat_at_request`), `env_steps_at_request`
+changes source, and a training's heartbeat gains two extras
+(`attempt_update`, `attempt_env_steps`). Each change has a test that fails
+when the change is reverted (the list is at the end of this block).
+
+- A finish request holds the count the person saw, and the run does not
+  finish below it (S1, the round 16 delta review). The reviewer's probe:
+  pm finish while link 1 is at update 50 (5000 environment steps) with no
+  resume point; link 1 dies; link 2 takes over from update 0, keeps the
+  request (round 16 item 4), trains one update and ends complete with end
+  reason `finish_requested` at update 1 and 100 steps, and validate says
+  valid. The cause: `request_finish` took `env_steps_at_request` from the
+  manifest, which holds the count at the run's last status move (None
+  after a start from update 0), and the hook acted on any request at the
+  next boundary. The fix has three parts.
+  - `request_finish` takes the count from the heartbeat
+    (`store.heartbeat_reached`): `update_at_request`,
+    `env_steps_at_request`, and `heartbeat_at_request` (the heartbeat's
+    time, job and state, so a reader can judge how fresh the count was).
+    The count is None when the heartbeat holds none, which happens only
+    before a link's first counted write; the trainer is then at update 0.
+    The manifest is not a fallback: after a fresh start it still holds the
+    earlier attempt's count. How fresh and how reliable the heartbeat is:
+    the hook writes it at its start and then at most every `every_s` (120
+    s), from the update loop or from its thread, so while the trainer lives
+    the count is at most 120 s behind the live one and never ahead of it;
+    after the trainer dies the file keeps its last count. Each write is a
+    rename, so the file is never half written. The heartbeat is the only
+    live count the store keeps of a running training (the manifest has
+    none), so its count is the progress a person can have seen.
+  - A takeover would overwrite that file at its start and lose the count,
+    and a request made while link 2 trains back would then hold link 2's
+    lower count (2000 of the 5000 here). So `TrainingHook.start` carries the
+    most the attempt reached into its own heartbeat (`attempt_update`,
+    `attempt_env_steps`, read from the heartbeat it overwrites), at every
+    start that is not out of planned: a continuation, a resume, or a
+    takeover from update 0. `heartbeat_reached` takes whichever of the
+    heartbeat's own counts and the carried ones has more steps. A start out
+    of planned is a new attempt and carries nothing.
+  - The hook acts on a request only once its own count (the last `beat`, or
+    the counters `start` got from the resume point) reaches
+    `env_steps_at_request`; until then `finish_requested` returns None and
+    prints once that the request waits. A request with no count acts at
+    once, as before. So link 2 trains back to 5000 steps and ends there
+    with `finish_requested`. A continuation from a resume point at the
+    count (a link exit writes both at the same update) still ends at once
+    with no further update; one from a resume point below it (a crash after
+    the last resume point) trains back first.
+  - The cases where the request does not end the run: a run that ends on
+    its own first (its last step target, its env-step budget, its gate, or
+    the end of its schedule) ends with that reason, records no finish, and
+    the validator warns that the request is left over (round 16 item 3).
+    That covers a takeover whose schedule ends before it is back at the
+    count. A run whose cap is below the count after a re-plan cannot
+    happen: a re-plan's start from update 0 removes the request. The
+    trainer checks the cap, the gate and the budget before the request at
+    each boundary, so the run's own reason wins when both are due.
+  - `finish_request` refuses an `env_steps_at_request` that is not a
+    non-negative integer (the hook then treats the file as no request and
+    records it, round 16 item 5). A request from round 15 or 16 code holds
+    the manifest's count, which is at most the live count, so it acts at
+    the next boundary as it did. The four live trainings run 9ff3b74, whose
+    links never read a request, so none of this reaches them.
+  - The validator warns when a finish record has fewer environment steps
+    than its request's `env_steps_at_request` ("it finished below the
+    progress the person saw").
+  - For B7 round 19 (the reviewer's N1): B7 round 18's S3 refusals say
+    that a start from update 0 removes the request. Only a start out of
+    planned does; the exact wording B7 should use is in the B4/B5 round 17
+    handback.
+  - Proposed §0.4 row: "12-04 | a finish request holds the most the run's
+    current attempt had reached, as its heartbeat showed (carried over from
+    link to link); the trainer ends the run only once it is back at that
+    count, so a link that takes over from update 0 trains back first, and a
+    run that ends on its own first records no finish and leaves the request
+    over (B4/B5 round 17) | a takeover from update 0 ended a restarted run as
+    a valid finish at update 1 | none".
+- A person's stop restarts the parent_changed count (N2). A stop is an end
+  with cause `stopped`, another cause, so three parent_changed ends, a stop
+  and one more parent_changed end give a count of 1. That is intended: the
+  stop and the re-plan or resume after it are a person's logged actions,
+  as a `--beyond-limit` re-plan is. `parent_changed_streak`'s docstring says
+  so. Proposed §0.4 row: none.
+- Concurrent manifest writes (N3): a design, not built. The exposure: pm
+  stop (`launcher.set_stopped`, then `store.set_status`) and the training's
+  own manifest writes (`TrainingHook.start`, `finish`, `fail` and
+  `link_done` through set_status, `record_checkpoint`, `record_derived`,
+  `_unreadable_request`) each read the manifest, change it and replace it
+  by a rename. Two writers within the same few milliseconds lose the first
+  one's change. The hook's claim keeps two links apart, not a link and pm
+  stop, the watchdog or a queue move. Why it is not small:
+  - Every read-modify-write of a manifest has to take the lock: 18 sites
+    in store.py. set_status calls itself (the ParentRetired end at a move to
+    complete), so the lock must be reentrant within a process, with a
+    thread lock beside it, since POSIX record locks do not exclude threads
+    of one process.
+  - The lock file cannot live in the run directory, which goes read-only at
+    complete (an fcntl lock needs a file open for writing), so it needs a
+    new store directory (`locks/<run_id>.lock`).
+  - The store is on NFS v4 (`local_lock=none`), where fcntl locks go to the
+    server. A node that dies holding one blocks every writer of that run
+    until the server's lease runs out (90 s by default), the trainer's
+    record_checkpoint and finish included. A single-node CPU suite cannot
+    test that.
+  - The four live trainings (9ff3b74) would not take the lock, so pm stop
+    against them stays exposed whatever is built now.
+  The design for a later round: `store._manifest_lock(d)`, a context
+  manager that opens `paths.root()/locks/<run_id>.lock` (making the
+  directory), takes `fcntl.lockf(LOCK_EX)` once per process with a depth
+  count and a `threading.RLock`, and releases it at the outermost exit.
+  set_status, record_checkpoint, record_derived, record_code, refuse_start,
+  relabel_stopped, `_unreadable_request`, the validator's verdict and the
+  reinstall's re-stamp take it around their read and their write. The wait
+  blocks, with a log line after 10 s, and never times out into a failed
+  training. Its test: a subprocess takes the lock, reads the manifest,
+  sleeps 1 s and appends a note, while the test's process ends the run
+  killed with cause `stopped`; with the lock both entries are kept, and
+  without it the stop is lost. Proposed §0.4 row: none until it is built.
+- Tests. New in `tests/test_store.py`:
+  `test_a_request_made_while_a_takeover_trains_back_holds_the_attempts_count`
+  and `test_a_resumed_run_ends_at_its_resume_point_or_trains_back_to_the_count`.
+  `test_a_link_that_takes_over_from_update_0_keeps_a_finish_request` became
+  `test_a_link_that_takes_over_from_update_0_trains_back_to_the_requested_count`
+  (the reviewer's probe: the finish lands at update 50 with 5000 steps, not
+  at update 1, and the validator's new warning). Revert checks: each of
+  these reverts, applied alone, makes its tests fail (6 of 6): the
+  request's count from the manifest instead of the heartbeat; no carried
+  count at a start; `heartbeat_reached` ignoring the carried count; the
+  hook acting at once whatever the count; a count that is not a count
+  read as a request; no validator warning. On the login node, test_store,
+  test_pm_run_dir and test_pm_link (slow tests included): 272 passed.
+
 Round 16 (branch `pm-B45-r16`, from ba977ae). No contract change:
 contract.yaml, contract.py and the contract kinds are untouched, so there
 is nothing for `pm contract reinstall` to do. The manifest gains an
