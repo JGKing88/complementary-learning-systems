@@ -339,6 +339,9 @@ def test_g1_the_inner_loop_ends_where_b11s_learner_does(arm):
         assert r["steps"] >= 3
         assert r["replay_vs_b11"]["max_over_lr"] < 1e-6, r
         assert r["live_vs_b11"]["max_over_lr"] < 5e-2, r
+        assert r["live_vs_replay"]["max_over_lr"] < 5e-2, r
+        # the yardstick: rounding alone, B11's learner in float32 against float64
+        assert 0 < r["b11_live_vs_b11"]["max_over_lr"] < 5e-2, r
         assert r["moved"]["max_over_lr"] > 1.0, r
 
 

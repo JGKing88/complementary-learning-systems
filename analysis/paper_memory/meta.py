@@ -892,7 +892,9 @@ def g1_rows(trainer: MetaTrainer, record: dict, *, dtype=torch.float64,
     from the record in ``dtype`` (``run_inner`` on the recorded trials)
     against B11's learner in ``dtype`` on the same batches, both from the
     row's starting weights. Also the live run's adapted weights (the
-    trainer's own dtype) against B11's learner in that dtype."""
+    trainer's own dtype) against B11's learner in that dtype and against the
+    replay, and, as the yardstick for those, B11's learner in the live dtype
+    against itself in ``dtype``: how far rounding alone moves one learner."""
     from hopfield_nav.rollout.lifetime import trial_kinds
 
     agent = trainer.policy.agent
@@ -919,6 +921,10 @@ def g1_rows(trainer: MetaTrainer, record: dict, *, dtype=torch.float64,
                                              inner["lr"]),
             "live_vs_b11": compare_weights({n: v[r] for n, v in record["theta"].items()},
                                            ref_live, inner["lr"]),
+            "live_vs_replay": compare_weights({n: v[r] for n, v in record["theta"].items()},
+                                              {n: v[r] for n, v in theta_rep.items()},
+                                              inner["lr"]),
+            "b11_live_vs_b11": compare_weights(ref_live, ref, inner["lr"]),
             "moved": compare_weights({n: v[r] for n, v in record["theta"].items()}, t0r,
                                      inner["lr"])})
     return out
