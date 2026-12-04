@@ -229,7 +229,12 @@ block in `config.py` with a comment naming the build, and keep edits to
   caught, or a SIGKILL that a worker or the watchdog saw: preemption, a time
   limit, a cancel), `raised` (a code error, or a trainer that stopped
   before its finish), `refused` (a store or contract check, a preflight's
-  SystemExit with a message, a protocol start refused 4 times in a row),
+  SystemExit with a message, a protocol start refused 4 times in a row, an
+  error whose class declares `end_cause = "refused"`: round 14 item 13 sets
+  it on B16's `lifetime_ppo.GPUMemoryError`, a preflight refusal raised
+  before the store claim, and `store.end_cause_of` honours any class
+  attribute `end_cause` that names one of END_CAUSES, so the store imports
+  nothing of hopfield_nav for it),
   `parent_retired` (ParentRetired), `parent_changed` (round 13 item 17: the
   parent file written again between the model's load and the move to
   running, `protocol.ParentChanged`; a parent-side race the launcher treats
