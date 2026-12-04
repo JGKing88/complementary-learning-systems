@@ -2609,16 +2609,13 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
     """A training's move to running could not rename a retired file, or a
     checkpoint file it never recorded (``_set_aside_unrecorded``), aside
     (``exc``): log the refusal in a history entry at the current status,
-    counted among the refusals in a row at the end of the history, and raise
+    counted among the refusals in a row at the end of the history
+    (``_streak``: a contract re-stamp between them does not end it), and raise
     RetiredFileBusy; once RETIRED_RENAME_REFUSALS came in a row, raise
     RetiredRenameFailed instead, writing nothing, so the trainer fails the
     run (cause ``retired_rename``)."""
     rid, status = m["run_id"], m["status"]
-    n = 0
-    for e in reversed(m.get("history") or []):
-        if "retired_rename_refused" not in e:
-            break
-        n += 1
+    n = _streak(m, "retired_rename_refused")
     pending = [e.get("name") for e in m.get("retired_checkpoints") or []
                if "retired_path" not in e]
     what = (f"the retired checkpoints {pending}" if pending else
@@ -2649,16 +2646,25 @@ def _retired_rename_refused(d: Path, m: dict, exc: OSError, job: str | None):
 START_REFUSALS = 3
 
 
-def start_refusals(m: Mapping) -> int:
-    """How many starts in a row the store refused at the end of ``m``'s
-    history (entries with ``start_refused``, ``refuse_start``); 0 after any
-    other entry."""
+def _streak(m: Mapping, key: str) -> int:
+    """How many history entries with ``key`` come in a row at the end of
+    ``m``'s history, passing over the entries that record something without
+    moving the run (NOTE_ENTRIES: a contract re-stamp between two refusals
+    does not end their streak); 0 after any other entry."""
     n = 0
     for e in reversed(m.get("history") or []):
-        if "start_refused" not in e:
+        if key in e:
+            n += 1
+        elif not any(k in e for k in NOTE_ENTRIES):
             break
-        n += 1
     return n
+
+
+def start_refusals(m: Mapping) -> int:
+    """How many starts in a row the store refused at the end of ``m``'s
+    history (entries with ``start_refused``, ``refuse_start``), passing
+    over NOTE_ENTRIES (a contract re-stamp); 0 after any other entry."""
+    return _streak(m, "start_refused")
 
 
 def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) -> dict:
@@ -2697,6 +2703,8 @@ def refuse_start(run: str | os.PathLike, reason: str, job: str | None = None) ->
 # History entries that record something at the run's current status
 # without moving it: a refused start's rename (``retired_rename_refused``)
 # and a contract re-stamp (``contract_restamped``, ``reinstall_contract``).
+# resume_mark_answers passes over them, and so do the refusal counts
+# (``_streak``: start_refusals and the retired-rename count).
 NOTE_ENTRIES = ("retired_rename_refused", "contract_restamped")
 
 
