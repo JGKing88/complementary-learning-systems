@@ -488,12 +488,73 @@ def model_family(model_part: str) -> str:
     return model_part.split("-", 1)[0]
 
 
+# Round 13 item 13: a paper training's model part says which of two kinds a
+# person could mix up it trains under, and the store refuses the other
+# (``_kind_id_problems``):
+#   ictx-ppo-tune         ictx-gru{H}-ppo-{config}, config c00 to c10, an
+#                         axis's extension c<NN>x, or cmb (B16's tuning ids,
+#                         T4-ictx-gru512-ppo-c03-xi-s44)
+#   ictx-ppo-train        ictx-gru{H}-ppo (B16's final ids,
+#                         T4-ictx-gru512-ppo-xi-s42)
+#   every other kind      no ppo token after the family
+#   ictx-decode-pretrain  ends in -dpre (``_decode_parent_problems``), and no
+#                         other kind's model part does (the aided fork's has no
+#                         -dpre: T4-ictx-gru512-xi-aided-s43)
+#   iw-transplant         ends in -ahc, and no other kind's does (the native
+#                         pretraining is iw-pre)
+# {H} is the GRU width, with a new lineage's suffix r<N> allowed (gru512r2).
+GRU_TOKEN = r"gru[0-9]+(?:r[0-9]+)?"
+PPO_TUNING_CONFIG = r"c(?:0[0-9]|10)x?|cmb"
+KIND_MODEL_PARTS = {
+    "ictx-ppo-tune": (rf"ictx-{GRU_TOKEN}-ppo-(?:{PPO_TUNING_CONFIG})",
+                      "a tuning id's: ictx-gru{H}-ppo-{config}, the config c00 to c10, "
+                      "c<NN>x or cmb"),
+    "ictx-ppo-train": (rf"ictx-{GRU_TOKEN}-ppo", "a final id's: ictx-gru{H}-ppo"),
+}
+# The kind each of these last tokens names; only that kind's model part ends
+# in it. LAST_TOKEN_REQUIRED: the kinds whose model part must end in theirs.
+LAST_TOKEN_KINDS = {"dpre": "ictx-decode-pretrain", "ahc": "iw-transplant"}
+LAST_TOKEN_REQUIRED = {"iw-transplant": "ahc"}
+
+
+def _kind_id_problems(rid: RunId, contract_kind: str | None) -> list[str]:
+    """How a paper training's model part names another kind than
+    ``contract_kind`` (KIND_MODEL_PARTS, LAST_TOKEN_KINDS); [] for any other
+    run."""
+    if rid.shape != "training" or contract_kind is None:
+        return []
+    tokens = rid.model.split("-")[1:]
+    if contract_kind in KIND_MODEL_PARTS:
+        pat, what = KIND_MODEL_PARTS[contract_kind]
+        if re.fullmatch(pat, rid.model):
+            return []
+        other = next((k for k, (q, _) in KIND_MODEL_PARTS.items()
+                      if k != contract_kind and re.fullmatch(q, rid.model)), None)
+        return [f"{rid.run_id}: an {contract_kind} training's model part is {what}, not "
+                f"{rid.model!r}" + (f" (that is an {other} id)" if other else "")]
+    if "ppo" in tokens:
+        return [f"{rid.run_id}: a ppo token in the model part names a PPO kind "
+                f"({', '.join(KIND_MODEL_PARTS)}), not {contract_kind}"]
+    last = tokens[-1] if tokens else None
+    named = LAST_TOKEN_KINDS.get(last)
+    if named is not None and named != contract_kind:
+        return [f"{rid.run_id}: a model part ending in -{last} names an {named} training, "
+                f"and this one trains under {contract_kind}"]
+    want = LAST_TOKEN_REQUIRED.get(contract_kind)
+    if want is not None and last != want:
+        return [f"{rid.run_id}: an {contract_kind} training's model part ends in -{want}, "
+                f"not {rid.model!r}"]
+    return []
+
+
 def _paper_problems(rid: RunId, contract_kind: str | None) -> list[str]:
     """What a paper run (training, protocol or probe) must have: a model the
     contract knows and, for every protocol run and every training of a model
     the contract has training kinds for (iw, meta, ictx), a contract kind.
     Agent-HaSH's trainings (seed 42 ran before the contract) and probes are
-    not checked against one. Smoke and regression runs are not paper runs."""
+    not checked against one. Smoke and regression runs are not paper runs.
+    A paper training's model part must not name another kind than its own
+    (``_kind_id_problems``)."""
     if rid.kind in NONPAPER_KINDS:
         return []
     c = contract.load()
@@ -506,7 +567,7 @@ def _paper_problems(rid: RunId, contract_kind: str | None) -> list[str]:
                                   (rid.shape == "training" and fam in trained)):
         return [f"{rid.run_id}: a paper {rid.shape} run of {fam} needs a contract "
                 "kind, and so a contract check; without one it never validates"]
-    return []
+    return _kind_id_problems(rid, contract_kind)
 
 
 def _int_is(v: Any, want: int) -> bool:

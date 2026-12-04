@@ -176,6 +176,78 @@ def test_the_contract_kind_must_be_the_run_ids_model():
                        {"config": train_config("ictx"), "contract_kind": "ictx-train"})
 
 
+def test_the_ppo_kinds_are_tied_to_tuning_and_final_ids():
+    """Round 13 item 13: ictx-ppo-tune trains only B16's tuning ids
+    (ictx-gru{H}-ppo-{config}) and ictx-ppo-train only its final ids
+    (ictx-gru{H}-ppo); a config that passes the other kind's check does not
+    get the run planned under the wrong one."""
+    from analysis.paper_memory.tests.fixtures_b4b5 import ppo_config
+
+    contract.install()
+
+    def plan(rid, kind, tuning):
+        cfg = ppo_config("xi", tuning=tuning)
+        seed = store.parse_run_id(rid).seed
+        cfg.update(seed=seed, arena_stream=stream_file(seed),
+                   save_dir=str(paths.run_dir(rid) / "ckpts"))
+        return store.plan_run(rid, "training", {"config": cfg, "contract_kind": kind})
+
+    tune, final = "T4-ictx-gru512-ppo-c03-xi-s44", "T4-ictx-gru512-ppo-xi-s42"
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{tune}: an ictx-ppo-train training's model part is a final id's: "
+            "ictx-gru{H}-ppo, not 'ictx-gru512-ppo-c03' (that is an ictx-ppo-tune id)")):
+        plan(tune, "ictx-ppo-train", tuning=False)
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"{final}: an ictx-ppo-tune training's model part is a tuning id's: "
+            "ictx-gru{H}-ppo-{config}, the config c00 to c10, c<NN>x or cmb, not "
+            "'ictx-gru512-ppo' (that is an ictx-ppo-train id)")):
+        plan(final, "ictx-ppo-tune", tuning=True)
+    assert not paths.run_dir(tune).exists() and not paths.run_dir(final).exists()
+    assert plan(tune, "ictx-ppo-tune", tuning=True)["status"] == "planned"
+    assert plan(final, "ictx-ppo-train", tuning=False)["status"] == "planned"
+    for rid in (tune, final):
+        assert not any("model part" in p for p in store.validate(rid, write=False).problems)
+
+
+@pytest.mark.parametrize("rid, kind, why", [
+    ("T4-ictx-gru512-ppo-c00-xi-s44", "ictx-ppo-tune", None),
+    ("T4-ictx-gru2048-ppo-c10-noxi-s44", "ictx-ppo-tune", None),
+    ("T4-ictx-gru512-ppo-c02x-xi-s44", "ictx-ppo-tune", None),
+    ("T4-ictx-gru512-ppo-cmb-xi-s44", "ictx-ppo-tune", None),
+    ("T4-ictx-gru512r2-ppo-c03-xi-s44", "ictx-ppo-tune", None),
+    ("T4-ictx-gru512r2-ppo-xi-s43", "ictx-ppo-train", None),
+    ("T4-ictx-gru512-ppo-c11-xi-s44", "ictx-ppo-tune", "is a tuning id's"),
+    ("T4-ictx-gru512-ppo-c3-xi-s44", "ictx-ppo-tune", "is a tuning id's"),
+    ("T4-ictx-gru512-xi-s42", "ictx-ppo-train", "is a final id's"),
+    ("T4-ictx-gru512-ppo-xi-s42", "ictx-train", "a ppo token in the model part names a PPO "
+                                                "kind (ictx-ppo-tune, ictx-ppo-train)"),
+    ("T4-ictx-gru512-ppo-c03-xi-s44", "ictx-train", "a ppo token"),
+    ("T4-ictx-gru512-xi-s42", "ictx-train", None),
+    ("T4-ictx-gru512-dpre-xi-aided-s42", "ictx-aided-train",
+     "a model part ending in -dpre names an ictx-decode-pretrain training, and this one "
+     "trains under ictx-aided-train"),
+    ("T4-ictx-gru512-xi-aided-s43", "ictx-aided-train", None),
+    ("T2-iw-ahc-noxi-s42", "iw-pretrain", "a model part ending in -ahc names an "
+                                          "iw-transplant training"),
+    ("T2-iw-pre-noxi-s42", "iw-transplant", "an iw-transplant training's model part ends "
+                                            "in -ahc, not 'iw-pre'"),
+    ("T2-iw-ahc-noxi-s42", "iw-transplant", None),
+    ("T2-iw-pre-noxi-s42", "iw-pretrain", None),
+    ("smoke--T4-ictx-gru512-xi-s42", "ictx-ppo-train", None),           # not a paper run
+])
+def test_a_model_part_names_only_its_own_kind(rid, kind, why):
+    """Round 13 item 13: the kind pairs a person could mix up (the two PPO
+    kinds, a PPO kind and the main arm, the decode pretraining and its fork,
+    the native pretraining and the transplant) are told apart by the model
+    part, and the store refuses the other kind (``_paper_problems``)."""
+    contract.install()
+    problems = store._paper_problems(store.parse_run_id(rid), kind)
+    if why is None:
+        assert problems == [], problems
+    else:
+        assert len(problems) == 1 and why in problems[0], problems
+
+
 def _around_plan_run(base: str, new: str, config=None, **fields):
     """Validate a manifest written around plan_run: ``base``'s manifest under
     ``new``'s id, with ``config`` and ``fields`` replaced."""
