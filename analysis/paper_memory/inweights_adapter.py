@@ -63,11 +63,11 @@ methods' own generators are seeded with the protocol seed (B10's grid,
 flags, its train/eval mode, the optimizer's state and hyperparameters, the
 method's whole state (buffers, Fisher and anchors, SI's accumulators, LwF's
 snapshot, numpy and torch generator states, counters; ``_state_items``), the
-learner's counters and the run's spec. ``StateDigest`` compares each tensor
-outside a replay store with a copy and rehashes only those that changed;
-a replay store (gigabytes in a 30 x 200 xi run) has no copy, and an item's
-digest is reused while its tensors' version counters stand, with a rolling
-audit of the stored bytes behind them.
+learner's counters and the run's spec. ``StateDigest`` hashes every tensor
+outside a replay store in full at each call, on its device, with no copy; a
+replay store (gigabytes in a 30 x 200 xi run) has no copy either, and an
+item's digest is reused while its tensors' version counters stand, with a
+rolling audit of the stored bytes behind them.
 
 **The learner record** (``learner.jsonl`` in the run directory, written as
 the run goes, since the directory goes read-only when the run completes).
@@ -617,6 +617,68 @@ def _bytes_digest(t: torch.Tensor) -> str:
     return hashlib.sha256(_u8(t).cpu().numpy()).hexdigest()
 
 
+_M32 = 0xFFFFFFFF
+#: Words per batch of ``_word_hashes`` (int64 temporaries of 32 MB each).
+_WORD_BATCH = 2**22
+
+
+def _mul32(x: torch.Tensor, c: int) -> torch.Tensor:
+    """(x * c) mod 2**32 for int64 x in [0, 2**32), exact: no product
+    reaches 2**49, so nothing overflows int64."""
+    return (x * (c & 0xFFFF) + (((x * (c >> 16)) & 0xFFFF) << 16)) & _M32
+
+
+def _lowbias32(x: torch.Tensor) -> torch.Tensor:
+    """A bijection of 32-bit words (C. Wellons's lowbias32), on int64."""
+    x = x ^ (x >> 16)
+    x = _mul32(x, 0x7FEB352D)
+    x = x ^ (x >> 15)
+    x = _mul32(x, 0x846CA68B)
+    return x ^ (x >> 16)
+
+
+def _word_hashes(tensors: list) -> list:
+    """A 128-bit hash of each tensor's bytes, computed on the tensors' own
+    device (all of ``tensors`` share one) in a few batched integer ops.
+
+    The bytes, zero-padded to whole 32-bit words, are XORed with a mix of
+    each word's position in its tensor, passed through ``_lowbias32``, and
+    summed, twice with different position mixes. Integer sums are exact and
+    do not depend on order, so the result is the same on any device and in
+    any process. A change confined to one word always changes both sums
+    (the mix is a bijection); it is not a cryptographic hash, which an
+    accidental write does not need. StateDigest uses it for GPU tensors: on
+    the CPU its int64 passes cost more than sha256."""
+    out: list = []
+    i = 0
+    while i < len(tensors):
+        group, words = [], 0
+        while i < len(tensors) and (not group or words < _WORD_BATCH):
+            u = _u8(tensors[i])
+            group.append(u)
+            words += (u.numel() + 3) // 4
+            i += 1
+        dev = group[0].device
+        lens = [u.numel() for u in group]
+        counts = [(n + 3) // 4 for n in lens]
+        flat = torch.cat([torch.nn.functional.pad(u, (0, (-n) % 4)) if n % 4 else u
+                          for u, n in zip(group, lens)])
+        w = flat.view(torch.int32).to(torch.int64) & _M32
+        c = torch.tensor(counts, device=dev, dtype=torch.int64)
+        seg = torch.repeat_interleave(torch.arange(len(group), device=dev), c)
+        pos = torch.arange(w.numel(), device=dev) - (torch.cumsum(c, 0) - c)[seg]
+        x1 = _lowbias32(w ^ ((pos * 0x9E3779B1) & _M32))
+        x2 = _lowbias32(w ^ ((pos * 0x85EBCA77) & _M32) ^ 0x5BD1E995)
+        # Each tensor's sums, from running sums over the batch (exact in int64:
+        # 2**31 words of under 2**32 each would be needed to overflow).
+        ends = torch.cumsum(c, 0)
+        zero = torch.zeros(1, device=dev, dtype=torch.int64)
+        cs = [torch.cat([zero, torch.cumsum(x, 0)]) for x in (x1, x2)]
+        sums = torch.stack([x[ends] - x[ends - c] for x in cs], 1).tolist()
+        out += [f"{n}:{a:016x}{b:016x}" for n, (a, b) in zip(lens, sums)]
+    return out
+
+
 #: A list, tuple or deque this long or longer is a store (a replay buffer,
 #: DER++'s targets, a Fisher reservoir): StateDigest hashes it item by item
 #: and keeps no copy of it.
@@ -674,9 +736,9 @@ class StateDigest:
     equals a fresh StateDigest's on the same state.
 
     A tensor outside a store (weights, gradients, optimizer moments, method
-    statistics: bytes in proportion to the parameters) is kept with a copy
-    on its device. Each call compares every such tensor with its copy bit
-    for bit, with one sync per device, and rehashes only those that changed.
+    statistics: bytes in proportion to the parameters) is hashed in full at
+    every call with no copy kept: on the GPU where it lives
+    (``_word_hashes``, one sync), on the CPU by sha256.
 
     A store (``_Store``: replay buffers and the like, whose bytes grow with
     the run to gigabytes in the xi arm) has no copy. It is hashed item by
@@ -689,47 +751,33 @@ class StateDigest:
     code writes a stored tensor at all (B11 build notes)."""
 
     def __init__(self, audit_bytes: int | None = None):
-        self._cache: dict[str, tuple[torch.Tensor, str]] = {}
         self._items: dict[int, tuple] = {}
         self._audit_at = 0
         self.audit_bytes = AUDIT_BYTES if audit_bytes is None else int(audit_bytes)
 
     def __call__(self, named, scalars) -> str:
-        named = [(n, t if t is None or isinstance(t, _Store) else t.detach())
-                 for n, t in named]
-        same = self._unchanged(named)
+        by_device: dict = {}
+        for j, (_, t) in enumerate(named):
+            if t is not None and not isinstance(t, _Store):
+                by_device.setdefault(t.device, []).append(j)
+        hashes = {}
+        for dev, idx in by_device.items():
+            group = [named[j][1] for j in idx]
+            hashes.update(zip(idx, _word_hashes(group) if dev.type == "cuda"
+                              else [_bytes_digest(t) for t in group]))
         h = hashlib.blake2b(digest_size=32)
         h.update(repr(scalars).encode())
-        cache, items = {}, {}
-        for name, t in named:
+        items: dict = {}
+        for j, (name, t) in enumerate(named):
             if t is None:
                 h.update(f"{name}=None;".encode())
             elif isinstance(t, _Store):
                 self._store(h, name, t.seq, items)
             else:
-                cache[name] = (self._cache[name] if name in same
-                               else (t.clone(), _bytes_digest(t)))
-                h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{cache[name][1]};".encode())
-        self._cache, self._items = cache, items
+                h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|{hashes[j]};".encode())
+        self._items = items
         self._audit()
         return h.hexdigest()
-
-    def _unchanged(self, named) -> set:
-        """Names of tensors equal, bit for bit, to their copies."""
-        groups: dict = {}
-        for name, t in named:
-            old = self._cache.get(name)
-            if (t is None or isinstance(t, _Store) or old is None
-                    or old[0].dtype != t.dtype or old[0].shape != t.shape
-                    or old[0].device != t.device):
-                continue
-            groups.setdefault(t.device, []).append(
-                (name, (_u8(old[0]) == _u8(t)).all()))
-        same = set()
-        for group in groups.values():
-            flags = torch.stack([f for _, f in group]).tolist()
-            same.update(name for (name, _), ok in zip(group, flags) if ok)
-        return same
 
     def _store(self, h, name: str, seq, items: dict) -> None:
         """A store's items in order. An item's cache entry is ``(item, keys,
