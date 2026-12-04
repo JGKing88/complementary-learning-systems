@@ -449,6 +449,62 @@ def test_plan_refuses_a_changed_config_and_writes_nothing(tmp_path, ckpt):
     assert _store_bytes() == before
 
 
+def test_a_contract_refusal_is_found_before_pm_plan_writes_anything(tmp_path):
+    """Gate G1 (B7 round 15): plan_run's contract check refused the decode
+    pretraining's 300-step smoke only while pm plan wrote, as a ContractError
+    traceback; a tranche whose second run was refused there left its first
+    run planned. pm plan now makes the check first and writes nothing."""
+    tp = _tranche(tmp_path, [_training(), _training(training="T0-fake-noxi-s8",
+                                                    contract_kind="iw-pretrain")])
+    lines = []
+    assert launcher.plan(tp, out=lines.append) == 1
+    text = "\n".join(lines)
+    assert "refused, nothing written" in lines[0]
+    assert "smoke--T0-fake-noxi-s8: contract v1 check for iw-pretrain (noxi) failed" in text
+    assert not store.manifest_path(RID).exists()
+    assert not (launcher.trainings_dir() / f"{RID}.json").exists()
+
+
+def test_a_protocol_runs_contract_refusal_is_found_before_writing(tmp_path, ckpt,
+                                                                   monkeypatch):
+    """The same check for a protocol run, on the contract kind its driver's
+    plan_fields names."""
+    code = _stub_code(tmp_path, monkeypatch, 9)
+    mod = code / f"{STUB_MODULE}.py"
+    body = mod.read_text()
+    old = '"parent_checkpoint": checkpoint, "final": False}'
+    assert body.count(old) == 1
+    mod.write_text(body.replace(old, old[:-1] + ', "contract_kind": "iw-protocol"}'))
+    tp = _tranche(tmp_path, [_protocol(ckpt, driver="stub", protocol_seeds=[0, 1])],
+                  name="B7-stub-ck", profile="smoke-worker")
+    lines = []
+    assert launcher.plan(tp, code_dir=code, out=lines.append) == 1
+    text = "\n".join(lines)
+    assert "refused, nothing written" in lines[0]
+    assert text.count("contract v1 check for iw-protocol (noxi) failed") == 2
+    assert not paths.runs_dir().exists() or not any(paths.runs_dir().iterdir())
+
+
+def test_a_refusal_while_pm_plan_writes_names_what_it_planned(tmp_path, monkeypatch):
+    """A check of plan_run's that pm plan does not make first ends the plan
+    with the runs it wrote listed, not a traceback."""
+    tp = _tranche(tmp_path, [_training(), _training(training="T0-fake-noxi-s8")])
+    real = store.plan_run
+
+    def refuse_second(run_id, *a, **k):
+        if run_id == "smoke--T0-fake-noxi-s8":
+            raise store.StoreError(f"{run_id}: refused (test)")
+        return real(run_id, *a, **k)
+
+    monkeypatch.setattr(store, "plan_run", refuse_second)
+    lines = []
+    assert launcher.plan(tp, out=lines.append) == 1
+    assert lines == [f"planned    {RID}",
+                     "pm plan B7-test: refused smoke--T0-fake-noxi-s8 while writing, after 1 "
+                     "runs were planned (listed above): smoke--T0-fake-noxi-s8: refused (test)"]
+    assert store.read_manifest(RID)["status"] == "planned"
+
+
 def test_plan_takes_train_navigates_own_config(tmp_path):
     """The real trainer's build_run, run by the launcher in a child process,
     gives the config train_navigate itself builds for that command line."""
