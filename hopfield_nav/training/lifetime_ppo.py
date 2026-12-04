@@ -20,8 +20,14 @@ The wall measure is the collector's own (``rollout/diagnostics.py``):
 ``pin_step_frac``, the share of live steps clipped by a wall to under half a
 cell, over every trial of the update, and split into the steps before the
 row had found the arena's goal (search) and after (known). ``pin_frac`` is
-the older per-row signature of EXPERIMENTS_NAV_P2 section 18.7, kept beside
-it.
+the older signature of EXPERIMENTS_NAV_P2 section 18.7, kept beside it. The
+collector computes it per segment, one segment being one trial's search
+steps or its known steps: the share of rows whose steps in that segment
+match the signature (clipped on more than half of them, realized speed
+under half a cell). The record's ``pin_frac`` is the mean of those shares
+over every segment of the update, weighted by each segment's live steps. So
+it is neither a share of rows over the lifetime nor split by phase; the
+line prints it as ``pin_sig``.
 
 ``replay_check`` re-forwards the packed lifetimes from a zero state, before
 the update takes any step, and compares the log-probabilities and values
@@ -118,8 +124,13 @@ def wall_stats(rollouts) -> dict[str, float]:
     ``pin_step_frac`` split by phase.
 
     In a lifetime (task mode) the collector's ``diag`` covers the steps
-    before the row had found the arena's goal and ``diag_post`` the steps
-    after, with the found flag carried across trials of one arena.
+    before the row had found the arena's goal (search) and ``diag_post``
+    the steps after (known), with the found flag carried across trials of
+    one arena: a row that starts a trial with its arena's goal found
+    (``task["started_stored"]``) has every step of that trial in known.
+    Each statistic is the live-step-weighted mean of the segments'
+    summaries (``rollout_diag.merge``); ``pin_frac``, a share of rows within
+    each segment, becomes a step-weighted mean of those shares.
     """
     search = [r.diag for r in rollouts if r.diag is not None]
     known = [r.diag_post for r in rollouts if r.diag_post is not None]
@@ -198,7 +209,7 @@ def format_line(rec: dict) -> str:
             f"unknown={_f(g('success_unknown_found'))} "
             f"| walls pin_steps={_f(g('pin_step_frac'))} "
             f"(search {_f(g('pin_step_frac_search'))}, known {_f(g('pin_step_frac_known'))}) "
-            f"pin_rows={_f(g('pin_frac'))} edge={_f(g('edge_frac'))} "
+            f"pin_sig={_f(g('pin_frac'))} edge={_f(g('edge_frac'))} "
             f"wall_clip={_f(g('wall_clip_frac'))} "
             f"| pool rows={g('pool_rows', 0):.0f} len={g('pool_len', 0):.0f} "
             f"padded={_f(g('pool_padded_frac'))} "
