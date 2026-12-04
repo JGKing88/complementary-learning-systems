@@ -824,7 +824,7 @@ def store_scores(grid: dict, *, hidden: int, arm: str, ids=None) -> dict:
         got_kind = (m.get("contract") or {}).get("kind")
         if got_kind != kind:
             raise GridError(f"{tid}: planned under contract kind {got_kind!r}, not {kind!r}")
-        cfg = store._flatten(m.get("config"))
+        cfg = store.flatten(m.get("config"))
         missing = [a["config"] for a in grid["axes"] if a["config"] not in cfg]
         if missing or not cfg.get("save_dir"):
             raise GridError(f"{tid}: the planned config lacks {missing or ['save_dir']}")
