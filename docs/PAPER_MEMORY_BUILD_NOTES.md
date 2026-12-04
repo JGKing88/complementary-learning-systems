@@ -281,6 +281,12 @@ block in `config.py` with a comment naming the build, and keep edits to
   parent's file, or any other StoreError there), `protocol._stop` leaves the
   run planned instead of failing it, so nothing is counted against it;
   `_stop` now marks only a running run failed or killed.
+  `AgentHashModel.load` reads the parent file once and keeps the sha256 of
+  exactly those bytes (`checkpoint_sha256`); `agenthash_run` refuses a model
+  without one, and after the move to running `execute` compares it with the
+  manifest's `parent_checkpoint_sha256`. On a mismatch (the file was written
+  again between the load and the start) the run ends failed with a reason
+  that says so, rather than run weights the store no longer records.
 - Every protocol run planned again forgets the sha256 its last attempt read
   (`parent_checkpoint_sha256` and `parent_checkpoint_record_time` cleared;
   the entry keeps the old sha256 under `parent_checkpoint_sha256_cleared`
