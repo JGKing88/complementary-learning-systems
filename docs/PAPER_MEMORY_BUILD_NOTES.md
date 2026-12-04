@@ -723,8 +723,24 @@ is ("recognition", True): design (a) with (b) as its control.
   says the carried state adds identity beyond the current input, which is
   the question plan §2.7 asks.
 
-**B14 round 2: tests.** Counts and the mutation check are in the report of
-this round. Every fix has a test that fails when the fix is reverted.
+**B14 round 2: tests.** Every fix has a test that fails when the fix is
+reverted. B14 has 115 tests (63 in `test_b14_incontext.py`, 20 in
+`test_b14_store.py`, 32 in `test_b14_probe.py`; round 1 had 83). Every run
+below had PM_ROOT and CLS_RUNS exported to scratch in the shell, and the
+scratch stores were empty afterwards.
+
+- The paper_memory fast suite from snapshot `pm-build-B14r2-abeeb6d` (job
+  31631240, CPU, 9 min 10 s): 1221 passed, 5 skipped (4 need a GPU, 1 needs
+  Agent-HaSH's run.json), 76 deselected, 1 xfailed (the k10pass run on the
+  store as it is, until B4/B5 apply the proposal). The slow protocol tests:
+  8 passed.
+- The mutation check (job 31631238, CPU, 2 min, 44 mutants with the tests
+  that should kill each): 42 killed at first. The two survivors removed the
+  weight check at the block start (S7a) or at the block boundary (S7b); the
+  test matched only the generic message, and a later check caught the
+  change. The test now asserts the hook named in the message (block 1's
+  start, block 1's boundary, the run's end), and a rerun on the login node
+  kills S7a to S7e. All 44 are killed.
 
 **B14 round 2: proposed runbook §0.4 rows.**
 

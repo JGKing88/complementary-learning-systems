@@ -586,11 +586,14 @@ def test_the_weights_digest_is_taken_at_the_load_and_sees_any_change(tmp_path):
     assert IC.weights_digest(model.agent) != d0
 
 
-@pytest.mark.parametrize("where", ["begin_block", "block_boundary", "finish"])
-def test_a_weight_change_outside_evaluation_ends_the_run(where):
+@pytest.mark.parametrize("where,caught", [("begin_block", "block 1's start"),
+                                          ("block_boundary", "block 1's boundary"),
+                                          ("finish", "the run's end")])
+def test_a_weight_change_outside_evaluation_ends_the_run(where, caught):
     """S7: a weight changed between evaluations (where the fingerprint's
-    before/after check cannot see it) is caught at the next block start,
-    block boundary or the run's end."""
+    before/after check cannot see it) is caught by the hook it happens in:
+    block 1's start, block 1's boundary or the run's end. Without that hook's
+    check a later one would catch it, under another name."""
     model = small_model("noxi")
     arenas = arenas_for(model.cfg, 2)
     ad = IC.InContextAdapter(model)
@@ -604,8 +607,9 @@ def test_a_weight_change_outside_evaluation_ends_the_run(where):
                 next(model.agent.parameters()).view(-1)[0] += 1e-3
         return real(*a)
     setattr(ad, where, nudge)
-    with pytest.raises(P.FingerprintChanged, match="weights changed since the load"):
+    with pytest.raises(P.FingerprintChanged, match="weights changed since the load") as e:
         P.run_protocol(ad, arenas, schedule=1, keys=P.Keys(42, 0))
+    assert str(e.value).startswith(caught + ":"), str(e.value)
     model2 = small_model("noxi")
     ad2 = IC.InContextAdapter(model2)
     with pytest.raises(P.FingerprintChanged, match="the run's end"):
