@@ -21,7 +21,7 @@ from analysis.paper_memory import incontext_adapter as IC
 from analysis.paper_memory import protocol as P
 from analysis.paper_memory.tests.fake_agenthash import fake_specs
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
-    make_parent, mint_fake_testset, repo_contract)
+    assert_config_keys_listed, make_parent, mint_fake_testset, repo_contract)
 from analysis.paper_memory.tests.test_b14_incontext import (
     EMBED, raw_config, small_cfg, small_model, stub_xi)
 
@@ -320,6 +320,7 @@ def _k10pass_run(monkeypatch, specs):
     ckpt = _parent()
     fields = IC.plan_fields(K10, **_args(episodes="k10pass"))
     cfg = fields["config"]
+    assert_config_keys_listed(cfg)
     assert cfg["schedule"] == "k10pass" and cfg["trials_per_new_arena"] == 10
     assert cfg["pass_over_earlier"] is True and cfg["trial_rule"] == P.K10PASS_TRIAL_RULE
     assert cfg["blockend_update_rule"] == P.K10PASS_BLOCKEND_RULE

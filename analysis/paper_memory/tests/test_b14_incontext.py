@@ -23,7 +23,8 @@ from analysis.paper_memory import incontext_adapter as IC
 from analysis.paper_memory import protocol as P
 from analysis.paper_memory.tests.fake_agenthash import OBS, SIZE, RandomWalkAdapter, fake_specs
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
-    mint_fake_testset, ppo_config, repo_contract, train_config)
+    assert_config_keys_listed, mint_fake_testset, ppo_config, repo_contract,
+    train_config)
 
 HIDDEN = 16
 EMBED = 8
@@ -391,6 +392,7 @@ def test_every_family_is_supported_and_describes_its_inputs(arm, kind):
     d = IC.describe_model(dataclasses.asdict(cfg), "x.pt")
     assert ("encoded_state" in d["inputs"]) == IC.ARM_READS_XI[arm]
     assert d["config_keys"] == {"carry_state": True, "blockend_from_state_copies": True}
+    assert_config_keys_listed(d["config_keys"])
     assert d["network"] == {"cell": "gru", "layers": 3, "hidden": HIDDEN}
 
 

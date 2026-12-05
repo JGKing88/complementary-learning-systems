@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import shutil
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -441,3 +443,52 @@ def contract_protocol_run(run_id: str = PAPER_RUN, complete: bool = True) -> str
         store.set_status(run_id, "running", job="102")
         store.set_status(run_id, "complete")
     return run_id
+
+
+# ---------------------------------------------------------------------------
+# Top-level keys of protocol and probe configs (round 19 nit 6, round 20)
+# ---------------------------------------------------------------------------
+
+# The top-level keys of protocol and probe configs that protocol_config does
+# not give on its fig3 path: the k10pass schedule's keys (protocol_config),
+# the adapters' config_keys (describe_model in agenthash_adapter,
+# incontext_adapter and inweights_adapter), the in-context probe's own keys
+# (ictx_probe.probe_run) and a pooled probe's (ictx_probe.pool_run). The
+# tests that build real configs check their keys against this set
+# (assert_config_keys_listed), so a key a later build adds fails a test
+# until it is listed here.
+OTHER_PROTOCOL_AND_PROBE_KEYS = frozenset({
+    "trials_per_new_arena", "pass_over_earlier", "trial_rule",
+    "oracle_store_at_goal", "lock_store_after_goal", "oracle_lock_store_not_at_goal",
+    "carry_state", "blockend_from_state_copies",
+    "learner", "method", "grid_point", "arm", "learner_config",
+    "probe", "probe_version", "design", "protocol_seeds", "lifetimes_per_set",
+    "train_lifetimes", "n_permutations", "primary", "testset_hashes", "weights_sha256",
+    "pooled", "parts"})
+
+
+@functools.lru_cache(maxsize=1)
+def protocol_and_probe_keys() -> frozenset[str]:
+    """The top-level keys a protocol or probe config can have: the real
+    protocol_config's (its fig3 path, which needs no test set) and
+    OTHER_PROTOCOL_AND_PROBE_KEYS. set_numerics is replaced by its keys for
+    the build, so calling this changes no torch flag. test_store.py refuses
+    to register an added config field whose first part is one of these."""
+    from analysis.paper_memory import protocol as P
+
+    with mock.patch.object(P, "set_numerics", lambda: dict.fromkeys(P.NUMERICS_KEYS)):
+        cfg = P.protocol_config(stream=42, protocol_seed=0, n_arenas=2, schedule=3,
+                                train_config={}, checkpoint="x", adapter={},
+                                checkpoint_sha256="0" * 64, regression="fig3")
+    return frozenset(cfg) | OTHER_PROTOCOL_AND_PROBE_KEYS
+
+
+def assert_config_keys_listed(config) -> None:
+    """Fail when a protocol or probe config a test built has a top-level key
+    that protocol_and_probe_keys() lacks (round 20: ictx_probe's pool added
+    ``pooled`` and ``parts`` unlisted)."""
+    missing = sorted(set(config) - protocol_and_probe_keys())
+    assert not missing, (
+        f"the built config has top-level keys {missing} that "
+        "OTHER_PROTOCOL_AND_PROBE_KEYS in fixtures_b4b5.py lacks; list them there, so "
+        "test_store.py refuses to register an added config field by that name")

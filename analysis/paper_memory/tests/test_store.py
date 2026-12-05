@@ -18,7 +18,7 @@ from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     AIDED_ID, DPRE_ID, DPRE_RECORD, aided_config, dpre_config, dpre_file, make_dpre,
     PAPER_RUN, TRANSPLANT_SOURCE, agenthash_config, complete_protocol_run,
     contract_protocol_run, iw_config, make_parent, parent_checkpoint, parent_config,
-    patterned_blockend,
+    patterned_blockend, protocol_and_probe_keys,
     pretraining, pretraining_id, protocol_config, registered_testset, repo_contract, stream_file,
     synthetic_blockend, synthetic_per_update, train_config, transplant_config,
 )
@@ -7020,19 +7020,6 @@ DEFAULTS_CHANGED_AFTER_REGISTRATION: dict[str, object] = {}
 
 KEEP = "keep the registered value; never edit it"
 
-# Top-level keys of protocol and probe configs that protocol.protocol_config
-# does not give on its fig3 path (_protocol_and_probe_keys): the k10pass
-# schedule's keys (protocol.protocol_config), the adapters' config_keys
-# (describe_model in agenthash_adapter, incontext_adapter and
-# inweights_adapter) and the in-context probe's own keys (ictx_probe).
-OTHER_PROTOCOL_AND_PROBE_KEYS = frozenset({
-    "trials_per_new_arena", "pass_over_earlier", "trial_rule",
-    "oracle_store_at_goal", "lock_store_after_goal", "oracle_lock_store_not_at_goal",
-    "carry_state", "blockend_from_state_copies",
-    "learner", "method", "grid_point", "arm", "learner_config",
-    "probe", "probe_version", "design", "protocol_seeds", "lifetimes_per_set",
-    "train_lifetimes", "n_permutations", "primary", "testset_hashes", "weights_sha256"})
-
 
 def _pinned_registry_problems(registry, pinned) -> list[str]:
     """How ``registry`` (ADDED_CONFIG_FIELDS) differs from ``pinned``
@@ -7085,21 +7072,10 @@ def _trainer_default_problems(registry, changed, defaults) -> list[str]:
     return out
 
 
-def _protocol_and_probe_keys() -> set[str]:
-    """The top-level keys a protocol or probe config can have: the real
-    protocol_config's (fig3 path, which needs no test set) and
-    OTHER_PROTOCOL_AND_PROBE_KEYS."""
-    from analysis.paper_memory import protocol as P
-
-    cfg = P.protocol_config(stream=42, protocol_seed=0, n_arenas=2, schedule=3,
-                            train_config={}, checkpoint="x", adapter={},
-                            checkpoint_sha256="0" * 64, regression="fig3")
-    return set(cfg) | OTHER_PROTOCOL_AND_PROBE_KEYS
-
-
 def _protocol_key_problems(registry, keys) -> list[str]:
     """Registered keys whose first part is a protocol or probe config's
-    top-level key (``keys``): the registry applies to those configs too."""
+    top-level key (``keys``, fixtures_b4b5.protocol_and_probe_keys()): the
+    registry applies to those configs too."""
     return [f"{key!r} is registered, but {key.split('.')[0]!r} is a top-level key of "
             "protocol or probe configs, which config_hash also drops it from"
             for key in registry if key.split(".")[0] in keys]
@@ -7121,7 +7097,7 @@ def test_the_added_field_registry_is_pinned_and_names_trainconfig_fields():
     problems = (_pinned_registry_problems(reg, REGISTERED_ADDED_FIELDS)
                 + _trainer_default_problems(reg, DEFAULTS_CHANGED_AFTER_REGISTRATION,
                                             store.flatten(asdict(TrainConfig())))
-                + _protocol_key_problems(reg, _protocol_and_probe_keys()))
+                + _protocol_key_problems(reg, protocol_and_probe_keys()))
     assert not problems, "; ".join(problems) + f"; {KEEP}"
 
 
@@ -7167,8 +7143,9 @@ def test_the_registry_checks_refuse_an_edit_a_missing_field_and_a_protocol_key()
     assert _trainer_default_problems({key: {"a": 1}}, {}, defaults) == [
         f"{key!r} is registered with a mapping; register its leaves"]
 
-    keys = _protocol_and_probe_keys()
+    keys = protocol_and_probe_keys()
     assert "schedule" in defaults and "schedule" in keys
+    assert {"pooled", "parts"} <= keys                       # a pooled probe's (round 20)
     assert len(_protocol_key_problems({"schedule": 100}, keys)) == 1
     assert len(_protocol_key_problems({"adapter.x": 1}, keys)) == 1
     assert _protocol_key_problems({"meta_inner_config": "", "meta_per_weight_lr": False,
@@ -7219,6 +7196,29 @@ def test_a_new_nested_block_of_registered_fields_at_their_defaults_reads_as_abse
         assert store.config_hash(other) != store.config_hash(old), other
         assert store.config_changes(old, other) == [change]
     assert store.config_hash({**old, "meta": {}}) != store.config_hash(old)
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": old})
+    store.plan_run(rid, "smoke", {"config": new})               # the same run: no error
+
+
+def test_a_chain_of_blocks_the_drop_empties_goes_up_to_the_top(monkeypatch, tmp_path):
+    """Round 20 (the reviewer's Y6): the walk back up drops every block the
+    drop left empty, not only the leaf's own. With x.y.z registered, a config
+    whose x holds only y, which holds only z at its default, hashes as the
+    config without x, config_changes finds no change either way, and a
+    re-plan is the same run; dropping only y would leave "x": {} in the
+    hash. The walk stops at the first block that still holds something: an
+    x that also holds w keeps w."""
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "x.y.z", False)
+    old = {"anything": 1, "save_dir": str(tmp_path / "save")}
+    new = {**old, "x": {"y": {"z": False}}}
+    assert store.config_hash(new) == store.config_hash(old)
+    assert store.config_hash(new) != store.config_hash({**old, "x": {}})
+    assert store.config_changes(old, new) == store.config_changes(new, old) == []
+    kept = {**old, "x": {"y": {"z": False}, "w": 1}}
+    assert store.config_hash(kept) == store.config_hash({**old, "x": {"w": 1}})
+    assert store.config_changes(old, kept) == ["x.w (absent -> 1)"]
     contract.install()
     rid = "smoke--T0-toy-noxi-s7"
     store.plan_run(rid, "smoke", {"config": old})
