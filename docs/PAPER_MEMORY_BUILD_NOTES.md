@@ -49,7 +49,7 @@ temporary directory so no test touches the real store.
 | `ictx_equivalence.py` | B14 | the acceptance test against B13's lifetimes: `record_lifetime`, `replay`, `compare`, `run_checkpoint` and a CLI for real checkpoints on a GPU |
 | `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` (one part per test set), `pool_run(run_id)` (pools the parts) and a CLI (`--pool`; `--analyse` reads a states file again) |
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
-| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()` |
+| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`) |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build

@@ -5,30 +5,37 @@ Every test runs on conftest's scratch store with a bare repository in
 tmp_path as the remote. ``_no_real_remote`` fails a test at any git call that
 names GitHub or the origin, before git runs, points HOME at tmp_path (no
 stored credentials) and makes ssh fail, so even a broken guard in the module
-cannot reach the real remote.
+cannot reach the real remote. The chain's tests run a fake sbatch and squeue
+(``slurm``): ``launcher.slurm_run`` runs only programs in the fake's
+directory, which is also first on PATH, and fails the test for any other.
 """
 from __future__ import annotations
 
+import getpass
 import hashlib
 import inspect
 import json
 import os
+import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from analysis.paper_memory import cli, paths
+from analysis.paper_memory import cli, launcher, paths
 from analysis.paper_memory import results_sync as rs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RETIRED = "contract/retired/94f9d2fa_20261204T043100Z"
 RUN_T = "T1-agenthash-noxi-s42"
 RUN_P = "T2-iw-ewc-pre-noxi-s42@final--10x200--p3"
+ORIGIN = "jgking88/complementary-learning-systems"
 
 # The copy set of the store ``store_tree`` builds, relative to its root.
 EXPECTED = sorted([
@@ -58,7 +65,7 @@ def _env() -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@invalid", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@invalid", GIT_TERMINAL_PROMPT="0",
-               GIT_CONFIG_NOSYSTEM="1")
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
     return env
 
 
@@ -119,7 +126,7 @@ def _no_real_remote(monkeypatch, tmp_path):
 
     def guarded(git_dir, args, **kw):
         a = [str(x) for x in args]
-        if any("github" in x.lower() or rs._names_origin(x) for x in a):
+        if any("github" in x.lower() or ORIGIN in x.lower() for x in a):
             pytest.fail(f"a test reached for the real remote: git {a}")
         return real(git_dir, args, **kw)
 
@@ -324,13 +331,54 @@ def test_oversized_file_is_refused_by_name(store_tree, repo, pm_root):
     assert git(f"--git-dir={repo}", "rev-list", "--count", rs.REF) == "1"
 
 
+# The order the walk reads the copy set of ``store_tree`` in: runs/, index/,
+# grids/, contract/, testsets/, each directory's entries sorted by name.
+WALK = [f"runs/{RUN_T}/manifest.json", f"runs/{RUN_P}/manifest.json",
+        f"runs/{RUN_P}/summary.json", "index/runs.csv",
+        "grids/inweights_methods_grid_v2.json", "grids/x/rule.yaml", "grids/x-y.json",
+        "grids/x.json", "contract/contract_v1.json", "contract/contract_v1.sha256",
+        f"{RETIRED}/contract_v1.json", f"{RETIRED}/contract_v1.sha256",
+        "contract/testsets_v1.json", "testsets/s42/sha256.json", "testsets/s43/sha256.json"]
+
+
+def test_the_walk_order_is_the_copy_set():
+    assert sorted(WALK) == EXPECTED and len(set(WALK)) == len(WALK)
+
+
 def test_total_cap_is_refused_naming_the_file_that_passes_it(store_tree, repo):
-    sizes = {rel: (store_tree / rel).stat().st_size for rel in EXPECTED}
-    cap = sum(sizes[r] for r in EXPECTED[:3])
+    sizes = {rel: (store_tree / rel).stat().st_size for rel in WALK}
+    cap = sum(sizes[r] for r in WALK[:3])
     with pytest.raises(rs.Refused) as exc:
         rs.sync(push=False, max_total=cap)
-    assert f"passes the total cap of {cap} bytes at {EXPECTED[3]}" in str(exc.value)
+    assert f"passes the total cap of {cap} bytes at {WALK[3]}" in str(exc.value)
     assert not repo.exists()
+
+
+def test_the_caps_admit_exactly_the_cap(store_tree, repo):
+    """A file of exactly max_file bytes and a copy set of exactly max_total
+    bytes pass; one byte more is refused."""
+    write(store_tree / "runs" / RUN_P / "summary.json", "x" * 1000)
+    assert rs.sync(push=False, max_file=1000).ok
+    write(store_tree / "runs" / RUN_P / "summary.json", "x" * 1001)
+    with pytest.raises(rs.Refused, match="is 1001 bytes, over the per-file cap of 1000 "):
+        rs.sync(push=False, max_file=1000)
+    total = sum((store_tree / rel).stat().st_size for rel in WALK)
+    assert rs.sync(push=False, max_total=total).ok
+    with pytest.raises(rs.Refused, match=f"total cap of {total - 1} bytes at {WALK[-1]} "):
+        rs.sync(push=False, max_total=total - 1)
+
+
+def test_the_total_cap_stops_the_walk_before_it_reads_further(store_tree, repo):
+    """The cap is checked as each file is read: a file after the one that
+    passes it is never opened, so its being unreadable does not matter."""
+    later = store_tree / WALK[-1]
+    later.chmod(0)
+    cap = sum((store_tree / rel).stat().st_size for rel in WALK[:3])
+    with pytest.raises(rs.Refused, match=f"total cap of {cap} bytes at {WALK[3]}"):
+        rs.sync(push=False, max_total=cap)
+    with pytest.raises(rs.SyncError, match="cannot be read"):
+        rs.sync(push=False)
+    later.chmod(0o644)
 
 
 def test_cli_refuses_a_file_over_the_real_cap(store_tree, repo, capsys):
@@ -488,7 +536,12 @@ def test_non_fast_forward_is_refused_without_force(store_tree, repo, remote, tmp
     theirs = git(f"--git-dir={remote}", "commit-tree", "-p", a, "-m", "someone else", tree)
     git(f"--git-dir={remote}", "update-ref", rs.REF, theirs)
     write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.9}))
+    pushes = []
+    inner = rs._git
+    monkeypatch.setattr(rs, "_git", lambda d, a, **kw: (
+        pushes.append(list(a)) if list(a)[:1] == ["push"] else None, inner(d, a, **kw))[1])
     res = rs.sync(push=True, remote=str(remote))
+    assert len(pushes) == 1, "a rejected push is never tried again"
     assert res.outcome == "committed" and not res.pushed and not res.ok
     assert res.push.startswith("rejected")
     assert tip(remote) == theirs and tip(repo) == res.commit
@@ -543,6 +596,8 @@ def test_no_function_takes_a_ref_name():
     ("paper-memory-results", "+refs/heads/paper-memory-results:refs/heads/paper-memory-results",
      None, "the only refspec"),
     ("paper-memory-results", None, "refs/heads/master", "main and master are never pushed"),
+    # The commits would go to another ref than the one pushed.
+    ("paper-memory-results", None, "refs/heads/other", "the only refspec"),
 ])
 def test_any_other_ref_is_refused_before_any_write(store_tree, repo, remote, monkeypatch,
                                                    branch, refspec, ref, why):
@@ -560,13 +615,83 @@ def test_any_other_ref_is_refused_before_any_write(store_tree, repo, remote, mon
 
 
 def test_a_scratch_store_never_pushes_to_the_origin(store_tree, repo, monkeypatch):
-    for url in (None, "https://github.com/JGKing88/complementary-learning-systems",
-                "ssh://git@github.com/JGKing88/Complementary-Learning-Systems.git"):
-        if url:
-            monkeypatch.setenv(rs.REMOTE_ENV, url)
-        with pytest.raises(rs.PushRefused, match="is not the real store"):
+    with pytest.raises(rs.PushRefused, match="is not the real store"):
+        rs.sync(push=True)
+    for url in ("https://github.com/JGKing88/complementary-learning-systems",
+                "ssh://git@github.com/JGKing88/Complementary-Learning-Systems.git",
+                rs.REMOTE.lower(), rs.REMOTE + "/", " " + rs.REMOTE):
+        monkeypatch.setenv(rs.REMOTE_ENV, url)
+        with pytest.raises(rs.PushRefused, match="pushes only to the origin"):
             rs.sync(push=True)
-        assert not repo.exists()
+    assert not repo.exists()
+
+
+@pytest.mark.parametrize("url", [
+    "file://{remote}", "./remote.git", "remote.git", "../{name}/remote.git", "alias:",
+    "gh:complementary-learning-systems.git", "https://example.invalid/remote.git",
+    "ssh://localhost{remote}", "localhost:{remote}", "-remote.git", "~/remote.git"])
+def test_a_remote_that_is_not_an_absolute_path_is_refused(store_tree, repo, remote, tmp_path,
+                                                          monkeypatch, url):
+    """Every one of these names, or could be made to name, the bare
+    repository ``remote``; none passes, whatever the cwd or config."""
+    monkeypatch.chdir(tmp_path)
+    url = url.format(remote=remote, name=tmp_path.name)
+    with pytest.raises(rs.PushRefused, match="pushes only to the origin"):
+        rs.sync(push=True, remote=url)
+    monkeypatch.setenv(rs.REMOTE_ENV, url)
+    with pytest.raises(rs.PushRefused, match="pushes only to the origin"):
+        rs.sync(push=True)
+    assert not repo.exists() and tip(remote) is None
+
+
+def test_a_local_remote_is_pushed_by_its_resolved_path(store_tree, remote, tmp_path):
+    link = tmp_path / "links" / "remote.git"
+    link.parent.mkdir()
+    os.symlink(remote, link)
+    dotted = f"{tmp_path}/links/../remote.git"
+    assert rs.remote_url(str(link)) == rs.remote_url(dotted) == os.path.realpath(remote)
+    res = rs.sync(push=True, remote=str(link))
+    assert res.pushed and res.remote == os.path.realpath(remote) and tip(remote) == res.commit
+
+
+def test_the_real_store_pushes_to_the_origin_or_a_local_bare_path_only(store_tree, repo,
+                                                                       remote, monkeypatch):
+    """With this store taken for the real one: a local bare path passes; the
+    origin is refused under pytest; any other spelling of it is refused."""
+    monkeypatch.setattr(rs, "_real_store", lambda: paths.root())
+    with pytest.raises(rs.PushRefused, match="under pytest"):
+        rs.sync(push=True)
+    monkeypatch.setenv(rs.REMOTE_ENV, rs.REMOTE.replace("JGKing88", "jgking88"))
+    with pytest.raises(rs.PushRefused, match="pushes only to the origin"):
+        rs.sync(push=True)
+    assert not repo.exists()
+    res = rs.sync(push=True, remote=str(remote))
+    assert res.pushed and tip(remote) == res.commit
+
+
+def test_the_origin_is_refused_in_a_child_of_a_test(store_tree):
+    """PYTEST_CURRENT_TEST reaches a child process, and so does the refusal,
+    with nothing monkeypatched there. The child takes the scratch store for
+    the real one; without the variable it would get the origin's URL (and
+    contact nothing: remote_url only names the remote)."""
+    script = ("import os, sys\n"
+              "from pathlib import Path\n"
+              "import cls_paths\n"
+              "cls_paths.DEFAULT_RUNS_ROOT = Path(os.environ['PM_ROOT']).parent\n"
+              "from analysis.paper_memory import paths, results_sync as rs\n"
+              "assert os.path.realpath(rs._real_store()) == os.path.realpath(paths.root())\n"
+              "try:\n"
+              "    print('ALLOWED', rs.remote_url())\n"
+              "except rs.PushRefused as exc:\n"
+              "    print('REFUSED', exc)\n")
+    r = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True,
+                       text=True, timeout=300)
+    assert os.environ.get("PYTEST_CURRENT_TEST")
+    assert r.stdout.startswith("REFUSED") and "under pytest" in r.stdout, r.stdout + r.stderr
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+    r = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True,
+                       text=True, timeout=300, env=env)
+    assert r.stdout.strip() == f"ALLOWED {rs.REMOTE}", r.stdout + r.stderr
 
 
 def test_a_local_remote_must_be_a_bare_repository(store_tree, repo, tmp_path):
@@ -741,8 +866,9 @@ def test_dry_run_writes_nothing_anywhere(store_tree, repo, remote, tmp_path, cap
     assert watch["writes"] == []
     assert watch["runs"], "a dry run reads the repositories with git"
     for run in watch["runs"]:
-        assert run[0] == "git" and run[1].startswith("--git-dir="), run
-        assert run[2] == "rev-parse" or run[2:4] == ["config", "--get"], run
+        assert run[:3] == ["git", "-c", "core.hooksPath=/dev/null"], run
+        assert run[3].startswith("--git-dir="), run
+        assert run[4] == "rev-parse" or run[4:6] == ["config", "--get"], run
     out = capsys.readouterr().out
     assert f"tree    {res.tree}" in out and "nothing was written" in out
     for rel in EXPECTED:
@@ -760,5 +886,508 @@ def test_cli_dry_run(store_tree, repo, capsys):
     assert not repo.exists()
 
 
+def test_a_refused_dry_run_writes_no_record(store_tree, repo, pm_root, tmp_path):
+    os.symlink(write(tmp_path / "x.json", "{}"), store_tree / "grids" / "evil.json")
+    with pytest.raises(rs.Refused, match="grids/evil.json is a symlink"):
+        rs.sync(push=False, dry_run=True)
+    assert records(pm_root) == [] and not repo.exists()
+    assert not (pm_root / "status" / "results_sync").exists()
+    assert cli.main(["results-sync", "--dry-run"]) == 1
+    assert records(pm_root) == []
+
+
 def test_the_group_is_registered():
     assert cli.GROUPS["results-sync"] == ("results_sync", "B20")
+
+
+# ---------------------------------------------------------------------------
+# Round 2: guards on the walk
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("top", ["runs", "index", "grids", "contract", "testsets"])
+def test_a_top_level_directory_that_is_a_symlink_is_refused(store_tree, repo, pm_root, tmp_path,
+                                                            top):
+    os.rename(store_tree / top, tmp_path / f"{top}_elsewhere")
+    os.symlink(tmp_path / f"{top}_elsewhere", store_tree / top)
+    with pytest.raises(rs.Refused, match=f"^{top} is a symlink"):
+        rs.sync(push=False)
+    assert not repo.exists()
+    assert records(pm_root)[-1]["outcome"] == "refused"
+
+
+@pytest.mark.parametrize("rel", [f"runs/{RUN_T}/summary.json", f"runs/{RUN_P}/manifest.json",
+                                 "index/runs.csv", "testsets/s42/sha256.json"])
+def test_a_listed_name_that_is_a_directory_is_refused_not_skipped(store_tree, repo, rel):
+    """Refused, because a skip would drop that file from the copy without a
+    word (round 2 item 3, R16)."""
+    p = store_tree / rel
+    if p.exists():
+        p.unlink()
+    write(p / "inner.json", "{}")
+    with pytest.raises(rs.Refused, match=f"^{re.escape(rel)} is not a regular file"):
+        rs.sync(push=False)
+    assert not repo.exists()
+
+
+# ---------------------------------------------------------------------------
+# Round 2: making the repository, its lock, its object format
+# ---------------------------------------------------------------------------
+
+def test_a_sync_killed_while_it_makes_the_repository_leaves_none(store_tree, repo, remote,
+                                                                 pm_root, capsys):
+    script = ("import os, signal\n"
+              "from analysis.paper_memory import results_sync as rs\n"
+              "real = rs._git\n"
+              "def git(d, a, **k):\n"
+              "    if list(a)[:1] == ['symbolic-ref']:\n"
+              "        os.kill(os.getpid(), signal.SIGKILL)\n"
+              "    return real(d, a, **k)\n"
+              "rs._git = git\n"
+              "rs.sync(push=False)\n")
+    r = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True,
+                       timeout=600)
+    assert r.returncode == -signal.SIGKILL, r.stderr.decode()[-2000:]
+    assert not os.path.lexists(repo), "a half-made repository at the repository's path"
+    (left,) = rs.leftovers(repo)
+    assert Path(left).name.startswith(f".{repo.name}.") and left.endswith(".init")
+    res = rs.sync(push=True, remote=str(remote))
+    assert res.pushed and res.leftovers == [left] and tip(repo) == res.commit
+    assert records(pm_root)[-1]["leftovers"] == [left]
+    write(store_tree / "runs" / RUN_P / "summary.json", "{}")
+    assert cli.main(["results-sync", "--no-push"]) == 0
+    err = capsys.readouterr().err
+    assert left in err and "remove them by hand" in err
+    assert os.path.isdir(left), "reported, never removed"
+
+
+def test_a_failed_create_removes_its_own_temporary_directory(store_tree, repo, pm_root,
+                                                             monkeypatch):
+    inner = rs._git
+
+    def failing(d, a, **kw):
+        if list(a)[:1] == ["symbolic-ref"]:
+            raise rs.GitError("git symbolic-ref failed (the test's)")
+        return inner(d, a, **kw)
+
+    monkeypatch.setattr(rs, "_git", failing)
+    with pytest.raises(rs.GitError, match="the test's"):
+        rs.sync(push=False)
+    assert not os.path.lexists(repo) and rs.leftovers(repo) == []
+    assert records(pm_root)[-1]["outcome"] == "git failed"
+
+
+def test_two_first_syncs_end_with_one_repository_and_no_leftover(store_tree, repo, monkeypatch):
+    real_create = rs.ResultsRepo._create
+
+    def racing(path, store_root):
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(os, "getpid", lambda: 999999)       # the other sync wins the rename
+            real_create(path, store_root)
+        real_create(path, store_root)                     # this one finds it in place
+
+    monkeypatch.setattr(rs.ResultsRepo, "_create", staticmethod(racing))
+    res = rs.sync(push=False)
+    assert res.new_commit and tip(repo) == res.commit
+    assert rs.leftovers(repo) == [] and res.leftovers == []
+
+
+def test_a_leftover_with_this_host_and_pid_is_named_not_reused(store_tree, repo):
+    mine = repo.with_name(rs._temp_name(repo))
+    mine.mkdir()
+    with pytest.raises(rs.SyncError, match=re.escape(f"{mine} exists")):
+        rs.sync(push=False)
+    assert mine.is_dir() and not repo.exists()
+
+
+def test_a_stale_lock_is_named_and_left_in_place(store_tree, repo):
+    rs.sync(push=False)
+    lock = repo / "refs" / "heads" / f"{rs.BRANCH}.lock"
+    lock.write_text("")
+    write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.1}))
+    with pytest.raises(rs.GitError) as exc:
+        rs.sync(push=False)
+    msg = str(exc.value)
+    assert f"lock file {lock} exists" in msg and "remove the file by hand" in msg
+    assert "moved during the sync" not in msg
+    assert lock.exists()
+
+
+def test_a_sha256_repository_is_refused(store_tree, repo, pm_root):
+    git("init", "--bare", "--quiet", "--object-format=sha256", repo)
+    git(f"--git-dir={repo}", "config", rs.STORE_KEY, os.path.realpath(pm_root))
+    with pytest.raises(rs.SyncError, match="uses sha256 object names"):
+        rs.sync(push=False)
+    assert tip(repo) is None
+
+
+# ---------------------------------------------------------------------------
+# Round 2: git config, hooks and the caller's environment
+# ---------------------------------------------------------------------------
+
+def _config_text(settings: dict) -> str:
+    """A git config file holding ``settings`` ({"section.sub.name": value})."""
+    out = []
+    for key, value in settings.items():
+        section, _, rest = key.partition(".")
+        sub, _, name = rest.rpartition(".")
+        out += [f'[{section} "{sub}"]' if sub else f"[{section}]", f"\t{name} = {value}"]
+    return "\n".join(out) + "\n"
+
+
+def _hostile(tmp_path: Path, remote: Path, decoy: Path, rewrite: str) -> tuple[dict, Path]:
+    """Settings that would bend every git call of a sync, and the file their
+    hooks write to: hooks that log and fail, a url rewrite of ``remote`` to
+    ``decoy``, signing that fails, a template that plants hooks and a
+    description, and the sha256 object format."""
+    marker = tmp_path / "hostile_ran.txt"
+    hooks, template = tmp_path / "hostile_hooks", tmp_path / "hostile_template"
+    for d in (hooks, template / "hooks"):
+        for h in ("reference-transaction", "pre-push", "pre-receive", "update", "post-update"):
+            write(d / h, f"#!/bin/sh\necho {d} {h} >> {marker}\nexit 1\n").chmod(0o755)
+    write(template / "description", "planted by a template\n")
+    return {"core.hooksPath": str(hooks),
+            f"url.{decoy}.{rewrite}": os.path.realpath(remote),
+            "push.gpgSign": "true", "commit.gpgSign": "true", "gpg.program": "false",
+            "init.templateDir": str(template), "init.defaultObjectFormat": "sha256"}, marker
+
+
+@pytest.mark.parametrize("rewrite", ["pushInsteadOf", "insteadOf"])
+@pytest.mark.parametrize("channel", ["home", "xdg", "env"])
+def test_git_config_from_home_xdg_or_the_environment_is_ignored(store_tree, repo, remote,
+                                                                tmp_path, monkeypatch,
+                                                                channel, rewrite):
+    decoy = tmp_path / "decoy.git"
+    git("init", "--bare", "--quiet", decoy)
+    settings, marker = _hostile(tmp_path, remote, decoy, rewrite)
+    if channel == "home":
+        write(tmp_path / "home" / ".gitconfig", _config_text(settings))
+    elif channel == "xdg":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        write(tmp_path / "xdg" / "git" / "config", _config_text(settings))
+    else:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+        for i, (k, v) in enumerate(settings.items()):
+            monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", k)
+            monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", v)
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS",
+                           " ".join(f"'{k}={v}'" for k, v in settings.items()))
+    # The settings are live: git run plainly, in this environment, reads them.
+    plain = subprocess.run(["git", "config", "--get", "init.defaultObjectFormat"],
+                           capture_output=True, text=True, cwd=tmp_path)
+    assert plain.stdout.strip() == "sha256", plain.stderr
+    if rewrite == "insteadOf":
+        got = subprocess.run(["git", "ls-remote", "--get-url", os.path.realpath(remote)],
+                             capture_output=True, text=True, cwd=tmp_path)
+        assert got.stdout.strip() == str(decoy), got.stderr
+    first = rs.sync(push=True, remote=str(remote))
+    write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.2}))
+    second = rs.sync(push=True, remote=str(remote))
+    assert first.pushed and second.pushed and second.new_commit, (first.push, second.push)
+    assert tip(remote) == second.commit and tip(decoy) is None
+    assert not marker.exists(), marker.read_text() if marker.exists() else ""
+    assert git(f"--git-dir={repo}", "rev-parse", "--show-object-format") == "sha1"
+    assert not (repo / "description").exists()
+    assert not (repo / "hooks").exists() or not list((repo / "hooks").iterdir())
+    assert "gpgsig" not in git(f"--git-dir={repo}", "cat-file", "commit", second.commit)
+
+
+def test_a_hook_in_the_results_repository_never_runs(store_tree, repo, remote, tmp_path):
+    rs.sync(push=True, remote=str(remote))
+    marker = tmp_path / "hook_ran.txt"
+    elsewhere = tmp_path / "repo_hooks"
+    for d in (repo / "hooks", elsewhere):
+        for h in ("reference-transaction", "pre-push"):
+            write(d / h, f"#!/bin/sh\necho {d} {h} >> {marker}\nexit 1\n").chmod(0o755)
+    for n, configured in enumerate((False, True)):
+        if configured:
+            git(f"--git-dir={repo}", "config", "core.hooksPath", elsewhere)
+        write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"n": n}))
+        res = rs.sync(push=True, remote=str(remote))
+        assert res.pushed and res.new_commit and tip(remote) == res.commit
+        assert not marker.exists(), marker.read_text()
+
+
+def test_git_env_drops_the_callers_git_and_config_and_never_prompts(monkeypatch):
+    for k, v in {"GIT_DIR": "/x", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                 "GIT_CONFIG_VALUE_0": "/x", "GIT_CONFIG_PARAMETERS": "'a.b=c'",
+                 "GIT_CONFIG": "/x", "GIT_CONFIG_SYSTEM": "/x", "GIT_CONFIG_GLOBAL": "/x",
+                 "GIT_CONFIG_NOSYSTEM": "0", "GIT_TERMINAL_PROMPT": "1",
+                 "GIT_TEMPLATE_DIR": "/x", "GIT_ASKPASS": "/bin/askpass",
+                 "GIT_SSH_VARIANT": "ssh"}.items():
+        monkeypatch.setenv(k, v)
+    env = rs._git_env()
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert {k for k in env if k.startswith("GIT_")} == {
+        "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_SSH_COMMAND",
+        "GIT_ASKPASS", "GIT_SSH_VARIANT"}
+    assert env["GIT_SSH_COMMAND"] == "false"              # the caller's (_no_real_remote's)
+    monkeypatch.delenv("GIT_SSH_COMMAND")
+    assert rs._git_env()["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+
+
+def test_git_never_runs_in_the_callers_directory(store_tree, remote, tmp_path, monkeypatch):
+    """Run from a directory that no longer exists (a pruned snapshot, say):
+    git, given that cwd, could not even start."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    try:
+        plain = subprocess.run(["git", f"--git-dir={remote}", "rev-parse"],
+                               capture_output=True, env=_env())
+        res = rs.sync(push=True, remote=str(remote))
+    finally:
+        os.chdir(tmp_path)              # before pytest reports anything
+    assert plain.returncode != 0, "git starts in a deleted directory; the test shows nothing"
+    assert res.pushed and tip(remote) == res.commit
+
+
+def test_a_record_is_whole_or_absent(store_tree, pm_root, monkeypatch):
+    """The record goes in by atomic rename: when the rename fails, no record
+    and no half-written one is left, and the sync says so."""
+    def no_rename(*a, **k):
+        raise OSError(28, "No space left on device (the test's)")
+
+    monkeypatch.setattr(os, "replace", no_rename)
+    with pytest.raises(rs.SyncError, match="its record could not be written"):
+        rs.sync(push=False)
+    d = pm_root / "status" / "results_sync"
+    assert not d.exists() or sorted(p.name for p in d.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Round 2: the nightly chain, with a fake sbatch and squeue
+# ---------------------------------------------------------------------------
+
+_FAKE_SLURM = '''#!{python}
+import json, os, sys, time
+name = os.path.basename(sys.argv[0])
+rec = {{"cmd": name, "args": sys.argv[1:], "t": time.time()}}
+fail = os.path.exists({fail!r} + "." + name) or name not in ("sbatch", "squeue")
+if name == "sbatch" and not fail:
+    rec["script"] = sys.stdin.read()
+    print("4242")
+elif name == "squeue" and not fail:
+    sys.stdout.write(open({queue!r}).read())
+else:
+    sys.stderr.write("fake " + name + ": refused\\n")
+with open({log!r}, "a") as f:
+    f.write(json.dumps(rec) + "\\n")
+sys.exit(1 if fail else 0)
+'''
+
+
+class FakeSlurm:
+    """sbatch and squeue that log their calls; sbatch answers job 4242,
+    squeue prints ``queue``. Touching ``<fail>.<name>`` makes that one fail.
+    scontrol, scancel and the rest are there too and always fail."""
+
+    def __init__(self, tmp_path: Path):
+        self.bin = tmp_path / "fake_slurm_bin"
+        self.bin.mkdir()
+        self.log = tmp_path / "fake_slurm.jsonl"
+        self.queue = tmp_path / "fake_squeue.txt"
+        self.queue.write_text("")
+        self.fail = tmp_path / "fake_slurm_fail"
+        text = _FAKE_SLURM.format(python=sys.executable, log=str(self.log),
+                                  queue=str(self.queue), fail=str(self.fail))
+        for name in ("sbatch", "squeue", "scontrol", "scancel", "sacct", "sinfo", "srun",
+                     "salloc"):
+            write(self.bin / name, text).chmod(0o755)
+        self.path = f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+    def run(self, cmd, input=None, timeout=120):
+        exe = shutil.which(cmd[0], path=self.path)
+        if exe is None or Path(exe).parent != self.bin:
+            pytest.fail(f"{cmd[0]} would run the real Slurm ({exe})")
+        return subprocess.run([exe, *[str(c) for c in cmd[1:]]], input=input,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def calls(self, name: str | None = None) -> list[dict]:
+        if not self.log.exists():
+            return []
+        recs = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [r for r in recs if name is None or r["cmd"] == name]
+
+
+@pytest.fixture
+def slurm(tmp_path, monkeypatch) -> FakeSlurm:
+    fake = FakeSlurm(tmp_path)
+    monkeypatch.setenv("PATH", fake.path)
+    monkeypatch.setattr(launcher, "slurm_run", fake.run)
+    return fake
+
+
+@pytest.fixture
+def snap(tmp_path, monkeypatch) -> Path:
+    """A code snapshot (it records its commit), which the chain's job runs
+    from: launcher.REPO_ROOT is this directory there."""
+    d = tmp_path / "code" / "pm-results-sync-test"
+    write(d / "GIT_COMMIT", json.dumps({"sha": "ab" * 20, "branch": "pm-B20-r2",
+                                        "dirty": False}))
+    monkeypatch.setattr(launcher, "REPO_ROOT", d)
+    monkeypatch.setattr(launcher, "snapshot",
+                        lambda *a, **k: pytest.fail("a test made a real code snapshot"))
+    return d
+
+
+def _as_link(monkeypatch, remote: Path, job: str = "777", name: str = rs.CHAIN_NAME) -> None:
+    """This process is the chain's job ``job``, pushing to ``remote``."""
+    monkeypatch.setenv("SLURM_JOB_ID", job)
+    monkeypatch.setenv("SLURM_JOB_NAME", name)
+    monkeypatch.setenv(rs.REMOTE_ENV, str(remote))
+
+
+LINK_COMMAND = ("exec env -u PM_ROOT -u CLS_RUNS -u PM_RESULTS_REMOTE scripts/pm results-sync "
+                "--chain")
+
+
+@pytest.mark.parametrize("now, want", [
+    ("2026-12-05T05:59:59+00:00", "2026-12-05T06:00:00+00:00"),
+    ("2026-12-05T06:00:00+00:00", "2026-12-06T06:00:00+00:00"),
+    ("2026-12-05T06:00:01+00:00", "2026-12-06T06:00:00+00:00"),
+    ("2026-12-05T23:30:00-05:00", "2026-12-06T06:00:00+00:00"),
+    ("2027-03-14T12:00:00+00:00", "2027-03-15T06:00:00+00:00"),
+    ("2027-07-01T07:00:00+00:00", "2027-07-02T06:00:00+00:00"),
+])
+def test_a_link_begins_at_the_next_0600_utc_in_local_time(now, want):
+    got = rs.next_begin(datetime.fromisoformat(now))
+    assert got.tzinfo is None
+    assert got.astimezone(timezone.utc) == datetime.fromisoformat(want)
+
+
+def test_start_dry_run_prints_the_sbatch_line_and_submits_nothing(slurm, snap, capsys):
+    assert cli.main(["results-sync", "--start", "--dry-run", "--snapshot", str(snap)]) == 0
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("sbatch ")]
+    args = line.split()[1:]
+    assert args == rs.chain_args(rs.next_begin())
+    for a in ("--job-name=pm-results-sync", "--partition=mit_normal", "--time=00:10:00",
+              "--cpus-per-task=1", "--no-requeue"):
+        assert a in args
+    assert "pi_fiete" not in out and "ou_bcs_normal" not in out
+    assert f"# cd {snap}" in out and f"# {LINK_COMMAND}" in out
+    assert "PM_ROOT=" not in out and "CLS_RUNS=" not in out
+    assert slurm.calls("sbatch") == []
+    # With no snapshot named, a dry run makes none.
+    assert cli.main(["results-sync", "--start", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would make a code snapshot" in out and "sbatch --job-name=pm-results-sync" in out
+    assert slurm.calls("sbatch") == []
+
+
+def test_start_submits_the_first_link_from_the_snapshot(slurm, snap, capsys):
+    assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0
+    (sb,) = slurm.calls("sbatch")
+    assert sb["args"] == ["--parsable", *rs.chain_args(rs.next_begin())]
+    script = sb["script"]
+    assert f"\ncd {snap}\n" in script and script.rstrip().endswith(LINK_COMMAND)
+    assert "\nexport WANDB_MODE=disabled PYTHONUNBUFFERED=1\n" in script
+    assert "submitted  pm-results-sync job 4242" in capsys.readouterr().out
+    assert slurm.calls("squeue")
+    for c in slurm.calls("squeue"):
+        assert c["args"][c["args"].index("-u") + 1] == getpass.getuser()
+
+
+def test_start_refuses_a_directory_that_is_not_a_snapshot(slurm, snap, tmp_path, capsys):
+    plain = tmp_path / "not_a_snapshot"
+    plain.mkdir()
+    assert cli.main(["results-sync", "--start", "--snapshot", str(plain)]) == 1
+    assert "is not a code snapshot" in capsys.readouterr().err
+    assert slurm.calls("sbatch") == []
+
+
+def test_a_link_submits_its_successor_before_it_syncs(slurm, snap, store_tree, remote,
+                                                      monkeypatch):
+    _as_link(monkeypatch, remote)
+    slurm.queue.write_text("777|pm-results-sync|RUNNING\n")
+    seen = []
+    real_sync = rs.sync
+
+    def watched(**kw):
+        seen.append(len(slurm.calls("sbatch")))
+        return real_sync(**kw)
+
+    monkeypatch.setattr(rs, "sync", watched)
+    assert cli.main(["results-sync", "--chain"]) == 0
+    assert seen == [1], "the successor is submitted before the sync starts"
+    (sb,) = slurm.calls("sbatch")
+    assert f"\ncd {snap}\n" in sb["script"], "the successor runs from the same snapshot"
+    assert sb["args"] == ["--parsable", *rs.chain_args(rs.next_begin())]
+    assert tip(remote) is not None
+
+
+def test_a_failed_sync_still_leaves_a_successor(slurm, snap, pm_root, remote, monkeypatch):
+    _as_link(monkeypatch, remote)
+    assert cli.main(["results-sync", "--chain"]) == 1      # the store holds nothing
+    assert len(slurm.calls("sbatch")) == 1
+    assert records(pm_root)[-1]["outcome"] in ("refused", "failed")
+
+
+def test_a_failed_submission_does_not_stop_the_sync(slurm, snap, store_tree, remote,
+                                                    monkeypatch, capsys):
+    _as_link(monkeypatch, remote)
+    write(Path(f"{slurm.fail}.sbatch"), "")
+    assert cli.main(["results-sync", "--chain"]) == 1
+    assert "NO SUCCESSOR" in capsys.readouterr().out
+    assert tip(remote) is not None
+
+
+@pytest.mark.parametrize("queue, start_ok, successor_ok", [
+    ("", True, True),
+    ("555|pm-results-sync|PENDING\n", False, False),
+    ("556|pm-results-sync-old|PENDING\n557|xpm-results-sync|PENDING\n"
+     "558|PM-RESULTS-SYNC|PENDING\n559|pm-results-syn|PENDING\n", True, True),
+    ("560|pm-results-sync|RUNNING\n", False, True),
+])
+def test_a_pending_link_blocks_another(slurm, snap, store_tree, remote, monkeypatch, capsys,
+                                       queue, start_ok, successor_ok):
+    """Only a pending job named exactly pm-results-sync blocks a submission;
+    the first link is also not submitted while one runs."""
+    slurm.queue.write_text(queue)
+    assert (cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0) == start_ok
+    assert len(slurm.calls("sbatch")) == int(start_ok)
+    capsys.readouterr()
+    slurm.log.unlink(missing_ok=True)
+    slurm.queue.write_text(queue + "777|pm-results-sync|RUNNING\n")
+    _as_link(monkeypatch, remote)
+    assert (cli.main(["results-sync", "--chain"]) == 0) == successor_ok
+    assert len(slurm.calls("sbatch")) == int(successor_ok)
+    assert ("NO SUCCESSOR" in capsys.readouterr().out) == (not successor_ok)
+    assert tip(remote) is not None, "the link syncs either way"
+    assert slurm.calls("squeue")
+    for c in slurm.calls("squeue"):
+        assert c["args"][c["args"].index("-u") + 1] == getpass.getuser()
+
+
+def test_squeue_down_refuses_the_start_but_not_a_successor(slurm, snap, store_tree, remote,
+                                                           monkeypatch, capsys):
+    monkeypatch.setattr(rs, "CHAIN_SQUEUE_WAIT_S", 0.0)
+    write(Path(f"{slurm.fail}.squeue"), "")
+    assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 1
+    assert "squeue did not answer" in capsys.readouterr().err
+    assert slurm.calls("sbatch") == []
+    _as_link(monkeypatch, remote)
+    assert cli.main(["results-sync", "--chain"]) == 0
+    assert "submitting the successor anyway" in capsys.readouterr().out
+    assert len(slurm.calls("sbatch")) == 1
+    assert len(slurm.calls("squeue")) >= 1 + rs.CHAIN_SQUEUE_TRIES
+
+
+def test_chain_outside_the_chains_job_submits_nothing(slurm, snap, store_tree, remote,
+                                                      monkeypatch, capsys):
+    _as_link(monkeypatch, remote, name="bash")
+    assert cli.main(["results-sync", "--chain"]) == 0
+    assert "so no successor" in capsys.readouterr().out
+    assert slurm.calls() == [] and tip(remote) is not None
+
+
+@pytest.mark.parametrize("argv", [["--start", "--no-push"], ["--chain", "--no-push"],
+                                  ["--snapshot", "/x"], ["--chain", "--dry-run"]])
+def test_chain_options_that_do_not_go_together(slurm, snap, argv):
+    assert cli.main(["results-sync", *argv]) == 2
+    assert slurm.calls() == []
+    with pytest.raises(SystemExit):
+        cli.main(["results-sync", "--start", "--chain"])
