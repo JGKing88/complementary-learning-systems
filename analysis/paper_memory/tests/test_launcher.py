@@ -2558,7 +2558,11 @@ def test_a_rerun_racing_a_workers_claim(tmp_path, ckpt, slurm, monkeypatch):
 
     def find_then_a_worker_claims(run_id):
         p = real_find(run_id)
-        assert launcher.claim_file(q, mine / q.name)
+        # The worker claims after the look rerun makes for its rename. Round
+        # 19b: run_hold looks first, through run_tranche (a protocol run's
+        # queue file names its tranche), and that look only reads.
+        if sys._getframe(1).f_code.co_name == "rerun":
+            assert launcher.claim_file(q, mine / q.name)
         return p
 
     monkeypatch.setattr(launcher, "find_queue_file", find_then_a_worker_claims)
