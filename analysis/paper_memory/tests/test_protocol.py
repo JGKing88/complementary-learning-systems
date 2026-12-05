@@ -21,7 +21,8 @@ from analysis.paper_memory.tests.fake_agenthash import (RandomWalkAdapter, fake_
                                                         fake_model, fake_specs,
                                                         finished_agenthash_run)
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
-    agenthash_config, make_parent, registered_testset, repo_contract)
+    agenthash_config, assert_config_keys_listed, make_parent, registered_testset,
+    repo_contract)
 
 KEYS = P.Keys(stream=42, protocol_seed=0)
 
@@ -800,6 +801,7 @@ def test_agenthash_run_end_to_end_from_the_launchers_plan(tmp_path, model, monke
                 n_arenas=10, episodes=10)
     planned = store.plan_run(PAPER, "protocol", P.plan_fields(PAPER, **args))
     assert planned["code"]["sha"] is None
+    assert_config_keys_listed(planned["config"])
     stand_in = copy.copy(model)
     stand_in.checkpoint = final
     stand_in.raw_config = json.loads((src / "run.json").read_text())["config"]
