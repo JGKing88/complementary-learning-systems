@@ -3554,6 +3554,197 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 20 (branch `pm-B7-r20b`: pm-B7-r20's two commits, cut from 29a30f8,
+rebased onto f775250 on worktree-pm-wave1, where B4/B5 round 20 has
+landed, as e89435b and b2978a4; then this notes commit). It answers the
+round 19b delta review, four items queued from earlier rounds, and the
+coordinator's decisions on the first cut. Each change has a test in
+`tests/test_launcher.py` that fails when the change is reverted;
+`smoke/pm_build/B7/tools/mutants_r20.py` reverts each one in turn, with
+round 19b's 49 mutants and the round 19b review's four survivors.
+
+- Item 1 (the review's R18 and R19). test_pm_finish_under_a_hold_names_no_pm_launch
+  now covers all four lines that name pm launch when no hold is on. It adds
+  a last link that ended before it started (`unstarted_link` returns job
+  5009, CANCELLED, as in the review's probe) and a run killed after
+  LINK_DONE with a resume point and no `pm resume` mark yet. It checks each
+  whole line, and checks that each says "once the hold is lifted" once.
+- Item 2 (the review's R16). The rerun hold test deletes the store's
+  planned copy (queue/tranches/B7-test.yaml) and checks that the rerun is
+  still refused, with the name rule's message, from the committed file
+  alone. Item 8's run-id rule would refuse this run too, with its own
+  message, so under round 20 R16 changes only the message; the test checks
+  the whole message and fails on it.
+- Item 3, the review's nits.
+  - The round 15 and 16 refusal now says: "a link that resumes from a point
+    below the count ends the run there at once, with no further update, and
+    one that takes the run over from update 0 ends it after its first
+    update, both below the count the request records" (train_navigate.py
+    near line 698 at b024b0b). The FINISH_READ_SINCE comment says the same.
+  - pm finish's refusal of a tranche file it cannot read for its hold now
+    ends: "RUN: tranche NAME: its planned copy PATH cannot be read (...), so
+    whether it holds the tranche is unknown. pm finish reads the tranche's
+    files only for its advice on what happens next, and records no request
+    until it can read them; nothing recorded". A hold that is not text gets
+    the same ending. The hold read raises `HoldUnknown`, a LaunchError that
+    carries the reason without pm plan's "; nothing written", so pm plan, pm
+    plan --rerun and pm launch keep their message and pm finish ends it its
+    own way.
+  - The held phrase no longer ends "the request acts once the hold is lifted
+    and the next link starts", so the stop line says "once the hold is
+    lifted" once. The no-live-link line now reads "no link is live, and its
+    tranche NAME is held (FILE says "TEXT"), so pm launch submits nothing;
+    once the hold is lifted, `pm launch NAME` submits its next link (with
+    `--resume RUN` if its last link did not end with LINK_DONE), which
+    ...".
+  - R8b: test_a_childs_sbatch_fails_the_test runs a child's `sacct -j 5001`
+    as well as its sbatch, and checks that the check fails on it.
+- Item 4. A lifted stop's file name is `RUN.YYYYmmdd-HHMMSS-ffffff.HEX.json`
+  (`lifted_name`): the local time to the microsecond and 16 random hex
+  digits. Two lifts of one run within a second kept one file before. The
+  test stops the clock (`launcher._now` fixed to the microsecond), lifts
+  twice and finds two files, both reasons, and two stop_lifted events.
+- Item 5 (B4/B5 round 18's N3 interim). set_stopped writes the move, waits
+  STOP_RECHECK_S (0.2 s), reads the manifest again and looks for its
+  history entry (status, time and reason). If the entry is gone and the
+  run is still in `when`, a concurrent read-change-replace of the manifest
+  (the training hook's set_status or record_checkpoint) dropped it, so it
+  makes the move once more and says so on stderr. A move lost twice is
+  printed and returned, as a refused move is (round 14), so the caller
+  keeps it with the queue file. A run that left `when` meanwhile ended by
+  its own process and is left alone. This narrows the race and does not
+  close it: a hook write that read the manifest before the move and writes
+  after the re-read still drops it. The N3 lock closes it. Three tests
+  replay the race by writing the manifest's earlier bytes back after the
+  first write: the move made again, the run's own fail written in the gap
+  (no second move, nothing on stderr), and the race on both attempts (the
+  message returned).
+- Item 6. submit_link records `own_cancel` with state None (sacct could not
+  answer) only when the job is the chain's last submitted link
+  (`last_submitted_job`). Another job goes in `own_cancel_ignored`, with
+  that last link, and the submit goes on. The unstarted-link refusal is
+  unchanged: it only ever concerns the chain's last link, so a job that is
+  not that link passes nothing. The test is the round 19 review's case
+  (own_cancel 5001 with last link 5002, sacct returning None), then the
+  last link itself, which goes in `own_cancel` as before.
+- Item 7. The store (/orcd/pool/003/jackking) is NFS 4.2, a hard mount over
+  TCP (`/proc/mounts` on the login node: vers=4.2, hard, proto=tcp,
+  timeo=600, retrans=2). NFS 4.1 and later run each operation in a session
+  whose reply cache answers a retransmitted RENAME with the first reply, so
+  a retry normally cannot report ENOENT after the first attempt moved the
+  file. The cache is server state: after a server restart or a lost
+  session, the client's retry runs the RENAME again, and it reports ENOENT
+  although the file moved. That is rare but possible here. lift_stop now
+  decides from the files after a FileNotFoundError: the file at our own
+  name means our move went through (the name is unique, item 4, so no
+  other reader made it) and the lift goes on, with its metadata and its
+  stop_lifted event; neither file means another reader moved it (None, as
+  before); the stop still in place means nothing moved, and the error
+  propagates. The test fakes each case around the real os.rename.
+- Item 8. A held committed tranche holds every run id it lists, whatever
+  tranche name a copy gives it. `held_runs` reads every
+  COMMITTED_TRANCHES/*.yaml, expands each held one and maps its run ids to
+  the hold. `refuse_held` (pm plan; pm launch, with --dry-run and --resume
+  too) applies the name rule first and then the run-id rule. `run_hold`
+  (pm plan --rerun and pm finish) applies the name rule (the store's
+  planned copy, else the committed file) and then the run-id rule. The
+  refusal names the run and the tranche that holds it: "tranche
+  B7-test-copy is held: its run RUN is in tranche B7-test, whose committed
+  file FILE says "TEXT"; nothing written (...). pm plan, pm plan --rerun
+  and pm launch refuse a tranche while its file or its committed file has
+  a hold, and a run that a held committed tranche lists, under any tranche
+  name". A copy that lists several held runs names the first and "(and N
+  more of its runs)". The test is the review's copy case, with the copy
+  planned before the hold: pm plan and pm launch (real, dry run and
+  --resume) of the copy write nothing, the tranche itself is still refused
+  by its name, pm finish names the tranche that holds the run, and pm plan
+  --rerun is refused. A held committed file whose runs cannot be expanded
+  refuses every pm plan and pm launch, naming the file. With the holds
+  blank the copy dry-runs and the protocol copy plans.
+- Item 8's failure mode (the coordinator's decision 2, b2978a4). pm plan, pm
+  launch (all forms) and pm plan --rerun make work, so they refuse while
+  any committed tranche file cannot be read, has a hold that is not text,
+  or is held with runs that cannot be expanded, naming the file. pm finish
+  records a person's decision about one training and uses the hold only
+  for its advice. A file of the run's own tranche (the store's planned copy
+  or the committed file of its name) that it cannot read still refuses it,
+  with nothing recorded (round 19b). Any other committed file it cannot
+  read goes into a list (`held_runs` and `run_hold` take `problems`): the
+  request is recorded, and stderr gets one warning per file: "pm finish:
+  warning: RUN: the hold check could not be completed for FILE (REASON);
+  whether that file holds this run under another tranche name is unknown.
+  The request is recorded anyway: a hold changes only what pm finish
+  advises next". The test puts three such files in the committed
+  directory (one that does not parse, a hold that is not text, a held one
+  with no runs). pm plan and pm launch --dry-run refuse, naming the first
+  and writing nothing; pm finish records the request and warns three
+  times; with the run's own planned copy broken as well, pm finish refuses
+  and records nothing; pm plan --rerun of the killed run refuses until the
+  three files go, and then plans it.
+- Files: launcher.py and tests/test_launcher.py. conftest.py, store.py,
+  watchdog.py, cli.py and protocol.py are untouched.
+
+Tests (Slurm CPU jobs on ou_bcs_normal or pi_fiete, 2 CPUs each, PM_ROOT and
+CLS_RUNS in temp directories, each from a local clone of the branch with
+its full history; counts from each job's junit file):
+
+- b2978a4 (the code at this branch's tip): the fast suite (`python -m
+  pytest -q -m "not slow" -p no:cacheprovider -rs
+  analysis/paper_memory/tests`, job 31729700), 1517 tests, 0 failures, 7
+  skipped; test_launcher 277 and test_watchdog 145 of them, with all 9 new
+  test ids passing. test_layering 33 tests, the 4 known failures, none in
+  paper_memory.
+- 971bc78 (items 1 to 8 on 29a30f8, before decision 2 and the rebase),
+  test_launcher and test_watchdog alone (job 31729227): 421 tests, 0
+  failures, 2 skipped (test_launcher 276, test_watchdog 145).
+
+Mutants (`smoke/pm_build/B7/tools/mutants_r20.py`), each must fail its
+tests: 76 in all. They are round 19b's 49 (mutants 1, 30, 31, 35 and 37
+re-expressed on round 20's code, and mutant 38 now puts back round 19b's
+round 15/16 text, which the review found wrong), the round 19b review's
+4 survivors as reverts (R16, R18, R19 and R8b), 19 for items 3 to 8 (41 to
+59: pm finish's hold refusal passed on as pm plan's, the held phrase's
+second "once the hold is lifted", the one-second lifted name and a name
+with no random part, ENOENT always read as already lifted and a rename
+that moved nothing read the same way, no re-read in set_stopped, a run
+that left `when` moved again, a move lost twice dropped, no stderr line on
+the retry, own_cancel for any job, the chain's first link read as its
+last, no own_cancel_ignored, no run-id rule in refuse_held or in
+run_hold, a held file with unreadable runs passed over, an unheld file
+holding its runs, no "(and N more" count, and pm finish wording a run-id
+hold as the tranche's own), and 4 for the coordinator's decision 2 (60 to
+63: pm finish refusing on another committed file, pm plan, pm launch and
+rerun passing over one, no warning, and pm finish skipping its own
+tranche's files). All 76 were caught, each by a failing test, and the
+restored files pass (job 31729701 at b2978a4,
+`mutants_r20_b2978a4.out`, which names each mutant's first failing test).
+The first 72 were also all caught at 971bc78, before decision 2 and the
+rebase (job 31729228, `mutants_r20_971bc78.out`).
+
+Decisions (the coordinator's answers on the first cut, and one left):
+
+1. Item 8 reaches pm plan --rerun and pm finish as well as pm plan and pm
+   launch, through `run_hold`: a run held only by its id is not planned
+   again, and pm finish names no pm launch for it (confirmed).
+2. Item 8 fails closed for pm plan, pm launch and pm plan --rerun, and pm
+   finish only warns about committed files other than its own tranche's
+   (the coordinator's split, above). Before round 20, such a file refused
+   only the tranche of its own name. The three committed tranches at the
+   tip read and expand, and none is held (`r20/check_committed.py` in jobs
+   31729227 and 31729700: T2-iw-pretrain-s42 has 4 runs,
+   T4-ictx-aided-dpre-s42 1 and T4-ictx-pilot-s42 2).
+3. Item 6 ignores a job that is not the last link rather than refusing the
+   submit (confirmed). The submit is the one the caller would make without
+   `own_cancel`, and refusing it would stop the watchdog's resubmit over a
+   stale job id; `own_cancel_ignored` keeps the record.
+4. Item 5 retries once, after 0.2 s. A hook's read-change-replace takes
+   milliseconds; a second loss is reported rather than retried again.
+
+Proposed §0.4 rows:
+
+| 12-05 | launcher (B7 round 20): a held committed tranche holds every run id it lists, whatever tranche name a copy gives it: pm plan, pm launch (--dry-run and --resume too) and pm plan --rerun refuse such a run, naming the run and the held tranche, and pm finish names no pm launch for it. A committed tranche file that cannot be read, has a hold that is not text, or is held with runs that cannot be expanded refuses pm plan, pm launch and pm plan --rerun, naming the file. pm finish refuses only when a file of the run's own tranche cannot be read; for any other such committed file it records the request and warns on stderr, naming the file | the hold was keyed by the tranche's name, so a copy of a held tranche under another `tranche:` name planned and dry-run launched the same run ids (the round 19b review's probe) | none |
+| 12-05 | launcher (B7 round 20): a submitted event records `own_cancel` only for the chain's last submitted link; a caller's job that is not that link goes in `own_cancel_ignored`, with the last link, and the submit goes on | with sacct unable to answer, submit_link recorded own_cancel for any job passed (5001 with last link 5002, the round 19 review's probe) | none |
+
 Round 19b (branch `pm-B7-r19b`: round 19's three commits rebased onto
 9e6307c on worktree-pm-wave1, where B4/B5 round 18 has landed, as 39e0bfe,
 7f83355 and fbef585; then the delta review's fixes in fc0a4b9, 55af36c,
