@@ -221,7 +221,10 @@ def _subdir(dir_fd: int, name: str, rel: str):
     try:
         fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        # Linux gives ELOOP for a symlink under O_NOFOLLOW; with O_DIRECTORY
+        # some kernels may answer ENOTDIR first, so look again.
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and stat.S_ISLNK(
+                os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)):
             raise _symlink(rel) from exc
         raise
     try:
@@ -444,7 +447,9 @@ def _git_env() -> dict[str, str]:
 def _git(git_dir: Path, args, *, input: bytes | None = None, check: bool = True,
          timeout: float = GIT_TIMEOUT_S, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Run ``git --git-dir=<git_dir> <args>`` inside ``cwd`` (the repository
-    itself unless given), never in the caller's directory."""
+    itself unless given), never in the caller's directory. ``git_dir`` is made
+    absolute first, so it means the same inside ``cwd``."""
+    git_dir = Path(os.path.abspath(git_dir))
     cmd = ["git", f"--git-dir={git_dir}", *[str(a) for a in args]]
     try:
         r = subprocess.run(cmd, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -705,7 +710,7 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
     writing a record unless ``dry_run``; a push that did not go through
     returns with ``pushed`` False."""
     root = paths.root()
-    repo_path = Path(repo) if repo is not None else paths.results_repo_dir()
+    repo_path = Path(os.path.abspath(repo if repo is not None else paths.results_repo_dir()))
     res = Result(time=store.now_iso(), store=str(root), repo=str(repo_path), push_wanted=push)
     try:
         copy = collect(max_file=max_file, max_total=max_total)
