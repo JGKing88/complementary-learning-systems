@@ -6169,6 +6169,87 @@ def test_pm_finish_refuses_while_a_tranche_file_cannot_be_read(tmp_path, slurm, 
     assert store.finish_request(RID) is not None
 
 
+
+def test_pm_finish_warns_about_another_committed_tranche_it_cannot_read(tmp_path, slurm,
+                                                                         monkeypatch, capsys):
+    """Round 20, the coordinator's decision 2: committed tranche files other
+    than the run's own that cannot be read for the run-id rule (one that
+    does not parse, a hold that is not text, a held one whose runs cannot
+    be expanded) refuse pm plan, pm launch and pm plan --rerun, which make
+    work, naming the first file. pm finish records a person's decision
+    about one training, so it records the request and warns on stderr once
+    per file, naming it. A file of the run's own tranche that cannot be
+    read still refuses pm finish (round 19b), with the other files there."""
+    _new_code(monkeypatch)
+    committed = tmp_path / "committed"
+    committed.mkdir()
+    monkeypatch.setattr(launcher, "COMMITTED_TRANCHES", committed)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    _heartbeat_at(3)
+    rp = launcher.resume_path(RID)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps({"config": {}, "update": 2}))
+    badruns = committed / "B7-badruns.yaml"
+    badruns.write_text(yaml.safe_dump({"tranche": "B7-badruns", "profile": "smoke-train",
+                                       "runs": [], "hold": "broken (test)"}))
+    broken = committed / "B7-broken.yaml"
+    broken.write_text("tranche: [B7-broken\n")
+    notext = _with_hold(_tranche(committed, [_training()], name="B7-notext"), ["not", "text"])
+    first = (f"tranche B7-badruns: its committed file {badruns} is held, but its runs cannot "
+             "be read (tranche B7-badruns: runs must be a non-empty list), so which runs it "
+             "holds is unknown")
+    before = _everything()
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.plan(tp, out=_quiet)
+    assert str(exc.value) == first + "; nothing written"
+    with pytest.raises(launcher.LaunchError) as exc:
+        _launch(tp, dry_run=True)
+    assert str(exc.value) == first + "; nothing written"
+    assert _everything() == before
+    capsys.readouterr()
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert store.finish_request(RID) is not None
+    assert lines[1].startswith(f"finish     {RID}: no link is live: its next link "), lines[1]
+    warn = [ln for ln in capsys.readouterr().err.splitlines()
+            if ln.startswith("pm finish: warning:")]
+    head = f"pm finish: warning: {RID}: the hold check could not be completed for "
+    tail = ("); whether that file holds this run under another tranche name is unknown. The "
+            "request is recorded anyway: a hold changes only what pm finish advises next")
+    assert len(warn) == 3, warn
+    assert warn[0] == f"{head}{badruns} ({first}{tail}"
+    assert warn[1].startswith(f"{head}{broken} (tranche B7-broken: its committed file {broken} "
+                              "cannot be read ("), warn[1]
+    assert warn[1].endswith(f"so whether it holds the tranche is unknown{tail}"), warn[1]
+    assert warn[2] == (f"{head}{notext} ({notext}: hold must be text saying why the tranche "
+                       f"must not run, not ['not', 'text']{tail}")
+    # The run's own planned copy cannot be read: refused, nothing recorded.
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    planned = launcher.tranches_dir() / "B7-test.yaml"
+    keep = planned.read_text()
+    planned.write_text("tranche: [B7-test\n")
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.finish_run(RID, "enough (test)", out=_quiet)
+    assert str(exc.value).startswith(f"{RID}: tranche B7-test: its planned copy {planned} "
+                                     "cannot be read ("), str(exc.value)
+    assert str(exc.value).endswith("records no request until it can read them; nothing "
+                                   "recorded")
+    assert store.finish_request(RID) is None
+    planned.write_text(keep)
+    # pm plan --rerun of the run, killed, is refused until the files go.
+    rp.unlink()
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.rerun(RID, "node lost (test)", out=_quiet)
+    assert str(exc.value) == first + "; nothing written"
+    assert store.read_manifest(RID)["status"] == "killed"
+    for p in (badruns, broken, notext):
+        p.unlink()
+    launcher.rerun(RID, "node lost (test)", out=_quiet)
+    assert store.read_manifest(RID)["status"] == "planned"
+
 def test_two_lifts_of_one_run_in_the_same_instant_keep_both_records(tmp_path, slurm,
                                                                     monkeypatch):
     """Round 20 item 4: a lifted stop's file name had one-second resolution,
