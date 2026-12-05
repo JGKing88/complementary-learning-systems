@@ -30,6 +30,14 @@ test_store's teardown.
   stub, not on the real Slurm.
 - ``_store_runs_no_slurm`` does the same for ``store.slurm_run``, the store's
   one Slurm call (B4/B5 round 15 item 4): it raises and records.
+- ``child_slurm`` covers the test's child processes (the fake trainer under
+  run_link, a protocol driver under a worker), which the two stubs above do
+  not reach (B7 round 19 item 9). A directory first on PATH holds a squeue
+  that answers at once as Slurm does for a job it has forgotten, and the
+  other Slurm commands, which run nothing and exit 1. Every call is
+  logged, and a call of any command but squeue fails the test at teardown.
+  A test that needs another answer puts its own commands before it on PATH
+  (test_pm_run_dir does).
 
 Each guard has its own MonkeyPatch, which a test's ``monkeypatch.undo()``
 does not undo. None depends on ``monkeypatch``, and all sort before
@@ -287,9 +295,10 @@ def _store_runs_no_slurm():
     store._squeue_states. Anything else raises here, loudly: not an OSError,
     which _squeue_states would read as "squeue failed". The stub has its own
     MonkeyPatch, so a test's undo lands on it, and a call that something
-    caught still fails the test at teardown. Child processes (a real
-    train_navigate) are not covered; their tests put a fake squeue on PATH.
-    Yields the list of commands refused."""
+    caught still fails the test at teardown. Child processes are not
+    covered here: ``child_slurm`` gives them a fake squeue on PATH, and a
+    test with a real train_navigate puts its own first. Yields the list of
+    commands refused."""
     refused: list[list[str]] = []
 
     def refuse(cmd, *args, **kwargs):
@@ -304,3 +313,44 @@ def _store_runs_no_slurm():
     finally:
         guard.undo()
     assert not refused, f"commands reached store.slurm_run with no stub: {refused}"
+
+
+CHILD_SLURM_REFUSED = ("sbatch", "scancel", "sacct", "scontrol", "srun", "salloc", "sinfo")
+
+
+@pytest.fixture(autouse=True)
+def child_slurm(tmp_path_factory):
+    """B7 round 19 item 9: the Slurm commands a test's child processes find
+    (the fake trainer under run_link, a protocol driver under a worker).
+    The stubs of launcher.slurm_run and store.slurm_run hold in the test's
+    own process only, so a child's store (TrainingHook.start asking squeue
+    whether the previous link's job still runs) ran the cluster's squeue,
+    and the cluster's answer and timing decided the test: a squeue that
+    timed out twice left the old heartbeat live, and the start refused. A
+    census of the fast suite at b5b20a6 (job 31695581) found three such
+    calls, all squeue, from test_launcher's time-limit test and test_watchdog's
+    hung-trainer test. A directory first on PATH (outside ``tmp_path``)
+    holds a squeue that answers as Slurm does for a job it has forgotten
+    ("Invalid job id specified", rc 1, which the store reads as an ended
+    job): what the real squeue says for the tests' made-up job ids, at once.
+    The other Slurm commands run nothing and exit 1. Every call is logged; a
+    call of any command but squeue fails the test at teardown. Its own
+    MonkeyPatch, as the other guards. Yields the log's path."""
+    d = tmp_path_factory.mktemp("child_slurm")
+    log = d / "calls.log"
+    log.touch()
+    for name in ("squeue", *CHILD_SLURM_REFUSED):
+        say = ("slurm_load_jobs error: Invalid job id specified" if name == "squeue"
+               else f"{name}: refused by conftest (a test's child runs no Slurm command)")
+        cmd = d / name
+        cmd.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "{name}" "$*" >> "{log}"\n'
+                       f'echo "{say}" >&2\nexit 1\n')
+        cmd.chmod(0o755)
+    guard = pytest.MonkeyPatch()
+    guard.setenv("PATH", f"{d}{os.pathsep}{os.environ.get('PATH', '')}")
+    try:
+        yield log
+    finally:
+        guard.undo()
+    refused = [c for c in log.read_text().splitlines() if c.split()[0] != "squeue"]
+    assert not refused, f"a child process ran Slurm commands: {refused}"
