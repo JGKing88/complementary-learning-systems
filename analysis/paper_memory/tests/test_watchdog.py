@@ -1759,6 +1759,50 @@ def test_a_node_failure_is_resubmitted_at_most_twice_without_progress(tmp_path, 
     assert len(wslurm.sbatches()) == 3
 
 
+def test_a_hold_added_after_launch_leaves_the_watchdog_watching(tmp_path, ckpt, wslurm,
+                                                                monkeypatch):
+    """B7 round 19 item 11: a tranche's ``hold`` stops pm plan and pm launch
+    only. The watchdog reads no tranche YAML (its one tranche read is
+    queue/tranches/NAME.json, for a job's thread), so it goes on with runs
+    launched before the hold: it resubmits a training's link after a node
+    failure, and replaces a worker that died while runs of its tranche
+    wait."""
+    batch = _chain(tmp_path)
+    (pid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B8-held")
+    assert _launch(tmp_path / "B8-held.yaml", k=1)[0] == 0
+    committed = tmp_path / "committed"
+    committed.mkdir()
+    monkeypatch.setattr(launcher, "COMMITTED_TRANCHES", committed)
+    for name in ("B7-test", "B8-held"):
+        tp = tmp_path / f"{name}.yaml"
+        tp.write_text(tp.read_text() + "hold: waits for a person (test)\n")
+        (committed / tp.name).write_text(tp.read_text())
+        for arg in (tp, name):
+            with pytest.raises(launcher.LaunchError, match=f"tranche {name} is held"):
+                _launch(arg, dry_run=True)
+    (wjob,) = [j for j, (n, _s) in wslurm.jobs.items() if n == "pm-worker-B8-held-1"]
+    _pass()
+    _start_link(wslurm, "5001", batch)
+    wslurm.run(wjob, start=time.time() - 600, node="node9")
+    d = launcher.claimed_dir(wjob)
+    d.mkdir(parents=True)
+    os.rename(launcher.todo_dir() / f"{pid}.json", d / f"{pid}.json")
+    store.set_status(pid, "running", job=wjob)
+    _beat(launcher.workers_dir() / wjob, wjob, time.time() - 30)
+    _pass()
+    wslurm.finish("5001", "NODE_FAIL")
+    wslurm.finish(wjob, "NODE_FAIL", gpus=1)
+    _pass()
+    (sub,) = _wd_submissions()
+    assert sub["link"] == 2 and "NODE_FAIL" in sub["reason"]
+    (rep,) = _events("replace")
+    assert rep["job"] == wjob and rep["tranche"] == "B8-held"
+    names = [a for args, _script in wslurm.sbatches() for a in args
+             if a.startswith("--job-name=")]
+    assert names[-2:] in ([f"--job-name=pm-{RID}", "--job-name=pm-worker-B8-held-2"],
+                          ["--job-name=pm-worker-B8-held-2", f"--job-name=pm-{RID}"])
+
+
 def test_resubmissions_count_from_the_last_progress(monkeypatch):
     wd = watchdog.REASON_PREFIX + "x"
     ev = [{"event": "submitted", "reason": "LINK_DONE"},
