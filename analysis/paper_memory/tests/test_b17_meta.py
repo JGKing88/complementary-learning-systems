@@ -805,7 +805,11 @@ def test_each_update_is_recorded_with_its_surviving_rows(monkeypatch, tmp_path, 
     line = capsys.readouterr().out
     assert "u7 meta: arenas=2 rows kept 3 of 4 (set aside 1)" in line
     assert "means over the 3 surviving rows: outer_loss=" in line
-    recs = M.read(tmp_path / "ckpts" / M.RECORD_NAME)
+    # Round 4 (the round 3 review's N6): the file is meta.jsonl, beside and
+    # never in place of B16's lifetime_ppo.jsonl.
+    assert M.RECORD_NAME == "meta.jsonl"
+    assert [f.name for f in (tmp_path / "ckpts").iterdir()] == ["meta.jsonl"]
+    recs = M.read(tmp_path / "ckpts" / "meta.jsonl")
     assert len(recs) == 1
     rec = recs[0]
     assert (rec["update"], rec["cum_env_steps"], rec["env_steps"], rec["n_arenas"]) == (
@@ -846,7 +850,7 @@ def test_a_resumed_links_rerun_updates_are_read_once_with_the_last_record(tmp_pa
     t2.load_state_dict(resume)
     for u in (3, 4, 5):                 # link 2, from the resume point
         update(t2, u, 100 * u + 7)
-    path = tmp_path / "ckpts" / M.RECORD_NAME
+    path = tmp_path / "ckpts" / "meta.jsonl"
     raw = [json.loads(x) for x in path.read_text().splitlines()]
     assert [r["update"] for r in raw] == [1, 2, 3, 4, 3, 4, 5]
     recs = M.read(path)
@@ -1524,7 +1528,7 @@ def test_e2e_a_meta_training_trains_the_start_and_writes_its_checkpoints(meta_ru
     assert "[after_navigate_unadapted]" in out
     for u in range(1, 6):
         assert f"  u{u} meta: arenas=" in out, u
-    recs = M.read(root / "ref" / M.RECORD_NAME)
+    recs = M.read(root / "ref" / "meta.jsonl")
     assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
     for r in recs:
         # 2 rows (--batch_envs 2) in each of 2 lifetimes (4 envs in blocks of 2)
@@ -1575,7 +1579,7 @@ def test_e2e_a_link_continuation_is_the_uninterrupted_run_bit_for_bit(meta_runs)
         _same_weights(_ck(p)["agent_state_dict"],
                       _ck(root / "link" / p.name)["agent_state_dict"], p.name)
     # Round 4: the two links' meta.jsonl, read, is the uninterrupted run's.
-    ref, link = M.read(root / "ref" / M.RECORD_NAME), M.read(root / "link" / M.RECORD_NAME)
+    ref, link = M.read(root / "ref" / "meta.jsonl"), M.read(root / "link" / "meta.jsonl")
     assert [r["update"] for r in link] == [1, 2, 3, 4, 5] and link == ref
 
 
@@ -1621,6 +1625,13 @@ def test_e2e_a_meta_training_forks_a_t2_like_start_once_its_value_targets_are_re
     assert "so pass --sup_value_targets mc" in bad.stderr
     out = meta_runs["fork"].stdout
     assert "TRAINING_DONE reason=schedule_end u=3" in out and "  u3 meta: arenas=" in out
+    # Round 4 (the round 3 review's N10): the fork's u0 eval plays the start
+    # before any update, and the eval's own records carry the tag, not just
+    # the samples line printed before it.
+    assert "  [navigate_u0_unadapted] samples=" in out
+    assert "  [navigate_u0_unadapted] expl=" in out
+    assert "  [navigate_u0_unadapted] eval_seconds=" in out
+    assert "[navigate_u0]" not in out
     final = _ck(root / "fork" / "navigate_final.pt")
     assert final["config"]["sup_value_targets"] == "mc"
     assert final["config"]["meta_inner_config"] == "R_none"
@@ -1706,7 +1717,7 @@ def test_e2e_a_meta_training_whose_start_diverges_fails_with_the_reason(store_en
     assert hb["state"] == "failed" and hb["meta_dead_updates"] == 3
     assert hb["meta_rows_kept"] == 0 and hb["meta_rows_total"] == 4
     assert hb["meta_outer_skipped"] == 1
-    recs = M.read(d / "ckpts" / M.RECORD_NAME)
+    recs = M.read(d / "ckpts" / "meta.jsonl")
     assert [r["outer_skipped"] for r in recs[-3:]] == [1.0, 1.0, 1.0]
     assert [r["dead_updates"] for r in recs[-3:]] == [1.0, 2.0, 3.0]
     assert recs[0]["outer_skipped"] == 0.0 and len(recs) < 20

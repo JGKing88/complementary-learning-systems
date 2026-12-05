@@ -1580,12 +1580,13 @@ diagnostic and collects every proposed §0.4 row in one table.
   with that text and write nothing, in any store, scratch included. A copy
   under the same tranche name with the hold taken out is refused too, for
   the committed file's hold. (Corrected in round 4: this said no copy could
-  plan T3. B7's `held_by` finds the committed file by the copy's
-  `tranche:` name, so a copy renamed, say to `tranche: T3-meta-train-copy`,
-  with the hold taken out is not held; the delta reviewer's probe, job
-  31729843, showed it. B7 round 20, in progress, holds every run id that a
-  held committed tranche lists; once it lands, no copy of any name plans
-  T3's runs until a commit lifts the hold from
+  plan T3. At round 3's base, 29a30f8, B7's `held_by` finds the committed
+  file by the copy's `tranche:` name, so a copy renamed, say to `tranche:
+  T3-meta-train-copy`, with the hold key taken out is not held; the delta
+  reviewer's probe, job 31729843, confirmed it at that base. B7 round 20,
+  in progress, adds a hold on every run id that a held committed tranche
+  lists, which closes the renamed-copy route; once it lands, no copy of
+  any name plans T3's runs until a commit lifts the hold from
   `analysis/paper_memory/tranches/T3-meta-train.yaml`.) Round 4 adds the
   missing NaN guard in B11's learner to the hold text.
 - B7 round 19's child Slurm guard. The conftest puts fake Slurm commands
@@ -1729,7 +1730,7 @@ test whose plain steps diverge).
 | 12-04 | The T3 tranche is checked against T2's flags by a test, not written by a script (B17 round 2) | the script round 1 named was not in the tree | none |
 | 12-04 | **Waits on Jack's T3 decision (the float32 G1 gate).** Float32 G1 stays a report beside its yardstick, with no pass criterion (B17 round 2) | Jack's to set (round 2's item 9); B11's own learner moves up to 5.2 steps under float32 rounding | none |
 | 12-04 | B17's two TrainConfig fields are registered in `store.ADDED_CONFIG_FIELDS` at TrainConfig's defaults (`meta_inner_config` "", `meta_per_weight_lr` False) and pinned in test_store.py's `REGISTERED_ADDED_FIELDS`, in the commit that adds them (B17 round 3) | B4/B5 round 18's rule for a field added after runs were planned; without it every planned training's config would hash otherwise under B17's code | none for the 7 planned trainings: under B17's code they hash as stored and `config_changes` finds no change (job 31725863); a manifest planned from this code on hashes without the two fields at their defaults, so code from before B4/B5 round 18 cannot validate it (B4/B5 round 19 nit 7) |
-| 12-04 | The T3 tranche is held with `hold:` naming Jack's decision, in place of the header comment (B17 round 3) | B7 round 19's key: pm plan and pm launch refuse a held tranche and write nothing; the comment stopped nothing (the B17 review planned T3 in a scratch store) | none for running work; no copy under the same tranche name plans in any store, scratch included, until a commit removes the hold from the committed file; a copy renamed with the hold taken out is not held (job 31729843) until B7 round 20, in progress, holds every run id a held committed tranche lists |
+| 12-04 | The T3 tranche is held with `hold:` naming Jack's decision, in place of the header comment (B17 round 3) | B7 round 19's key: pm plan and pm launch refuse a held tranche and write nothing; the comment stopped nothing (the B17 review planned T3 in a scratch store) | none for running work; at round 3's base no copy under the same tranche name plans in any store, scratch included, until a commit removes the hold from the committed file, but a renamed copy without the hold key is not held (job 31729843); B7 round 20, in progress, holds every run id a held committed tranche lists, which closes that route |
 | 12-04 | **Waits on Jack's T3 decision (the curriculum gate).** T3 uses T4's curriculum: the lifetime moves from 2 arenas toward 10 when known_reached reaches 0.9 over a window of 200 lifetimes (`--lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2`) (B17 round 1, a row from round 3) | T3's lifetimes are T4's; but a meta-training resets the state every trial, so success comes only from at most 9 plain steps, and a fresh start read known_reached 0.22 at 10 arenas (G2), so the gate may never open | none; tranche flags before launch (a lower gate, or `--lifetime_gate_start 10` for a fixed 10-arena lifetime) |
 | 12-04 | **Waits on Jack's T3 decision (a protocol test whose plain steps diverge).** B11's learner has no NaN guard (no finite check in `inweights_adapter.py` or `hopfield_nav/training/clone_methods.py`), so a protocol test whose plain steps make the weights or the state non-finite ends as a failed run. B17 adds no guard; Jack decides whether such a test counts as a failure with 0 success or is set aside and reported (B17 round 4) | a meta-trained start is trained for at most 90 plain steps in a lifetime (10 arenas, at most 9 steps each), and a 30x200 test takes about 6,000; the same gap applies to T2's in-weights tests, which run the same learner | none for running trainings; until Jack decides, a diverged in-weights test, T2's or T3's, ends as a failed run |
 
@@ -1770,10 +1771,11 @@ hold text and one reader.
   against about 6,000 in a 30x200 test. It is now item 11 for Jack, a row
   marked "Waits on Jack's T3 decision" (which notes the same gap in T2's
   in-weights tests), and a clause of the hold text.
-- The hold claim is corrected in round 3's bullet and in the hold's row: a
-  copy under the same tranche name is held, a renamed copy is not (job
-  31729843), until B7 round 20 holds every run id a held committed tranche
-  lists.
+- The hold claim is corrected in round 3's bullet and in the hold's row.
+  At round 3's base a copy under the same tranche name is held and a
+  renamed copy without the hold key is not (job 31729843); B7 round 20,
+  in progress, holds every run id a held committed tranche lists, which
+  closes the renamed-copy route.
 - The outer step's row now waits on Jack's T3 decision too (a lower outer
   lr is one of the hold's options) and says the mean is over the surviving
   rows, as `_step_start` divides by the rows kept; its docstring now says
@@ -1818,6 +1820,15 @@ link 2 from that resume point, through `end_update`; the file holds u3 and
 u4 twice, and `meta.read` returns u1 to u5 with link 2's u3 and u4. The
 slow link test now also checks that the two links' meta.jsonl, read, is
 the uninterrupted run's. The hold test also checks the NaN guard clause.
+Two checks answer the round 3 reviewer's surviving mutants (job 31729796,
+20 of 22 caught). N6 wrote meta.jsonl under B16's name,
+`lifetime_ppo.jsonl`, and passed because every test read the file by
+`M.RECORD_NAME`. The tests now read `meta.jsonl` by name, and the record
+test checks that `RECORD_NAME` is `meta.jsonl` and that the save directory
+holds that one file. N10 played a fork's u0 eval untagged while the
+samples line printed before it stayed tagged. The slow fork test now reads
+the eval's own lines, `[navigate_u0_unadapted] expl=` and `eval_seconds=`,
+and checks that no `[navigate_u0]` line appears.
 
 - The suites and mutation checks at the final code commit follow in the
   next commit.
