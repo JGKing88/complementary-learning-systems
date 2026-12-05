@@ -814,9 +814,12 @@ def test_each_update_is_recorded_with_its_surviving_rows(monkeypatch, tmp_path, 
     assert rec["rows_kept"] == 3.0 and rec["rows_total"] == 4.0 and rec["lr"] == 3e-4
     for k in M.SURVIVOR_MEANS:
         assert rec[k] == pytest.approx(losses[k]), k
-    # a skipped update says so on its line
+    # a skipped update says so on its line and in the heartbeat
     skipped = dict(rec, rows_kept=0.0, rows_diverged=4.0, outer_skipped=1.0, dead_updates=2.0)
     assert "outer step: SKIPPED, no row left (2 updates in a row)" in M.format_line(skipped)
+    assert M.heartbeat(skipped) == {"meta_rows_kept": 0, "meta_rows_total": 4,
+                                    "meta_rows_diverged": 4, "meta_outer_skipped": 1,
+                                    "meta_dead_updates": 2}
 
 
 def test_a_row_set_aside_after_its_steps_ends_at_the_starting_weights(monkeypatch):
@@ -1415,7 +1418,8 @@ def test_e2e_a_meta_training_trains_the_start_and_writes_its_checkpoints(meta_ru
     recs = [json.loads(x) for x in (root / "ref" / M.RECORD_NAME).read_text().splitlines()]
     assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
     for r in recs:
-        assert r["rows_total"] == 2.0 and r["rows_kept"] + r["rows_diverged"] == 2.0
+        # 2 rows (--batch_envs 2) in each of 2 lifetimes (4 envs in blocks of 2)
+        assert r["rows_total"] == 4.0 and r["rows_kept"] + r["rows_diverged"] == 4.0
         assert {"outer_skipped", "dead_updates", "lr", *M.SURVIVOR_MEANS} <= r.keys()
     for lab in ("40", "80"):
         assert out.count(f"step target {lab} reached") == 1, lab
@@ -1534,7 +1538,7 @@ def test_e2e_a_persons_finish_ends_a_meta_training_and_the_heartbeat_has_n_arena
     hb = json.loads((d / store.HEARTBEAT).read_text())
     assert m["status"] == "complete" and m["finish"]["who"] == "jack"
     assert hb["state"] == "complete" and hb["n_arenas"] == 2
-    assert hb["meta_rows_total"] == 2 and hb["meta_rows_kept"] + hb["meta_rows_diverged"] == 2
+    assert hb["meta_rows_total"] == 4 and hb["meta_rows_kept"] + hb["meta_rows_diverged"] == 4
     assert hb["meta_outer_skipped"] in (0, 1) and "meta_dead_updates" in hb
     assert 1 <= m["finish"]["update"] < 40
     assert f"TRAINING_DONE reason=finish_requested u={m['finish']['update']} " in out
@@ -1571,7 +1575,8 @@ def test_e2e_a_meta_training_whose_start_diverges_fails_with_the_reason(store_en
         m["history"][-1])
     hb = json.loads((d / store.HEARTBEAT).read_text())
     assert hb["state"] == "failed" and hb["meta_dead_updates"] == 3
-    assert hb["meta_rows_kept"] == 0 and hb["meta_outer_skipped"] == 1
+    assert hb["meta_rows_kept"] == 0 and hb["meta_rows_total"] == 4
+    assert hb["meta_outer_skipped"] == 1
     recs = [json.loads(x) for x in (d / "ckpts" / M.RECORD_NAME).read_text().splitlines()]
     assert [r["outer_skipped"] for r in recs[-3:]] == [1.0, 1.0, 1.0]
     assert [r["dead_updates"] for r in recs[-3:]] == [1.0, 2.0, 3.0]
