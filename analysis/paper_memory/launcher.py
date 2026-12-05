@@ -162,15 +162,16 @@ run's current attempt had reached by its heartbeat
 boundary at or past that count (B4/B5 round 17): a running trainer at its
 next one, a link that resumes at its start if its resume point is there
 already and otherwise after it trains back to the count. It is refused for
-the contract kinds that pin their stop, for a run whose code predates B4/B5
-round 18's counted request (``FINISH_SINCE``): a plain scancel of its live
-link is that run's way to end with testable step targets, for a failed or
-killed run with no resume point: it runs again only after `pm plan
---rerun`, and that start out of planned removes the request, and for a run
-with a person's stop and no resume point, which no link can take on (B7
-round 19b). A running training with no resume
-point keeps the request through a link that takes it over from update 0,
-which trains back to the request's count before it ends the run. A finish
+the contract kinds that pin their stop. It is refused for a run whose code
+predates B4/B5 round 18's counted request (``FINISH_SINCE``); a plain
+scancel of its live link is that run's way to end with testable step
+targets. It is refused for a failed or killed run with no resume point,
+which runs again only after `pm plan --rerun`, whose start out of planned
+removes the request. It is refused for a run with a person's stop and no
+resume point, which no link can act on (B7 round 19b). A running training
+with no resume point keeps the request through a link that takes it over
+from update 0, which trains back to the request's count before it ends the
+run. A finish
 is never a stop: no stop record, a ``finish_requested`` chain event, and the
 last link's outcome ``training_done`` with the finish.
 

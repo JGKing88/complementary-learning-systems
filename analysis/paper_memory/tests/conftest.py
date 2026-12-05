@@ -85,7 +85,6 @@ def pytest_configure(config):
 # B7 round 19 item 9, round 19b item 8: the Slurm commands every child
 # process of the test run finds first on PATH (the module docstring).
 CHILD_SLURM = ("squeue", "sbatch", "scancel", "sacct", "scontrol", "srun", "salloc", "sinfo")
-CHILD_SLURM_REFUSED = tuple(c for c in CHILD_SLURM if c != "squeue")
 _CHILD_SLURM: dict = {}
 
 
@@ -401,7 +400,7 @@ def child_slurm():
     previous link's job still runs) ran the cluster's squeue, and the
     cluster's answer and timing decided the test: a squeue that timed out
     twice left the old heartbeat live, and the start refused. A census of
-    the fast suite at b5b20a6 (job 31695581) found three such calls, all
+    the whole suite at b5b20a6 (job 31695581) found three such calls, all
     squeue, from test_launcher's time-limit test and test_watchdog's
     hung-trainer test. Since round 19b the commands are on PATH from
     ``pytest_configure``, for the whole run; this fixture only checks."""
