@@ -977,10 +977,13 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
   rest of the lifetime, takes no more steps, and is left out of the outer
   gradient and the update's mean. Every computation is separate per row,
   so the other rows are unchanged; a test checks that they still end
-  where B11's learner does. The log line counts `rows_diverged`, and an
+  where B11's learner does. The log counts `rows_diverged`, and an
   update whose rows were all set aside takes no step (`outer_skipped`).
   The rule keeps a run alive and visible; it does not make a fresh start
-  stable (G2 below).
+  stable (G2 below). Round 2 fails a run whose updates take no step three
+  times in a row, writes every update's row counts to `meta.jsonl` and the
+  heartbeat, and names the means over surviving rows as such (B17 round 2
+  below).
 - The outer loss. At the end of the lifetime, each row's cloning loss on
   every arena is taken at the row's adapted weights, on the trials the
   lifetime recorded (the new-arena trials and the pass). Per arena it is the
@@ -999,7 +1002,8 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
   Adam directions), and its own Adam at `--lr` steps it. B11's learner has
   one lr, so the protocol driver refuses such a parent.
 - Checkpoints and continuation. Checkpoints and resume points carry `meta`:
-  the inner learner's record and, with per-weight lrs, log α and its
+  the inner learner's record, the count of updates in a row without an
+  outer step (round 2), and, with per-weight lrs, log α and its
   optimizer. A continuation refuses another inner learner or per-weight
   setting. Step targets, resume points, heartbeats (n_arenas comes from the
   gate) and a person's `pm finish` are train_navigate's own; the slow tests
@@ -1021,11 +1025,18 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
   kinds do not pin `meta_inner_config` or `meta_per_weight_lr`, so the
   driver checks both.
 - The tranche. `T3-meta-train.yaml` holds T3's four trainings (no ξ and ξ,
-  seeds 42 and 43), contract kind meta-train, profile train-ictx, written by
-  `make_tranche.py` from T2's pretraining flags with T4's lifetimes in place
-  of B9's one-trial lifetimes. Not launched. A test expands it, builds each
-  run's command through the launcher and runs it through train_navigate's
-  checks.
+  seeds 42 and 43), contract kind meta-train, profile train-ictx: T2's
+  pretraining flags with T4's lifetimes in place of B9's one-trial
+  lifetimes. Not launched. A test expands it, builds each run's command
+  through the launcher and runs it through train_navigate's checks. Round
+  1 said a `make_tranche.py` wrote it from T2's tranche; no such script is
+  in the tree. Round 2 drops the claim, and a test checks that each s42 run
+  differs from T2's run of its arm only in the ten flags the header lists
+  (`--schedule`, `--steps_per_rollout`, the three gate flags,
+  `--meta_inner_config`, `--eval_every`, `--print_every`, and no
+  `--sup_epochs` or `--sup_value_targets`), that each s43 run differs from
+  its s42 run only in `--seed` and `--arena_stream`, and that every run has
+  `--lr 3e-4`.
 
 **B17: gate G1** (runbook §4.3: a 2-arena lifetime ends at the weights B11's
 learner reaches). `meta.g1_rows` cuts each row's new-arena trials from the
@@ -1249,6 +1260,171 @@ run exported PM_ROOT and CLS_RUNS to scratch.
    its tranche (`--grid-config`); the meta driver checks only naive tests.
 6. Cost. 160M steps take 43 to 59 h per training on one A100 (G2), so
    the four trainings take about 170 to 240 GPU h of T3's 200 to 500.
+
+**B17 round 2** (branch `pm-B17-r2`: 5f5e687 rebased onto
+origin/worktree-pm-wave1 at b5b20a6, with B4/B5 rounds 16 and 17 and B8
+round 6, no conflicts). The review of 5f5e687 found no bug in the inner
+learner, the outer step, `RowAdam`, the stacked forward or the store
+integration, and read the divergence as the method's. Round 2 fails a dead
+run, makes the set-aside rule visible in the files a person reads, and
+closes the review's test gaps.
+
+- A dead run fails. An update whose rows were all set aside takes no outer
+  step, so the next update starts from the same weights. `outer_step`
+  counts such updates in a row (`dead_updates`, reset by any update that
+  steps), and train_navigate calls `MetaTrainer.raise_if_dead()` after the
+  update's heartbeat. At `meta.DEAD_UPDATES = 3` it raises
+  FloatingPointError, and train_navigate's handler records "FloatingPointError:
+  meta-training: every row of the last 3 updates was set aside ..." as the
+  run's failure in the store's manifest. Three because three dead updates
+  are 48 rows (two lifetimes of 8 per update) set aside at one unchanged
+  start, which happens with probability under 5% for any start whose rows
+  survive 6% of the time or more, and they cost at most about 26 min at 10
+  arenas of a 5.5 h link. Job 31692935 had all 16 rows set aside from u20,
+  so this rule would have failed it at u22; it ran on to u25 and would have
+  burned links to the cap. The count is in checkpoints and resume points,
+  so a link that resumes after two dead updates fails at the third. A
+  resume point from round 1 has no count and starts at 0.
+- What the rule does in a run that recovers. It counts only updates with
+  no outer step, whatever share of the rows the other updates lose. In the
+  reviewer's training probe (job 31697760, below) 1 of 16 rows was set
+  aside at u9 and u10, 5 at u12 and none from u13 to u30. No update lost
+  every row, so the count stayed 0 and the run went on. One or two updates
+  without a step followed by one with a step also go on.
+- One case the rule does not reach. The periodic eval plays the start with
+  NavAgent's own forward, which validates its distributions. If an eval
+  falls on a start that itself overflows before the third dead update, the
+  eval raises torch's ValueError on the non-finite parameters. The run still
+  fails, with that error as its reason.
+- What the log shows. Every update prints one line
+  (`u20 meta: arenas=2 rows kept 0 of 16 (set aside 16) | outer step: SKIPPED,
+  no row left | means over the 0 surviving rows: ...`) and appends one record
+  to `<save_dir>/meta.jsonl`, which in a store run is the run directory's
+  `ckpts/meta.jsonl`, beside B16's `lifetime_ppo.jsonl`. The store has no
+  metrics file of its own. A record holds the update, `cum_env_steps`,
+  `env_steps`, `n_arenas`, `rows_total`, `rows_kept`, `rows_diverged`,
+  `outer_skipped`, `dead_updates`, `grad_norm`, `lr` and the means. The
+  heartbeat carries `meta_rows_kept`, `meta_rows_total`,
+  `meta_rows_diverged`, `meta_outer_skipped` and `meta_dead_updates` beside
+  `n_arenas`. The hook writes the heartbeat at most every 2 minutes and keeps
+  the latest values, so the last heartbeat of a failed run holds the update
+  that failed it. Under `WANDB_MODE=disabled` these are the places to read.
+- The means are survivor means, and say so. The outer losses, inner losses,
+  inner steps and inner grad norm are means over the rows not set aside.
+  They are now named `outer_loss_surv`, `outer_last_arena_surv`,
+  `outer_earlier_arenas_surv`, `inner_loss_first_surv`,
+  `inner_loss_last_surv`, `inner_steps_surv` and `inner_grad_norm_surv`
+  (`meta.SURVIVOR_MEANS`), and every line and record gives `rows_kept` of
+  `rows_total` beside them. Round 1's names are gone. In job 31692935 the
+  outer loss fell over u14 to u19 while the rows kept fell to 12 of 16;
+  under the new names that reads as a mean over 12 rows.
+- What a set-aside row still does (unchanged). It acts from zero features
+  (the heads' biases) to the end of its lifetime. Its environment steps
+  count in `cum_env_steps`, so in the step targets and the 160M cap. Its
+  trials count in the curriculum gate's known_reached window; a row acting
+  from the biases rarely reaches a goal, so many set-aside rows slow the
+  curriculum. Whether they should count is item 8 for Jack.
+- The outer gradient is biased toward the rows that survive. A diverged
+  row contributes nothing to the update, so the meta-objective gets no
+  signal that a start makes the inner loop unstable. The outer step lowers
+  the loss of the surviving rows and does not see the rows it lost. A start
+  that moves toward instability can look better to the outer loop, until no
+  row is left (item 7 for Jack).
+- The divergence is the method's (the reviewer's probes, under
+  `/orcd/scratch/orcd/003/jackking/b17rev/probes/`). The forward probe (job
+  31697758, L40S, width 1024, fresh start, `out_pm-build-B17rev-pfwd_31697758.json`)
+  checked the stacked forward and the per-row NLL gradients against
+  NavAgent's own cuDNN `nn.RNN`, row by row, on a real lifetime's trials. In
+  float64 the loss agrees to 1.5e-15 relative and the gradient norm to
+  1.3e-14, so the stacked trunk is exact; in float32 they differ by 6.3e-5
+  and 1.1%, which is precision. The fresh start's W_hh has spectral norm
+  1.153. Adam's first steps are sign steps of size lr, and for a
+  near-rank-one gradient they add up to about lr × 1024 = 0.128 to the
+  spectral norm per step, so 10 to 20 inner steps in a consistent direction
+  can make a 200-step ReLU trial overflow float32. The training probe (job
+  31697760, the reviewer's own driver of `MetaTrainer` and `RowsAgent`
+  outside train_navigate: fresh T2 noxi start, tuning sets 9001 and 9002 of
+  stream 42, 2 arenas, k = 10, 8 rows, 2 lifetimes per update, 200-step
+  trials, R_none, outer Adam at 3e-4 clipped at 1.0, 30 updates on an L40S,
+  `out_pm-build-B17rev-ptrain-rnone_31697760.json`) set aside 1 of 16 rows
+  at u9 and u10, 5 at u12 and none from u13 to u30. The start's own state
+  stayed finite (largest |h| in a start trial 1.0 to 2.4), so rows overflow
+  only after inner steps. The start's W_hh spectral norm rose from 1.153 to
+  1.18 (u7), 1.24 (u8), 1.27 (u10) and 1.33 (u30). The outer loss fell from
+  4.2 to about 1.9 by u8 and then stayed between 1.75 and 2.06; within a
+  lifetime the inner loss fell from 5 to 6 at the first step to about 2 at
+  the last. So divergence is sporadic: that run recovered, while job
+  31692935 (the training stream, not tuning sets) lost every row from u20.
+  The reviewer's second training probe (inner lr 0, job 31697761) had not
+  finished when round 2 was handed back.
+- A meta-training refuses `--sup_epochs`, `--sup_value_targets` and
+  `--sup_accum_chunks` (`meta.SUPERVISED_FLAGS`). It takes one outer step per
+  update and fits no value head, so they would do nothing. `meta.problems`
+  refuses a value other than TrainConfig's default, and `meta.check` with
+  train_navigate's typed flags also refuses one given at its default.
+- The evals of a meta-training play the starting weights without any inner
+  step, and their tags say so: `[navigate_u25_unadapted]`,
+  `[after_navigate_unadapted]` and `[navigate_u0_unadapted]` for a fork, the
+  same in wandb's `phase_tag` (the `eval/...` keys are unchanged). The log
+  parsers in `analysis/` match `[navigate_u<N>]` and skip these lines, so no
+  script reads the start's score as an adapted agent's.
+- B11's command line (`python -m analysis.paper_memory.inweights_adapter`)
+  refuses a meta run id before reading anything and names meta's driver.
+  The launcher already refused it (a driver runs only its `models`).
+- Two blockers are handled elsewhere. The two TrainConfig fields change the
+  config hash of all 7 existing trainings; B4/B5 round 18 is building a
+  registry of later-added fields, and `config.py` stays as it is until B17
+  registers `meta_inner_config` and `meta_per_weight_lr` there. B7 round 19
+  is adding a `hold:` tranche key that `pm plan` and `pm launch` refuse;
+  until it lands the tranche's header comment is the only guard.
+
+**B17 round 2: files outside `meta.py` and its tests.**
+
+- `hopfield_nav/train_navigate.py`: `meta_trainer.end_update` after the
+  update's stats (the line, `meta.jsonl`, the heartbeat extras), the extras
+  in `_pm_beat`, `meta_trainer.raise_if_dead()` after the heartbeat, the
+  `_unadapted` eval tags, and `_check_b17(..., typed=explicit)`.
+- `analysis/paper_memory/inweights_adapter.py`: `main` refuses a meta run id.
+- `analysis/paper_memory/tranches/T3-meta-train.yaml`: the header names the
+  test that checks the flags against T2's instead of `make_tranche.py`.
+- This file: the corrections in B17's round 1 bullets and these sections.
+
+TESTS_R2
+
+**B17 round 2: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-05 | a meta-training fails (FloatingPointError, recorded by the store) after 3 updates in a row with every row set aside; the count is saved in checkpoints and resume points | with no outer step the start stays as it was, so a run like job 31692935 (16 of 16 set aside from u20) would burn 5.5 h links to the cap; 48 rows set aside at one start is under 5% likely for a start whose rows survive 6% of the time; a run that loses some rows but not all (job 31697760) never counts | `meta.DEAD_UPDATES` |
+| 12-05 | each update's row counts and survivor means go to `<save_dir>/meta.jsonl` and a line in the log, and the row counts to the heartbeat (`meta_*`) | under `WANDB_MODE=disabled` these were on stdout only; the store has no metrics file, and B16's `lifetime_ppo.jsonl` is the same pattern in the same directory | the record's fields |
+| 12-05 | the means over surviving rows are named `*_surv` and always reported beside `rows_kept` of `rows_total` | a survivor mean read alone looks healthy while rows are lost (job 31692935, u14 to u19) | renaming |
+| 12-05 | set-aside rows keep acting from zero features, their steps count toward the step targets and the cap, and their trials count in the curriculum gate's window | round 1's behaviour, kept; whether they should count is Jack's (item 8) | a mask in the step count and the gate |
+| 12-05 | a meta-training refuses `--sup_epochs`, `--sup_value_targets` and `--sup_accum_chunks`, given or set | it replaces the supervised update, so they would do nothing | the check |
+| 12-05 | a meta-training's evals are tagged `_unadapted` | they play the start without any inner step; the existing log parsers then skip them | the tag |
+| 12-05 | B11's command line refuses a meta run id | only meta's driver checks the parent and fills in its inner learner | the check |
+| 12-05 | the tranche is checked against T2's flags by a test, not written by a script | the script round 1 named was not in the tree | a script and a regeneration test |
+| 12-05 | float32 G1 stays a report beside its yardstick, with no pass criterion | Jack's decision (item 9); B11's own learner moves up to 5.2 steps under float32 rounding | a number in the G1 test |
+
+**B17 round 2: for Jack.** Items 1 to 6 above still stand; item 1 now has
+the reviewer's probes as evidence, and the three diagnostics of round 1
+(jobs 31696120, 31696122, 31696123) were still with the coordinator.
+
+7. The outer gradient is biased toward the rows that survive. A row that
+   diverges adds nothing to the update, so the meta-objective has no term
+   for "this start makes the inner loop unstable". Ways to give it one: a
+   penalty on the start's recurrent spectral norm, a capped loss for a
+   diverged row in place of dropping it, or a start whose inner loop
+   cannot diverge (item 1).
+8. Set-aside rows still use environment steps and still count in the
+   curriculum gate's known_reached window. Leaving them out of the gate
+   would let the curriculum advance on the surviving rows alone; leaving
+   them out of the step count would let a run that loses rows go past 160M
+   in real steps.
+9. Float32 G1 has no pass criterion. It is reported beside B11's own
+   float32-against-float64 difference (largest entry up to 1.7 steps
+   without ξ and 6.6 with ξ on T2's s32M checkpoints, the yardstick 1.7 and
+   5.2). A criterion could be "within twice the yardstick" or a relative L2
+   bound.
 
 ## Run ids, parents and the store (B4, B5)
 
