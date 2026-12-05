@@ -5518,7 +5518,33 @@ guard cannot reach GitHub. The acceptance list, test by test:
   config --get`), with and without a repository.
 
 **Mutants.** `smoke/pm_build/B20/tools/mutants.py` reverts one guard at a
-time in a scratch copy of a snapshot and runs the B20 tests.
+time in a scratch copy of a snapshot and runs the B20 tests. On d52f2e8
+(job 31707738, `smoke/pm_build/B20/mutants_31707738.out`) all 28 were
+caught, and the restored file passes. They cover the symlink check, the
+walk following links, `O_NOFOLLOW` alone (`test_the_open_itself_refuses_a_symlink`),
+the suffix and NUL checks, both caps, the `GIT_*` scrub, the refspec check
+and its place before any write, a forced push, a commit for an unchanged
+tree, update-ref without the old value, the origin guard, the bare-remote
+and checkout and store-identity checks, git's hash compared with Python's,
+a dry run that creates the repository, the copy set widened or narrowed,
+temp files, git's tree order, the run count, a rejected push counted as
+pushed, the tree prefix, and both read-error paths. On 068e982 the first
+26 were all caught too (job 31707328).
+
+**Jobs, all on mit_normal or mit_preemptable with PM_ROOT and CLS_RUNS on
+scratch.** At d52f2e8, job 31707737 (from the git checkout): the
+paper_memory CPU suite (`-m "not slow"`) 1,502 passed, 6 skipped, 1
+xfailed, exit 0 (pytest.ini's `-q` plus the command's `-q` hide the
+summary line, so the counts come from the progress marks); the B20 file
+alone has 55 tests. `hopfield_nav/tests/test_layering.py`: 29 passed and
+the four failures this file lists as failing on main
+(`test_no_upward_imports_at_module_scope`,
+`test_deferred_upward_imports_are_declared`,
+`test_no_cross_module_private_imports`, `test_no_hardcoded_output_dirs`);
+none of their hits names a file this build touched. Earlier: 31706700 and
+31707202 (the B20 file, 50 and 53 passed), 31707331 (the smoke,
+`smoke/pm_build/B20/tools/real_smoke.py`), 31705499 (the ls-remote
+check).
 
 **What the reviewer should check.**
 1. The copy set against runbook §6: `EXPECTED` in the test file and
