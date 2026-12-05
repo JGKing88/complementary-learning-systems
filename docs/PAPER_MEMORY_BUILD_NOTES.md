@@ -4806,86 +4806,165 @@ rows 13 and 14 again.
 `results_sync.py` gives `pm results-sync` (runbook §6, the durability
 paragraph). It copies the store's small files into the tree of the branch
 `paper-memory-results` at `results/paper_memory/<the same relative path>`,
-commits when that tree changed, and pushes the branch. Branch `pm-B20`, from
-`worktree-pm-wave1` at b5b20a6. Nobody has run it against the real store
-except as a dry run, and the origin has no `paper-memory-results` branch:
-Jack makes the first push after review.
+commits when that tree changed, and pushes the branch. Round 1 was branch
+`pm-B20` (2cc46b6); round 2 is `pm-B20-r2`, rebased onto
+`worktree-pm-wave1` at 9e6307c, after the review. Nobody has run it against
+the real store except as a dry run, the origin has no `paper-memory-results`
+branch, and the nightly chain has not been submitted: Jack makes the first
+push and starts the chain after review.
 
 - `scripts/pm results-sync` copies, commits and pushes. `--no-push` commits
   in the results repository and contacts no remote. `--dry-run` runs every
   check a sync runs, prints each file with its blob hash, size and path in
   the branch, the tree hash and whether a sync would commit it, and writes
-  nothing.
+  nothing (no record either, even when it refuses).
 - The copy set, relative to the store's root: `runs/<id>/manifest.json`,
   `runs/<id>/summary.json`, `index/runs.csv`, every file under `grids/` and
   `contract/` (`contract/retired/` included), and
   `testsets/s<stream>/sha256.json`. On 12-04 the real store's set was 21
   files, 213,317 bytes, 10 runs, tree 41899b57 (the dry run in job
   31707331, under an audit hook that raised at any write or child
-  process). The store has no `grids/` yet.
-- A symlink anywhere the copy set reaches (a run directory, a listed file,
-  anything under grids/ or contract/) stops the sync and names it, and so do
-  an array or checkpoint suffix, a suffix not on the text list, a NUL byte,
-  a file over 8 MiB and a set over 256 MiB. A refused sync commits nothing.
-  The walk opens every directory and file against its parent's descriptor
-  with `O_NOFOLLOW`, so a symlink is refused at the open too, and it opens
-  only `manifest.json` and `summary.json` in a run directory, never `log`.
-  It leaves out, and lists, the store's half-written temp files
+  process). The store has no `grids/` yet. `capacity/` stays out (738 JSON
+  files, 8.2 MB, the largest 21 KB, on 12-05); whether to copy it is Jack's
+  call at R2 (a proposed §0.4 row).
+- A symlink anywhere the copy set reaches (a top-level directory such as
+  grids/ or runs/, a run directory, a listed file, anything under grids/ or
+  contract/) stops the sync and names it, and so do a listed name that is
+  not a regular file (a directory called manifest.json), an array or
+  checkpoint suffix, a suffix not on the text list, a NUL byte, a file over
+  8 MiB and a set over 256 MiB. The walk adds up the bytes as it reads, so it
+  stops at the file that passes the total cap and opens nothing after it. A
+  file of exactly a cap passes. A refused sync commits nothing. The walk
+  opens every directory and file against its parent's descriptor with
+  `O_NOFOLLOW`, so a symlink is refused at the open too, and it opens only
+  `manifest.json` and `summary.json` in a run directory, never `log`. It
+  leaves out, and lists, the store's half-written temp files
   (`.<name>.<...>.tmp`) and entries of runs/ that are not directories.
 - The repository is bare, at `paths.results_repo_dir()`: beside the store
   and named after it, so the real one is
   `/orcd/pool/003/jackking/cls_runs/paper_memory_results.git` and a scratch
   store under PM_ROOT gets its own. Its config records the store it copies
   (`pmresultssync.store`), and the sync refuses a repository made for
-  another store, one that is not bare, and one inside a git checkout.
-- No git call can touch a checkout: `_git` is the module's only subprocess
-  call, every call has `--git-dir=<the results repository>`, runs inside it,
-  and drops the caller's `GIT_*` variables except the ssh ones. Nothing uses
-  an index or a work tree. Python hashes every blob and tree in git's
-  format, `git hash-object -w` writes the objects the repository lacks, and
-  the sync stops if git's hash of any object differs from Python's. `git
-  commit-tree` makes the commit and `git update-ref <new> <old>` moves the
-  branch only if no one moved it meanwhile. Commits carry a fixed identity,
-  `pm results-sync <pm-results-sync@invalid>`.
+  another store, one that is not bare, one with sha256 object names, and
+  one inside a git checkout. `_create` makes it under
+  `.<name>.<host>.<pid>.init` (mkdir, `git init --bare --template=`, the
+  config) and renames it into place. A failure removes that directory; a
+  kill leaves it, and every later sync lists it in its record and on stderr
+  (`leftovers`) and never removes it. When two first syncs race, the loser
+  removes its own directory and uses the winner's repository.
+- Git reads no config but the results repository's own. Every call runs
+  with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` (so neither
+  /etc/gitconfig, ~/.gitconfig nor `$XDG_CONFIG_HOME/git/config` applies:
+  no `insteadOf` or `pushInsteadOf` rewrite, hook path, init template,
+  object format or signing rule), with `-c core.hooksPath=/dev/null` (no
+  hook runs, from the repository's hooks/ or any configured path), and
+  without the caller's `GIT_*` variables except `GIT_SSH`,
+  `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT` and `GIT_ASKPASS` (so neither the
+  caller's checkout nor `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
+  reaches git). The repository is made with an empty template, so it holds
+  no hook. The ssh push needs nothing from git config: Jack's ~/.gitconfig
+  holds only `credential.helper = store` (for https, which the allow-list
+  refuses), there is no /etc/gitconfig, no XDG config and no
+  ~/.ssh/config, and job 31717852 on node1614 ran `git ls-remote` of the
+  origin through `results_sync._git` itself, with that environment, and saw
+  126 refs, none of them `paper-memory-results`.
+- No git call can touch a checkout or run in the caller's directory: `_git`
+  is the module's only git call, every call names with `--git-dir` the
+  directory it works on and runs inside it (the results repository, its
+  temporary name in `_create`, or a local remote for the bareness check).
+  Nothing uses an index or a work tree. Python hashes every blob and tree
+  in git's format, `git hash-object -w` writes the objects the repository
+  lacks, and the sync stops if git's hash of any object differs from
+  Python's. `git commit-tree` makes the commit and `git update-ref <new>
+  <old>` moves the branch only if no one moved it meanwhile. A lock file
+  `refs/heads/paper-memory-results.lock` left by a killed sync stops the
+  move, and the error names it and says to check that no sync runs before
+  removing it by hand; the sync never removes it. Commits carry a fixed
+  identity, `pm results-sync <pm-results-sync@invalid>`.
 - The branch is an orphan: the first commit has no parent and every tree
   holds only `results/`. The same paths and bytes give the same tree in any
   repository (every file at mode 100644).
 - The push is `git push --porcelain <remote>
   refs/heads/paper-memory-results:refs/heads/paper-memory-results`, never
-  forced. No function takes a ref name; `_checked_refspec` refuses any other
-  refspec, a `+`, and main or master, before the sync writes anything. A
-  rejected push leaves the local commit, writes a record with `pushed`
-  false and exits 1; the next sync tries again and nothing ever forces.
-  Every sync pushes the branch tip, so one killed between its commit and its
-  push is finished by the next. The remote is `PM_RESULTS_REMOTE` or the
-  origin, and the origin takes only the real store's files
-  (`cls_paths.DEFAULT_RUNS_ROOT/paper_memory`); a local remote must be a
-  bare repository.
+  forced. No function takes a ref name; `_checked_refspec` refuses main or
+  master, any refspec other than that one, and a REF the refspec does not
+  push, before the sync writes anything. A rejected push is not tried again,
+  leaves the local commit, writes a record with `pushed` false and exits 1;
+  the next sync tries again and nothing ever forces. Every sync pushes the
+  branch tip, so one killed between its commit and its push is finished by
+  the next.
+- The remote is `PM_RESULTS_REMOTE` or the origin, and `remote_url` passes
+  only two kinds. The origin, character for character
+  (`git@github.com:JGKing88/complementary-learning-systems.git`), only from
+  the real store (`cls_paths.DEFAULT_RUNS_ROOT/paper_memory`) and never
+  while `PYTEST_CURRENT_TEST` is set (a test's child process inherits it).
+  Or the absolute path of an existing bare repository, from any store; the
+  push gets the path with its symlinks resolved. Everything else is refused
+  before any write: another spelling of the origin, https, another host, a
+  `file://` URL, a relative path (`./x`, `x.git`, `../x`), `~/x`, and an
+  alias such as `gh:` that a config could expand.
 - Each sync but a dry run writes one record,
   `status/results_sync/sync_<UTC>_<pid>.json`, by atomic rename: time,
   outcome, commit, parent, tree, files, bytes, runs, the index's sha256,
-  pushed and git's answer. A refused or failed sync gets one too, with the
-  error. Nothing else in the store is written.
+  pushed, git's answer and the leftovers. A refused or failed sync gets one
+  too, with the error. A record that cannot be written is never left half
+  written, and the sync then fails saying so. Nothing else in the store is
+  written.
 - Speed (job 31707331): a synthetic store of 2,600 runs (5,211 files,
   47.7 MB) took 46.9 s for its first sync into a new repository, one object
   per `hash-object` call; after one summary changed, 1.7 s; with no change,
-  0.6 s. The real store's first sync took 0.3 s.
-- Scheduling is not built. A compute node reaches the origin: job 31705499
-  on node1609 (mit_normal) ran `git ls-remote` of the origin over ssh in
-  batch mode and saw 121 refs, none of them `paper-memory-results`. Nodes of
-  pi_fiete and ou_bcs_normal, where the watchdog chain runs, were not
-  tested. The command needs no `.git` in the code tree, so it runs from a
-  snapshot.
+  0.6 s. The real store's first sync took 0.3 s. The reviewer measured
+  13.0 s for a first sync of 2,600 runs.
+
+**The nightly chain.** `pm results-sync --start` submits the first job of a
+chain; each job submits the next and then syncs.
+- A link is a job named `pm-results-sync` on mit_normal: 1 CPU, 2 GB,
+  `--time=00:10:00`, `--no-requeue`, log
+  `cls_runs/logs/pm_results_sync_<job>.out`, `--begin` at the next 06:00 UTC
+  (01:00 EST, 02:00 EDT), given in local time as sbatch reads it. It runs
+  `env -u PM_ROOT -u CLS_RUNS -u PM_RESULTS_REMOTE scripts/pm results-sync
+  --chain` from a code snapshot (`scripts/snapshot_code.sh`, which records
+  GIT_COMMIT), through the launcher's `job_script`, which exports neither
+  variable. So a link copies the real store to the origin whatever the
+  submitting shell had.
+- `--chain` submits the successor from the same snapshot
+  (`launcher.REPO_ROOT`, the snapshot the job runs from, as in the
+  watchdog's chain) before it syncs, so a failed sync does not end the chain
+  and a failed submission does not stop the sync; either makes the exit
+  status 1, and a failed submission prints `NO SUCCESSOR`. Only a job named
+  `pm-results-sync` submits one: `--chain` run by hand, or inside an
+  interactive job, only syncs.
+- No link is submitted while another `pm-results-sync` job of this user
+  is pending (`squeue -u $USER`, the name matched exactly, so
+  `pm-results-sync-old` does not count). The first link is also refused
+  while one is running, and when squeue does not answer. A successor whose
+  squeue check gets no answer in 3 tries, 20 s apart, is submitted anyway:
+  a lost link ends the chain, while a duplicate chain ends at its next link,
+  which finds the other chain's successor pending.
+- `--start` makes a snapshot (`pm-results-sync-<stamp>`) unless
+  `--snapshot DIR` names one. `--start --dry-run` makes none, prints the
+  sbatch line and the job script, and submits nothing.
+  `scancel --name=pm-results-sync -u $USER` stops the chain: it cancels the
+  running link and its pending successor.
+- A link whose 10 minutes overlap the maintenance window (12-15 00:00 to
+  21:00) stays pending until the window ends and then runs; its successor
+  begins at the next 06:00 UTC. A link that waits past the next 06:00 UTC
+  makes the next two links run close together; the second finds the tree
+  unchanged and commits nothing.
 
 **Tests.** `tests/test_b20_results_sync.py`, every one on conftest's scratch
 store with a bare repository in tmp_path as the remote. Its autouse fixture
 fails a test at any git call that names GitHub or the origin before git
 runs, points HOME at tmp_path and sets `GIT_SSH_COMMAND=false`, so a broken
-guard cannot reach GitHub. The acceptance list, test by test:
+guard cannot reach GitHub. The chain's tests put a fake sbatch and squeue
+first on PATH, and `launcher.slurm_run` runs only programs from the fake's
+directory (any other fails the test). The acceptance list, test by test:
 - exactly the listed set, with the symlinks, arrays and files outside the
   list left out: `test_copies_exactly_the_listed_set` (paths spelled out,
-  every blob compared with the file), and the twelve cases of
-  `test_guards_refuse_by_name_and_commit_nothing`;
+  every blob compared with the file), the twelve cases of
+  `test_guards_refuse_by_name_and_commit_nothing`, the five of
+  `test_a_top_level_directory_that_is_a_symlink_is_refused` and the four of
+  `test_a_listed_name_that_is_a_directory_is_refused_not_skipped`;
 - no commit for no change, one commit touching only the changed summary:
   `test_no_change_no_commit_then_one_commit_for_a_changed_summary`;
 - the same tree from two fresh repositories, and the same as `git add` of
@@ -4896,66 +4975,132 @@ guard cannot reach GitHub. The acceptance list, test by test:
 - an oversized file refused by name with nothing committed:
   `test_oversized_file_is_refused_by_name`,
   `test_total_cap_is_refused_naming_the_file_that_passes_it`,
+  `test_the_caps_admit_exactly_the_cap`,
+  `test_the_total_cap_stops_the_walk_before_it_reads_further`,
   `test_cli_refuses_a_file_over_the_real_cap` (8 MiB plus one byte);
-- non-fast-forward refused without force, remote unchanged:
+- non-fast-forward refused without force, tried once, remote unchanged:
   `test_non_fast_forward_is_refused_without_force`,
   `test_a_branch_someone_else_made_first_is_not_overwritten`;
 - no other ref through the interface: `test_no_function_takes_a_ref_name`,
   `test_the_push_uses_only_the_fixed_refspec` (the one push argv), and the
-  six cases of `test_any_other_ref_is_refused_before_any_write` (BRANCH,
+  seven cases of `test_any_other_ref_is_refused_before_any_write` (BRANCH,
   REFSPEC or REF patched to main, master, another name or a `+`);
+- the remote allow-list: `test_a_scratch_store_never_pushes_to_the_origin`,
+  the eleven cases of `test_a_remote_that_is_not_an_absolute_path_is_refused`,
+  `test_a_local_remote_must_be_a_bare_repository`,
+  `test_a_local_remote_is_pushed_by_its_resolved_path`,
+  `test_the_real_store_pushes_to_the_origin_or_a_local_bare_path_only`,
+  `test_the_origin_is_refused_in_a_child_of_a_test` (a child process with
+  nothing patched, which takes the scratch store for the real one: refused
+  with PYTEST_CURRENT_TEST, the origin's URL without it);
+- git config, hooks and the environment: the six cases of
+  `test_git_config_from_home_xdg_or_the_environment_is_ignored` (a hostile
+  config in ~/.gitconfig, in `$XDG_CONFIG_HOME/git/config` and in
+  `GIT_CONFIG_COUNT` plus `GIT_CONFIG_PARAMETERS`, each with hooksPath, a
+  `pushInsteadOf` or an `insteadOf` rewrite of the remote, push and commit
+  signing, an init template and the sha256 format; the test first checks
+  that plain git reads it), `test_a_hook_in_the_results_repository_never_runs`,
+  `test_git_env_drops_the_callers_git_and_config_and_never_prompts`,
+  `test_git_never_runs_in_the_callers_directory` (a deleted cwd, in which
+  plain git cannot start);
 - the caller's checkout byte for byte: `test_the_calling_checkout_is_untouched`
   (a repository with a staged change, an unstaged one, an untracked file and
   a stash, the sync run from inside it with GIT_DIR, GIT_WORK_TREE,
   GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY and GIT_COMMON_DIR pointing at it;
   every file under it compared, then status and stash list);
-- killed between commit and push: `test_a_sync_killed_before_its_push_is_finished_by_the_next`
+- kills: `test_a_sync_killed_before_its_push_is_finished_by_the_next`
   (a child process SIGKILLed at `_push` and at `update_ref`; no record, no
-  temp file, the next sync pushes one commit);
+  temp file, the next sync pushes one commit),
+  `test_a_sync_killed_while_it_makes_the_repository_leaves_none`,
+  `test_a_failed_create_removes_its_own_temporary_directory`,
+  `test_two_first_syncs_end_with_one_repository_and_no_leftover`,
+  `test_a_leftover_with_this_host_and_pid_is_named_not_reused`,
+  `test_a_stale_lock_is_named_and_left_in_place`;
+- records: `test_the_record_says_what_happened`,
+  `test_a_record_is_whole_or_absent` (os.replace fails: no record, no temp
+  file, the sync says so);
 - a dry run writes nothing: `test_dry_run_writes_nothing_anywhere` (every
   file under tmp_path compared, TMPDIR empty, an audit hook on this
   process's writes, and its child processes only `git rev-parse` and `git
-  config --get`), with and without a repository.
+  config --get`), with and without a repository, and
+  `test_a_refused_dry_run_writes_no_record`;
+- the chain: `test_a_link_begins_at_the_next_0600_utc_in_local_time`,
+  `test_start_dry_run_prints_the_sbatch_line_and_submits_nothing`,
+  `test_start_submits_the_first_link_from_the_snapshot`,
+  `test_start_refuses_a_directory_that_is_not_a_snapshot`,
+  `test_a_link_submits_its_successor_before_it_syncs` (the fake sbatch has
+  been called once when the sync starts),
+  `test_a_failed_sync_still_leaves_a_successor`,
+  `test_a_failed_submission_does_not_stop_the_sync`, the four cases of
+  `test_a_pending_link_blocks_another`,
+  `test_squeue_down_refuses_the_start_but_not_a_successor`,
+  `test_chain_outside_the_chains_job_submits_nothing`,
+  `test_chain_options_that_do_not_go_together`.
 
-**Mutants.** `smoke/pm_build/B20/tools/mutants.py` reverts one guard at a
-time in a scratch copy of a snapshot and runs the B20 tests. On d52f2e8
-(job 31707738, `smoke/pm_build/B20/mutants_31707738.out`) all 28 were
-caught, and the restored file passes. They cover the symlink check, the
-walk following links, `O_NOFOLLOW` alone (`test_the_open_itself_refuses_a_symlink`),
-the suffix and NUL checks, both caps, the `GIT_*` scrub, the refspec check
-and its place before any write, a forced push, a commit for an unchanged
-tree, update-ref without the old value, the origin guard, the bare-remote
-and checkout and store-identity checks, git's hash compared with Python's,
-a dry run that creates the repository, the copy set widened or narrowed,
-temp files, git's tree order, the run count, a rejected push counted as
-pushed, the tree prefix, and both read-error paths. On 068e982 the first
-26 were all caught too (job 31707328).
+**Mutants.** `smoke/pm_build/B20/tools/mutants_r2.py` reverts one guard at
+a time in a scratch copy of a snapshot and runs the B20 tests: round 1's 28
+re-anchored on the round 2 code (M), the reviewer's 14 survivors written as
+reverts of the round 2 fixes (R), and 20 for round 2's code (N). On
+f0317f8 (snapshot `cls_runs/code/pm-build-B20-f0317f8`) all 62 were
+caught and the restored file passes: M 28 of 28 (job 31718936), R 14 of 14
+(31718937), N 20 of 20 (31718938), each in
+`smoke/pm_build/B20/mutants_r2_<job>.out` with the test that caught it.
+The R reverts and the tests that catch them: R02 `GIT_CONFIG_*` kept
+(the env case of the hostile-config test), R04 git in the caller's cwd
+(the deleted-cwd test), R05 a refused dry run writes a record, R06 a
+relative remote taken and pushed as given, R07 no REF:REF comparison (the
+REF-only case), R08 caps at `>=`, R09 the repository made in place (the
+kill inside `_create`), R15 a top-level symlink followed, R16 a listed
+directory skipped, R18 a rejected push retried, R22 no sha1 check (a sha256
+repository), R23 the record written in place (os.replace fails), R26 no
+`GIT_TERMINAL_PROMPT=0` (the `_git_env` test), R31 a non-absolute remote
+passed through unchecked. The N mutants: the successor after the sync, no
+pending check, a loose name match, PM_ROOT kept in the link, a directory
+that is not a snapshot, `--begin` in UTC wall time, the global config read,
+hooks not switched off, git's default template, the origin under pytest,
+the failed-create cleanup, leftovers unreported, the lock unnamed, the
+first link submitted while one runs, the total cap checked after the walk,
+the lost race failing, no successor when squeue is down, a successor
+refused while another link runs, a failed record write escaping as a bare
+OSError, and a local remote not resolved.
+
+Untested: `GIT_CONFIG_NOSYSTEM` (the nodes have no /etc/gitconfig, and the
+scrub removes `GIT_CONFIG_SYSTEM`, so no test can plant a system config),
+and `--start` without `--snapshot` outside a dry run (it makes a real
+snapshot under cls_runs/code; the tests replace `launcher.snapshot` with a
+failure).
 
 **Jobs, all on mit_normal or mit_preemptable with PM_ROOT and CLS_RUNS on
-scratch.** At d52f2e8, job 31707737 (from the git checkout): the
-paper_memory CPU suite (`-m "not slow"`) 1,502 passed, 6 skipped, 1
-xfailed, exit 0 (pytest.ini's `-q` plus the command's `-q` hide the
-summary line, so the counts come from the progress marks); the B20 file
-alone has 55 tests. `hopfield_nav/tests/test_layering.py`: 29 passed and
-the four failures this file lists as failing on main
-(`test_no_upward_imports_at_module_scope`,
+scratch.** At f0317f8, job 31718944 (from the snapshot
+`cls_runs/code/pm-build-B20-f0317f8`): the paper_memory CPU suite (`-m "not
+slow"`) 1,587 passed, 7 skipped, 1 xfailed, exit 0 (counted from the
+progress marks, as pytest.ini's `-q` plus the command's hide the summary
+line). The B20 file alone has 121 tests: job 31718447, 121 passed in 8.2 s.
+`hopfield_nav/tests/test_layering.py`: 29 passed and the four failures it
+has on main (`test_no_upward_imports_at_module_scope`,
 `test_deferred_upward_imports_are_declared`,
 `test_no_cross_module_private_imports`, `test_no_hardcoded_output_dirs`);
-none of their hits names a file this build touched. Earlier: 31706700 and
-31707202 (the B20 file, 50 and 53 passed), 31707331 (the smoke,
-`smoke/pm_build/B20/tools/real_smoke.py`), 31705499 (the ls-remote
+none of their hits names a file this build touched. Job 31717852 is the
+ls-remote check above. Job 31717738 printed nothing for 5 minutes and was
+cancelled; its rerun with `-v` (31718268) showed why a test failed: the
+deleted-cwd test's own `tip()` ran git in the deleted directory. That test
+now restores the cwd before it asserts. Round 1's jobs: 31707737 (the suite
+at d52f2e8), 31707738 and 31707328 (mutants), 31707331 (the smoke,
+`smoke/pm_build/B20/tools/real_smoke.py`), 31705499 (the first ls-remote
 check).
 
 **What the reviewer should check.**
 1. The copy set against runbook §6: `EXPECTED` in the test file and
-   `collect()`. The decisions it makes are in the report as §0.4 rows
-   (contract/retired/ copied, provenance.json not, a refusal rather than a
-   skip).
-2. That `_git` is the only subprocess call and that every git argv starts
-   with `--git-dir`.
+   `collect()`. The decisions it makes are in the report as §0.4 rows.
+2. `_git_env` and `_git`: `_git` is the only git call, every argv starts
+   `git -c core.hooksPath=/dev/null --git-dir=`, and the environment has
+   `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
 3. `_checked_refspec` and `_push`: the push argv is fixed and has no force.
-4. `remote_url`: the origin only for the real store.
-5. That the store sees only the records (`test_only_the_record_is_written_in_the_store`).
+4. `remote_url`: the allow-list of two kinds.
+5. `submit_chain` and `run_chain` against the watchdog's
+   `submit_watchdog` and `run_loop`: the successor first, the pending
+   check, the snapshot, PM_ROOT unset.
+6. That the store sees only the records (`test_only_the_record_is_written_in_the_store`).
 
 ## Where code runs
 
