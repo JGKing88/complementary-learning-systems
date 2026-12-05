@@ -350,8 +350,60 @@ def canonical_json(obj: Any) -> str:
                       ensure_ascii=True, allow_nan=False)
 
 
+# Config fields a trainer gained after runs were planned, each with the
+# default an older config means by leaving it out (round 18 item 9): a
+# dotted key, as ``flatten`` writes it, to a value that is not a mapping.
+# ``config_hash`` drops a registered key whose value is its default, and
+# ``config_changes`` reads an absent registered key as its default, so a
+# config built by newer code (the field at its default) is the run an older
+# manifest (the field absent) planned. A registered key with any other
+# value hashes and compares as before. Register a field here in the commit
+# that adds it to TrainConfig.
+ADDED_CONFIG_FIELDS: dict[str, Any] = {}
+
+
+def _added_default(key: str) -> Any:
+    """The registered default of ``key`` (ADDED_CONFIG_FIELDS); StoreError
+    for a mapping, which ``flatten`` would split into other keys."""
+    d = ADDED_CONFIG_FIELDS[key]
+    if isinstance(d, Mapping):
+        raise StoreError(f"ADDED_CONFIG_FIELDS[{key!r}] is a mapping; register its leaves")
+    return d
+
+
+def _without_added_defaults(config: Any) -> Any:
+    """``config`` without the registered added fields (ADDED_CONFIG_FIELDS)
+    that hold their default; the object itself when none is registered or it
+    is not a mapping. Nested mappings on a dropped key's path are copied, so
+    ``config`` is never changed."""
+    if not ADDED_CONFIG_FIELDS:
+        return config
+    obj = dataclasses.asdict(config) if (dataclasses.is_dataclass(config)
+                                         and not isinstance(config, type)) else config
+    if not isinstance(obj, Mapping):
+        return config
+    out = dict(obj)
+    for key in ADDED_CONFIG_FIELDS:
+        default = _added_default(key)
+        *path, leaf = key.split(".")
+        node = out
+        for part in path:
+            if not isinstance(node.get(part), Mapping):
+                node = None
+                break
+            node[part] = dict(node[part])
+            node = node[part]
+        if (node is not None and leaf in node
+                and canonical_json(node[leaf]) == canonical_json(default)):
+            del node[leaf]
+    return out
+
+
 def config_hash(config: Any) -> str:
-    return hashlib.sha256(canonical_json(config).encode()).hexdigest()
+    """The sha256 of ``config``'s canonical JSON, without the added fields
+    that hold their registered default (ADDED_CONFIG_FIELDS)."""
+    return hashlib.sha256(
+        canonical_json(_without_added_defaults(config)).encode()).hexdigest()
 
 
 def file_sha256(path: Path) -> str:
@@ -4293,7 +4345,9 @@ def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) ->
     """The dotted keys where ``actual`` is not ``planned``, leaving out
     SEGMENT_FIELDS, and a DERIVED_FIELDS key whose value is the one
     ``derived`` (the manifest's record from the first link) holds; [] if the
-    two are the same run's config."""
+    two are the same run's config. A registered added field
+    (ADDED_CONFIG_FIELDS) absent on one side reads as its default there, so
+    an older config and a newer one that holds the default do not differ."""
     a, b = _flatten(planned), _flatten(actual)
     out = []
     for k in sorted(set(a) | set(b)):
@@ -4302,6 +4356,10 @@ def config_changes(planned: Any, actual: Any, derived: Mapping | None = None) ->
         if (k in DERIVED_FIELDS and derived is not None and k in b and k in derived
                 and canonical_json(b[k]) == canonical_json(derived[k])):
             continue
+        if k in ADDED_CONFIG_FIELDS and (k not in a or k not in b):
+            d = _added_default(k)
+            if canonical_json(a.get(k, d)) == canonical_json(b.get(k, d)):
+                continue
         if k not in a or k not in b:
             out.append(f"{k} ({'absent' if k not in a else repr(a[k])} -> "
                        f"{'absent' if k not in b else repr(b[k])})")

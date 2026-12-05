@@ -2,6 +2,7 @@
 the index and the loader."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -6908,6 +6909,94 @@ def test_a_counted_request_waits_while_the_hooks_count_is_unknown(monkeypatch, t
     assert again.finish_requested() is None
     again.beat(50, 5000)
     assert again.finish_requested() == req
+
+
+# ---------------------------------------------------------------------------
+# Round 18 item 9: config fields added after runs were planned
+# ---------------------------------------------------------------------------
+
+def test_an_added_field_at_its_default_is_the_run_an_older_config_planned(monkeypatch,
+                                                                          tmp_path):
+    """Round 18 item 9 (the B17 review's blocker B1): a registered added
+    field (ADDED_CONFIG_FIELDS, here a fake top-level one and a fake nested
+    one) absent from an older manifest's config and at its default in a
+    config newer code builds: the two hash the same, config_changes finds no
+    change, a re-plan with the newer config is the same run, and the hook's
+    start takes it. With an empty registry the hash is the sha256 of the
+    canonical JSON, as before round 18."""
+    old = {"anything": 1, "save_dir": str(tmp_path / "save"), "agent": {"hidden": 16}}
+    empty = store.config_hash(old)
+    assert empty == hashlib.sha256(store.canonical_json(old).encode()).hexdigest()
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta_knob", "")
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "agent.meta_flag", False)
+    new = {**old, "meta_knob": "", "agent": {"hidden": 16, "meta_flag": False}}
+    snapshot = json.dumps(new, sort_keys=True)
+    assert store.config_hash(old) == store.config_hash(new) == empty
+    assert json.dumps(new, sort_keys=True) == snapshot          # the config is not changed
+    assert store.config_changes(old, new) == store.config_changes(new, old) == []
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": old})
+    assert store.read_manifest(rid)["config_hash"] == empty
+    store.plan_run(rid, "smoke", {"config": new})               # the same run: no error
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    hook = store.TrainingHook(store.run_path(rid))
+    hook.start(new)
+    hook.heartbeat.stop_thread()
+    m = store.read_manifest(rid)
+    assert (m["status"], m["config_hash"]) == ("running", empty)
+
+
+def test_an_added_field_off_its_default_or_unregistered_is_a_different_config(
+        monkeypatch, tmp_path):
+    """Round 18 item 9: a registered added field with a value other than its
+    default stays in the hash and shows as a change (absent on the older
+    side), so a meta run's settings are part of its run; a new field that is
+    not registered still shows as a change; the hook's start refuses both
+    on an older plan. A registered default that is a mapping is refused,
+    since flatten would split it into other keys."""
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta_knob", "")
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "agent.meta_flag", False)
+    old = {"anything": 1, "agent": {"hidden": 16}}
+    for new, change in (({**old, "meta_knob": "inner.yaml"}, "meta_knob (absent -> 'inner.yaml')"),
+                        ({**old, "agent": {"hidden": 16, "meta_flag": True}},
+                         "agent.meta_flag (absent -> True)"),
+                        ({**old, "other_knob": ""}, "other_knob (absent -> '')")):
+        assert store.config_hash(new) != store.config_hash(old), new
+        assert store.config_changes(old, new) == [change]
+    assert store.config_changes({**old, "meta_knob": "a"}, {**old, "meta_knob": ""}) == [
+        "meta_knob ('a' -> '')"]
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": old})
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    with pytest.raises(store.StoreError, match=re.escape(
+            "the run's config differs from the planned one") + ".*" +
+            re.escape("meta_knob (absent -> 'inner.yaml')")):
+        store.TrainingHook(store.run_path(rid)).start({**old, "meta_knob": "inner.yaml"})
+    with pytest.raises(store.StoreError, match="exists with config hash"):
+        store.plan_run(rid, "smoke", {"config": {**old, "other_knob": ""}})
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "agent", {"meta_flag": False})
+    with pytest.raises(store.StoreError, match="is a mapping; register its leaves"):
+        store.config_hash(old)
+
+
+def test_every_registered_added_field_has_the_trainers_default():
+    """Round 18 item 9: a registered added field that TrainConfig has must
+    be registered with TrainConfig's default, the value its trainer writes
+    when nobody sets it (and the one contract.check fills in for an absent
+    key); otherwise an older config would read as a different run than the
+    one newer code builds by default. The registry is empty until B17
+    registers its fields."""
+    from dataclasses import asdict
+
+    from hopfield_nav.config import TrainConfig
+
+    defaults = store.flatten(asdict(TrainConfig()))
+    for key, default in store.ADDED_CONFIG_FIELDS.items():
+        assert not isinstance(default, dict), key
+        if key in defaults:
+            assert store.canonical_json(default) == store.canonical_json(defaults[key]), key
 
 
 def test_a_writable_complete_run_is_a_warning_not_a_refusal(capsys):
