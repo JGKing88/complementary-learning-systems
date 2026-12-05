@@ -38,7 +38,9 @@ file, or the committed tranche file of the same name, has a non-empty hold:
 they print the text and the file and write nothing (no lock, plan, queue
 file, store copy, snapshot or batch record). The committed file counts
 because ``pm launch NAME`` reads the store's copy from pm plan, which a hold
-added after planning does not reach. Nothing else reads a tranche's YAML: the
+added after planning does not reach. ``pm plan --rerun RUN`` refuses a run
+of a held tranche too (B7 round 19b), and pm finish names no pm launch while
+the run's tranche is held. Nothing else reads a tranche's YAML: the
 watchdog, workers and links work from the store's run records and batch
 records, so they go on with runs launched before the hold.
 
@@ -160,11 +162,13 @@ run's current attempt had reached by its heartbeat
 boundary at or past that count (B4/B5 round 17): a running trainer at its
 next one, a link that resumes at its start if its resume point is there
 already and otherwise after it trains back to the count. It is refused for
-the contract kinds that pin their stop, for a run whose code predates the
-counted request (``FINISH_SINCE``): a plain scancel of its live link is that
-run's way to end with testable step targets, and for a failed or killed run
-with no resume point: it runs again only after `pm plan --rerun`, and that
-start out of planned removes the request. A running training with no resume
+the contract kinds that pin their stop, for a run whose code predates B4/B5
+round 18's counted request (``FINISH_SINCE``): a plain scancel of its live
+link is that run's way to end with testable step targets, for a failed or
+killed run with no resume point: it runs again only after `pm plan
+--rerun`, and that start out of planned removes the request, and for a run
+with a person's stop and no resume point, which no link can take on (B7
+round 19b). A running training with no resume
 point keeps the request through a link that takes it over from update 0,
 which trains back to the request's count before it ends the run. A finish
 is never a stop: no stop record, a ``finish_requested`` chain event, and the
@@ -871,32 +875,70 @@ def tranche_hold(t: Mapping, path: str | os.PathLike) -> str | None:
     return " ".join(h.split()) or None
 
 
-def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
-    """LaunchError when the tranche ``t``, read from ``path``, is held: its
-    file has a non-empty ``hold``, or the committed file of the same tranche
-    name (COMMITTED_TRANCHES/<name>.yaml) has one. pm plan and pm launch call
-    this before they take their lock, so a held tranche writes nothing."""
+def _tranche_for_hold(p: Path, name: str, what: str) -> dict:
+    """The tranche file ``p`` (``what``: "committed file", say) read for its
+    hold; LaunchError, saying the hold is unknown, when it cannot be read."""
     import yaml
 
+    try:
+        return load_tranche(p)[0]
+    except (LaunchError, OSError, yaml.YAMLError) as exc:
+        raise LaunchError(
+            f"tranche {name}: its {what} {p} cannot be read ({' '.join(str(exc).split())}), "
+            "so whether it holds the tranche is unknown; nothing written") from None
+
+
+def held_by(path: str | os.PathLike, t: Mapping) -> tuple[Path, str] | None:
+    """The hold on tranche ``t``, read from ``path``: (the file, its hold's
+    text) when that file or the committed file of the same tranche name
+    (COMMITTED_TRANCHES/<name>.yaml) has a non-empty ``hold``, else None.
+    LaunchError when a hold is not text or the committed file cannot be
+    read."""
     files = [(Path(path), t)]
     name = t.get("tranche")
     if isinstance(name, str) and _NAME_RE.match(name):
         c = COMMITTED_TRANCHES / f"{name}.yaml"
         if c.exists() and c.resolve() != Path(path).resolve():
-            try:
-                files.append((c, load_tranche(c)[0]))
-            except (LaunchError, OSError, yaml.YAMLError) as exc:
-                raise LaunchError(
-                    f"tranche {name}: its committed file {c} cannot be read "
-                    f"({' '.join(str(exc).split())}), so whether it holds the tranche is "
-                    "unknown; nothing written") from None
+            files.append((c, _tranche_for_hold(c, name, "committed file")))
     for p, tt in files:
         text = tranche_hold(tt, p)
         if text is not None:
-            raise LaunchError(
-                f'tranche {name} is held: {p} says "{text}"; nothing written (no plan, '
-                "no queue file, no snapshot). pm plan and pm launch refuse a tranche "
-                "while its file or its committed file has a hold")
+            return p, text
+    return None
+
+
+def _held_message(name: Any, where: Path, text: str) -> str:
+    return (f'tranche {name} is held: {where} says "{text}"; nothing written (no plan, no '
+            "queue file, no snapshot). pm plan, pm plan --rerun and pm launch refuse a "
+            "tranche while its file or its committed file has a hold")
+
+
+def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
+    """LaunchError when the tranche ``t``, read from ``path``, is held
+    (``held_by``). pm plan and pm launch call this before they take their
+    lock, so a held tranche writes nothing."""
+    h = held_by(path, t)
+    if h is not None:
+        raise LaunchError(_held_message(t.get("tranche"), *h))
+
+
+def run_hold(run_id: str) -> tuple[str, Path, str] | None:
+    """The hold on the tranche of run ``run_id`` (``run_tranche``): (its
+    name, the file, the hold's text), read from the store's copy of the
+    tranche (pm plan's queue/tranches/NAME.yaml) and the committed file of
+    its name (``held_by``), or from the committed file alone when the store
+    has no copy; None when neither holds it or no record names the
+    tranche. LaunchError as ``held_by``, and when the store's copy cannot be
+    read."""
+    name = run_tranche(run_id)
+    if name is None or not _NAME_RE.match(name):
+        return None
+    for p, what in ((tranches_dir() / f"{name}.yaml", "planned copy"),
+                    (COMMITTED_TRANCHES / f"{name}.yaml", "committed file")):
+        if p.exists():
+            h = held_by(p, _tranche_for_hold(p, name, what))
+            return None if h is None else (name, *h)
+    return None
 
 
 def expand(t: Mapping) -> list[RunSpec]:
@@ -1513,13 +1555,22 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
     limit (B4/B5 round 11). A plan that retires checkpoints protocol runs
     read (a fresh plan, or a training planned again with no resume point)
     is refused with the list of those runs unless ``supersede_dependents``
-    (`--supersede-dependents`), the person's acknowledgment."""
+    (`--supersede-dependents`), the person's acknowledgment.
+
+    A run whose tranche is held (``run_hold``) is refused, with nothing
+    changed, as pm plan and pm launch refuse the tranche (B7 round 19b)."""
     if not reason or not reason.strip():
         raise LaunchError("a rerun needs a reason (runbook §7.3: reruns are logged)")
     if not store.manifest_path(run_id).exists():
         raise LaunchError(f"{run_id} is not in the store; a rerun plans again a run that was "
                           "planned (pm plan its tranche to plan it)")
     m = store.read_manifest(run_id)
+    # B7 round 19b item 4: a held tranche's run is not planned again, as pm
+    # plan and pm launch refuse the tranche: a protocol run would go back to
+    # todo/, where a worker launched before the hold claims it.
+    h = run_hold(run_id)
+    if h is not None:
+        raise LaunchError(_held_message(*h))
     training = store.shape_of(m) == "training"
     if fresh and not training:
         raise LaunchError(f"{run_id} is a protocol run; --fresh starts a training over from "
@@ -2440,8 +2491,9 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
         return None
     job = sbatch(args, script)
     # B7 round 19 item 1: the event names the caller's own cancel whenever
-    # one is passed. State None: item 11 did not need it (sacct failed or
-    # timed out, the link started, or --resume or a chain submits).
+    # one is passed. State None: the unstarted-link check (B7 round 17 item
+    # 11, ``unstarted_link`` above) did not need it (sacct failed or timed
+    # out, the link started, or --resume or a chain submits).
     own = None if own_cancel is None else (
         {"job": passed[0], "state": passed[1]} if passed else
         {"job": str(own_cancel), "state": None})
@@ -3072,22 +3124,29 @@ def end_stopped(run_id: str, stop: Mapping, *, sent: bool = False,
 
 
 # The first commits whose code reads a person's stop record (B7 round 16:
-# a link refuses to start or chain, submit_link refuses) and a person's
-# finish request with its count (B4/B5 round 17 S1, 7b351b2: the request
-# holds env_steps_at_request, and TrainingHook acts on it only at that
-# count, so a takeover from update 0 trains back first). Round 15 and 16
-# code (from b024b0b) reads a request but ignores its count: a takeover
-# there ends the run at its first update, below what the person saw (the
-# round 17 review's probe), so pm finish refuses it too (B7 round 19). A
-# run's links run the code it first ran (``run_link`` refuses another), so
+# a link refuses to start or chain, submit_link refuses) and acts on a
+# person's finish request at its count from a link's first update (B4/B5
+# round 18, 0aaa439, on worktree-pm-wave1; its branch commit was f962c9a).
+# A run's links run the code it first ran (``run_link`` refuses another), so
 # the run's recorded commit says what its live and later links read
-# (``code_has``).
+# (``code_has``). pm finish refuses older code (B7 round 19b item 5), and
+# says which of the two older behaviours the run's code has:
+# - FINISH_COUNT_SINCE (B4/B5 round 17 S1, 7b351b2): TrainingHook acts on a
+#   request only at its count, but a link that starts from update 0 writes
+#   no count to its heartbeat for up to 120 s, so a request made then holds
+#   none and ends the run at its next update boundary;
+# - FINISH_READ_SINCE (B4/B5 round 15 item 2, b024b0b): code from it reads
+#   a request and acts at once, whatever its count, so a link that resumes
+#   below the count or takes the run over from update 0 ends the run below
+#   it (the round 17 review's probe).
 STOP_SINCE = "3c5645134a4a6687eee2c6319e110a5237125dd6"
-FINISH_SINCE = "7b351b2fba353bda3fe7763cb1a25f3cf14adcf9"
-# The first commit whose code reads a finish request at all (B4/B5 round
-# 15 item 2): code from it to FINISH_SINCE acts on a request at once,
-# whatever its count. Only pm finish's refusal message uses it.
+FINISH_SINCE = "0aaa4397b8f598ca53b2d5195b484d96e7da9bb0"
+FINISH_COUNT_SINCE = "7b351b2fba353bda3fe7763cb1a25f3cf14adcf9"
 FINISH_READ_SINCE = "b024b0b2e2b75d6c8f1a484db8997b20837558fa"
+# A store refusal that already says it recorded nothing (B4/B5 round 18:
+# "nothing was recorded, try again"); pm finish adds "; nothing recorded"
+# to any other (B7 round 19 item 10, round 19b S1).
+NOTHING_RECORDED = re.compile(r"\bnothing (was )?recorded\b", re.IGNORECASE)
 # The trainers that read a finish request; any other entry trains on.
 FINISH_ENTRIES = frozenset({"hopfield_nav.train_navigate"})
 
@@ -3385,15 +3444,23 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     ictx-decode-pretrain, iw-transplant); a trainer that never reads a
     request (FINISH_ENTRIES); a run whose code does not contain
     FINISH_SINCE, or whose code git cannot place (``code_has``): code from
-    before FINISH_READ_SINCE never reads a request, and round 15 and 16 code
-    reads it but not its count, and the message names a plain scancel of
-    its live link as the way to end it with its step targets testable, and
-    asks for one more look at squeue; pm finish run from a code snapshot (no
-    .git), which names a git checkout as the place to run it; a failed or
-    killed training with no resume point, which runs again only after `pm
-    plan --rerun`, as a new attempt whose start removes the request (B7
-    round 19); and any refusal of the store (planned, complete, a second
-    request, a heartbeat it cannot read), printed as one line. A running
+    before FINISH_READ_SINCE never reads a request, round 15 and 16 code
+    reads it but not its count, round 17 code (FINISH_COUNT_SINCE) writes
+    no count for up to 120 s after a link from update 0 starts, and the
+    message names a plain scancel of its live link as the way to end it
+    with its step targets testable, and asks for one more look at squeue;
+    pm finish run from a code snapshot (no .git), which names a git
+    checkout as the place to run it; a failed or killed training with no
+    resume point, which runs again only after `pm plan --rerun`, as a new
+    attempt whose start removes the request (B7 round 19); a training with
+    a person's stop and no resume point (round 19b S2: the cancelled link
+    ends it killed, and the stop's lift, pm launch --resume, refuses a
+    running training with no resume file); a tranche file that cannot be
+    read for its hold; and any refusal of the store (planned, complete, a
+    second request, a heartbeat it cannot read), printed as one line.
+    While the run's tranche is held (``run_hold``), the lines name no pm
+    launch, which the hold refuses: the request acts once the hold is
+    lifted and the next link starts. A running
     training with no resume point is accepted, with a live link or none:
     the link that takes it over from update 0 keeps the request (B4/B5
     round 16 item 4), and pm finish says which link that is."""
@@ -3432,12 +3499,20 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
         if has is None:
             what = ("so whether its links read a finish request cannot be told, and one may "
                     "be ignored while the run trains on to its cap")
+        elif code_has(sha, FINISH_COUNT_SINCE)[0]:
+            # B7 round 19b item 5: round 17 code acts at the count, but a
+            # link from update 0 writes no count for up to 120 s.
+            what = ("so its links act on a finish request at its count, but a link that "
+                    "starts from update 0 (its first link, or a takeover) writes no count to "
+                    "its heartbeat for up to 120 s: a request made then holds no count and "
+                    "ends the run at its next update boundary, below the progress it had made "
+                    "(B4/B5 round 18 closed that window)")
         elif code_has(sha, FINISH_READ_SINCE)[0]:
-            # B7 round 19 item 7: round 15 and 16 code acts on a request at
-            # once, whatever its count.
-            what = ("so its links read a finish request but not its count: a link that takes "
-                    "the run over from update 0 would end it at its first update, below the "
-                    "count the request records")
+            # B7 round 19 item 7, round 19b item 7: round 15 and 16 code acts
+            # on a request at once, whatever its count.
+            what = ("so its links read a finish request but not its count: a link that "
+                    "resumes from a point below the count, or takes the run over from update "
+                    "0, ends the run at its first update, below the count the request records")
         else:
             what = ("so its links never read a finish request: one would be ignored and the "
                     "run would train on to its cap")
@@ -3467,13 +3542,30 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
             f"runs again only after `pm plan --rerun {run_id} --reason TEXT`, and that start "
             "from update 0 is a new attempt, which removes a finish request; nothing "
             "recorded. There is nothing to finish before its first resume point")
+    stop = person_stop(run_id)
+    if stop is not None and not has_resume:
+        # B7 round 19b S2: pm stop's wait ran out or squeue failed, so the
+        # run still reads running. Nothing can act on a request: the link
+        # the stop cancelled ends the run killed with no resume point, and
+        # pm launch --resume, the stop's lift, refuses a running training
+        # with no resume file (``_resume_training``).
+        raise LaunchError(
+            f"{run_id} has a person's stop ({stop_reason(stop)}) and no resume point "
+            f"({resume_path(run_id)}), so no link can act on a finish request: the link the "
+            "stop cancelled ends the run killed, `pm launch --resume` refuses a running "
+            "training with no resume file, and a killed training with no resume point runs "
+            f"again only after `pm plan --rerun {run_id} --reason TEXT`, whose start from "
+            "update 0 is a new attempt that removes the request; nothing recorded")
+    hold = run_hold(run_id)
     try:
         rec = store.request_finish(run_id, who=store._who(), reason=reason)
     except store.StoreError as exc:
         # B7 round 19 item 10: a refusal of the store (a second request, a
-        # heartbeat it cannot read) is one line; it writes nothing.
+        # heartbeat it cannot read) is one line; it writes nothing. Round
+        # 19b S1: B4/B5 round 18's refusal says "nothing was recorded"
+        # already.
         msg = " ".join(str(exc).split())
-        raise LaunchError(msg if "nothing recorded" in msg.lower()
+        raise LaunchError(msg if NOTHING_RECORDED.search(msg)
                           else f"{msg}; nothing recorded") from None
     want = rec.get("env_steps_at_request")
     chain_event(run_id, "finish_requested", by=rec["who"], reason=rec["reason"],
@@ -3486,20 +3578,33 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
            if want is not None else
            "the heartbeat holds no count, so the trainer ends the run at its next update "
            "boundary"))
-    stop = person_stop(run_id)
     pending = sorted(set(live) - set(running))
     nxt = _finish_next(want, has_resume)
     started = trainer_job(m)
+    tranche = run_tranche(run_id) or "TRANCHE"
+    # B7 round 19b item 6: a hold refuses pm launch, --resume too, so a line
+    # never names one as the next step while the run's tranche is held.
+    held = None if hold is None else (
+        f'its tranche {hold[0]} is held ({hold[1]} says "{hold[2]}"), so pm launch submits '
+        "nothing: the request acts once the hold is lifted and the next link starts")
     if stop is not None:
         when = (f"a person stopped it ({stop_reason(stop)}), so no link starts until "
-                f"{resume_cmd(run_id)} lifts the stop; the next link then {nxt}")
+                f"{resume_cmd(run_id)} lifts the stop; the next link then {nxt}"
+                if held is None else
+                f"a person stopped it ({stop_reason(stop)}), and {held}; once the hold is "
+                f"lifted, {resume_cmd(run_id)} lifts the stop, and the next link {nxt}")
         if m["status"] == "failed" or (m["status"] == "killed" and not stop_ended(m, stop)):
             when += (f", after `pm resume {run_id} --reason TEXT` answers its "
                      f"{m['status']} end (runbook §9.3)")
     elif m["status"] in ("failed", "killed") and resume_mark(run_id, m) is None:
-        when = (f"it is {m['status']}: after `pm resume {run_id} --reason TEXT` (runbook "
-                "§9.3), its next link "
-                + ("" if live else f"(`pm launch {run_tranche(run_id) or 'TRANCHE'}`) ") + nxt)
+        if live or held is None:
+            when = (f"it is {m['status']}: after `pm resume {run_id} --reason TEXT` (runbook "
+                    "§9.3), its next link " + ("" if live else f"(`pm launch {tranche}`) ")
+                    + nxt)
+        else:
+            when = (f"it is {m['status']}, and {held}; once the hold is lifted and `pm "
+                    f"resume {run_id} --reason TEXT` (runbook §9.3) answers its end, `pm "
+                    f"launch {tranche}` submits its next link, which {nxt}")
     elif running:
         verb = "is" if len(running) == 1 else "are"
         if started in running:
@@ -3530,11 +3635,17 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
         # B7 round 18 N3: its last link was cancelled before it started (or
         # its node failed), so only --resume submits the next one.
         when = (f"no link is live: its last link, job {gone[0]}, ended {gone[1]} before it "
-                f"started, so {resume_cmd(run_id)} submits its next link, which {nxt}")
+                + (f"started, so {resume_cmd(run_id)} submits its next link, which {nxt}"
+                   if held is None else
+                   f"started, and {held}; once the hold is lifted, {resume_cmd(run_id)} "
+                   f"submits that link, which {nxt}"))
+    elif held is None:
+        when = (f"no link is live: its next link {nxt}; `pm launch {tranche}` submits it "
+                f"(with `--resume {run_id}` if its last link did not end with LINK_DONE)")
     else:
-        when = (f"no link is live: its next link {nxt}; `pm launch "
-                f"{run_tranche(run_id) or 'TRANCHE'}` submits it (with `--resume "
-                f"{run_id}` if its last link did not end with LINK_DONE)")
+        when = (f"no link is live, and {held}; that link {nxt}, and `pm launch {tranche}` "
+                f"submits it once the hold is lifted (with `--resume {run_id}` if its last "
+                "link did not end with LINK_DONE)")
     out(f"finish     {run_id}: {when}")
     return 0
 
@@ -5363,8 +5474,9 @@ def register(subparsers) -> None:
                               "the first update boundary at or past the environment steps "
                               "its heartbeat showed; refused for the contract kinds that pin "
                               "their stop, for code before the counted request "
-                              "(FINISH_SINCE) and for a failed or killed training with no "
-                              "resume point")
+                              "(FINISH_SINCE), for a failed or killed training with no "
+                              "resume point and for a training with a pm stop and no resume "
+                              "point")
     f.add_argument("run_id")
     f.add_argument("--reason", required=True, help="why it ends now; logged")
     f.set_defaults(func=_cmd_finish)

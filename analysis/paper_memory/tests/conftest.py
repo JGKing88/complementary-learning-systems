@@ -30,14 +30,19 @@ test_store's teardown.
   stub, not on the real Slurm.
 - ``_store_runs_no_slurm`` does the same for ``store.slurm_run``, the store's
   one Slurm call (B4/B5 round 15 item 4): it raises and records.
-- ``child_slurm`` covers the test's child processes (the fake trainer under
-  run_link, a protocol driver under a worker), which the two stubs above do
-  not reach (B7 round 19 item 9). A directory first on PATH holds a squeue
-  that answers at once as Slurm does for a job it has forgotten, and the
-  other Slurm commands, which run nothing and exit 1. Every call is
-  logged, and a call of any command but squeue fails the test at teardown.
-  A test that needs another answer puts its own commands before it on PATH
-  (test_pm_run_dir does).
+- The child Slurm covers child processes (the fake trainer under run_link,
+  a protocol driver under a worker, a slow test's train_navigate), which
+  the two stubs above do not reach (B7 round 19 item 9). ``pytest_configure``
+  puts a directory first on the test process's PATH before any fixture of
+  any scope runs or any test module is imported (round 19b item 8), so a
+  module-scoped fixture's child and a child given an environment captured
+  at import find it too. It holds a squeue that answers at once as Slurm
+  does for a job it has forgotten, and the other Slurm commands, which run
+  nothing and exit 1. Every call is logged. ``child_slurm`` (autouse) fails
+  a test at teardown when a child ran any command but squeue during it, and
+  ``pytest_sessionfinish`` fails the run when any such call is in the log
+  (a module-scoped fixture's, say). A test that needs another answer puts
+  its own commands before it on PATH (test_pm_run_dir does).
 
 Each guard has its own MonkeyPatch, which a test's ``monkeypatch.undo()``
 does not undo. None depends on ``monkeypatch``, and all sort before
@@ -49,7 +54,10 @@ ends a change inside a test.
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -71,6 +79,61 @@ def pytest_configure(config):
         "markers", "reads_real_store(var): the test reads, and never writes, the store "
         "whose root the environment variable var names and the real runs root "
         "(conftest's _store_stays_temporary)")
+    _child_slurm_on()
+
+
+# B7 round 19 item 9, round 19b item 8: the Slurm commands every child
+# process of the test run finds first on PATH (the module docstring).
+CHILD_SLURM = ("squeue", "sbatch", "scancel", "sacct", "scontrol", "srun", "salloc", "sinfo")
+CHILD_SLURM_REFUSED = tuple(c for c in CHILD_SLURM if c != "squeue")
+_CHILD_SLURM: dict = {}
+
+
+def _child_slurm_on() -> None:
+    """Write the child Slurm commands into a new directory and put it first
+    on this process's PATH, once per test run. Each command logs one line,
+    ``name<TAB>arguments<TAB>PYTEST_CURRENT_TEST`` (pytest sets that in
+    setup, call and teardown, and a child inherits it)."""
+    if _CHILD_SLURM:
+        return
+    d = Path(tempfile.mkdtemp(prefix="pm_child_slurm_"))
+    log = d / "calls.log"
+    log.touch()
+    for name in CHILD_SLURM:
+        say = ("slurm_load_jobs error: Invalid job id specified" if name == "squeue"
+               else f"{name}: refused by conftest (a test's child runs no Slurm command)")
+        cmd = d / name
+        cmd.write_text("#!/bin/sh\n"
+                       f'printf "%s\\t%s\\t%s\\n" "{name}" "$*" "$PYTEST_CURRENT_TEST" '
+                       f'>> "{log}"\necho "{say}" >&2\nexit 1\n')
+        cmd.chmod(0o755)
+    _CHILD_SLURM.update(dir=d, log=log, path=os.environ.get("PATH", ""))
+    os.environ["PATH"] = f"{d}{os.pathsep}{_CHILD_SLURM['path']}"
+
+
+def _child_slurm_refused(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if ln.split("\t", 1)[0] != "squeue"]
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Fail the run when a child ran a Slurm command other than squeue at
+    any point, a module-scoped fixture's child included."""
+    log = _CHILD_SLURM.get("log")
+    if log is None or not log.exists():
+        return
+    refused = _child_slurm_refused(log.read_text().splitlines())
+    if refused:
+        tr = session.config.pluginmanager.get_plugin("terminalreporter")
+        if tr is not None:
+            tr.write_line(f"conftest: child processes ran Slurm commands: {refused}", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_unconfigure(config):
+    if _CHILD_SLURM:
+        os.environ["PATH"] = _CHILD_SLURM["path"]
+        shutil.rmtree(_CHILD_SLURM["dir"], ignore_errors=True)
+        _CHILD_SLURM.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -315,42 +378,33 @@ def _store_runs_no_slurm():
     assert not refused, f"commands reached store.slurm_run with no stub: {refused}"
 
 
-CHILD_SLURM_REFUSED = ("sbatch", "scancel", "sacct", "scontrol", "srun", "salloc", "sinfo")
+@contextlib.contextmanager
+def child_slurm_check(log: Path):
+    """AssertionError at the exit when a child process ran a Slurm command
+    other than squeue between the entry and the exit (the log's lines added
+    meanwhile)."""
+    start = log.stat().st_size
+    yield
+    with log.open() as f:
+        f.seek(start)
+        refused = _child_slurm_refused(f.read().splitlines())
+    assert not refused, f"a child process ran Slurm commands: {refused}"
 
 
 @pytest.fixture(autouse=True)
-def child_slurm(tmp_path_factory):
-    """B7 round 19 item 9: the Slurm commands a test's child processes find
-    (the fake trainer under run_link, a protocol driver under a worker).
-    The stubs of launcher.slurm_run and store.slurm_run hold in the test's
-    own process only, so a child's store (TrainingHook.start asking squeue
-    whether the previous link's job still runs) ran the cluster's squeue,
-    and the cluster's answer and timing decided the test: a squeue that
-    timed out twice left the old heartbeat live, and the start refused. A
-    census of the fast suite at b5b20a6 (job 31695581) found three such
-    calls, all squeue, from test_launcher's time-limit test and test_watchdog's
-    hung-trainer test. A directory first on PATH (outside ``tmp_path``)
-    holds a squeue that answers as Slurm does for a job it has forgotten
-    ("Invalid job id specified", rc 1, which the store reads as an ended
-    job): what the real squeue says for the tests' made-up job ids, at once.
-    The other Slurm commands run nothing and exit 1. Every call is logged; a
-    call of any command but squeue fails the test at teardown. Its own
-    MonkeyPatch, as the other guards. Yields the log's path."""
-    d = tmp_path_factory.mktemp("child_slurm")
-    log = d / "calls.log"
-    log.touch()
-    for name in ("squeue", *CHILD_SLURM_REFUSED):
-        say = ("slurm_load_jobs error: Invalid job id specified" if name == "squeue"
-               else f"{name}: refused by conftest (a test's child runs no Slurm command)")
-        cmd = d / name
-        cmd.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "{name}" "$*" >> "{log}"\n'
-                       f'echo "{say}" >&2\nexit 1\n')
-        cmd.chmod(0o755)
-    guard = pytest.MonkeyPatch()
-    guard.setenv("PATH", f"{d}{os.pathsep}{os.environ.get('PATH', '')}")
-    try:
+def child_slurm():
+    """B7 round 19 item 9: the child Slurm's log (the module docstring),
+    whose directory holds the commands; a child that ran any Slurm command
+    but squeue during the test fails it at teardown. The stubs of
+    launcher.slurm_run and store.slurm_run hold in the test's own process
+    only, so a child's store (TrainingHook.start asking squeue whether the
+    previous link's job still runs) ran the cluster's squeue, and the
+    cluster's answer and timing decided the test: a squeue that timed out
+    twice left the old heartbeat live, and the start refused. A census of
+    the fast suite at b5b20a6 (job 31695581) found three such calls, all
+    squeue, from test_launcher's time-limit test and test_watchdog's
+    hung-trainer test. Since round 19b the commands are on PATH from
+    ``pytest_configure``, for the whole run; this fixture only checks."""
+    log = _CHILD_SLURM["log"]
+    with child_slurm_check(log):
         yield log
-    finally:
-        guard.undo()
-    refused = [c for c in log.read_text().splitlines() if c.split()[0] != "squeue"]
-    assert not refused, f"a child process ran Slurm commands: {refused}"
