@@ -40,7 +40,9 @@ file, store copy, snapshot or batch record). The committed file counts
 because ``pm launch NAME`` reads the store's copy from pm plan, which a hold
 added after planning does not reach. A held committed tranche also holds
 every run id it lists, under any tranche name, so a copy of it renamed in
-its ``tranche:`` line is refused too (B7 round 20). ``pm plan --rerun RUN``
+its ``tranche:`` line is refused too (B7 round 20). For that rule pm plan, pm
+launch and pm plan --rerun refuse while any committed tranche file cannot be
+read; pm finish warns and records its request. ``pm plan --rerun RUN``
 refuses a held run (B7 round 19b), and pm finish names no pm launch while
 the run is held. Nothing else reads a tranche's YAML: the watchdog, workers
 and links work from the store's run records and batch records, so they go
@@ -938,28 +940,38 @@ def held_by(path: str | os.PathLike, t: Mapping) -> tuple[Path, str] | None:
     return None
 
 
-def held_runs() -> dict[str, Hold]:
+def held_runs(problems: list[tuple[Path, str]] | None = None) -> dict[str, Hold]:
     """Every run id a held committed tranche lists (COMMITTED_TRANCHES/*.yaml
     with a non-empty ``hold``): run id -> its Hold, with ``run`` set (B7
     round 20 item 8). A copy of a held tranche under another ``tranche:``
     name plans the same run ids, and the name rule (``held_by``) does not
     reach it. HoldUnknown when a committed file cannot be read, its hold is
-    not text, or a held one's runs cannot be expanded."""
+    not text, or a held one's runs cannot be expanded: pm plan, pm launch
+    and pm plan --rerun refuse then. With ``problems``, a list, such a file
+    goes into it as (file, reason) and is passed over instead (pm finish,
+    which records a request whatever the hold, the coordinator's round 20
+    decision)."""
     out: dict[str, Hold] = {}
     if not COMMITTED_TRANCHES.is_dir():
         return out
     for p in sorted(COMMITTED_TRANCHES.glob("*.yaml")):
-        t = _tranche_for_hold(p, p.stem, "committed file")
-        text = tranche_hold(t, p)
-        if text is None:
-            continue
         try:
-            specs = expand(t)
-        except LaunchError as exc:
-            raise HoldUnknown(
-                f"tranche {t.get('tranche')}: its committed file {p} is held, but its runs "
-                f"cannot be read ({' '.join(str(exc).split())}), so which runs it holds is "
-                "unknown") from None
+            t = _tranche_for_hold(p, p.stem, "committed file")
+            text = tranche_hold(t, p)
+            if text is None:
+                continue
+            try:
+                specs = expand(t)
+            except LaunchError as exc:
+                raise HoldUnknown(
+                    f"tranche {t.get('tranche')}: its committed file {p} is held, but its "
+                    f"runs cannot be read ({' '.join(str(exc).split())}), so which runs it "
+                    "holds is unknown") from None
+        except HoldUnknown as exc:
+            if problems is None:
+                raise
+            problems.append((p, exc.why))
+            continue
         for s in specs:
             out.setdefault(s.run_id, Hold(t.get("tranche"), p, text, run=s.run_id))
     return out
@@ -999,15 +1011,17 @@ def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
         raise LaunchError(_held_message(name, held[hits[0]], len(hits) - 1))
 
 
-def run_hold(run_id: str) -> Hold | None:
+def run_hold(run_id: str, problems: list[tuple[Path, str]] | None = None
+             ) -> Hold | None:
     """The hold on run ``run_id``: the hold on its tranche (``run_tranche``),
     read from the store's copy of the tranche (pm plan's
     queue/tranches/NAME.yaml) and the committed file of its name
     (``held_by``), or from the committed file alone when the store has no
     copy; else a held committed tranche that lists its id (``held_runs``,
     B7 round 20 item 8); None when nothing holds it. HoldUnknown as
-    ``held_by`` and ``held_runs``, and when the store's copy cannot be
-    read."""
+    ``held_by``, and when the store's copy cannot be read. Any other
+    committed file it cannot read raises HoldUnknown too, or with
+    ``problems`` goes into that list (``held_runs``)."""
     name = run_tranche(run_id)
     if name is not None and _NAME_RE.match(name):
         for p, what in ((tranches_dir() / f"{name}.yaml", "planned copy"),
@@ -1017,7 +1031,7 @@ def run_hold(run_id: str) -> Hold | None:
                 if h is not None:
                     return Hold(name, *h)
                 break
-    return held_runs().get(run_id)
+    return held_runs(problems).get(run_id)
 
 
 def expand(t: Mapping) -> list[RunSpec]:
@@ -3575,13 +3589,16 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     attempt whose start removes the request (B7 round 19); a training with
     a person's stop and no resume point (round 19b S2: the cancelled link
     ends it killed, and the stop's lift, pm launch --resume, refuses a
-    running training with no resume file); a tranche file that cannot be
-    read for its hold; and any refusal of the store (planned, complete, a
+    running training with no resume file); a file of the run's own tranche
+    (the store's planned copy or the committed file of its name) that
+    cannot be read for its hold; and any refusal of the store (planned, complete, a
     second request, a heartbeat it cannot read), printed as one line.
     While the run is held (``run_hold``: its tranche, or a held committed
     tranche that lists its id), the lines name no pm launch, which the hold
     refuses: the request acts once the hold is lifted and the next link
-    starts. A running
+    starts. Another committed tranche file that cannot be read for the
+    run-id rule does not refuse: the request is recorded, and a warning on
+    stderr names the file (the coordinator's round 20 decision). A running
     training with no resume point is accepted, with a live link or none:
     the link that takes it over from update 0 keeps the request (B4/B5
     round 16 item 4), and pm finish says which link that is."""
@@ -3681,8 +3698,13 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
             "training with no resume file, and a killed training with no resume point runs "
             f"again only after `pm plan --rerun {run_id} --reason TEXT`, whose start from "
             "update 0 is a new attempt that removes the request; nothing recorded")
+    # B7 round 20: the training's own tranche files must be readable (round
+    # 19b); any other committed file pm finish cannot read for the run-id
+    # rule goes into ``unchecked``, and the request is recorded with a
+    # warning (the coordinator's decision 2).
+    unchecked: list[tuple[Path, str]] = []
     try:
-        hold = run_hold(run_id)
+        hold = run_hold(run_id, unchecked)
     except HoldUnknown as exc:
         # B7 round 20 item 3: pm finish reads the hold only for its advice.
         raise LaunchError(
@@ -3710,6 +3732,11 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
            if want is not None else
            "the heartbeat holds no count, so the trainer ends the run at its next update "
            "boundary"))
+    for p, why in unchecked:
+        print(f"pm finish: warning: {run_id}: the hold check could not be completed for {p} "
+              f"({why}); whether that file holds this run under another tranche name is "
+              "unknown. The request is recorded anyway: a hold changes only what pm finish "
+              "advises next", file=sys.stderr, flush=True)
     pending = sorted(set(live) - set(running))
     nxt = _finish_next(want, has_resume)
     started = trainer_job(m)
