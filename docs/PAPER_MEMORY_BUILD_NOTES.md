@@ -1389,7 +1389,53 @@ closes the review's test gaps.
   test that checks the flags against T2's instead of `make_tranche.py`.
 - This file: the corrections in B17's round 1 bullets and these sections.
 
-TESTS_R2
+**B17 round 2: tests.** `tests/test_b17_meta.py` now has 60 fast tests and
+6 slow ones. New: three dead updates fail the run, a step resets the count,
+a continuation carries it;
+`end_update` prints the line, writes `meta.jsonl` and returns the heartbeat's
+extras, also for a skipped update; a row set aside after its steps ends at
+the starting weights (the reviewer's R11); the 4-epoch grid entry
+A_lr1e-3_rst0_ep4 is refused as an inner learner and as a config (R6);
+EWC, prior KL, synthetic rehearsal, place and heading dropout and the three
+supervised flags are refused (R9), and a supervised flag given at its
+default too; T3 differs from T2 only in the listed flags and every run has
+`--lr 3e-4` (R10); B11's command line refuses a meta test; and, slow, a
+store smoke meta-training with an outer lr of 1e6 fails after three dead
+updates with the reason in its manifest, its last heartbeat and
+`meta.jsonl`. The slow end-to-end test also reads every update's line and
+record and the `_unadapted` eval tags, and the finish test reads the
+heartbeat's `meta_*` counts. Every run exported PM_ROOT and CLS_RUNS to
+scratch, and no test calls `monkeypatch.undo()`.
+
+- Fast suite from snapshot pm-build-B17-a7ad500 (job 31702124, a node without a GPU): 1506
+  passed, 7 skipped (4 need a GPU, 1 Agent-HaSH's run.json, 1 a git
+  checkout, 1 on purpose), 1 xfailed, 0 failed.
+  At cfd0aee, before the two test fixes below (job 31700784): 1510
+  passed, 3 skipped, 1 xfailed, 0 failed.
+- Slow tests on CPU from snapshot pm-build-B17-a7ad500 (job 31702120): 78
+  passed, 6 skipped (GPU, scaffold or Agent-HaSH checkpoints), 0 failed.
+  The run at cfd0aee (job 31700952) had two failures, both mine: the tiny
+  meta-training has 4 rows per update (two lifetimes of 2), not 2. GPU_SLOW
+- test_layering from the checkout: the 4 known failures (none in
+  train_navigate or paper_memory), the rest passed.
+- GOLDEN
+- Mutation check (`smoke/pm_build/B17/tools/mutants.py`, 55 mutants, job
+  31702122 on snapshot a7ad500): 55 caught, and the tests they name pass
+  on the restored tree. Mutants 40 to 55 are round 2's: the dead count
+  (never fails, not reset, not saved, not restored), the record (rows_kept
+  reports every row, rows_total not counted, meta.jsonl not written, the
+  heartbeat's skipped flag is the dead count), the checks (a supervised
+  flag passes given or set, train_navigate drops the typed flags, B11's
+  command line runs a meta test, the s43 run gains a flag), and
+  train_navigate (a dead run is not failed, the heartbeat lacks the counts,
+  the evals are not tagged). Mutant 38 follows the new code. The run at
+  cfd0aee (job 31700795) missed mutant 47, because the record test read
+  only an update whose skipped flag and dead count were both 0; the test
+  now reads a skipped update's heartbeat too.
+- The reviewer's 12 mutants (`tools/reviewer_mutants.py`, a copy of
+  `b17rev/probes/my_mutants.py`, job 31702913 on snapshot a7ad500): 12
+  caught, R6, R9, R10 and R11 among them, and all of test_b17_meta.py
+  passes on the restored tree.
 
 **B17 round 2: proposed runbook §0.4 rows.**
 

@@ -1020,6 +1020,15 @@ def test_train_navigate_refuses_per_weight_lrs_without_an_inner_learner():
         with pytest.raises(Refused, match=f"--{k} was given"):
             tn._check_b17(cfg, _stages(), fail, typed={k, "lr"})
     tn._check_b17(cfg, _stages(), fail, typed={"lr", "meta_inner_config"})
+    # a fork (--load_checkpoint) inherits T2's --sup_value_targets ppo: the
+    # default value given resets it, and the inherited value is refused with
+    # that hint
+    tn._check_b17(cfg, _stages(), fail, typed={"sup_value_targets"}, forking=True)
+    cfg.sup_value_targets = "ppo"
+    with pytest.raises(Refused, match="a fork inherits it from --load_checkpoint, so pass "
+                                      "--sup_value_targets mc"):
+        tn._check_b17(cfg, _stages(), fail, forking=True)
+    cfg.sup_value_targets = "mc"
     cfg.teacher_mode = "search_then_goal"
     with pytest.raises(Refused, match="cannot be meta-trained"):
         tn._check_b17(cfg, _stages(), fail)
@@ -1394,6 +1403,18 @@ def meta_runs(tmp_path_factory):
     out["bad_alpha"] = _run(
         [a for a in _train_args(enc, root / "bad_alpha", sched, "--meta_per_weight_lr")
          if a not in ("--meta_inner_config", "R_none")], env, check=False)
+    # A start from a T2-like pretraining (B9's one-trial lifetimes with
+    # --sup_value_targets ppo, no meta-training): a fork inherits ppo, so the
+    # meta-training must reset it to mc.
+    out["t2like"] = _run(
+        [a for a in _train_args(enc, root / "t2like", "lifetime:2,envs=1,k=1,sup=1,beta=0",
+                                "--sup_value_targets", "ppo")
+         if a not in ("--meta_inner_config", "R_none")], env)
+    parent = str(root / "t2like" / "navigate_final.pt")
+    out["fork"] = _run(_train_args(enc, root / "fork", sched, "--load_checkpoint", parent,
+                                   "--sup_value_targets", "mc"), env)
+    out["fork_bad"] = _run(_train_args(enc, root / "fork_bad", sched, "--load_checkpoint",
+                                       parent), env, check=False)
     return out
 
 
@@ -1495,6 +1516,23 @@ def test_e2e_train_navigate_refuses_a_meta_training_it_cannot_run(meta_runs):
     assert "teacher_mode 'search_then_goal'" in bad.stderr
     bad = meta_runs["bad_alpha"]
     assert bad.returncode == 2 and "--meta_per_weight_lr needs --meta_inner_config" in bad.stderr
+
+
+@pytest.mark.slow
+def test_e2e_a_meta_training_forks_a_t2_like_start_once_its_value_targets_are_reset(meta_runs):
+    """T2's pretraining has --sup_value_targets ppo, which a fork inherits.
+    The meta-training refuses the inherited value and says to pass the
+    default; with --sup_value_targets mc given, the fork meta-trains."""
+    root = meta_runs["root"]
+    assert _ck(root / "t2like" / "navigate_final.pt")["config"]["sup_value_targets"] == "ppo"
+    bad = meta_runs["fork_bad"]
+    assert bad.returncode == 2 and "cannot be meta-trained" in bad.stderr
+    assert "so pass --sup_value_targets mc" in bad.stderr
+    out = meta_runs["fork"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=3" in out and "  u3 meta: arenas=" in out
+    final = _ck(root / "fork" / "navigate_final.pt")
+    assert final["config"]["sup_value_targets"] == "mc"
+    assert final["config"]["meta_inner_config"] == "R_none"
 
 
 # A person's finish and the heartbeat, through the store (slow, CPU)
