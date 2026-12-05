@@ -18,7 +18,8 @@ import torch
 from analysis.paper_memory import ictx_probe as PR
 from analysis.paper_memory import paths, store
 from analysis.paper_memory import protocol as P
-from analysis.paper_memory.tests.fixtures_b4b5 import repo_contract  # noqa: F401 (fixture)
+from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
+    assert_config_keys_listed, repo_contract)
 from analysis.paper_memory.tests.test_b14_incontext import (adapter_for, arenas_for,
                                                             small_model, stub_xi)
 from analysis.paper_memory.tests.test_b14_store import (CLEAN, TRAINING, _parent,
@@ -337,6 +338,7 @@ def test_a_smoke_probe_runs_through_the_store(monkeypatch):
     with np.load(d / PR.STATES) as z:
         assert z["states"].shape == (1, 4, 10, 3 * 16)
     cfg = store.read_manifest(rid)["config"]
+    assert_config_keys_listed(cfg)
     assert cfg["checkpoint"] == ckpt and cfg["pretraining"] == f"{TRAINING}@final"
     assert cfg["design"] == PR.DESIGN and cfg["schedule"] == 2
     assert store.validate(rid).valid
@@ -624,6 +626,7 @@ def test_parts_pool_into_one_probe_and_the_pool_checks_them(monkeypatch):
     assert res["result"]["primary"]["acc"] == want["primary"]["acc"]
     assert res["result"]["primary"]["null_q99"] == want["primary"]["null_q99"]
     cfg = store.read_manifest(pool)["config"]
+    assert_config_keys_listed(cfg)
     assert cfg["pooled"] is True and cfg["protocol_seeds"] == [0, 1]
     assert set(cfg["parts"]) == {PR.part_id(pool, 0), PR.part_id(pool, 1)}
     assert set(cfg["testset_hashes"]) == {"0", "1"}

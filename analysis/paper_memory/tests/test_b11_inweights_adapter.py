@@ -25,8 +25,8 @@ from analysis.paper_memory import contract, paths, protocol as P, score, store
 from analysis.paper_memory import inweights_adapter as IW
 from analysis.paper_memory.tests.fake_agenthash import OBS, SIZE, fake_specs
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
-    iw_config, mint_fake_testset, parent_checkpoint, parent_config, pretraining,
-    repo_contract)
+    assert_config_keys_listed, iw_config, mint_fake_testset, parent_checkpoint,
+    parent_config, pretraining, repo_contract)
 
 HIDDEN = 16
 EMBED = 8
@@ -1101,6 +1101,7 @@ def test_the_spec_names_the_grid_version_point_and_method(model):
     assert g["ppo"]["ppo_epochs"] == 5 and g["method_args"]["lam"] == 100.0
     d = IW.describe_model(dataclasses.asdict(model.cfg), "x.pt", g)
     assert d["config_keys"]["grid_point"] == 3
+    assert_config_keys_listed(d["config_keys"])
 
 
 @pytest.mark.parametrize("rid_token,args,match", [
@@ -1207,6 +1208,7 @@ def test_a_paper_run_end_to_end_from_the_launchers_plan(monkeypatch):
     fields = IW.plan_fields(PAPER, **args)
     assert fields["contract_kind"] == "iw-protocol" and fields["method"] == "ewc"
     cfg = fields["config"]
+    assert_config_keys_listed(cfg)
     assert cfg["learner"] == "cloning" and cfg["arm"] == "noxi"
     assert cfg["grid_point"] == 23 and cfg["pretraining"] == "T2-iw-pre-noxi-s42@final"
     assert cfg["learner_config"]["grid"]["config_id"] == "C_ewc_lam100"
