@@ -341,6 +341,32 @@ def test_cli_refuses_a_file_over_the_real_cap(store_tree, repo, capsys):
     assert not repo.exists()
 
 
+def test_an_unreadable_file_fails_with_a_record(store_tree, repo, pm_root):
+    p = store_tree / "runs" / RUN_P / "summary.json"
+    p.chmod(0)
+    assert not os.access(p, os.R_OK), "the test needs a user that cannot read a mode-0 file"
+    with pytest.raises(rs.SyncError, match=f"runs/{RUN_P}/summary.json cannot be read"):
+        rs.sync(push=False)
+    (rec,) = records(pm_root)
+    assert rec["outcome"] == "failed" and f"runs/{RUN_P}/summary.json" in rec["error"]
+    assert not repo.exists()
+
+
+def test_an_unreadable_directory_fails_with_a_record(store_tree, repo, pm_root):
+    d = store_tree / "runs" / RUN_P
+    d.chmod(0)
+    try:
+        assert not os.access(d, os.R_OK), "the test needs a user that cannot read a mode-0 dir"
+        with pytest.raises(rs.SyncError, match="PermissionError") as exc:
+            rs.sync(push=False)
+        assert type(exc.value) is rs.SyncError
+    finally:
+        d.chmod(0o775)
+    (rec,) = records(pm_root)
+    assert rec["outcome"] == "failed" and "PermissionError" in rec["error"]
+    assert not repo.exists()
+
+
 def test_an_empty_store_is_refused(pm_root, repo):
     with pytest.raises(rs.Refused, match="holds nothing to copy"):
         rs.sync(push=False)
