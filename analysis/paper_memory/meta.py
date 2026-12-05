@@ -41,6 +41,18 @@ goal) takes no step, and its Adam step count does not move, as
 no gradient, as in ``clone_update``. ``RowAdam`` is that Adam, with a step
 count per row.
 
+A row whose computation stops being finite has diverged. Plain steps from
+a fresh start can grow the recurrent weights until the ReLU state
+overflows within a trial (job 31686668: at 10 arenas, from step 35 on).
+``RowsAgent`` sets such a row aside when its features, move distribution
+or store logits stop being finite, and the inner step does when a row's
+new weights are not finite. A row set aside holds the lifetime's starting
+weights, acts from zero features for the rest of the lifetime, takes no
+more steps, and is left out of the outer gradient and of the update's
+mean; the log counts it (``rows_diverged``). An update whose rows were all
+set aside takes no outer step (``outer_skipped``). The other rows'
+computation is unchanged.
+
 Outer loss
 ----------
 At the end of the lifetime, each row's cloning loss on every arena of the
@@ -75,6 +87,7 @@ learner. A naive test with no ``--grid-config`` gets the parent's.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import sys
 import time
@@ -231,6 +244,20 @@ def check(cfg, stages, fail) -> None:
 # One stacked copy of the weights per row
 # ---------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def _unvalidated():
+    """torch.distributions without argument checks, so a row's NaN reaches
+    ``RowsAgent``'s finiteness check instead of raising for every row."""
+    from torch.distributions import Distribution
+
+    prev = Distribution._validate_args
+    Distribution.set_default_validate_args(False)
+    try:
+        yield
+    finally:
+        Distribution.set_default_validate_args(prev)
+
+
 def _rowlin(w: torch.Tensor, b: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
     """Per-row linear map: ``w`` (R, O, H), ``b`` (R, O), ``f`` (R, ..., H)
     gives (R, ..., O)."""
@@ -362,15 +389,26 @@ class RowsAgent:
 
     It reads like a ``NavAgent`` of batch R (``get_action_and_value`` is
     NavAgent's own, on this forward), so ``collect_rollout`` runs a lifetime
-    trial unchanged with one row per weight copy."""
+    trial unchanged with one row per weight copy.
+
+    A row whose features, move distribution or store logits stop being
+    finite has diverged (plain steps from a fresh start can grow the
+    recurrent weights until the ReLU state overflows). ``set_aside`` gives
+    it the lifetime's starting weights ``theta0`` and marks it in
+    ``diverged``; from then on its features and state are zeros, so it
+    acts from the heads' biases and the trial goes on for the other rows,
+    whose computation is unchanged."""
 
     has_trainable_memory = False
 
-    def __init__(self, policy: StackedPolicy, params: dict):
+    def __init__(self, policy: StackedPolicy, params: dict, theta0: dict | None = None):
         self.policy = policy
         self.params = params
+        self.theta0 = theta0
         self.cfg = policy.agent.cfg
         self.rnn = policy.agent.rnn
+        p0 = next(iter(params.values()))
+        self.diverged = torch.zeros(p0.shape[0], dtype=torch.bool, device=p0.device)
 
     @property
     def obs_dim(self) -> int:
@@ -382,6 +420,37 @@ class RowsAgent:
     def train(self, mode: bool = True):
         return self
 
+    def set_aside(self, bad: torch.Tensor) -> None:
+        """Mark rows ``bad`` (R,) diverged and give them the starting weights."""
+        if self.theta0 is None:
+            raise FloatingPointError(f"rows {torch.nonzero(bad).flatten().tolist()} "
+                                     "diverged, and there are no starting weights to "
+                                     "give them")
+        bad = bad.to(self.diverged.device)
+        self.diverged = self.diverged | bad
+        self.params = {n: torch.where(bad.view(-1, *([1] * (v.dim() - 1))), self.theta0[n], v)
+                       for n, v in self.params.items()}
+
+    def _step(self, x: torch.Tensor, h0):
+        """The forward pass, without validating the distributions, and which
+        rows came out finite: (move, store logits, values, h_last, ok)."""
+        feats, h_last = self.policy.trunk(self.params, x.unsqueeze(1), h0)
+        feats = feats[:, 0]
+        R = feats.shape[0]
+        if bool(self.diverged.any()):
+            off = self.diverged.view(R, 1, 1)
+            feats = torch.where(off, torch.zeros_like(feats), feats)
+            h_last = torch.where(off, torch.zeros_like(h_last), h_last)
+        with _unvalidated():
+            move = self.policy.move(self.params, feats)
+        store, value = self.policy.store_value(feats)
+        ok = (torch.isfinite(feats).reshape(R, -1).all(1)
+              & torch.isfinite(store).reshape(R, -1).all(1))
+        for t in (move.theta, move.kappa, move.speed_mu, move.speed_nu):
+            if t is not None:
+                ok = ok & torch.isfinite(t).reshape(R, -1).all(1)
+        return move, store, value, h_last, ok
+
     def forward(self, x: torch.Tensor, h: torch.Tensor | None = None):
         """x (R, T, D), h (1, R, H) or None, as NavAgent's forward with B = R."""
         from torch.distributions import Bernoulli
@@ -391,10 +460,14 @@ class RowsAgent:
         if R != n_rows:
             raise ValueError(f"{R} rows of input for {n_rows} weight copies")
         h0 = None if h is None else h[0].unsqueeze(1)
-        feats, h_last = self.policy.trunk(self.params, x.unsqueeze(1), h0)
-        feats = feats[:, 0]
-        move = self.policy.move(self.params, feats)
-        store, value = self.policy.store_value(feats)
+        move, store, value, h_last, ok = self._step(x, h0)
+        if not bool(ok.all()):
+            self.set_aside(~ok)
+            move, store, value, h_last, ok = self._step(x, h0)
+            if not bool(ok.all()):
+                raise FloatingPointError(
+                    f"rows {torch.nonzero(~ok).flatten().tolist()} are not finite even "
+                    "set aside, at the lifetime's starting weights")
         return move, Bernoulli(logits=store), value, h_last[:, 0].unsqueeze(0)
 
     __call__ = forward
@@ -528,10 +601,11 @@ class MetaTrainer:
         self.acc = None
         self.alpha_acc = None
         self.rows = 0
+        self.lifetimes = 0
         self.stats: dict[str, list] = {"outer": [], "outer_last": [], "outer_earlier": [],
                                        "inner_first": [], "inner_last": [],
                                        "inner_steps": [], "inner_skipped": [],
-                                       "inner_grad_norm": []}
+                                       "inner_grad_norm": [], "rows_diverged": []}
 
     def describe(self) -> str:
         i = self.inner
@@ -553,24 +627,38 @@ class MetaTrainer:
         return RowAdam(theta, lr=i["lr"], betas=i["betas"], eps=i["eps"],
                        max_grad_norm=i["max_grad_norm"], alpha=self.alpha())
 
-    def inner_step(self, theta: dict, opt: RowAdam, trial) -> tuple[dict, dict]:
+    def inner_step(self, theta: dict, opt: RowAdam, trial,
+                   skip: torch.Tensor | None = None) -> tuple[dict, dict]:
         """One cloning step of every row that has a labelled step in
-        ``trial`` (``_trial``'s tuple). Returns the new weights and the
-        step's per-row loss, grad norm and which rows stepped."""
+        ``trial`` (``_trial``'s tuple) and is not in ``skip`` (rows set
+        aside). Returns the new weights and the step's per-row loss, grad
+        norm, which rows stepped, and which came out of the step with
+        weights that are not finite (``diverged``)."""
         obs, labels, mask, n_alive = trial[:4]
         msum = mask.sum(1)
         active = msum > 0
+        if skip is not None:
+            active = active & ~skip.to(active.device)
         leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
-        sums = self.policy.nll_sums(leaves, obs.unsqueeze(1), labels.unsqueeze(1),
-                                    mask.unsqueeze(1), self.inner["speed_weight"],
-                                    alive=_alive(n_alive, obs.shape[1]).unsqueeze(1))[:, 0]
+        # Unvalidated: a skipped row's weights may not be finite, and rows are
+        # separate in the forward, the clip and the step.
+        with _unvalidated():
+            sums = self.policy.nll_sums(leaves, obs.unsqueeze(1), labels.unsqueeze(1),
+                                        mask.unsqueeze(1), self.inner["speed_weight"],
+                                        alive=_alive(n_alive, obs.shape[1]).unsqueeze(1))[:, 0]
         loss = sums / msum.to(sums.dtype).clamp_min(1.0)
         if not bool(active.any()):
             return theta, {"loss": loss.detach(), "active": active,
-                           "grad_norm": torch.zeros_like(loss)}
+                           "grad_norm": torch.zeros_like(loss),
+                           "diverged": torch.zeros_like(active)}
         grads = torch.autograd.grad(loss.sum(), [leaves[n] for n in ADAPTED])
         new, norms = opt.step(theta, dict(zip(ADAPTED, grads)), active)
-        return new, {"loss": loss.detach(), "active": active, "grad_norm": norms}
+        R = active.shape[0]
+        fin = torch.ones_like(active)
+        for v in new.values():
+            fin = fin & torch.isfinite(v).reshape(R, -1).all(1)
+        return new, {"loss": loss.detach(), "active": active, "grad_norm": norms,
+                     "diverged": ~fin}
 
     def run_inner(self, theta: dict, trials: list, kinds, opt: RowAdam | None = None):
         """The inner loop on recorded trials: a step after each FIRST and
@@ -610,7 +698,7 @@ class MetaTrainer:
         theta0 = self.policy.stack(R)
         theta = theta0
         opt = self.new_optimizer(theta)
-        rows_agent = RowsAgent(self.policy, theta)
+        rows_agent = RowsAgent(self.policy, theta, theta0=theta0)
         fired = [None] * n_envs
         rollouts, trials, steps = [], [], []
         for t, j in enumerate(order):
@@ -630,15 +718,22 @@ class MetaTrainer:
             rollouts.append(r)
             tr = _trial(r)
             trials.append(tr)
+            # A row set aside during the trial holds the starting weights.
+            theta = rows_agent.params
             if int(kinds[t]) != RETURN:
-                theta, st = self.inner_step(theta, opt, tr)
+                theta, st = self.inner_step(theta, opt, tr, skip=rows_agent.diverged)
                 rows_agent.params = theta
+                if bool(st["diverged"].any()):
+                    rows_agent.set_aside(st["diverged"])
+                    theta = rows_agent.params
                 steps.append(st)
-        outer = self.outer_gradient(theta, trials, order, opt)
-        self._note(steps, outer)
+        keep = ~rows_agent.diverged
+        outer = self.outer_gradient(theta, trials, order, opt, keep=keep)
+        self._note(steps, outer, keep)
         if self.records is not None:
             self.records.append({
-                "order": list(order), "theta0": {n: v.detach().cpu() for n, v in theta0.items()},
+                "order": list(order), "diverged": rows_agent.diverged.cpu(),
+                "theta0": {n: v.detach().cpu() for n, v in theta0.items()},
                 "theta": {n: v.detach().cpu() for n, v in theta.items()},
                 "trials": [tuple(x.detach().cpu() for x in tr) for tr in trials],
                 "steps": [{k2: v.detach().cpu() for k2, v in st.items()} for st in steps],
@@ -673,11 +768,29 @@ class MetaTrainer:
             w[:, cols] = wa.unsqueeze(1)
         return w
 
-    def outer_gradient(self, theta: dict, trials: list, order, opt: RowAdam) -> dict:
+    def outer_gradient(self, theta: dict, trials: list, order, opt: RowAdam,
+                       keep: torch.Tensor | None = None) -> dict:
         """Each row's outer loss at its adapted weights and its gradient,
-        added to the update's sum over rows. Returns the per-row losses."""
+        added to the update's sum over rows. Rows outside ``keep`` (rows
+        set aside) are left out of both, and so is a row whose outer loss or
+        gradient is not finite (its adapted weights blow up on an earlier
+        trial's replay): ``dropped`` counts those. Returns the losses of the
+        rows that count."""
         dev = next(iter(theta.values())).device
         dt = next(iter(theta.values())).dtype
+        self.lifetimes += 1
+        n_arenas = len(set(int(j) for j in order))
+        dir_sum = opt.dir_sum
+        if keep is not None and not bool(keep.all()):
+            idx = torch.nonzero(keep).flatten()
+            theta = {n: v[idx.to(v.device)] for n, v in theta.items()}
+            trials = [tuple(x[idx.to(x.device)] for x in tr) for tr in trials]
+            if dir_sum is not None:
+                dir_sum = {n: v[idx.to(v.device)] for n, v in dir_sum.items()}
+            if not idx.numel():
+                empty = torch.zeros(0, dtype=torch.float64, device=dev)
+                return {"loss": empty, "loss_last": empty, "n_arenas": n_arenas,
+                        "dropped": 0}
         w = self.arena_weights(trials, order).to(dev)
         last = max(int(j) for j in order)
         leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
@@ -699,8 +812,9 @@ class MetaTrainer:
                 labels[:, i, :n] = lab
                 mask[:, i, :n] = m
                 alive[:, i] = _alive(n_alive, L)
-            sums = self.policy.nll_sums(leaves, obs, labels, mask, self.inner["speed_weight"],
-                                        alive=alive)
+            with _unvalidated():
+                sums = self.policy.nll_sums(leaves, obs, labels, mask,
+                                            self.inner["speed_weight"], alive=alive)
             wc = w[:, c0:c0 + len(chunk)].to(sums.dtype)
             part = (sums * wc).sum(1)
             grads = torch.autograd.grad(part.sum(), [leaves[n] for n in ADAPTED])
@@ -710,6 +824,16 @@ class MetaTrainer:
             in_last = torch.tensor([int(order[c0 + i]) == last for i in range(len(chunk))],
                                    device=dev)
             loss_last += (sums.detach() * wc.detach() * in_last).sum(1).double()
+        # Rows are separate in every computation above, so a row that is not
+        # finite leaves the others untouched and can be dropped here.
+        fin = torch.isfinite(loss)
+        for n in ADAPTED:
+            fin = fin & torch.isfinite(acc[n]).reshape(R, -1).all(1)
+        if not bool(fin.all()):
+            acc = {n: v[fin] for n, v in acc.items()}
+            loss, loss_last = loss[fin], loss_last[fin]
+            if dir_sum is not None:
+                dir_sum = {n: v[fin.to(v.device)] for n, v in dir_sum.items()}
         # Update sums over rows (mean taken in outer_step).
         if self.acc is None:
             self.acc = {n: torch.zeros_like(t[0], dtype=torch.float64) for n, t in theta.items()}
@@ -722,13 +846,18 @@ class MetaTrainer:
                                   for n in ADAPTED}
             alpha = self.alpha()
             for n in ADAPTED:
-                ga = -(acc[n] * alpha[n].to(dt) * opt.dir_sum[n])
+                ga = -(acc[n] * alpha[n].to(dt) * dir_sum[n])
                 self.alpha_acc[n] += ga.double().sum(0, keepdim=True)
-        self.rows += R
-        n_arenas = len(set(int(j) for j in order))
-        return {"loss": loss, "loss_last": loss_last, "n_arenas": n_arenas}
+        self.rows += int(fin.sum())
+        return {"loss": loss, "loss_last": loss_last, "n_arenas": n_arenas,
+                "dropped": int((~fin).sum())}
 
-    def _note(self, steps: list, outer: dict) -> None:
+    def _note(self, steps: list, outer: dict, keep: torch.Tensor | None = None) -> None:
+        """The lifetime's stats, over the rows in ``keep`` (``outer`` holds
+        those rows only)."""
+        kept = None if keep is None else keep.cpu()
+        self.stats["rows_diverged"].append(
+            (0 if kept is None else int((~kept).sum())) + int(outer.get("dropped", 0)))
         loss = outer["loss"]
         n_ar = max(int(outer["n_arenas"]), 1)
         self.stats["outer"].extend(loss.cpu().tolist())
@@ -743,6 +872,9 @@ class MetaTrainer:
             act = torch.stack([s["active"].cpu() for s in steps], 1)          # (R, S)
             losses = torch.stack([s["loss"].cpu() for s in steps], 1)
             norms = torch.stack([s["grad_norm"].cpu() for s in steps], 1)
+            if kept is not None:
+                act, losses, norms = act[kept], losses[kept], norms[kept]
+        if steps and act.shape[0]:
             self.stats["inner_first"].extend(losses[:, 0].tolist())
             self.stats["inner_last"].extend(losses[:, -1].tolist())
             self.stats["inner_steps"].extend(act.sum(1).tolist())
@@ -752,19 +884,16 @@ class MetaTrainer:
     def outer_step(self, optimizer) -> dict:
         """One step of the starting weights on the mean over the update's rows
         of their outer gradients; returns the update's losses for the log."""
-        if not self.rows:
+        if not self.lifetimes:
             raise RuntimeError("outer_step before any lifetime of this update")
-        named = dict(self.policy.agent.named_parameters())
-        for n, p in named.items():
-            p.grad = None
-        params = [named[n] for n in ADAPTED]
-        for n, p in zip(ADAPTED, params):
-            p.grad = (self.acc[n] / self.rows).to(p.dtype)
-        gn = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
         out = {}
-        if self.per_weight:
+        if not self.rows:
+            # every row of the update was set aside: no step
+            out["outer_skipped"] = 1.0
+            gn = torch.zeros(())
+        else:
+            gn = self._step_start(optimizer)
+        if self.per_weight and self.rows:
             la = [self.log_alpha[n] for n in ADAPTED]
             for n, t in zip(ADAPTED, la):
                 t.grad = (self.alpha_acc[n] / self.rows).to(t.dtype)
@@ -787,9 +916,24 @@ class MetaTrainer:
                "inner_steps": mean(s["inner_steps"]),
                "inner_skipped": float(sum(s["inner_skipped"])),
                "inner_grad_norm": mean(s["inner_grad_norm"]),
-               "grad_norm": float(gn), "rows": float(self.rows), **out}
+               "grad_norm": float(gn), "rows": float(self.rows),
+               "rows_diverged": float(sum(s["rows_diverged"])), **out}
         self._reset()
         return out
+
+    def _step_start(self, optimizer) -> torch.Tensor:
+        """One step of the starting weights on the mean of the update's row
+        gradients, clipped; returns the norm before the clip."""
+        named = dict(self.policy.agent.named_parameters())
+        for n, p in named.items():
+            p.grad = None
+        params = [named[n] for n in ADAPTED]
+        for n, p in zip(ADAPTED, params):
+            p.grad = (self.acc[n] / self.rows).to(p.dtype)
+        gn = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        return gn
 
     # -- resume --------------------------------------------------------------
 
