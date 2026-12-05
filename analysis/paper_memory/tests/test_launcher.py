@@ -4551,10 +4551,18 @@ def test_code_has_reads_the_commit_graph(tmp_path):
                            "(a code snapshot); test_code_has_reads_the_commit_graph tests "
                            "code_has on a repository it builds")
 def test_the_stop_and_finish_commits_are_the_ones_that_added_them():
-    """Items 2 and 9 in this repository: STOP_SINCE and FINISH_SINCE are the
-    commits that added what they stand for, and the live trainings' 9ff3b74
-    (runbook §0.4 12-04) has neither."""
-    for since, path, added in ((launcher.FINISH_SINCE, "hopfield_nav/train_navigate.py",
+    """Items 2 and 9 in this repository: STOP_SINCE, FINISH_SINCE and
+    FINISH_READ_SINCE are the commits that added what they stand for, and
+    the live trainings' 9ff3b74 (runbook §0.4 12-04) has none. Round 19
+    item 7: FINISH_SINCE is B4/B5 round 17's 7b351b2 (a request holds its
+    count), which neither round 15's b024b0b nor round 16's f600dc1 has."""
+    assert launcher.FINISH_SINCE.startswith("7b351b2")
+    for old in ("b024b0b", "f600dc1"):
+        assert launcher.code_has(old, launcher.FINISH_SINCE)[0] is False
+        assert launcher.code_has(old, launcher.FINISH_READ_SINCE)[0] is True
+    for since, path, added in ((launcher.FINISH_SINCE, "analysis/paper_memory/store.py",
+                                "+def heartbeat_reached"),
+                               (launcher.FINISH_READ_SINCE, "hopfield_nav/train_navigate.py",
                                 "+def _pm_finish_requested"),
                                (launcher.STOP_SINCE, "analysis/paper_memory/launcher.py",
                                 "+def person_stop")):
@@ -4667,7 +4675,7 @@ def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, mon
     """Item 9: a protocol run, a planned training, a trainer that never reads
     a request, a training whose code is from before the finish commit (as
     the live trainings on 9ff3b74 are) or whose code git cannot place, and
-    one whose next link starts from update 0. Each refusal records nothing;
+    a killed one with no resume point (round 19 item 4). Each refusal records nothing;
     the old-code one names a plain scancel as the way to end the run. The
     commit graph is a small repository the test builds, so the test runs in
     a code snapshot too (B7 round 18)."""
@@ -4707,8 +4715,14 @@ def test_pm_finish_refuses_what_never_reads_a_request(tmp_path, ckpt, slurm, mon
                        "scancel"):
         launcher.finish_run(RID, "x (test)", out=_quiet)
     monkeypatch.setattr(launcher, "code_has", lambda sha, since, repo=None: (True, "new code"))
-    with pytest.raises(launcher.LaunchError, match="no running link and no resume point"):
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    with pytest.raises(launcher.LaunchError) as exc:
         launcher.finish_run(RID, "x (test)", out=_quiet)
+    assert str(exc.value) == (
+        f"{RID} is killed and has no resume point ({launcher.resume_path(RID)}): it runs again "
+        f"only after `pm plan --rerun {RID} --reason TEXT`, and that start from update 0 is a "
+        "new attempt, which removes a finish request; nothing recorded. There is nothing to "
+        "finish before its first resume point")
     assert store.finish_request(RID) is None and launcher.person_stop(RID) is None
     assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
 
@@ -4764,20 +4778,36 @@ def test_pm_finish_between_links_ends_the_training_at_its_next_link(tmp_path, sl
     capsys.readouterr()                                      # the link's own output
     assert cli.main(["finish", RID, "--reason", "flat at 2 updates (test)"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[0].startswith(f"finish     {RID}: request recorded by ")
-    assert out[1] == (f"finish     {RID}: link job {job2} has not started; when it does, it "
-                      "ends it at once, complete, with no further update (its resume point "
-                      "and navigate_final.pt)")
     req = store.finish_request(RID)
+    assert req["env_steps_at_request"] == 200 and req["update_at_request"] == 2
+    assert out[0].startswith(f"finish     {RID}: request recorded by ")
+    assert out[0].endswith(f"{store.FINISH_REQUEST}; its code {SHA[:12]} contains "
+                           f"{launcher.FINISH_SINCE[:12]}); the trainer ends the run at the "
+                           "first update boundary at or past 200 environment steps, the most "
+                           "this attempt had reached by its heartbeat")
+    # Round 19 item 6: the next link ends the run at the count, at once only
+    # if its resume point is there (here it is: link 1 ended at u2).
+    assert out[1] == (f"finish     {RID}: link job {job2} has not started; when it does, it "
+                      "ends it, complete, with its resume point and navigate_final.pt, at the "
+                      "first update boundary at or past 200 environment steps: at once, with "
+                      "no further update, if its resume point is there already, and otherwise "
+                      "once it has trained back to that count from its resume point (up to one "
+                      "resume cadence)")
     assert req["reason"] == "flat at 2 updates (test)" and req["status_at_request"] == "running"
     (ev,) = [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
     assert ev["reason"] == "flat at 2 updates (test)"
+    # Round 19 item 5: the event holds the request's count, not the
+    # manifest's.
+    assert ev["env_steps_at_request"] == 200 and ev["update_at_request"] == 2
+    assert "env_steps" not in ev
     assert launcher.person_stop(RID) is None and not launcher.stops_dir().exists()
     assert cli.main(["finish", RID, "--reason", "again (test)"]) == 1
     assert "already has a finish request" in capsys.readouterr().err
     rc, lines = _launch(tp)
     assert any(ln.startswith(f"note       {RID}: a person asked to finish it (pm finish, ")
-               and "flat at 2 updates (test)" in ln for ln in lines), lines
+               and "flat at 2 updates (test)" in ln
+               and ln.endswith("its next link ends it complete, at the first update boundary "
+                               "at or past 200 environment steps") for ln in lines), lines
     n = len(slurm.sbatches())
     assert _link(slurm, monkeypatch, batch) == 0
     m = store.read_manifest(RID)
@@ -4799,7 +4829,10 @@ def test_pm_finish_of_a_running_link_ends_it_at_the_next_update(tmp_path, slurm,
                                                                 monkeypatch):
     """Item 9: pm finish while a link runs says the trainer ends at its next
     update boundary, and it does: complete before its schedule's end, with
-    the finish's update."""
+    the finish's update. Round 19: the line names the request's count when
+    the heartbeat holds one (B4/B5 round 18 writes the first counted beat
+    at once), and the next boundary when it holds none (round 17 writes
+    every 120 s)."""
     monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
     monkeypatch.setattr(launcher, "code_has", lambda sha, since, repo=None: (True, "new code"))
     tp = _tranche(tmp_path, [_training(extra=["--updates", "30", "--link_after", "1000",
@@ -4819,8 +4852,20 @@ def test_pm_finish_of_a_running_link_ends_it_at_the_next_update(tmp_path, slurm,
     assert _link(slurm, monkeypatch, batch) == 0
     th.join(10)
     assert errors == [] and lines[-1] == 0, lines
-    assert any("is running it: the trainer reads the request at its next update boundary"
-               in str(ln) for ln in lines), lines
+    job, want = slurm.last, store.finish_request(RID)["env_steps_at_request"]
+    if want is None:
+        tail = "; the heartbeat holds no count, so the trainer ends the run at its next update "
+        tail += "boundary"
+        ends = "at its next update boundary"
+    else:
+        tail = (f"; the trainer ends the run at the first update boundary at or past {want} "
+                "environment steps, the most this attempt had reached by its heartbeat")
+        ends = (f"at the first update boundary at or past {want} environment steps: its next "
+                "one, unless it started below that count, when it trains back to it first")
+    assert lines[0].endswith(tail), lines
+    assert lines[1] == (f"finish     {RID}: link job {job} is running it, and its trainer, "
+                        f"which started under job {job}, ends the run, complete, with its "
+                        f"resume point and navigate_final.pt, {ends}"), lines
     m = store.read_manifest(RID)
     assert m["status"] == "complete" and 1 <= m["finish"]["update"] < 30
     end = [e for e in launcher.chain_events(RID) if e["event"] == "link_end"][-1]
@@ -4847,8 +4892,11 @@ def test_pm_finish_of_a_stopped_training_waits_for_the_stop_to_lift(tmp_path, sl
     assert launcher.finish_run(RID, "keep its checkpoints (test)", out=lines.append) == 0
     assert lines[1] == (f"finish     {RID}: a person stopped it ({launcher.stop_reason(stop)}), "
                         f"so no link starts until `pm launch B7-test --resume {RID}` lifts the "
-                        "stop; the next link then ends it at once, complete, with no further "
-                        "update (its resume point and navigate_final.pt)")
+                        "stop; the next link then ends it, complete, with its resume point and "
+                        "navigate_final.pt, at the first update boundary at or past 200 "
+                        "environment steps: at once, with no further update, if its resume point "
+                        "is there already, and otherwise once it has trained back to that count "
+                        "from its resume point (up to one resume cadence)")
     assert launcher.person_stop(RID) == stop
     rc, out = _launch(tp, resume=[RID])
     assert launcher.person_stop(RID) is None
@@ -5005,48 +5053,72 @@ def test_a_finish_after_the_submit_leaves_the_last_link_unstarted(tmp_path, slur
     assert launcher.last_link_unstarted(RID) is None
 
 
-def test_pm_finish_with_no_resume_point_waits_for_the_trainer_to_start(tmp_path, slurm,
-                                                                       monkeypatch):
-    """S3 (the review's probe): link 1 started and died before its first
-    resume point; link 2 is RUNNING in squeue, but its trainer has not
-    reached TrainingHook.start, whose start from update 0 removes a finish
-    request. pm finish refuses and records nothing; a contract re-stamp (a
-    note entry) is no start. Once link 2's trainer has started (the run's
-    last move to running names job 2), pm finish records the request, and
-    it stays."""
+def _heartbeat_at(update: int, job: str = "1") -> None:
+    """The run's heartbeat as its trainer left it at ``update`` (the fake
+    trainer counts 100 environment steps per update)."""
+    store.atomic_write_json(paths.run_dir(RID) / store.HEARTBEAT, {
+        "time": store.now_iso(), "job": job, "state": None, "update": update,
+        "env_steps": 100 * update})
+
+
+def test_pm_finish_of_a_running_training_with_no_resume_point_keeps_the_request(
+        tmp_path, slurm, monkeypatch):
+    """Round 19 item 4 (B4/B5 round 17; round 18's S3 refused this): link 1
+    started and died at update 3, before its first resume point; link 2 is
+    RUNNING in squeue, its trainer not started. Only a start out of planned
+    removes a request, so pm finish records it with the heartbeat's count
+    and says link 2's trainer takes the run over from update 0 and trains
+    back to that count. A contract re-stamp (a note entry) is no start;
+    once link 2's trainer has started, pm finish says it ends the run at
+    the count. A killed training with no resume point is refused, with a
+    live link and without: it runs again only after pm plan --rerun."""
     _new_code(monkeypatch)
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
     store.set_status(RID, "running", job="1")                # link 1, gone
+    _heartbeat_at(3)
     assert not launcher.resume_path(RID).exists()
     slurm.jobs["2"] = (launcher.link_name(RID), "RUNNING")   # link 2, before its trainer
-    with pytest.raises(launcher.LaunchError) as exc:
-        launcher.finish_run(RID, "enough (test)", out=_quiet)
-    assert str(exc.value) == (
-        f"{RID} has no resume point ({launcher.resume_path(RID)}), and the trainer of its "
-        "running link job 2 has not started: the run's last move to running names job 1. "
-        "The trainer starts from update 0, and that start removes a finish request; nothing "
-        "recorded. Run pm finish again once the trainer has started (the run's last move to "
-        "running then names job 2)")
     m = store.read_manifest(RID)
     m["history"].append({"status": "running", "time": store.now_iso(), "job": "2",
                          "reason": "a contract re-stamp (test)", "contract_restamped": {}})
     store.atomic_write_json(store.manifest_path(RID), m)
-    with pytest.raises(launcher.LaunchError, match="names job 1"):
-        launcher.finish_run(RID, "enough (test)", out=_quiet)
-    assert store.finish_request(RID) is None
-    assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
-    store.set_status(RID, "running", job="2")                # link 2's TrainingHook.start
     lines = []
     assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
-    assert lines[-1] == (f"finish     {RID}: link job 2 is running it: the trainer reads the "
-                         "request at its next update boundary and ends there, complete, with "
-                         "its resume point and navigate_final.pt")
+    req = store.finish_request(RID)
+    assert req["env_steps_at_request"] == 300 and req["update_at_request"] == 3
+    assert lines[0].endswith("; the trainer ends the run at the first update boundary at or "
+                             "past 300 environment steps, the most this attempt had reached by "
+                             "its heartbeat")
+    assert lines[1] == (f"finish     {RID}: link job 2 is running it, and its trainer has not "
+                        "started; when it does, it takes it over from update 0 and trains back "
+                        "to 300 environment steps before it ends it, complete, with its resume "
+                        "point and navigate_final.pt")
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    store.set_status(RID, "running", job="2")                # link 2's TrainingHook.start
+    assert launcher.trainer_job(store.read_manifest(RID)) == "2"
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == (f"finish     {RID}: link job 2 is running it, and its trainer, which "
+                        "started under job 2, ends the run, complete, with its resume point and "
+                        "navigate_final.pt, at the first update boundary at or past 300 "
+                        "environment steps: its next one, unless it started below that count, "
+                        "when it trains back to it first")
     assert store.finish_request(RID)["reason"] == "enough (test)"
-    m = store.read_manifest(RID)
-    assert launcher.trainer_job(m) == "2"
     # A run that is not running has no trainer, whatever its last start named.
+    m = store.read_manifest(RID)
     assert launcher.trainer_job(dict(m, status="failed")) is None
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    n = len(launcher.chain_events(RID))
+    for live in (True, False):
+        if not live:
+            del slurm.jobs["2"]
+        with pytest.raises(launcher.LaunchError, match=re.escape(
+                f"{RID} is killed and has no resume point ({launcher.resume_path(RID)}): it "
+                f"runs again only after `pm plan --rerun {RID} --reason TEXT`")):
+            launcher.finish_run(RID, "enough (test)", out=_quiet)
+    assert store.finish_request(RID) is None and len(launcher.chain_events(RID)) == n
 
 
 def test_pm_finish_of_a_fresh_link_before_its_first_resume_point(tmp_path, slurm,
@@ -5129,8 +5201,11 @@ def test_pm_finish_names_resume_when_the_last_link_never_started(tmp_path, slurm
     assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
     assert lines[-1] == (f"finish     {RID}: no link is live: its last link, job {job2}, ended "
                          f"CANCELLED before it started, so `pm launch B7-test --resume {RID}` "
-                         "submits its next link, which ends it at once, complete, with no "
-                         "further update (its resume point and navigate_final.pt)")
+                         "submits its next link, which ends it, complete, with its resume point "
+                         "and navigate_final.pt, at the first update boundary at or past 200 "
+                         "environment steps: at once, with no further update, if its resume "
+                         "point is there already, and otherwise once it has trained back to that "
+                         "count from its resume point (up to one resume cadence)")
     (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
     slurm.sacct[job2] = "PENDING"
     lines = []
@@ -5144,7 +5219,9 @@ def test_a_sacct_that_cannot_answer_leaves_the_link_to_be_submitted(tmp_path, sl
     """N4 (the review's A1): sacct that fails (rc 1), times out or prints
     nothing never reads as an unstarted link's end: sacct_state gives None,
     and submit_link submits as before. Only sacct's own CANCELLED,
-    NODE_FAIL or BOOT_FAIL refuses."""
+    NODE_FAIL or BOOT_FAIL refuses. Round 19 item 1: when the caller passed
+    its own cancel of that link (the watchdog's stall cancel), the submitted
+    event still names it, with state None, as it does after --resume."""
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
     _launch(tp)
@@ -5158,8 +5235,18 @@ def test_a_sacct_that_cannot_answer_leaves_the_link_to_be_submitted(tmp_path, sl
     assert launcher.last_link_unstarted(RID) == job1
     assert launcher.unstarted_link(RID) is None
     n = len(slurm.sbatches())
+    job = launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet,
+                               own_cancel=job1)
+    assert job is not None and len(slurm.sbatches()) == n + 1
+    ev = launcher.chain_events(RID)[-1]
+    assert ev["event"] == "submitted" and str(ev["job"]) == job
+    assert ev["own_cancel"] == {"job": job1, "state": None}
+    job = launcher.submit_link(RID, batch, 1, reason="--resume (test)", out=_quiet,
+                               resume=True, own_cancel=job)
+    assert launcher.chain_events(RID)[-1]["own_cancel"]["state"] is None
     assert launcher.submit_link(RID, batch, 1, reason="watchdog (test)", out=_quiet) is not None
-    assert len(slurm.sbatches()) == n + 1
+    assert len(slurm.sbatches()) == n + 3
+    assert "own_cancel" not in launcher.chain_events(RID)[-1]
 
 
 def test_a_second_reader_finds_a_moot_stop_already_lifted(tmp_path, slurm, monkeypatch,
@@ -5184,3 +5271,297 @@ def test_a_second_reader_finds_a_moot_stop_already_lifted(tmp_path, slurm, monke
     assert _moot(RID)["lifted"]["why"] == ("the run completed anyway (a worker's claim (test)), "
                                            "so the stop is moot")
     assert [e["event"] for e in launcher.chain_events(RID)].count("stop_lifted") == 1
+
+
+# ---------------------------------------------------------------------------
+# B7 round 19: queued launcher items from three reviews
+# ---------------------------------------------------------------------------
+
+def test_a_child_process_finds_the_fake_squeue(child_slurm):
+    """Item 9: a test's child process (the fake trainer's store, here a plain
+    python child) finds the fake squeue first on PATH, which answers at once
+    as Slurm does for a forgotten job, so the store reads the job as ended;
+    the call is logged. The real squeue is never asked."""
+    assert Path(shutil.which("squeue")).parent == child_slurm.parent
+    r = subprocess.run([sys.executable, "-c", "from analysis.paper_memory import store; "
+                        "print(store._squeue_states('5001'), store._slurm_job_alive('5001'))"],
+                       cwd=launcher.REPO_ROOT, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.stdout.split() == ["[]", "False"]
+    assert child_slurm.read_text().splitlines() == ["squeue -h -j 5001 -o %A %T"] * 2
+
+
+def test_a_takeover_from_update_0_after_pm_finish_trains_back_to_the_count(
+        tmp_path, slurm, monkeypatch, child_slurm):
+    """Item 4 end to end (B4/B5 round 17): link 1 runs from update 0 with no
+    resume point and dies by SIGTERM at update 3 or later, so the run is
+    running with no resume point and no live link. pm finish records the
+    request at the heartbeat's count and says that only the watchdog's
+    resubmit continues the run. That link (submitted by hand here) takes the
+    run over from update 0, keeps the request, trains back to the count and
+    ends the run complete there. Item 9: link 2's store asks squeue about
+    link 1's job, and the fake on PATH answers."""
+    _new_code(monkeypatch)
+    monkeypatch.setitem(launcher.PROFILES, "smoke-train", dataclasses.replace(
+        launcher.PROFILES["smoke-train"], resume_every=None))
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "40", "--link_after", "1000",
+                                              "--update_s", "0.2", "--hang_beat_s", "0.05"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    errors = []
+
+    def at_u3():
+        hb = store.heartbeat_reached(RID)
+        return hb is not None and hb["update"] >= 3
+
+    original = signal.signal(signal.SIGTERM, lambda s, f: None)   # never pytest's end
+    try:
+        th = _sigterm_link_when(at_u3, errors)
+        assert _link(slurm, monkeypatch, batch) == -signal.SIGTERM
+        th.join(10)
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    job1 = slurm.last
+    assert errors == []
+    assert store.read_manifest(RID)["status"] == "running"
+    assert not launcher.resume_path(RID).exists()
+    hb = store.heartbeat_reached(RID)
+    lines = []
+    assert launcher.finish_run(RID, "enough at u3 (test)", out=lines.append) == 0
+    req = store.finish_request(RID)
+    want = req["env_steps_at_request"]
+    assert want == hb["env_steps"] == 100 * req["update_at_request"] and want >= 300
+    (ev,) = [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
+    assert ev["env_steps_at_request"] == want and ev["update_at_request"] == want // 100
+    assert lines[1] == (
+        f"finish     {RID}: no link is live, and it has no resume point, which pm launch needs "
+        "to continue a running training: only the watchdog submits its next link, after a "
+        "node failure or its own cancel of a stalled link, and that link takes it over from "
+        f"update 0 and trains back to {want} environment steps before it ends it, complete, "
+        "with its resume point and navigate_final.pt. Any other end waits for a person, and a "
+        "new attempt (`pm plan --rerun`) removes the request at its start")
+    rc, out = _launch(tp)
+    assert any("running with no live job and no resume file" in ln for ln in out), out
+    assert _link(slurm, monkeypatch, batch) == 0             # the watchdog's resubmit
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete" and m["finish"]["reason"] == "enough at u3 (test)"
+    assert m["finish"]["update"] == want // 100 and m["env_steps"] == want
+    assert not [h for h in m["history"] if "finish_request_cleared" in h]
+    assert f"squeue -h -j {job1} -o %A %T" in child_slurm.read_text().splitlines()
+
+
+def test_pm_finish_names_every_running_link(tmp_path, slurm, monkeypatch):
+    """Item 3 (round 18 review N3): with a duplicate, two links of the run
+    are RUNNING; pm finish names both, before and after the trainer of one
+    of them has started."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "6"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = _only_batch()
+    assert _link(slurm, monkeypatch, batch) == 0             # u1-u2, LINK_DONE
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    name = launcher.link_name(RID)
+    slurm.jobs[job2] = (name, "RUNNING")
+    slurm.jobs["9999"] = (name, "RUNNING")                   # a duplicate
+    a, b = sorted([job2, "9999"])
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1].startswith(f"finish     {RID}: link jobs {a} and {b} are running it, and "
+                               "its trainer has not started; when it does, it ends it, "
+                               "complete"), lines
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    m = store.read_manifest(RID)
+    m["history"].append({"status": "running", "time": store.now_iso(), "job": "9999",
+                         "reason": "the duplicate's start (test)"})
+    store.atomic_write_json(store.manifest_path(RID), m)
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1].startswith(f"finish     {RID}: link jobs {a} and {b} are running it, and "
+                               "its trainer, which started under job 9999, ends the run"), lines
+    assert launcher._link_jobs(["7", "8", "9"]) == "link jobs 7, 8 and 9"
+
+
+def test_pm_finish_of_a_killed_training_names_pm_resume_until_its_mark(tmp_path, slurm,
+                                                                        monkeypatch):
+    """Item 6 with item 4: a killed training with a resume point and a
+    pending link continues only after pm resume, so pm finish names pm
+    resume, not the pending link, whose start without a mark refuses. Once
+    the mark is there, the pending link is the next link."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "6"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    assert _link(slurm, monkeypatch, _only_batch()) == 0     # u1-u2, LINK_DONE
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    nxt = ("ends it, complete, with its resume point and navigate_final.pt, at the first "
+           "update boundary at or past 200 environment steps: at once, with no further "
+           "update, if its resume point is there already, and otherwise once it has trained "
+           "back to that count from its resume point (up to one resume cadence)")
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == (f"finish     {RID}: it is killed: after `pm resume {RID} --reason TEXT` "
+                        f"(runbook §9.3), its next link {nxt}")
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    store.mark_resume(RID, "a preemption (test)")
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == f"finish     {RID}: link job {job2} has not started; when it does, it {nxt}"
+    del slurm.jobs[job2]
+    slurm.sacct[job2] = "PENDING"
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    store.set_status(RID, "running", job="7", resume_from=launcher.resume_path(RID),
+                     resume_update=2)
+    store.set_status(RID, "killed", reason="signal 15 again (test)", cause="signal")
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == (f"finish     {RID}: it is killed: after `pm resume {RID} --reason TEXT` "
+                        f"(runbook §9.3), its next link (`pm launch B7-test`) {nxt}")
+
+
+def test_pm_finish_refuses_round_15_and_16_code_which_ignores_the_count(tmp_path, slurm,
+                                                                       monkeypatch):
+    """Item 7 (round 17 review): code from FINISH_READ_SINCE (round 15) up to
+    FINISH_SINCE (round 17) reads a request but not its count, so a takeover
+    from update 0 would end the run at its first update; pm finish refuses
+    it and says so. Code from before FINISH_READ_SINCE never reads one. The
+    commit graph is a small repository the test builds."""
+    monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    pre, read, r16, since = _git_repo(tmp_path / "repo", 4)
+    store.record_code(RID, {"sha": r16, "branch": "test", "snapshot": None})
+    store.set_status(RID, "running", job="1")
+    monkeypatch.setattr(launcher, "REPO_ROOT", tmp_path / "repo")
+    monkeypatch.setattr(launcher, "FINISH_READ_SINCE", read)
+    monkeypatch.setattr(launcher, "FINISH_SINCE", since)
+    for sha, what in ((r16, "so its links read a finish request but not its count: a link "
+                            "that takes the run over from update 0 would end it at its first "
+                            "update, below the count the request records. Nothing recorded."),
+                      (read, "so its links read a finish request but not its count"),
+                      (pre, "so its links never read a finish request: one would be ignored "
+                            "and the run would train on to its cap. Nothing recorded.")):
+        m = store.read_manifest(RID)
+        m["code"] = dict(m["code"], sha=sha)
+        store.atomic_write_json(store.manifest_path(RID), m)
+        with pytest.raises(launcher.LaunchError) as exc:
+            launcher.finish_run(RID, "x (test)", out=_quiet)
+        assert str(exc.value).startswith(
+            f"{RID}: its code {sha[:12]} is from before {since[:12]}, {what}"), str(exc.value)
+    assert store.finish_request(RID) is None
+    assert not [e for e in launcher.chain_events(RID) if e["event"] == "finish_requested"]
+
+
+def test_a_trainer_start_counts_as_a_started_link(tmp_path, slurm):
+    """Item 8 (B8 round 6b review nit 4): link 1's link_start line is torn (a
+    node died mid-append; chain_events skips it), but its trainer_start is
+    there. The link started: last_link_unstarted gives None, so neither
+    unstarted_link nor submit_link reads its NODE_FAIL as an unstarted end,
+    and the watchdog's never_started is False. A trainer_start of another
+    job starts nothing."""
+    from analysis.paper_memory import watchdog
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = launcher.read_batch(_only_batch())
+    (job1,) = [j for j, (n, _st) in slurm.jobs.items() if n == launcher.link_name(RID)]
+    assert launcher.last_link_unstarted(RID) == job1
+    with open(launcher.chain_path(RID), "ab") as f:
+        f.write(f'{{"event": "link_start", "job": "{job1}", "ti'.encode())
+    launcher.chain_event(RID, "trainer_start", job=job1, link=1, mode="fresh", argv=[])
+    assert [e["event"] for e in launcher.chain_events(RID)][-2:] == ["submitted",
+                                                                       "trainer_start"]
+    assert launcher.last_link_unstarted(RID) is None
+    assert watchdog.never_started(RID, job1) is False
+    del slurm.jobs[job1]
+    slurm.sacct[job1] = "NODE_FAIL"
+    assert launcher.unstarted_link(RID) is None
+    n = len(slurm.sbatches())
+    job2 = launcher.submit_link(RID, batch, 2, reason="watchdog (test)", out=_quiet)
+    assert job2 is not None and len(slurm.sbatches()) == n + 1
+    launcher.chain_event(RID, "trainer_start", job="4242", link=2, mode="continue", argv=[])
+    assert launcher.last_link_unstarted(RID) == job2
+    assert watchdog.never_started(RID, job2) is True
+
+
+def test_a_lift_whose_metadata_write_fails_still_records_the_lift(tmp_path, slurm,
+                                                                  monkeypatch, capsys):
+    """Item 2 (round 18 review N2): the rename lifts the stop, then writing
+    who lifted it, when and why into the moved file fails. The chain still
+    gets its stop_lifted event (B8's watchdog anchors on it), with
+    metadata_missing; moot_stop returns the record and never says "could not
+    lift"; stderr says the file lacks them. When the chain append after the
+    move fails instead, moot_stop says the stop is lifted and the chain has
+    no event."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _write_stop(RID, "too late (test)", shape="training")
+    real = launcher._write_json
+
+    def full(path, obj):
+        if Path(path).parent == launcher.stops_dir() / "lifted":
+            raise OSError(28, "No space left on device (test)")
+        return real(path, obj)
+
+    monkeypatch.setattr(launcher, "_write_json", full)
+    capsys.readouterr()
+    rec = launcher.moot_stop(RID, "a link's end (test)")
+    err = capsys.readouterr().err
+    missing = "OSError: [Errno 28] No space left on device (test)"
+    assert rec is not None and rec["lifted"]["moot"] is True
+    assert rec["lifted"]["metadata_missing"] == missing
+    assert launcher.person_stop(RID) is None
+    assert "could not lift" not in err
+    assert (f"lifted the pm stop of {RID} (moved to {launcher.stops_dir() / 'lifted'}") in err
+    assert (f"but could not write who lifted it, when and why into that file ({missing}); the "
+            "chain's stop_lifted event records them") in err
+    moved = _moot(RID)
+    assert "lifted" not in moved and moved["reason"] == "too late (test)"
+    (ev,) = [e for e in launcher.chain_events(RID) if e["event"] == "stop_lifted"]
+    assert ev["moot"] is True and ev["metadata_missing"] == missing
+    assert ev["why"] == "the run completed anyway (a link's end (test)), so the stop is moot"
+    monkeypatch.setattr(launcher, "_write_json", real)
+    for p in (launcher.stops_dir() / "lifted").glob(f"{RID}.*.json"):
+        p.unlink()
+    _write_stop(RID, "again (test)", shape="training")
+
+    def no_chain(run_id, event, **kw):
+        raise OSError(5, "Input/output error (test)")
+
+    monkeypatch.setattr(launcher, "chain_event", no_chain)
+    assert launcher.moot_stop(RID, "a worker's claim (test)") is None
+    assert launcher.person_stop(RID) is None and _moot(RID)["lifted"]["moot"] is True
+    assert capsys.readouterr().err == (
+        f"pm queue: lifted the moot stop of complete run {RID}, but its chain has no "
+        "stop_lifted event (OSError: [Errno 5] Input/output error (test))\n")
+
+
+def test_pm_finish_prints_a_store_refusal_as_one_line(tmp_path, slurm, monkeypatch, capsys):
+    """Item 10: B4/B5 round 18's request_finish refuses with a "try again"
+    StoreError when the heartbeat exists but cannot be read. pm finish prints
+    a StoreError from request_finish as one line on stderr, prints nothing
+    on stdout, records nothing and exits 1."""
+    _new_code(monkeypatch)
+    tp = _tranche(tmp_path, [_training(extra=["--updates", "6"])])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    assert _link(slurm, monkeypatch, _only_batch()) == 0     # u1-u2, LINK_DONE
+    hb = paths.run_dir(RID) / store.HEARTBEAT
+
+    def refuse(run_id, *, who, reason):
+        raise store.StoreError(f"{run_id}: its heartbeat {hb} exists but cannot be read\n"
+                               "  (JSONDecodeError (test)), so the count of the request "
+                               "cannot be told; try again")
+
+    monkeypatch.setattr(store, "request_finish", refuse)
+    n = len(launcher.chain_events(RID))
+    capsys.readouterr()
+    assert cli.main(["finish", RID, "--reason", "enough (test)"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err == (f"pm finish: {RID}: its heartbeat {hb} exists but cannot be read "
+                       "(JSONDecodeError (test)), so the count of the request cannot be told; "
+                       "try again; nothing recorded\n")
+    assert store.finish_request(RID) is None and len(launcher.chain_events(RID)) == n

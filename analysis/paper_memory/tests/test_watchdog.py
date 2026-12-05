@@ -1314,8 +1314,9 @@ def test_the_watchdogs_own_stall_cancel_before_link_start_is_resubmitted(
     stall, and its state file records that cancel. Its resubmit passes the
     job as ``own_cancel``, so submit_link lets that unstarted end through,
     and the ``submitted`` event records it. When the launcher's sacct cannot
-    answer (round 18's N1), the submit goes through with no ``own_cancel``
-    in the event; the watchdog's record is its state file either way. A
+    answer (round 18's N1), the submit goes through, and the event still
+    names the cancel, with state None (B7 round 19 item 1); the watchdog's
+    record is its state file either way. A
     person's cancel of the new link before it starts gets no such pass: it
     is reported once as never started."""
     if not sacct_answers:
@@ -1332,8 +1333,8 @@ def test_the_watchdogs_own_stall_cancel_before_link_start_is_resubmitted(
         _pass()
     (sub,) = _wd_submissions()
     assert sub["job"] == "5002" and "no heartbeat of its own" in sub["reason"]
-    assert sub.get("own_cancel") == ({"job": "5001", "state": "CANCELLED"} if sacct_answers
-                                     else None)
+    assert sub.get("own_cancel") == {"job": "5001",
+                                     "state": "CANCELLED" if sacct_answers else None}
     assert not _events("note") and not _events("person")
     wslurm.finish("5002", "CANCELLED by 1234")
     _reported_never_started_once("5002")
