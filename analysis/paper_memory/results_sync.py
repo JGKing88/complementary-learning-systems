@@ -69,7 +69,6 @@ gets a record too, with the error. Nothing else in the store is written.
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
 import errno
 import hashlib
@@ -274,7 +273,7 @@ def _read(dir_fd: int, name: str, rel: str, max_file: int) -> Item:
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise _symlink(rel) from exc
-        raise
+        raise SyncError(f"{rel} cannot be read: {exc}") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -744,6 +743,11 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
         if not dry_run:
             res.record = str(_write_record(res, exc))
         raise
+    except OSError as exc:                 # an unreadable file, git missing, a full disk
+        err = SyncError(f"{type(exc).__name__}: {exc}")
+        if not dry_run:
+            res.record = str(_write_record(res, err))
+        raise err from exc
     res.record = str(_write_record(res))
     return res
 
