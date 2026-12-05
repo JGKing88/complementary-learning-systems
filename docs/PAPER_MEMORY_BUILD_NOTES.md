@@ -927,8 +927,10 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 Round 18 (branch `pm-B45-r18`, from b5b20a6). No contract change:
 contract.yaml, contract.py and the contract kinds are untouched, and the
 finish request and the heartbeat keep their fields. `request_finish` gains
-one refusal, the heartbeat one extra write per start, and train_navigate no
-longer reads a request at the last update of its schedule. Each change has
+one refusal, the heartbeat one extra write per start, train_navigate no
+longer reads a request at the last update of its schedule, and the config
+hash and `config_changes` gain a registry of added config fields (item 9;
+empty here, so no hash changes). Each change has
 a test that fails when the change is reverted (the list is at the end of
 this block). Every test, revert check and mutant ran in a Slurm job from a
 code snapshot (N9).
@@ -1035,6 +1037,79 @@ code snapshot (N9).
   as its int, so `finish_request` takes 5000.0 again (round 16 did) and
   returns 5000; bools, negatives, fractional values, infinities and text
   are still no count. `request_finish` writes ints.
+- Config fields added after runs were planned (item 9, from the B17
+  review's blocker B1). B17 adds `meta_inner_config: str = ""` and
+  `meta_per_weight_lr: bool = False` to TrainConfig, so the config B17's
+  code builds for each of the seven existing trainings hashes differently,
+  and `config_changes` reports `meta_inner_config (absent -> '')` and
+  `meta_per_weight_lr (absent -> False)`: pm plan of the T2 and T4
+  tranches (launcher `_prepare`) and the fresh-start recheck would refuse
+  them. The rule: `store.ADDED_CONFIG_FIELDS` maps a dotted key (as
+  `flatten` writes it) to the default an older config means by leaving it
+  out; it is empty on this branch, and B17 registers its two fields.
+  `config_hash` drops a registered key whose value is its default before it
+  hashes (copying the nested mappings on the key's path, so the caller's
+  config never changes), and `config_changes` reads a registered key that
+  is absent on one side as its default. A registered key with any other
+  value hashes and compares as before, so a meta run's settings stay in its
+  hash, and a new key that is not registered is still a change. A default
+  that is a mapping is refused (`flatten` would split it). With an empty
+  registry `config_hash` hashes the object it was given, so every hash is
+  the one round 17 computed.
+  - Through the rule, because each calls `config_hash` or
+    `config_changes`: in the store, plan_run's re-plan check, the hook's
+    start check (hash, then `config_changes`), the validator's "config
+    hashes to" check, the contract re-stamp's new hash, and
+    `_parent_model_problems` (a protocol run's train_config against its
+    parent's config); in the launcher, `_prepare` for a training
+    (`config_changes`) and for a protocol run (`config_hash`, which also
+    fills the queue record's `config_hash`), the fresh-start recheck, and
+    the protocol rebuild check before a launch; in the drivers, the
+    checkpoint's config against the parent's recorded config in
+    `protocol.check_model_is_planned`, B11's `inweights_adapter`, B14's
+    `incontext_adapter` and `ictx_probe`.
+  - Not through the rule, and not needing it: `contract.check` reads only
+    the fields the contract pins, with TrainConfig's defaults filled in for
+    absent keys (`_with_defaults`), so an absent added field already reads
+    as its default there; `record_derived` compares DERIVED_FIELDS values
+    only; the re-stamp's "changed since the check" test compares the hash
+    strings two manifest reads hold; `ictx_probe`'s pooling compares probe
+    parts' configs, which embed the same parent manifest's stored config;
+    the adapter check compares adapter fields, not TrainConfig. A protocol
+    run's config embeds its parent's stored config as `train_config`
+    (protocol.py, inweights_adapter, incontext_adapter, ictx_probe), not a
+    config newer code builds, so its hash does not move when TrainConfig
+    grows; the rule applies at a config's top level only.
+  - For B17: register a field in the commit that adds it to TrainConfig,
+    before any run is planned from that code. A manifest planned before the
+    registration holds a hash with the default in it, and the validator
+    would then report "config hashes to ..." for it. A new test
+    (`test_every_registered_added_field_has_the_trainers_default`) checks
+    that each registered field TrainConfig has is registered with
+    TrainConfig's default, the value `contract.check` fills in.
+  - The seven manifests, read only (job 31699885 on snapshot
+    `pm-B45-r18-c`, script
+    `/orcd/scratch/orcd/003/jackking/b45r18/hash_check.py`, which reads
+    each manifest.json by path with PM_ROOT on scratch). For all seven
+    (T2-iw-{ahc,pre}-{noxi,xi}-s42, T4-ictx-gru2048-pilot-xi-s42,
+    T4-ictx-gru512-pilot-xi-s42, T4-ictx-gru512-dpre-xi-aided-s42) the
+    stored hash, the round 17 formula and round 18's `config_hash` agree,
+    with the registry empty and with B17's two fields registered; none of
+    the stored configs holds either field. With B17's fields registered,
+    the stored config plus both fields at their default (the two keys the
+    reviewer found B17's trainer adds) hashes to the stored hash with no
+    change in `config_changes`, and with `meta_per_weight_lr` True it
+    hashes differently and shows `meta_per_weight_lr (absent -> True)`.
+    The script did not run B17's own config builder, which is not on this
+    branch.
+  - Proposed §0.4 row: "12-04 | a config field added after runs were
+    planned is registered with its default (store.ADDED_CONFIG_FIELDS);
+    the config hash leaves it out at its default and config_changes reads
+    it as the default when absent, so older runs plan and start under newer
+    code (B4/B5 round 18 item 9) | B17's two TrainConfig fields changed the
+    hash of all seven planned trainings, so pm plan and the fresh-start
+    recheck would refuse them | none until a field is registered; then a
+    registered field's default can never change".
 - N3 interim: not built. `set_stopped` is in launcher.py, which B4/B5 may
   not edit, and a store-side re-read in set_status would change every stop
   path, the hook's `fail` included, which needs the coordinator's word
@@ -1048,16 +1123,22 @@ code snapshot (N9).
   `test_a_request_in_a_fresh_links_first_two_minutes_holds_its_count`,
   `test_a_takeover_carries_the_count_from_the_heartbeat_its_claim_check_read`,
   `test_a_hook_used_again_for_a_new_attempt_starts_with_no_counts`,
-  `test_a_count_written_as_a_whole_float_reads_as_its_int`, and the four
-  adopted kill tests above. New slow tests in `tests/test_pm_run_dir.py`:
+  `test_a_count_written_as_a_whole_float_reads_as_its_int`, the four
+  adopted kill tests above, and for item 9
+  `test_an_added_field_at_its_default_is_the_run_an_older_config_planned`,
+  `test_an_added_field_off_its_default_or_unregistered_is_a_different_config`
+  and `test_every_registered_added_field_has_the_trainers_default` (fake
+  registered fields, one top-level and one nested). New slow tests in
+  `tests/test_pm_run_dir.py`:
   the two above and
   `test_a_continuation_at_its_schedules_end_ends_on_its_own_with_a_request_on_file`.
-- Revert checks, in job 31696543 (script
+- Revert checks, in job 31699919 on snapshot `pm-B45-r18-c` (script
   `/orcd/scratch/orcd/003/jackking/b45r18/r18_mutants.py`, which applies
   each change to a job-local copy of the snapshot and runs all of
   test_store.py, plus the three new slow tests for the train_navigate
-  changes; the unmutated baseline passed, 262 and 3). Each revert, applied
-  alone, fails its tests (9 of 9):
+  changes; the unmutated baseline passed, 265 and 3). Each revert, applied
+  alone, fails its tests (13 of 13; jobs 31696543 and 31696544 gave the
+  same for R1 to R9 and the mutants on snapshot `pm-B45-r18-b`):
   - R1 `request_finish` reading the heartbeat leniently (should-fix 1a): 4
     failed.
   - R2 no write at the first count (1b): 3 failed in test_store, 2 of the 3
@@ -1070,21 +1151,39 @@ code snapshot (N9).
   - R8 a whole float returned as a float (N8): 1 failed.
   - R9 the request read at a resume point at the last update (N5): 1 slow
     test failed.
+  - R10 `config_hash` ignoring the registry (item 9): 2 failed.
+  - R11 `config_changes` ignoring the registry (item 9): 1 failed.
+  - R12 `config_hash` dropping a registered key at any value (item 9): 1
+    failed.
+  - R13 `config_changes` skipping a registered key at any value (item 9):
+    1 failed.
   The same job ran the five round 17 mutants that outlived the round 17
   tests (N7): M4 (negative count), M5 (bool count), M8 (duplicate
   warning), M9 (acting while the hook's count is unknown) and M17 (the
   count lost at a second takeover) are all killed now, M17 by
-  `test_three_takeovers_keep_the_first_links_count`. Job 31696544 ran the
+  `test_three_takeovers_keep_the_first_links_count`. Job 31699923 ran the
   reviewer's other 19 round 17 mutants (B1 to B6, M1 to M3, M6, M7, M10 to
   M16, M18), rewritten where round 18 moved their lines, on the round 18
-  code: 19 of 19 killed by test_store.py, baseline 262 passed.
-- Suite results, from snapshot `pm-B45-r18-b` (code 51e11e8: b5b20a6 with
-  round 18 on top). The fast suite in job 31696541: 1,463 passed, 0
-  failed, 7 skipped, 1 xfailed. The paper_memory slow tests on CPU in job
-  31697834: 75 passed, 6 skipped (tests that need a GPU or the real
-  scaffold skip on CPU), the three new ones included. The goldens and
-  test_continue wait for an A100 (jobs 31698561 and 31696542; the second
-  also runs the slow set on the GPU).
+  code: 19 of 19 killed by test_store.py, baseline 265 passed.
+- Suite results, from snapshot `pm-B45-r18-c` (code 7e19045: b5b20a6 with
+  round 18 on top). The fast suite in job 31699887 (node3804): 1,470
+  passed, 0 failed, 3 skipped, 1 xfailed (on snapshot b, job 31696541:
+  1,463 passed, 7 skipped, 1 xfailed). The paper_memory
+  slow tests in job 31699926, a CPU job on node3804: 78 passed, 3 skipped
+  (round 17's 75 and 3 plus the three new tests; on snapshot b, job
+  31697834 on an H100 node gave 75 passed, 6 skipped, the transplant
+  scaffold tests skipping there). The goldens
+  (test_golden_agenthash_run, test_golden_task_run, test_golden) and
+  test_continue in job 31699928, a CPU job on node3804, the A100 node
+  round 17's GPU job used: 33 passed and 28 passed. These tests pass
+  `--device cpu`, so the GPU is not used; what matters is the node's CPU.
+  On node2702 (an H100 node, another CPU) the goldens fail at float
+  rounding (max |Δ| 1.2e-07 in signals.npz) for round 18 (job 31699061)
+  and for round 17's snapshot `pm-B45-r17-a` alike (job 31699392), so the
+  goldens hold on the A100 nodes' CPUs only, which predates this round.
+  Jobs 31699162 (snapshot b, node3806) gave 33 and 28 too. The full A100
+  job (31699930: goldens, test_continue and the slow set) is queued; the
+  scheduler put its start near 03:00.
 - Proposed §0.4 row: "12-04 | a finish request needs a readable heartbeat
   (pm finish refuses and records nothing when heartbeat.json is there but
   unreadable), the hook writes a link's first counted heartbeat at once,
