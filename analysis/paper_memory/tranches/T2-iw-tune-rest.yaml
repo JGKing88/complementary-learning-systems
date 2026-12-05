@@ -1,0 +1,502 @@
+# T2's tuning (runbook §4.2 runs steps 2 and 3), every run not in T2-iw-tune-first.
+# PPO (ppo-naive, ppo-ewc): the 13 configurations of
+# grids/iw_ppo_grid_v1.json (c00 to c12, --gNN its index), same sets.
+# Each ported configuration of the committed grid
+# (grids/inweights_methods_grid_v2.json, 58 configurations from
+# analysis/continual/run_wave_prev.sh lines 101-185), named by its 0-based
+# index (--gNN), at 10 arenas, 100 and 200 per arena, without and with xi,
+# on the tuning sets of stream 42 (protocol seeds 9001 and 9002), from each
+# arm's native pretraining at its final checkpoint. Selection follows the
+# suite's rule (success on the current arena at least 0.5, then the best
+# mean retention on the earlier arenas). Written by the orchestrator from
+# inweights_adapter.clone_token, so each token's grid points are the
+# configurations the adapter gives that token.
+# Planned only after T2-iw-tune-first passes the validator with summaries in range.
+tranche: T2-iw-tune-rest
+profile: worker
+note: T2 cloning and PPO tuning, the rest
+runs:
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "13": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "14": []
+      "15": []
+      "16": []
+      "17": []
+      "18": []
+      "19": []
+      "20": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: er
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "13": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: er
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "14": []
+      "15": []
+      "16": []
+      "17": []
+      "18": []
+      "19": []
+      "20": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "21": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "22": []
+      "23": []
+      "24": []
+      "25": []
+      "26": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "21": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "22": []
+      "23": []
+      "24": []
+      "25": []
+      "26": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: si
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "27": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: si
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "28": []
+      "29": []
+      "30": []
+      "31": []
+      "32": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: si
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "27": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: si
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "28": []
+      "29": []
+      "30": []
+      "31": []
+      "32": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: clear
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "33": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: clear
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "34": []
+      "35": []
+      "36": []
+      "37": []
+      "38": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: clear
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "33": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: clear
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "34": []
+      "35": []
+      "36": []
+      "37": []
+      "38": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "39": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "40": []
+      "41": []
+      "42": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "39": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "40": []
+      "41": []
+      "42": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "43": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "44": []
+      "45": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "43": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "44": []
+      "45": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: multihead
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "46": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: multihead
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "46": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "47": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "48": []
+      "49": []
+      "50": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "47": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "48": []
+      "49": []
+      "50": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "51": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "52": []
+      "53": []
+      "54": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "51": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "52": []
+      "53": []
+      "54": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9002"
+    grid_points:
+      "00": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    grid_points:
+      "01": []
+      "02": []
+      "03": []
+      "04": []
+      "05": []
+      "06": []
+      "07": []
+      "08": []
+      "09": []
+      "10": []
+      "11": []
+      "12": []
