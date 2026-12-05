@@ -1644,8 +1644,31 @@ line, refuse the tranche with that text and write nothing to the
 committed file. Every run exported PM_ROOT and CLS_RUNS to scratch, and no
 test calls `monkeypatch.undo()`.
 
-- The suites, goldens and mutation checks at the final code commit follow
-  in the next commit.
+- All at aed825f (snapshot pm-build-B17-aed825f), the last commit that
+  changes code or tests; the commit after it changes only this file.
+  - The fast suite (job 31727196, a node without a GPU): 1,560 passed, 7
+    skipped (4 need a GPU, 1 Agent-HaSH's run.json, 1 a git checkout, 1 on
+    purpose), 1 xfailed, 0 failed. An early run at aa7796d (job 31725864)
+    gave the same counts.
+  - The slow tests on CPU (job 31727198): 82 passed, 6 skipped (GPU,
+    scaffold or Agent-HaSH checkpoints), 0 failed. With a GPU (job
+    31727200, an A100): 85 passed, 3 skipped, 0 failed. Neither log has
+    the conftest's line for a child Slurm call, and neither has the fast
+    suite's.
+  - The goldens on an A100 (job 31727201): `test_golden_agenthash_run.py`,
+    `test_golden_task_run.py` and `test_golden.py` 33 passed;
+    test_continue 28 passed.
+  - test_layering from the checkout: 4 failed, 29 passed, the 4 known
+    failures, none naming paper_memory, meta or train_navigate.
+  - Mutation check (`smoke/pm_build/B17/tools/mutants.py`, job 31727202):
+    61 of 61 caught, and the tests they name pass on the restored tree.
+    Mutants 58 to 61 are round 3's: `meta_per_weight_lr` not registered
+    and `meta_inner_config` registered with None (both caught by B4/B5's
+    registry test in test_store.py), a blank hold, and a hold that does not
+    name the daily note (both caught by the hold test).
+  - The reviewer's 12 mutants (`tools/reviewer_mutants.py`, job 31727203):
+    12 of 12 caught, and all of test_b17_meta.py passes on the restored
+    tree.
 
 **B17: every proposed runbook §0.4 row, for landing.** Round 1's 17 rows,
 round 2's 9 and round 3's 3, dated 12-04 as asked (round 2's and 3's were
