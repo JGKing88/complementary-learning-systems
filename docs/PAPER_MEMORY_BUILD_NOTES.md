@@ -924,6 +924,68 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
 | `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
+Round 20 (branch `pm-B45-r20b`, from c6a2747 on worktree-pm-wave1). It
+was built as `pm-B45-r20` from 332f053 (the tree that landed as 93a594b
+and 91cfabc). During the final suite worktree-pm-wave1 gained c6a2747
+(round 19's §0.4 rows, runbook only), so the round's commit was
+cherry-picked onto it as `pm-B45-r20b` and the fast suite and
+test_layering rerun there. The round changes tests only, for two nits of
+the round 19 delta review: no change to analysis/paper_memory code, the
+contract or any config hash.
+
+- Item 1, the key list. test_store.py's list of protocol and probe config
+  keys lacked `pooled` and `parts`, which `ictx_probe.pool_run` adds to
+  every pooled probe config. The list (`OTHER_PROTOCOL_AND_PROBE_KEYS`)
+  and its helper (`protocol_and_probe_keys`) move to fixtures_b4b5.py with
+  both keys added. A new fixture function, `assert_config_keys_listed`,
+  fails when a config has a top-level key outside that set. The tests
+  that build real configs now call it on what they build: the probe and
+  the pool in test_b14_probe, the adapters' `config_keys` in
+  test_b11_inweights_adapter and test_b14_incontext, the in-weights
+  paper plan in test_b11, a k10pass in-context config in test_b14_store
+  (`_k10pass_run`) and an Agent-HaSH protocol plan in test_protocol. A
+  key a later build adds now fails one of these tests until it is
+  listed. The change adds assertions only. The helper builds its fig3
+  config with `set_numerics` replaced by a function that returns its
+  keys, so calling it from those tests changes no torch flag (test_store.py's
+  old call set the TF32 flags as a side effect).
+- Item 2, the walk-up. The reviewer's Y6 (drop only the leaf's own block
+  if empty, no walk-up) passed all of test_store.py (job 31714995).
+  `test_a_chain_of_blocks_the_drop_empties_goes_up_to_the_top` registers
+  `x.y.z` and checks a config whose x holds only y, which holds only z
+  at its default. It hashes as the config without x and not as one with
+  an empty x, config_changes finds no change in either direction, and a
+  re-plan is the same run. An x that also holds w keeps w.
+- Nit 3: no action, as the coordinator asked.
+- Revert checks (script `/orcd/scratch/orcd/003/jackking/b45r20/r20_mutants.py`,
+  round 19's with two reverts added). Job 31718082 on snapshot
+  `pm-B45-r20-a` (0cc3733): the baseline passed (test_store.py 276,
+  test_b14_probe.py 39), and 22 of 22 were killed.
+  - R20_1, `pooled` and `parts` taken out of the list: the registry-checks
+    test failed in test_store.py, and
+    `test_parts_pool_into_one_probe_and_the_pool_checks_them` failed in
+    test_b14_probe.py.
+  - R20_2, Y6: the chain test failed, and only it.
+  - Round 19's R1 to R4 and X1 to X16 failed the same tests as in round
+    19. R4 (an emptied block kept) now fails the chain test as well.
+- The reviewer's mutants (`rev_mutants_r19.py`, run unchanged) in job
+  31718083 on the same snapshot. The baseline passed its three test sets.
+  All 26 of X1 to X16, Y1 to Y6 and Y8 to Y11 were killed, Y6 by the chain
+  test. X11 still lives under test_launcher and test_watchdog and dies in
+  test_store.py, as in round 19. The S2 probes came out as their names
+  state: P1, P4 and P5 pass; P2, P3 and P6 fail.
+- Suite results, CPU jobs on A100 nodes. On snapshot `pm-B45-r20-a`
+  (0cc3733), the fast suite in job 31718080 (node4001): 1,477 passed, 0
+  failed, 7 skipped, 1 xfailed, which is round 19's 1,476 plus the chain
+  test. On snapshot `pm-B45-r20b-a` (f54058c), the fast suite in job
+  31720924 (node3806): the same counts. test_layering ran in job
+  31718406 (node3806) on `pm-B45-r20-a` and round 19's `pm-B45-r19b-a`,
+  and in job 31720949 (node3806) on `pm-B45-r20b-a` and `pm-B45-r19b-a`:
+  4 failed and 29 passed each time, with the 57 violation lines identical
+  to round 19's and none in paper_memory. Job 31718081 ran the first of
+  these, but its pattern missed the violation lines, so it checked
+  nothing and was rerun.
+
 Round 19 (branch `pm-B45-r19b`, from 9e6307c on worktree-pm-wave1). It
 was built as `pm-B45-r19` from ad3cc20 (the tree landed as 11ec08e); by the
 final suite worktree-pm-wave1 had gained 9e6307c (round 18's §0.4 rows, two
