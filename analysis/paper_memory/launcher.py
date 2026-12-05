@@ -561,10 +561,13 @@ DRIVERS: dict[str, Driver] = {
     # B14's in-context driver (analysis/paper_memory/incontext_adapter.py): the
     # same command line and plan_fields; --episodes also takes k10pass.
     "ictx": Driver("analysis.paper_memory.incontext_adapter", models=("ictx",)),
+    # B17's meta-learned agents (analysis/paper_memory/meta.py): B11's driver
+    # on a meta-trained start, with the same command line and plan_fields.
+    "meta": Driver("analysis.paper_memory.meta", models=("meta",)),
     # A stand-in that writes valid records without a model, for smoke runs.
     "fake": Driver("analysis.paper_memory.tests.fake_driver", smoke_only=True),
 }
-DEFAULT_DRIVER = {"agenthash": "agenthash", "iw": "iw", "ictx": "ictx"}
+DEFAULT_DRIVER = {"agenthash": "agenthash", "iw": "iw", "ictx": "ictx", "meta": "meta"}
 PLAN_FUNCTION = "plan_fields"
 # A protocol run's method token: letters and digits, in parts joined by single
 # hyphens, as B11's ppo-naive and ppo-ewc are.

@@ -7009,7 +7009,10 @@ def test_an_added_field_off_its_default_or_unregistered_is_a_different_config(
 # is what an absent key meant when the runs planned before the registration
 # were planned; a new value would re-read all of their manifests without a
 # word, and fail the ones planned since, which hold the old value.
-REGISTERED_ADDED_FIELDS: dict[str, object] = {}
+REGISTERED_ADDED_FIELDS: dict[str, object] = {
+    "meta_inner_config": "",        # B17
+    "meta_per_weight_lr": False,    # B17
+}
 
 # Registered fields whose TrainConfig default changed after the registration,
 # each with TrainConfig's default now (round 19 S2). Append only, as above.
@@ -7111,8 +7114,8 @@ def test_the_added_field_registry_is_pinned_and_names_trainconfig_fields():
     registered key is a TrainConfig field (a misspelt key is refused) whose
     default is the registered value or the one
     DEFAULTS_CHANGED_AFTER_REGISTRATION names; and no registered key starts
-    with a protocol or probe config's top-level key. Empty until B17
-    registers its fields."""
+    with a protocol or probe config's top-level key. B17's two fields are
+    the first registered."""
     from dataclasses import asdict
 
     from hopfield_nav.config import TrainConfig

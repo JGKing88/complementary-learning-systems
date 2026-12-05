@@ -382,7 +382,11 @@ def canonical_json(obj: Any) -> str:
 # include some TrainConfig names (``schedule``, say), so test_store.py
 # refuses to register a key whose first part is a protocol or probe config's
 # top-level key (round 19 nit 6).
-ADDED_CONFIG_FIELDS: dict[str, Any] = {}
+ADDED_CONFIG_FIELDS: dict[str, Any] = {
+    # B17: the meta-training's two TrainConfig fields (hopfield_nav/config.py).
+    "meta_inner_config": "",
+    "meta_per_weight_lr": False,
+}
 
 
 def _added_default(key: str) -> Any:
