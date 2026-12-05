@@ -2924,7 +2924,8 @@ def build_run(argv: list[str] | None = None):
                     "displacement head carries the dense goal signal)")
     _check_b13(cfg, stages, p.error)
     _check_b16(cfg, p.error)
-    _check_b17(cfg, stages, p.error, typed=explicit)
+    _check_b17(cfg, stages, p.error, typed=explicit,
+               forking=args.load_checkpoint is not None)
     inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
                     typed=explicit, continuing=args.continue_from is not None)
     decode_pretrain.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
@@ -3106,18 +3107,20 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
                  f"largest lifetime stage's envs ({top})")
 
 
-def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=()) -> None:
+def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=(),
+               forking: bool = False) -> None:
     """Refuse a meta-training (--meta_inner_config) that cannot run as one
     (analysis/paper_memory/meta.py's check, which also refuses the
-    supervised update's flags when ``typed``, the flags given, holds one),
-    and --meta_per_weight_lr without it. Without either flag nothing is
-    imported."""
+    supervised update's flags when ``typed``, the flags given, holds one,
+    unless ``forking`` (--load_checkpoint), where the default value resets
+    the parent's), and --meta_per_weight_lr without it. Without either flag
+    nothing is imported."""
     if not getattr(cfg, "meta_inner_config", ""):
         if getattr(cfg, "meta_per_weight_lr", False):
             fail("--meta_per_weight_lr needs --meta_inner_config")
         return
     from analysis.paper_memory.meta import check as meta_check
-    meta_check(cfg, stages, fail, typed=typed)
+    meta_check(cfg, stages, fail, typed=typed, forking=forking)
 
 
 def _check_b16(cfg: TrainConfig, fail) -> None:

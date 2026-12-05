@@ -257,15 +257,29 @@ def problems(cfg, stages) -> list[str]:
     return out
 
 
-def check(cfg, stages, fail, typed=()) -> None:
+def check(cfg, stages, fail, typed=(), forking: bool = False) -> None:
     """``train_navigate``'s check of a meta-training (``--meta_inner_config``
     set): every problem in one message. ``typed``, the flags given on the
     command line, refuses a supervised-update flag given at its default
-    value too."""
+    value too, except in a fork (``forking``, --load_checkpoint), which
+    inherits the parent's values: there the default value resets the
+    parent's (T2's pretraining has ``--sup_value_targets ppo``)."""
     bad = problems(cfg, stages)
-    bad += [f"--{k} was given; the meta-training replaces the supervised update, so "
-            "it would do nothing" for k in SUPERVISED_FLAGS
-            if k in typed and not any(b.startswith(f"{k} ") for b in bad)]
+    if forking:
+        from hopfield_nav.config import TrainConfig
+        default = TrainConfig()
+        hinted = []
+        for b in bad:
+            k = next((f for f in SUPERVISED_FLAGS if b.startswith(f"{f} ")), None)
+            if k is not None:
+                b += (f"; a fork inherits it from --load_checkpoint, so pass --{k} "
+                      f"{getattr(default, k)}")
+            hinted.append(b)
+        bad = hinted
+    else:
+        bad += [f"--{k} was given; the meta-training replaces the supervised update, "
+                "so it would do nothing" for k in SUPERVISED_FLAGS
+                if k in typed and not any(b.startswith(f"{k} ") for b in bad)]
     if bad:
         fail("--meta_inner_config: this run cannot be meta-trained:\n  "
              + "\n  ".join(bad))
