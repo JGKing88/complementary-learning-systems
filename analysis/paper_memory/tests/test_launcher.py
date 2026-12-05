@@ -5366,6 +5366,15 @@ def test_a_childs_sbatch_fails_the_test(child_slurm):
             assert r.returncode == 1 and "refused by conftest" in r.stderr
     assert str(exc.value).startswith("a child process ran Slurm commands: ['sbatch\\t--wrap "
                                      "true\\t"), str(exc.value)
+    # Round 20 item 3 (the review's R8b): sacct is refused as well; only
+    # squeue answers.
+    with pytest.raises(AssertionError) as exc:
+        with _conftest_module().child_slurm_check(child_slurm):
+            r = subprocess.run(["sacct", "-j", "5001"], capture_output=True, text=True,
+                               timeout=60)
+            assert r.returncode == 1 and "refused by conftest" in r.stderr
+    assert str(exc.value).startswith("a child process ran Slurm commands: ['sacct\\t-j "
+                                     "5001\\t"), str(exc.value)
     with child_slurm.open("r+") as f:
         f.truncate(start)
 
@@ -5566,9 +5575,10 @@ def test_pm_finish_refuses_round_15_and_16_code_which_ignores_the_count(tmp_path
                               "first update when it takes the run over from update 0 (B4/B5 "
                               "round 18 closed that window). Nothing recorded."),
                       (r16, "so its links read a finish request but not its count: a link "
-                            "that resumes from a point below the count, or takes the run over "
-                            "from update 0, ends the run at its first update, below the count "
-                            "the request records. Nothing recorded."),
+                            "that resumes from a point below the count ends the run there at "
+                            "once, with no further update, and one that takes the run over "
+                            "from update 0 ends it after its first update, both below the "
+                            "count the request records. Nothing recorded."),
                       (read, "so its links read a finish request but not its count"),
                       (pre, "so its links never read a finish request: one would be ignored "
                             "and the run would train on to its cap. Nothing recorded.")):
@@ -5732,10 +5742,13 @@ def _with_hold(tp: Path, hold) -> Path:
     return tp
 
 
+HELD_TAIL = ("; nothing written (no plan, no queue file, no snapshot). pm plan, pm plan "
+             "--rerun and pm launch refuse a tranche while its file or its committed file has "
+             "a hold, and a run that a held committed tranche lists, under any tranche name")
+
+
 def _held(where: Path, name: str = "B7-test") -> str:
-    return (f'tranche {name} is held: {where} says "{HOLD_LINE}"; nothing written (no plan, '
-            "no queue file, no snapshot). pm plan, pm plan --rerun and pm launch refuse a "
-            "tranche while its file or its committed file has a hold")
+    return f'tranche {name} is held: {where} says "{HOLD_LINE}"' + HELD_TAIL
 
 
 def test_pm_plan_and_pm_launch_refuse_a_held_tranche_and_write_nothing(tmp_path, ckpt, slurm,
@@ -6006,6 +6019,16 @@ def test_pm_plan_rerun_refuses_a_run_of_a_held_tranche(tmp_path, ckpt, slurm, mo
     assert _everything() == before
     assert store.read_manifest(rid)["status"] == "killed"
     assert not (launcher.todo_dir() / f"{rid}.json").exists()
+    # Round 20 item 2 (the review's R16): with the store's planned copy gone,
+    # run_hold reads the committed file alone, and the rerun is refused.
+    planned = launcher.tranches_dir() / "B7-test.yaml"
+    keep = planned.read_bytes()
+    planned.unlink()
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.rerun(rid, "node lost (test)", out=_quiet)
+    assert str(exc.value) == _held(cp)
+    assert not (launcher.todo_dir() / f"{rid}.json").exists()
+    planned.write_bytes(keep)
     _with_hold(cp, "")
     launcher.rerun(rid, "node lost (test)", out=_quiet)
     assert store.read_manifest(rid)["status"] == "planned"
@@ -6015,9 +6038,12 @@ def test_pm_plan_rerun_refuses_a_run_of_a_held_tranche(tmp_path, ckpt, slurm, mo
 def test_pm_finish_under_a_hold_names_no_pm_launch(tmp_path, slurm, monkeypatch):
     """Round 19b item 6 (the review's probe): a training between links (its
     chain's next submit failed) waits for pm launch, which a hold refuses,
-    --resume too. pm finish records the request and says it acts once the
-    hold is lifted and the next link starts. With a person's stop as well,
-    the stop's lift waits for the hold too."""
+    --resume too. pm finish records the request and names pm launch only
+    after "once the hold is lifted", said once (round 20 item 3). With a
+    person's stop as well, the stop's lift waits for the hold too. Round 20
+    item 1 (the review's R18 and R19): the line for a last link that ended
+    before it started, and the line for a killed run waiting for pm
+    resume."""
     _new_code(monkeypatch)
     committed = tmp_path / "committed"
     committed.mkdir()
@@ -6041,16 +6067,16 @@ def test_pm_finish_under_a_hold_names_no_pm_launch(tmp_path, slurm, monkeypatch)
     cp.write_text(tp.read_text())
     _with_hold(cp, HOLD)
     held = (f'its tranche B7-test is held ({cp} says "{HOLD_LINE}"), so pm launch submits '
-            "nothing: the request acts once the hold is lifted and the next link starts")
+            "nothing")
     nxt = ("ends it, complete, with its resume point and navigate_final.pt, at the first "
            "update boundary at or past 200 environment steps: at once, with no further "
            "update, if its resume point is there already, and otherwise once it has trained "
            "back to that count from its resume point (up to one resume cadence)")
     lines = []
     assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
-    assert lines[1] == (f"finish     {RID}: no link is live, and {held}; that link {nxt}, and "
-                        "`pm launch B7-test` submits it once the hold is lifted (with "
-                        f"`--resume {RID}` if its last link did not end with LINK_DONE)")
+    assert lines[1] == (f"finish     {RID}: no link is live, and {held}; once the hold is "
+                        "lifted, `pm launch B7-test` submits its next link (with `--resume "
+                        f"{RID}` if its last link did not end with LINK_DONE), which {nxt}")
     for kw in ({}, {"resume": [RID]}):
         with pytest.raises(launcher.LaunchError, match="tranche B7-test is held"):
             _launch("B7-test", **kw)
@@ -6061,3 +6087,361 @@ def test_pm_finish_under_a_hold_names_no_pm_launch(tmp_path, slurm, monkeypatch)
     assert lines[1] == (f"finish     {RID}: a person stopped it ({launcher.stop_reason(stop)}), "
                         f"and {held}; once the hold is lifted, `pm launch B7-test --resume "
                         f"{RID}` lifts the stop, and the next link {nxt}")
+    launcher.lift_stop(RID, "the review is done (test)")
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    # The last link was cancelled before it started (R18).
+    monkeypatch.setattr(launcher, "unstarted_link", lambda rid: ("5009", "CANCELLED"))
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == (f"finish     {RID}: no link is live: its last link, job 5009, ended "
+                        f"CANCELLED before it started, and {held}; once the hold is lifted, "
+                        f"`pm launch B7-test --resume {RID}` submits its next link, which "
+                        f"{nxt}")
+    monkeypatch.setattr(launcher, "unstarted_link", lambda rid: None)
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    # Killed between links, with no pm resume mark yet (R19).
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    assert launcher.resume_mark(RID, store.read_manifest(RID)) is None
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1] == (f"finish     {RID}: it is killed, and {held}; once the hold is lifted "
+                        f"and `pm resume {RID} --reason TEXT` (runbook §9.3) answers its end, "
+                        f"`pm launch B7-test` submits its next link, which {nxt}")
+    for ln in lines[1:]:
+        assert ln.count("once the hold is lifted") == 1, ln
+
+
+# ---------------------------------------------------------------------------
+# Round 20 (the delta review of round 19b, and items queued from earlier)
+# ---------------------------------------------------------------------------
+
+def test_pm_finish_refuses_while_a_tranche_file_cannot_be_read(tmp_path, slurm, monkeypatch,
+                                                               capsys):
+    """Round 20 item 3: pm finish reads the run's tranche files only for its
+    advice (whether a hold is on). When the store's planned copy cannot be
+    read, or the committed file's hold is not text, it refuses, says that
+    it records nothing ("nothing recorded", pm finish's word, not pm plan's
+    "nothing written") and why it read the file. With the files readable
+    the same request is recorded."""
+    _new_code(monkeypatch)
+    committed = tmp_path / "committed"
+    committed.mkdir()
+    monkeypatch.setattr(launcher, "COMMITTED_TRANCHES", committed)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    _heartbeat_at(3)
+    rp = launcher.resume_path(RID)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps({"config": {}, "update": 2}))
+    why = (". pm finish reads the tranche's files only for its advice on what happens next, "
+           "and records no request until it can read them; nothing recorded\n")
+    planned = launcher.tranches_dir() / "B7-test.yaml"
+    keep = planned.read_text()
+    planned.write_text("tranche: [B7-test\n")
+    capsys.readouterr()
+    assert cli.main(["finish", RID, "--reason", "enough (test)"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"pm finish: {RID}: tranche B7-test: its planned copy {planned} "
+                          "cannot be read ("), err
+    assert err.endswith("so whether it holds the tranche is unknown" + why), err
+    assert "nothing written" not in err and store.finish_request(RID) is None
+    planned.write_text(keep)
+    cp = committed / "B7-test.yaml"
+    cp.write_text(tp.read_text())
+    _with_hold(cp, ["not", "text"])
+    assert cli.main(["finish", RID, "--reason", "enough (test)"]) == 1
+    assert capsys.readouterr().err == (
+        f"pm finish: {RID}: {cp}: hold must be text saying why the tranche must not run, not "
+        "['not', 'text']" + why)
+    assert store.finish_request(RID) is None
+    cp.unlink()
+    assert launcher.finish_run(RID, "enough (test)", out=_quiet) == 0
+    assert store.finish_request(RID) is not None
+
+
+def test_two_lifts_of_one_run_in_the_same_instant_keep_both_records(tmp_path, slurm,
+                                                                    monkeypatch):
+    """Round 20 item 4: a lifted stop's file name had one-second resolution,
+    so a second lift of the run within that second replaced the first
+    record (the chain kept both events). The name now holds the time to the
+    microsecond and 16 random hex digits: with the clock stopped, two lifts
+    keep two records."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    monkeypatch.setattr(launcher, "_now", lambda: datetime(2026, 12, 5, 9, 0, 0, 123456))
+    for why in ("first lift (test)", "second lift (test)"):
+        _write_stop(RID, f"a stop before the {why}", shape="training")
+        assert launcher.lift_stop(RID, why) is not None
+    files = sorted((launcher.stops_dir() / "lifted").glob(f"{RID}.*.json"))
+    assert len(files) == 2
+    assert sorted(json.loads(f.read_text())["lifted"]["why"] for f in files) == [
+        "first lift (test)", "second lift (test)"]
+    head = f"{RID}.20261205-090000-123456."
+    for f in files:
+        assert f.name.startswith(head) and re.fullmatch(r"[0-9a-f]{16}\.json",
+                                                        f.name[len(head):]), f.name
+    assert [e["why"] for e in launcher.chain_events(RID) if e["event"] == "stop_lifted"] == [
+        "first lift (test)", "second lift (test)"]
+
+
+def _racing_set_status(monkeypatch, then, times=1):
+    """store.set_status as seen by set_stopped while the training's hook
+    writes the manifest from a read made before set_stopped's write: each
+    of the first ``times`` calls' write is followed by ``then(run,
+    before)``, where ``before`` is the manifest's bytes before that write.
+    Returns the list of statuses set_stopped asked for, and the real
+    set_status."""
+    real = store.set_status
+    calls = []
+
+    def raced(run, status, **kw):
+        before = store.manifest_path(run).read_bytes()
+        m = real(run, status, **kw)
+        calls.append(status)
+        if len(calls) <= times:
+            then(run, before)
+        return m
+
+    monkeypatch.setattr(store, "set_status", raced)
+    return calls, real
+
+
+def test_a_stop_lost_to_a_concurrent_manifest_write_is_made_again(tmp_path, slurm, monkeypatch,
+                                                                  capsys):
+    """Round 20 item 5 (B4/B5 round 18's N3 interim): the training's hook
+    can replace the manifest from a read made before set_stopped's write,
+    which drops the move. set_stopped reads the manifest again after its
+    write and makes the move once more, saying so on stderr."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    calls, _real = _racing_set_status(
+        monkeypatch, lambda run, before: store.manifest_path(run).write_bytes(before))
+    capsys.readouterr()
+    assert launcher.set_stopped(RID, "killed", "a person's stop (test)", "signal") is None
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and m["end_cause"] == "signal" and calls == ["killed"] * 2
+    assert [e["status"] for e in m["history"]].count("killed") == 1
+    assert capsys.readouterr().err == (
+        f"pm queue: {RID}'s move to killed was lost to a concurrent write of its manifest (it "
+        "reads running again); making it once more\n")
+
+
+def test_a_stop_lost_twice_is_returned_as_a_message(tmp_path, slurm, monkeypatch, capsys):
+    """Round 20 item 5: a move lost to a concurrent write on both attempts
+    is not dropped: set_stopped prints it and returns it, as it does a move
+    the store refuses (B7 round 14), so its caller keeps it with the run's
+    queue file."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    calls, _real = _racing_set_status(
+        monkeypatch, lambda run, before: store.manifest_path(run).write_bytes(before), times=2)
+    capsys.readouterr()
+    msg = launcher.set_stopped(RID, "killed", "a person's stop (test)", "signal")
+    assert msg == (f"could not mark {RID} killed (cause signal; a person's stop (test)): the "
+                   "move was lost to a concurrent write of its manifest twice")
+    assert store.read_manifest(RID)["status"] == "running" and calls == ["killed"] * 2
+    assert capsys.readouterr().err == (
+        f"pm queue: {RID}'s move to killed was lost to a concurrent write of its manifest (it "
+        f"reads running again); making it once more\npm queue: {msg}\n")
+
+
+def test_a_stop_whose_run_ended_by_its_own_write_is_not_made_again(tmp_path, slurm,
+                                                                   monkeypatch, capsys):
+    """Round 20 item 5: when the write that dropped the move is the run's own
+    end (its hook's fail, from a read made before the stop's write), the
+    run has left running, so set_stopped makes no second move and prints
+    nothing."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    holder = {}
+
+    def own_end(run, before):
+        store.manifest_path(run).write_bytes(before)
+        holder["real"](run, "failed", reason="raised at u3 (test)", cause="raised")
+
+    calls, holder["real"] = _racing_set_status(monkeypatch, own_end)
+    capsys.readouterr()
+    assert launcher.set_stopped(RID, "killed", "a person's stop (test)", "signal") is None
+    m = store.read_manifest(RID)
+    assert m["status"] == "failed" and calls == ["killed"]
+    assert "killed" not in [e["status"] for e in m["history"]]
+    assert capsys.readouterr().err == ""
+
+
+def test_own_cancel_of_a_job_that_is_not_the_chains_last_link_is_ignored(tmp_path, slurm,
+                                                                          monkeypatch):
+    """Round 20 item 6 (the round 19 review's probe): with sacct unable to
+    answer, submit_link recorded own_cancel for whatever job its caller
+    passed, the chain's last link or not (own_cancel 5001 with last link
+    5002). A job that is not the chain's last submitted link now goes in
+    ``own_cancel_ignored``, with that last link, and never in
+    ``own_cancel``; the chain's last link still goes in ``own_cancel``, with
+    state None."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _launch(tp)
+    batch = launcher.read_batch(_only_batch())
+    (job1,) = [j for j, (n, _s) in slurm.jobs.items() if n == launcher.link_name(RID)]
+    del slurm.jobs[job1]
+    job2 = launcher.submit_link(RID, batch, 1, reason="test", out=_quiet, resume=True)
+    del slurm.jobs[job2]
+    monkeypatch.setattr(launcher, "sacct_state", lambda job: None)
+    job3 = launcher.submit_link(RID, batch, 1, reason="test", out=_quiet, own_cancel=job1)
+    ev = launcher.chain_events(RID)[-1]
+    assert ev["event"] == "submitted" and str(ev["job"]) == job3
+    assert "own_cancel" not in ev
+    assert ev["own_cancel_ignored"] == {"job": job1, "last_link": job2}
+    del slurm.jobs[job3]
+    job4 = launcher.submit_link(RID, batch, 1, reason="test", out=_quiet, own_cancel=job3)
+    ev = launcher.chain_events(RID)[-1]
+    assert str(ev["job"]) == job4 and ev["own_cancel"] == {"job": job3, "state": None}
+    assert "own_cancel_ignored" not in ev
+
+
+def test_a_lift_whose_rename_reports_enoent_after_it_went_through_still_lifts(tmp_path, slurm,
+                                                                              monkeypatch):
+    """Round 20 item 7: the store is on NFS v4.2 (hard mount), where a
+    retried rename can report ENOENT after its first attempt moved the
+    file, if the server lost the session's reply cache (a server restart).
+    lift_stop reads the files after a FileNotFoundError. The stop at our
+    own unique name means the move went through: the lift goes on, with its
+    metadata and its stop_lifted event. A stop another reader moved away is
+    still read as already lifted, writing nothing. A rename that reports
+    ENOENT and moved nothing, with the stop still in place, raises."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _write_stop(RID, "wait (test)", shape="training")
+    real = os.rename
+    lifted_dir = launcher.stops_dir() / "lifted"
+
+    def went_through(src, dst):
+        real(src, dst)
+        if Path(src) == launcher.stop_path(RID):
+            raise FileNotFoundError(2, "No such file or directory (test: the retry)")
+
+    monkeypatch.setattr(os, "rename", went_through)
+    rec = launcher.lift_stop(RID, "the review is done (test)")
+    monkeypatch.setattr(os, "rename", real)
+    assert rec is not None and launcher.person_stop(RID) is None
+    (dest,) = lifted_dir.glob(f"{RID}.*.json")
+    assert json.loads(dest.read_text())["lifted"]["why"] == "the review is done (test)"
+
+    def lifts():
+        return [e["why"] for e in launcher.chain_events(RID) if e["event"] == "stop_lifted"]
+
+    assert lifts() == ["the review is done (test)"]
+    _write_stop(RID, "wait again (test)", shape="training")
+    other = lifted_dir / "moved-by-another-reader.json"
+
+    def beaten(src, dst):
+        if Path(src) == launcher.stop_path(RID):
+            real(src, other)
+            raise FileNotFoundError(2, "No such file or directory (test)")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", beaten)
+    assert launcher.lift_stop(RID, "too late (test)") is None
+    monkeypatch.setattr(os, "rename", real)
+    assert sorted(p.name for p in lifted_dir.iterdir()) == sorted([dest.name, other.name])
+    assert lifts() == ["the review is done (test)"]
+    stop = _write_stop(RID, "wait once more (test)", shape="training")
+
+    def lost(src, dst):
+        if Path(src) == launcher.stop_path(RID):
+            raise FileNotFoundError(2, "No such file or directory (test: nothing moved)")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", lost)
+    with pytest.raises(FileNotFoundError, match="nothing moved"):
+        launcher.lift_stop(RID, "a lost rename (test)")
+    monkeypatch.setattr(os, "rename", real)
+    assert launcher.person_stop(RID) == stop and lifts() == ["the review is done (test)"]
+
+
+def test_a_renamed_copy_of_a_held_tranche_is_refused_by_run_id(tmp_path, ckpt, slurm,
+                                                                monkeypatch):
+    """Round 20 item 8 (the review's probe): the hold was keyed by the
+    tranche's name, so a copy of a held tranche under another ``tranche:``
+    name planned and dry-run launched the same run ids. A run that any held
+    committed tranche lists is now refused, whatever the tranche's name: pm
+    plan of the copy, pm launch of a copy planned before the hold (a dry
+    run, a real launch and --resume), and pm plan --rerun of its run, all
+    writing nothing; pm finish names the held tranche that lists the run.
+    The name rule still holds the tranche itself. A copy that lists several
+    held runs names the first and how many more. A held committed file
+    whose runs cannot be read refuses every pm plan and pm launch."""
+    committed = tmp_path / "committed"
+    committed.mkdir()
+    monkeypatch.setattr(launcher, "COMMITTED_TRANCHES", committed)
+    tp = _tranche(tmp_path, [_training()])
+    cp = committed / "B7-test.yaml"
+    cp.write_text(tp.read_text())
+    copy = _tranche(tmp_path, [_training()], name="B7-test-copy")
+    assert launcher.plan(copy, out=_quiet) == 0                  # before the hold
+    _with_hold(cp, HOLD)
+    want = (f"tranche B7-test-copy is held: its run {RID} is in tranche B7-test, whose "
+            f'committed file {cp} says "{HOLD_LINE}"' + HELD_TAIL)
+    before, n = _everything(), len(slurm.calls)
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.plan(copy, out=_quiet)
+    assert str(exc.value) == want
+    for kw in ({}, {"dry_run": True}, {"resume": [RID]}):
+        with pytest.raises(launcher.LaunchError) as exc:
+            _launch("B7-test-copy", **kw)
+        assert str(exc.value) == want, kw
+    assert _everything() == before and len(slurm.calls) == n
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.plan(tp, out=_quiet)
+    assert str(exc.value) == _held(cp)
+    # pm finish names the held tranche that lists the run, and no pm launch
+    # before "once the hold is lifted".
+    _new_code(monkeypatch)
+    store.set_status(RID, "running", job="1")
+    _heartbeat_at(3)
+    rp = launcher.resume_path(RID)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps({"config": {}, "update": 2}))
+    lines = []
+    assert launcher.finish_run(RID, "enough (test)", out=lines.append) == 0
+    assert lines[1].startswith(
+        f"finish     {RID}: no link is live, and its run is in tranche B7-test, which is held "
+        f'({cp} says "{HOLD_LINE}"), so pm launch submits nothing; once the hold is lifted, '
+        "`pm launch B7-test-copy` submits its next link (with `--resume"), lines[1]
+    (paths.run_dir(RID) / store.FINISH_REQUEST).unlink()
+    rp.unlink()
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.rerun(RID, "node lost (test)", out=_quiet)
+    assert str(exc.value) == want
+    assert store.read_manifest(RID)["status"] == "killed"
+    # Several held runs.
+    pc = _tranche(committed, [_protocol(ckpt)], name="B7-q", profile="smoke-worker")
+    _with_hold(pc, HOLD)
+    qcopy = _tranche(tmp_path, [_protocol(ckpt)], name="B7-q-copy", profile="smoke-worker")
+    ids = sorted(s.run_id for s in launcher.expand(yaml.safe_load(qcopy.read_text())))
+    assert len(ids) == 2
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.plan(qcopy, out=_quiet)
+    assert str(exc.value) == (f"tranche B7-q-copy is held: its run {ids[0]} (and 1 more of its "
+                              f"runs) is in tranche B7-q, whose committed file {pc} says "
+                              f'"{HOLD_LINE}"' + HELD_TAIL)
+    # A held committed file whose runs cannot be read.
+    bad = committed / "B7-bad.yaml"
+    bad.write_text(yaml.safe_dump({"tranche": "B7-bad", "profile": "smoke-train", "runs": [],
+                                   "hold": "broken (test)"}))
+    with pytest.raises(launcher.LaunchError) as exc:
+        _launch("B7-test-copy", dry_run=True)
+    assert str(exc.value) == (f"tranche B7-bad: its committed file {bad} is held, but its runs "
+                              "cannot be read (tranche B7-bad: runs must be a non-empty list), "
+                              "so which runs it holds is unknown; nothing written")
+    bad.unlink()
+    _with_hold(cp, "")
+    _with_hold(pc, "")
+    launcher.rerun(RID, "node lost (test)", out=_quiet)
+    assert store.read_manifest(RID)["status"] == "planned"
+    assert _launch("B7-test-copy", dry_run=True)[0] == 0
+    assert launcher.plan(qcopy, out=_quiet) == 0

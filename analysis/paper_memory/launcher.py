@@ -38,11 +38,13 @@ file, or the committed tranche file of the same name, has a non-empty hold:
 they print the text and the file and write nothing (no lock, plan, queue
 file, store copy, snapshot or batch record). The committed file counts
 because ``pm launch NAME`` reads the store's copy from pm plan, which a hold
-added after planning does not reach. ``pm plan --rerun RUN`` refuses a run
-of a held tranche too (B7 round 19b), and pm finish names no pm launch while
-the run's tranche is held. Nothing else reads a tranche's YAML: the
-watchdog, workers and links work from the store's run records and batch
-records, so they go on with runs launched before the hold.
+added after planning does not reach. A held committed tranche also holds
+every run id it lists, under any tranche name, so a copy of it renamed in
+its ``tranche:`` line is refused too (B7 round 20). ``pm plan --rerun RUN``
+refuses a held run (B7 round 19b), and pm finish names no pm launch while
+the run is held. Nothing else reads a tranche's YAML: the watchdog, workers
+and links work from the store's run records and batch records, so they go
+on with runs launched before the hold.
 
 A protocol entry may also give ``model`` and ``method`` (the run id's model
 part is ``{model}-{method}``, as in ``T2-iw-ewc-noxi-s42@final--10x200--p3``),
@@ -190,6 +192,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -863,6 +866,30 @@ def load_tranche(path: str | os.PathLike) -> tuple[dict, str]:
     return t, text
 
 
+class HoldUnknown(LaunchError):
+    """A tranche file read for its hold cannot be read, or its hold is not
+    text, so whether it holds a tranche or a run is unknown. ``why`` is the
+    message without the caller's ending ("nothing written" for pm plan, pm
+    plan --rerun and pm launch; pm finish says it records nothing, B7 round
+    20 item 3)."""
+
+    def __init__(self, why: str):
+        super().__init__(f"{why}; nothing written")
+        self.why = why
+
+
+@dataclass(frozen=True)
+class Hold:
+    """A hold that stops a tranche or a run: the held tranche's name, the
+    file whose ``hold`` it is, and the hold's text. ``run`` is set when the
+    hold reaches a run through its id, which a held committed tranche lists
+    under another tranche name (``held_runs``, B7 round 20 item 8)."""
+    tranche: Any
+    where: Path
+    text: str
+    run: str | None = None
+
+
 def tranche_hold(t: Mapping, path: str | os.PathLike) -> str | None:
     """The tranche's ``hold`` folded to one line, or None when the key is
     missing, null or blank. Any other value is refused (LaunchError): a hold
@@ -871,29 +898,29 @@ def tranche_hold(t: Mapping, path: str | os.PathLike) -> str | None:
     if h is None:
         return None
     if not isinstance(h, str):
-        raise LaunchError(f"{path}: hold must be text saying why the tranche must not run, "
-                          f"not {h!r}; nothing written")
+        raise HoldUnknown(f"{path}: hold must be text saying why the tranche must not run, "
+                          f"not {h!r}")
     return " ".join(h.split()) or None
 
 
 def _tranche_for_hold(p: Path, name: str, what: str) -> dict:
     """The tranche file ``p`` (``what``: "committed file", say) read for its
-    hold; LaunchError, saying the hold is unknown, when it cannot be read."""
+    hold; HoldUnknown when it cannot be read."""
     import yaml
 
     try:
         return load_tranche(p)[0]
     except (LaunchError, OSError, yaml.YAMLError) as exc:
-        raise LaunchError(
+        raise HoldUnknown(
             f"tranche {name}: its {what} {p} cannot be read ({' '.join(str(exc).split())}), "
-            "so whether it holds the tranche is unknown; nothing written") from None
+            "so whether it holds the tranche is unknown") from None
 
 
 def held_by(path: str | os.PathLike, t: Mapping) -> tuple[Path, str] | None:
     """The hold on tranche ``t``, read from ``path``: (the file, its hold's
     text) when that file or the committed file of the same tranche name
     (COMMITTED_TRANCHES/<name>.yaml) has a non-empty ``hold``, else None.
-    LaunchError when a hold is not text or the committed file cannot be
+    HoldUnknown when a hold is not text or the committed file cannot be
     read."""
     files = [(Path(path), t)]
     name = t.get("tranche")
@@ -908,38 +935,86 @@ def held_by(path: str | os.PathLike, t: Mapping) -> tuple[Path, str] | None:
     return None
 
 
-def _held_message(name: Any, where: Path, text: str) -> str:
-    return (f'tranche {name} is held: {where} says "{text}"; nothing written (no plan, no '
-            "queue file, no snapshot). pm plan, pm plan --rerun and pm launch refuse a "
-            "tranche while its file or its committed file has a hold")
+def held_runs() -> dict[str, Hold]:
+    """Every run id a held committed tranche lists (COMMITTED_TRANCHES/*.yaml
+    with a non-empty ``hold``): run id -> its Hold, with ``run`` set (B7
+    round 20 item 8). A copy of a held tranche under another ``tranche:``
+    name plans the same run ids, and the name rule (``held_by``) does not
+    reach it. HoldUnknown when a committed file cannot be read, its hold is
+    not text, or a held one's runs cannot be expanded."""
+    out: dict[str, Hold] = {}
+    if not COMMITTED_TRANCHES.is_dir():
+        return out
+    for p in sorted(COMMITTED_TRANCHES.glob("*.yaml")):
+        t = _tranche_for_hold(p, p.stem, "committed file")
+        text = tranche_hold(t, p)
+        if text is None:
+            continue
+        try:
+            specs = expand(t)
+        except LaunchError as exc:
+            raise HoldUnknown(
+                f"tranche {t.get('tranche')}: its committed file {p} is held, but its runs "
+                f"cannot be read ({' '.join(str(exc).split())}), so which runs it holds is "
+                "unknown") from None
+        for s in specs:
+            out.setdefault(s.run_id, Hold(t.get("tranche"), p, text, run=s.run_id))
+    return out
+
+
+def _held_message(name: Any, h: Hold, more: int = 0) -> str:
+    """The refusal of tranche ``name`` (or of a run of it) under hold ``h``;
+    ``more``: how many more of its runs a run-id hold covers."""
+    if h.run is None:
+        head = f'tranche {name} is held: {h.where} says "{h.text}"'
+    else:
+        runs = f"its run {h.run}" + (f" (and {more} more of its runs)" if more else "")
+        head = (f"tranche {name} is held: {runs} is in tranche {h.tranche}, whose committed "
+                f'file {h.where} says "{h.text}"')
+    return (f"{head}; nothing written (no plan, no queue file, no snapshot). pm plan, pm plan "
+            "--rerun and pm launch refuse a tranche while its file or its committed file has "
+            "a hold, and a run that a held committed tranche lists, under any tranche name")
 
 
 def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
     """LaunchError when the tranche ``t``, read from ``path``, is held
-    (``held_by``). pm plan and pm launch call this before they take their
-    lock, so a held tranche writes nothing."""
+    (``held_by``) or lists a run that a held committed tranche lists
+    (``held_runs``). pm plan and pm launch call this before they take their
+    lock, so a held tranche writes nothing. A tranche whose runs cannot be
+    expanded is left to the caller's own expand, which refuses it."""
+    name = t.get("tranche")
     h = held_by(path, t)
     if h is not None:
-        raise LaunchError(_held_message(t.get("tranche"), *h))
+        raise LaunchError(_held_message(name, Hold(name, *h)))
+    try:
+        run_ids = [s.run_id for s in expand(t)]
+    except LaunchError:
+        return
+    held = held_runs()
+    hits = sorted(r for r in run_ids if r in held)
+    if hits:
+        raise LaunchError(_held_message(name, held[hits[0]], len(hits) - 1))
 
 
-def run_hold(run_id: str) -> tuple[str, Path, str] | None:
-    """The hold on the tranche of run ``run_id`` (``run_tranche``): (its
-    name, the file, the hold's text), read from the store's copy of the
-    tranche (pm plan's queue/tranches/NAME.yaml) and the committed file of
-    its name (``held_by``), or from the committed file alone when the store
-    has no copy; None when neither holds it or no record names the
-    tranche. LaunchError as ``held_by``, and when the store's copy cannot be
+def run_hold(run_id: str) -> Hold | None:
+    """The hold on run ``run_id``: the hold on its tranche (``run_tranche``),
+    read from the store's copy of the tranche (pm plan's
+    queue/tranches/NAME.yaml) and the committed file of its name
+    (``held_by``), or from the committed file alone when the store has no
+    copy; else a held committed tranche that lists its id (``held_runs``,
+    B7 round 20 item 8); None when nothing holds it. HoldUnknown as
+    ``held_by`` and ``held_runs``, and when the store's copy cannot be
     read."""
     name = run_tranche(run_id)
-    if name is None or not _NAME_RE.match(name):
-        return None
-    for p, what in ((tranches_dir() / f"{name}.yaml", "planned copy"),
-                    (COMMITTED_TRANCHES / f"{name}.yaml", "committed file")):
-        if p.exists():
-            h = held_by(p, _tranche_for_hold(p, name, what))
-            return None if h is None else (name, *h)
-    return None
+    if name is not None and _NAME_RE.match(name):
+        for p, what in ((tranches_dir() / f"{name}.yaml", "planned copy"),
+                        (COMMITTED_TRANCHES / f"{name}.yaml", "committed file")):
+            if p.exists():
+                h = held_by(p, _tranche_for_hold(p, name, what))
+                if h is not None:
+                    return Hold(name, *h)
+                break
+    return held_runs().get(run_id)
 
 
 def expand(t: Mapping) -> list[RunSpec]:
@@ -1571,7 +1646,7 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
     # todo/, where a worker launched before the hold claims it.
     h = run_hold(run_id)
     if h is not None:
-        raise LaunchError(_held_message(*h))
+        raise LaunchError(_held_message(run_tranche(run_id) or h.tranche, h))
     training = store.shape_of(m) == "training"
     if fresh and not training:
         raise LaunchError(f"{run_id} is a protocol run; --fresh starts a training over from "
@@ -2431,6 +2506,14 @@ def last_link_unstarted(run_id: str) -> str | None:
     return job
 
 
+def last_submitted_job(run_id: str) -> str | None:
+    """The job of the chain's last ``submitted`` event, or None."""
+    for e in reversed(chain_events(run_id)):
+        if e["event"] == "submitted":
+            return str(e["job"]) if e.get("job") else None
+    return None
+
+
 def unstarted_link(run_id: str) -> tuple[str, str] | None:
     """(job, sacct state) when the chain's last link never started
     (``last_link_unstarted``) and sacct says it ended as one of
@@ -2464,7 +2547,9 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
     When the refusal did not need it (sacct failed or timed out, so
     ``unstarted_link`` says nothing), the event still records it, with state
     None, so a reader can tell the submit followed the caller's own cancel
-    (B7 round 19 item 1)."""
+    (B7 round 19 item 1), but only when it is the chain's last submitted
+    link; another job goes in ``own_cancel_ignored``, with that last link,
+    and never in ``own_cancel`` (B7 round 20 item 6)."""
     stop = None if dry_run else person_stop(run_id)
     if stop is not None:
         raise LaunchError(f"{run_id}: {_stopped_note(run_id, stop)}")
@@ -2472,6 +2557,7 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
     passed = None
     if gone is not None and own_cancel is not None and gone[0] == str(own_cancel):
         gone, passed = None, gone
+    last = None if own_cancel is None or passed else last_submitted_job(run_id)
     if gone is not None:
         raise LaunchError(
             f"{run_id}: its last link, job {gone[0]}, ended {gone[1]} before it started (no "
@@ -2495,13 +2581,21 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
     # one is passed. State None: the unstarted-link check (B7 round 17 item
     # 11, ``unstarted_link`` above) did not need it (sacct failed or timed
     # out, the link started, or --resume or a chain submits).
-    own = None if own_cancel is None else (
-        {"job": passed[0], "state": passed[1]} if passed else
-        {"job": str(own_cancel), "state": None})
+    # Round 20 item 6: a job that is not the chain's last link is no cancel
+    # of this chain's link to resubmit (the round 19 review saw own_cancel
+    # 5001 recorded with last link 5002).
+    own = ignored = None
+    if passed:
+        own = {"job": passed[0], "state": passed[1]}
+    elif own_cancel is not None and last == str(own_cancel):
+        own = {"job": str(own_cancel), "state": None}
+    elif own_cancel is not None:
+        ignored = {"job": str(own_cancel), "last_link": last}
     chain_event(run_id, "submitted", job=job, link=link, batch=batch["batch"],
                 reason=reason, time_min=fit.time_min, window=fit.action,
                 begin=None if fit.begin is None else fit.begin.isoformat(), sbatch=args,
-                **({"own_cancel": own} if own else {}))
+                **({"own_cancel": own} if own else {}),
+                **({"own_cancel_ignored": ignored} if ignored else {}))
     out(f"submitted  {link_name(run_id)} job {job} (link {link}; {reason}; window "
         f"{fit.describe()})")
     return job
@@ -3017,18 +3111,28 @@ def lift_stop(run_id: str, why: str, *, moot: bool = False) -> dict | None:
     error, the returned record carries the same key, and stderr says the
     file lacks them (B7 round 19 item 2). An OSError before the rename
     leaves the stop in place; one from the chain append after it propagates
-    (``moot_stop`` says the stop is lifted)."""
+    (``moot_stop`` says the stop is lifted).
+
+    The moved file's name is unique (``lifted_name``), so two lifts of one
+    run keep both records (B7 round 20 item 4). Whether a FileNotFoundError
+    from the rename means another reader lifted the stop first is read from
+    the files afterwards: on the store's NFS a retried rename can report it
+    after the first attempt went through, and then the moved file is at our
+    own name, so the lift goes on (B7 round 20 item 7)."""
     stop = person_stop(run_id)
     if stop is None:
         return None
     lifted = dict(stop, lifted={"by": store._who(), "time": store.now_iso(), "why": why,
                                 **({"moot": True} if moot else {})})
-    dest = stops_dir() / "lifted" / f"{run_id}.{_now().strftime('%Y%m%d-%H%M%S')}.json"
+    src, dest = stop_path(run_id), stops_dir() / "lifted" / lifted_name(run_id)
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.rename(stop_path(run_id), dest)
+        os.rename(src, dest)
     except FileNotFoundError:
-        return None                                          # already lifted
+        if not dest.exists():
+            if src.exists():
+                raise                                        # the move did not happen
+            return None                                      # already lifted
     missing = None
     try:
         _write_json(dest, lifted)
@@ -3045,6 +3149,15 @@ def lift_stop(run_id: str, why: str, *, moot: bool = False) -> dict | None:
                     **({"moot": True} if moot else {}),
                     **({"metadata_missing": missing} if missing else {}))
     return lifted
+
+
+def lifted_name(run_id: str) -> str:
+    """A lifted stop's file name in ``stops/lifted/``: the run id, the local
+    time to the microsecond and 16 random hex digits, so no two lifts share
+    it, whoever lifts and however close together (B7 round 20 item 4;
+    before, the name had one-second resolution and a second lift within
+    that second replaced the first record)."""
+    return f"{run_id}.{_now().strftime('%Y%m%d-%H%M%S-%f')}.{secrets.token_hex(8)}.json"
 
 
 def moot_stop(run_id: str, how: str) -> dict | None:
@@ -3139,9 +3252,10 @@ def end_stopped(run_id: str, stop: Mapping, *, sent: bool = False,
 #   that link ends before it reads the request, the next link ends the run
 #   below the first link's progress;
 # - FINISH_READ_SINCE (B4/B5 round 15 item 2, b024b0b): code from it reads
-#   a request and acts at once, whatever its count, so a link that resumes
-#   below the count or takes the run over from update 0 ends the run below
-#   it (the round 17 review's probe).
+#   a request and acts at once, whatever its count: a link that resumes
+#   below the count ends the run at its resume point with no update, and a
+#   takeover from update 0 ends it after its first update, both below it
+#   (the round 17 review's probe; train_navigate.py:698 at b024b0b).
 STOP_SINCE = "3c5645134a4a6687eee2c6319e110a5237125dd6"
 FINISH_SINCE = "0aaa4397b8f598ca53b2d5195b484d96e7da9bb0"
 FINISH_COUNT_SINCE = "7b351b2fba353bda3fe7763cb1a25f3cf14adcf9"
@@ -3461,9 +3575,10 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     running training with no resume file); a tranche file that cannot be
     read for its hold; and any refusal of the store (planned, complete, a
     second request, a heartbeat it cannot read), printed as one line.
-    While the run's tranche is held (``run_hold``), the lines name no pm
-    launch, which the hold refuses: the request acts once the hold is
-    lifted and the next link starts. A running
+    While the run is held (``run_hold``: its tranche, or a held committed
+    tranche that lists its id), the lines name no pm launch, which the hold
+    refuses: the request acts once the hold is lifted and the next link
+    starts. A running
     training with no resume point is accepted, with a live link or none:
     the link that takes it over from update 0 keeps the request (B4/B5
     round 16 item 4), and pm finish says which link that is."""
@@ -3514,11 +3629,12 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
                     "resume point, or after its first update when it takes the run over from "
                     "update 0 (B4/B5 round 18 closed that window)")
         elif code_has(sha, FINISH_READ_SINCE)[0]:
-            # B7 round 19 item 7, round 19b item 7: round 15 and 16 code acts
-            # on a request at once, whatever its count.
+            # B7 round 19 item 7, round 19b item 7, round 20 item 3: round 15
+            # and 16 code acts on a request at once, whatever its count.
             what = ("so its links read a finish request but not its count: a link that "
-                    "resumes from a point below the count, or takes the run over from update "
-                    "0, ends the run at its first update, below the count the request records")
+                    "resumes from a point below the count ends the run there at once, with no "
+                    "further update, and one that takes the run over from update 0 ends it "
+                    "after its first update, both below the count the request records")
         else:
             what = ("so its links never read a finish request: one would be ignored and the "
                     "run would train on to its cap")
@@ -3562,7 +3678,14 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
             "training with no resume file, and a killed training with no resume point runs "
             f"again only after `pm plan --rerun {run_id} --reason TEXT`, whose start from "
             "update 0 is a new attempt that removes the request; nothing recorded")
-    hold = run_hold(run_id)
+    try:
+        hold = run_hold(run_id)
+    except HoldUnknown as exc:
+        # B7 round 20 item 3: pm finish reads the hold only for its advice.
+        raise LaunchError(
+            f"{run_id}: {exc.why}. pm finish reads the tranche's files only for its advice "
+            "on what happens next, and records no request until it can read them; nothing "
+            "recorded") from None
     try:
         rec = store.request_finish(run_id, who=store._who(), reason=reason)
     except store.StoreError as exc:
@@ -3589,10 +3712,16 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     started = trainer_job(m)
     tranche = run_tranche(run_id) or "TRANCHE"
     # B7 round 19b item 6: a hold refuses pm launch, --resume too, so a line
-    # never names one as the next step while the run's tranche is held.
-    held = None if hold is None else (
-        f'its tranche {hold[0]} is held ({hold[1]} says "{hold[2]}"), so pm launch submits '
-        "nothing: the request acts once the hold is lifted and the next link starts")
+    # never names one as the next step while the run is held; it names it
+    # after "once the hold is lifted" (said once, round 20 item 3).
+    if hold is None:
+        held = None
+    elif hold.run is None:
+        held = (f'its tranche {hold.tranche} is held ({hold.where} says "{hold.text}"), so pm '
+                "launch submits nothing")
+    else:
+        held = (f"its run is in tranche {hold.tranche}, which is held ({hold.where} says "
+                f'"{hold.text}"), so pm launch submits nothing')
     if stop is not None:
         when = (f"a person stopped it ({stop_reason(stop)}), so no link starts until "
                 f"{resume_cmd(run_id)} lifts the stop; the next link then {nxt}"
@@ -3644,14 +3773,14 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
                 + (f"started, so {resume_cmd(run_id)} submits its next link, which {nxt}"
                    if held is None else
                    f"started, and {held}; once the hold is lifted, {resume_cmd(run_id)} "
-                   f"submits that link, which {nxt}"))
+                   f"submits its next link, which {nxt}"))
     elif held is None:
         when = (f"no link is live: its next link {nxt}; `pm launch {tranche}` submits it "
                 f"(with `--resume {run_id}` if its last link did not end with LINK_DONE)")
     else:
-        when = (f"no link is live, and {held}; that link {nxt}, and `pm launch {tranche}` "
-                f"submits it once the hold is lifted (with `--resume {run_id}` if its last "
-                "link did not end with LINK_DONE)")
+        when = (f"no link is live, and {held}; once the hold is lifted, `pm launch {tranche}` "
+                f"submits its next link (with `--resume {run_id}` if its last link did not "
+                f"end with LINK_DONE), which {nxt}")
     out(f"finish     {run_id}: {when}")
     return 0
 
@@ -4458,6 +4587,12 @@ def _pending_in_store(m: Mapping, pending: Mapping) -> bool:
             and _pending_attempt(m, pending))
 
 
+# How long set_stopped waits after its write before it reads the manifest
+# again (B7 round 20 item 5): a hook's read-change-replace of the manifest
+# takes milliseconds.
+STOP_RECHECK_S = 0.2
+
+
 def set_stopped(run_id: str, status: str, reason: str, cause: str, *,
                 when: Sequence[str] = ("running",)) -> str | None:
     """Move run ``run_id`` to ``status`` (failed or killed) with ``cause``
@@ -4467,12 +4602,36 @@ def set_stopped(run_id: str, status: str, reason: str, cause: str, *,
     or a manifest that cannot be read, is never dropped: the message is
     printed on stderr and returned, and the caller keeps it with the run's
     queue file (B7 round 14; before, a refused move was silent and left the
-    run running)."""
+    run running).
+
+    The training's own manifest writes (its hook's set_status and
+    record_checkpoint calls) can race this move by milliseconds: each reads
+    the manifest, changes it and replaces it, so the later write drops the
+    earlier one's change. So after its write this waits STOP_RECHECK_S,
+    reads the manifest again and, if the move's history entry is gone while
+    the run is still in one of ``when``, makes the move once more, saying so
+    on stderr (B7 round 20 item 5, B4/B5 round 18's N3 interim; the lock
+    that would close the race is the N3 design, not built). A run that left
+    ``when`` meanwhile ended by its own process and is left alone."""
     try:
         if store.read_manifest(run_id)["status"] not in when:
             return None
-        store.set_status(run_id, status, reason=reason, cause=cause)
-        return None
+        for attempt in (1, 2):
+            entry = store.set_status(run_id, status, reason=reason, cause=cause)["history"][-1]
+            time.sleep(STOP_RECHECK_S)
+            m = store.read_manifest(run_id)
+            kept = any(all(e.get(k) == entry.get(k) for k in ("status", "time", "reason"))
+                       for e in m.get("history") or [])
+            if kept or m["status"] not in when:
+                return None
+            if attempt == 1:
+                print(f"pm queue: {run_id}'s move to {status} was lost to a concurrent write "
+                      f"of its manifest (it reads {m['status']} again); making it once more",
+                      file=sys.stderr, flush=True)
+        msg = (f"could not mark {run_id} {status} (cause {cause}; {reason[:200]}): the move "
+               "was lost to a concurrent write of its manifest twice")
+        print(f"pm queue: {msg}", file=sys.stderr, flush=True)
+        return msg
     except (store.StoreError, OSError, ValueError) as exc:
         msg = (f"could not mark {run_id} {status} (cause {cause}; {reason[:200]}): "
                f"{type(exc).__name__}: {exc}")
