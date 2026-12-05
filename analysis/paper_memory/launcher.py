@@ -3132,9 +3132,11 @@ def end_stopped(run_id: str, stop: Mapping, *, sent: bool = False,
 # (``code_has``). pm finish refuses older code (B7 round 19b item 5), and
 # says which of the two older behaviours the run's code has:
 # - FINISH_COUNT_SINCE (B4/B5 round 17 S1, 7b351b2): TrainingHook acts on a
-#   request only at its count, but a link that starts from update 0 writes
-#   no count to its heartbeat for up to 120 s, so a request made then holds
-#   none and ends the run at its next update boundary;
+#   request only at its count, but an attempt's first link writes no count
+#   to its heartbeat for up to 120 s (a takeover or a resume carries the
+#   attempt's earlier count), so a request made then holds none, and if
+#   that link ends before it reads the request, the next link ends the run
+#   below the first link's progress;
 # - FINISH_READ_SINCE (B4/B5 round 15 item 2, b024b0b): code from it reads
 #   a request and acts at once, whatever its count, so a link that resumes
 #   below the count or takes the run over from update 0 ends the run below
@@ -3446,7 +3448,7 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     FINISH_SINCE, or whose code git cannot place (``code_has``): code from
     before FINISH_READ_SINCE never reads a request, round 15 and 16 code
     reads it but not its count, round 17 code (FINISH_COUNT_SINCE) writes
-    no count for up to 120 s after a link from update 0 starts, and the
+    no count for up to 120 s after an attempt's first link starts, and the
     message names a plain scancel of its live link as the way to end it
     with its step targets testable, and asks for one more look at squeue;
     pm finish run from a code snapshot (no .git), which names a git
@@ -3500,13 +3502,16 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
             what = ("so whether its links read a finish request cannot be told, and one may "
                     "be ignored while the run trains on to its cap")
         elif code_has(sha, FINISH_COUNT_SINCE)[0]:
-            # B7 round 19b item 5: round 17 code acts at the count, but a
-            # link from update 0 writes no count for up to 120 s.
-            what = ("so its links act on a finish request at its count, but a link that "
-                    "starts from update 0 (its first link, or a takeover) writes no count to "
-                    "its heartbeat for up to 120 s: a request made then holds no count and "
-                    "ends the run at its next update boundary, below the progress it had made "
-                    "(B4/B5 round 18 closed that window)")
+            # B7 round 19b item 5: round 17 code acts at the count, but an
+            # attempt's first link writes no count for up to 120 s (a
+            # takeover or a resume carries the attempt's earlier count).
+            what = ("so its links act on a finish request at its count, but an attempt's "
+                    "first link writes no count to its heartbeat for up to 120 s after it "
+                    "starts, whatever updates it has made: a request made then holds no "
+                    "count, and if that link ends before it reads the request, the next link "
+                    "ends the run below the progress the first link had made, at once at its "
+                    "resume point, or after its first update when it takes the run over from "
+                    "update 0 (B4/B5 round 18 closed that window)")
         elif code_has(sha, FINISH_READ_SINCE)[0]:
             # B7 round 19 item 7, round 19b item 7: round 15 and 16 code acts
             # on a request at once, whatever its count.

@@ -5540,8 +5540,8 @@ def test_pm_finish_refuses_round_15_and_16_code_which_ignores_the_count(tmp_path
     link that resumes below the count, or takes the run over from update 0,
     ends the run below it (round 19b item 7 names both); pm finish refuses
     it and says so. Round 19b item 5: round 17 code, up to FINISH_SINCE
-    (round 18), acts at the count, but a link from update 0 writes no count
-    for up to 120 s. Code from before FINISH_READ_SINCE never reads one. The
+    (round 18), acts at the count, but an attempt's first link writes no
+    count for up to 120 s. Code from before FINISH_READ_SINCE never reads one. The
     commit graph is a small repository the test builds."""
     monkeypatch.setattr(launcher, "FINISH_ENTRIES", launcher.FINISH_ENTRIES | {FAKE_TRAINER})
     tp = _tranche(tmp_path, [_training()])
@@ -5553,12 +5553,14 @@ def test_pm_finish_refuses_round_15_and_16_code_which_ignores_the_count(tmp_path
     monkeypatch.setattr(launcher, "FINISH_READ_SINCE", read)
     monkeypatch.setattr(launcher, "FINISH_COUNT_SINCE", count)
     monkeypatch.setattr(launcher, "FINISH_SINCE", since)
-    for sha, what in ((count, "so its links act on a finish request at its count, but a link "
-                              "that starts from update 0 (its first link, or a takeover) writes "
-                              "no count to its heartbeat for up to 120 s: a request made then "
-                              "holds no count and ends the run at its next update boundary, "
-                              "below the progress it had made (B4/B5 round 18 closed that "
-                              "window). Nothing recorded."),
+    for sha, what in ((count, "so its links act on a finish request at its count, but an "
+                              "attempt's first link writes no count to its heartbeat for up to "
+                              "120 s after it starts, whatever updates it has made: a request "
+                              "made then holds no count, and if that link ends before it reads "
+                              "the request, the next link ends the run below the progress the "
+                              "first link had made, at once at its resume point, or after its "
+                              "first update when it takes the run over from update 0 (B4/B5 "
+                              "round 18 closed that window). Nothing recorded."),
                       (r16, "so its links read a finish request but not its count: a link "
                             "that resumes from a point below the count, or takes the run over "
                             "from update 0, ends the run at its first update, below the count "
