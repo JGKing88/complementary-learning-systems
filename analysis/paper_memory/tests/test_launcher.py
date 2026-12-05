@@ -4555,8 +4555,8 @@ def test_the_stop_and_finish_commits_are_the_ones_that_added_them():
     FINISH_COUNT_SINCE and FINISH_READ_SINCE are the commits that added what
     they stand for, and the live trainings' 9ff3b74 (runbook §0.4 12-04) has
     none. Round 19b item 5: FINISH_SINCE is B4/B5 round 18's landed 0aaa439
-    (a link from update 0 writes its first counted heartbeat at once), which
-    round 17's 7b351b2 lacks; FINISH_COUNT_SINCE is 7b351b2 (a request holds
+    (a link's first counted beat reaches the heartbeat at once), which round
+    17's 7b351b2 lacks; FINISH_COUNT_SINCE is 7b351b2 (a request holds
     its count), which neither round 15's b024b0b nor round 16's f600dc1
     has."""
     assert launcher.FINISH_SINCE.startswith("0aaa439")
