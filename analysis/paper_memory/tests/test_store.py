@@ -6641,44 +6641,64 @@ def _link_at_5000(monkeypatch, tmp_path):
     return rid, d, cfg, save, first
 
 
-def _stale_handle(after=None):
-    """Path.read_text that raises ESTALE for heartbeat.json; with ``after``,
-    only once ``after`` is not empty."""
-    real = Path.read_text
+def _go_stale(mp, after=None):
+    """Make Path.read_text and Path.read_bytes raise ESTALE for
+    heartbeat.json, through the monkeypatch ``mp``; with ``after``, only once
+    ``after`` is not empty."""
+    for name in ("read_text", "read_bytes"):
+        def read(self, *a, _real=getattr(Path, name), **k):
+            if self.name == store.HEARTBEAT and (after is None or after):
+                raise OSError(116, "Stale file handle")
+            return _real(self, *a, **k)
 
-    def read_text(self, *a, **k):
-        if self.name == store.HEARTBEAT and (after is None or after):
-            raise OSError(116, "Stale file handle")
-        return real(self, *a, **k)
-
-    return read_text
+        mp.setattr(Path, name, read)
 
 
-@pytest.mark.parametrize("broken", ["estale", "not json", "a list", "a negative count"])
+@pytest.mark.parametrize("broken", ["estale", "not json", "not utf-8", "a list",
+                                    "a negative count", "a bad attempt count"])
 def test_a_request_is_refused_while_the_heartbeat_cannot_be_read(monkeypatch, tmp_path,
                                                                  broken):
     """Round 18 should-fix 1a (the reviewer's P2 and P2b): a heartbeat file
     that is there but cannot be read (an NFS ESTALE), is not JSON, is not a
-    JSON object or holds a count that is not one is not "no count".
-    request_finish refuses, says to try again and records nothing. Before
-    round 18 it recorded no count, and a takeover then ended the run at
-    update 1. Once the heartbeat reads again, the request holds 5000."""
+    JSON object or holds a count that is not one, in either pair, is not "no
+    count". request_finish refuses, says to try again and records nothing.
+    Before round 18 it recorded no count, and a takeover then ended the run
+    at update 1. Once the heartbeat reads again, the request holds 5000.
+    Round 19 S1: bytes that are not UTF-8 are refused the same way; before,
+    the UnicodeDecodeError escaped request_finish and heartbeat_reached.
+    heartbeat_reached reads every unreadable case as None (the reviewer's
+    X5) and, lenient, a bad count beside a good pair as the good pair (nit
+    2); the strict read checks the attempt pair too (X2)."""
     rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
     p = d / store.HEARTBEAT
     good = p.read_text()
     why = {"estale": f"{p} could not be read (OSError(116, 'Stale file handle'))",
            "not json": f"{p} is not JSON (",
+           "not utf-8": f"{p} is not JSON ('utf-8' codec can't decode byte 0xff in "
+                        "position 0",
            "a list": f"{p} is not a JSON object",
-           "a negative count": f"{p} holds env_steps -5, which is not a count"}[broken]
+           "a negative count": f"{p} holds env_steps -5, which is not a count",
+           "a bad attempt count": f"{p} holds attempt_env_steps '5000', which is not a "
+                                  "count"}[broken]
     with monkeypatch.context() as mp:
         if broken == "estale":
-            mp.setattr(Path, "read_text", _stale_handle())
+            _go_stale(mp)
+        elif broken == "not utf-8":
+            p.write_bytes(b"\xff" + good.encode())
         else:
             p.write_text({"not json": "{not json", "a list": "[50, 5000]",
                           "a negative count": json.dumps({**json.loads(good),
-                                                          "env_steps": -5})}[broken])
+                                                          "env_steps": -5}),
+                          "a bad attempt count": json.dumps(
+                              {**json.loads(good), "attempt_update": 50,
+                               "attempt_env_steps": "5000"})}[broken])
         with pytest.raises(store.StoreError) as exc:
             store.request_finish(rid, who="jack", reason="flat (test)")
+        reached = store.heartbeat_reached(rid)
+    if broken == "a bad attempt count":
+        assert (reached["update"], reached["env_steps"]) == (50, 5000)
+    else:
+        assert reached is None
     msg = str(exc.value)
     assert msg.startswith(f"{rid}: {why}"), msg
     assert msg.endswith("A finish request holds the count the run has reached, which the "
@@ -6766,7 +6786,7 @@ def test_a_takeover_carries_the_count_from_the_heartbeat_its_claim_check_read(
         return out
 
     with monkeypatch.context() as mp:
-        mp.setattr(Path, "read_text", _stale_handle(after=moved))
+        _go_stale(mp, after=moved)
         mp.setattr(store, "set_status", set_status)
         again = store.TrainingHook(d)
         again.start(cfg)
@@ -6779,7 +6799,7 @@ def test_a_takeover_carries_the_count_from_the_heartbeat_its_claim_check_read(
     monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
     before = store.read_manifest(rid)
     with monkeypatch.context() as mp:
-        mp.setattr(Path, "read_text", _stale_handle())
+        _go_stale(mp)
         nxt = store.TrainingHook(d)
         with pytest.raises(store.RunBusy, match=re.escape(
                 f"could not tell from heartbeat {d / store.HEARTBEAT} whether another "
@@ -6798,12 +6818,14 @@ def test_a_hook_used_again_for_a_new_attempt_starts_with_no_counts(monkeypatch, 
     own counts are None, and it reads the finish request again: set_status
     removed it, so a beat at 6000 does not end the new attempt. Before round
     18 the heartbeat kept update 60, 6000 steps and the carried 5000, and
-    the cached request would have ended the new attempt."""
+    the cached request would have ended the new attempt. Round 19: the
+    earlier attempt's episode goes too (the reviewer's X8)."""
     rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
     monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
     b = store.TrainingHook(d)
     b.start(cfg)
-    b.beat(60, 6000)
+    b.beat(60, 6000, episode=7)
+    assert json.loads((d / store.HEARTBEAT).read_text())["episode"] == 7
     req = store.request_finish(rid, who="jack", reason="flat (test)")
     assert req["env_steps_at_request"] == 6000
     assert b.finish_requested() == req
@@ -6981,22 +7003,366 @@ def test_an_added_field_off_its_default_or_unregistered_is_a_different_config(
         store.config_hash(old)
 
 
-def test_every_registered_added_field_has_the_trainers_default():
-    """Round 18 item 9: a registered added field that TrainConfig has must
-    be registered with TrainConfig's default, the value its trainer writes
-    when nobody sets it (and the one contract.check fills in for an absent
-    key); otherwise an older config would read as a different run than the
-    one newer code builds by default. The registry is empty until B17
+# Every field ever registered in store.ADDED_CONFIG_FIELDS, with the value it
+# was registered with (round 19 S2). Append only: add a line in the commit
+# that registers a field, and never edit or remove one. The registered value
+# is what an absent key meant when the runs planned before the registration
+# were planned; a new value would re-read all of their manifests without a
+# word, and fail the ones planned since, which hold the old value.
+REGISTERED_ADDED_FIELDS: dict[str, object] = {}
+
+# Registered fields whose TrainConfig default changed after the registration,
+# each with TrainConfig's default now (round 19 S2). Append only, as above.
+# Listing a field here leaves its registered value as it was: configs newer
+# code builds then hold the field off its registered value, so they hash
+# with it and differ from the older runs, as they should.
+DEFAULTS_CHANGED_AFTER_REGISTRATION: dict[str, object] = {}
+
+KEEP = "keep the registered value; never edit it"
+
+# Top-level keys of protocol and probe configs that protocol.protocol_config
+# does not give on its fig3 path (_protocol_and_probe_keys): the k10pass
+# schedule's keys (protocol.protocol_config), the adapters' config_keys
+# (describe_model in agenthash_adapter, incontext_adapter and
+# inweights_adapter) and the in-context probe's own keys (ictx_probe).
+OTHER_PROTOCOL_AND_PROBE_KEYS = frozenset({
+    "trials_per_new_arena", "pass_over_earlier", "trial_rule",
+    "oracle_store_at_goal", "lock_store_after_goal", "oracle_lock_store_not_at_goal",
+    "carry_state", "blockend_from_state_copies",
+    "learner", "method", "grid_point", "arm", "learner_config",
+    "probe", "probe_version", "design", "protocol_seeds", "lifetimes_per_set",
+    "train_lifetimes", "n_permutations", "primary", "testset_hashes", "weights_sha256"})
+
+
+def _pinned_registry_problems(registry, pinned) -> list[str]:
+    """How ``registry`` (ADDED_CONFIG_FIELDS) differs from ``pinned``
+    (REGISTERED_ADDED_FIELDS), by canonical JSON, so a type change counts."""
+    cj = store.canonical_json
+    out = []
+    for key, value in pinned.items():
+        if key not in registry:
+            out.append(f"{key!r} was registered with {value!r} and is gone from "
+                       "store.ADDED_CONFIG_FIELDS")
+        elif cj(registry[key]) != cj(value):
+            out.append(f"store.ADDED_CONFIG_FIELDS[{key!r}] is {registry[key]!r}, but it "
+                       f"was registered with {value!r}")
+    for key in registry:
+        if key not in pinned:
+            out.append(f"store.ADDED_CONFIG_FIELDS registers {key!r}, which "
+                       "REGISTERED_ADDED_FIELDS in test_store.py lacks: add it there, "
+                       "append only, in the commit that registers it")
+    return out
+
+
+def _trainer_default_problems(registry, changed, defaults) -> list[str]:
+    """Registered keys that are not a TrainConfig field (``defaults`` is
+    flatten(asdict(TrainConfig()))) or whose TrainConfig default is not the
+    registered value, unless ``changed`` (DEFAULTS_CHANGED_AFTER_REGISTRATION)
+    names the default it changed to."""
+    cj = store.canonical_json
+    out = []
+    for key, value in registry.items():
+        if isinstance(value, dict):
+            out.append(f"{key!r} is registered with a mapping; register its leaves")
+        elif key not in defaults:
+            out.append(f"{key!r} is registered, but TrainConfig has no field {key!r} (a "
+                       "registered key is a TrainConfig field's dotted name, as "
+                       "store.flatten writes it)")
+        elif key in changed:
+            if cj(changed[key]) != cj(defaults[key]):
+                out.append(f"TrainConfig's default for {key!r} is {defaults[key]!r}, but "
+                           f"DEFAULTS_CHANGED_AFTER_REGISTRATION says {changed[key]!r}")
+        elif cj(value) != cj(defaults[key]):
+            out.append(f"TrainConfig's default for {key!r} is {defaults[key]!r}, but "
+                       f"{key!r} is registered with {value!r}, which configs planned "
+                       "before the registration mean by leaving it out; if the default "
+                       f"changed on purpose, add {key!r}: {defaults[key]!r} to "
+                       "DEFAULTS_CHANGED_AFTER_REGISTRATION")
+    for key in changed:
+        if key not in registry:
+            out.append(f"DEFAULTS_CHANGED_AFTER_REGISTRATION lists {key!r}, which is not "
+                       "registered")
+    return out
+
+
+def _protocol_and_probe_keys() -> set[str]:
+    """The top-level keys a protocol or probe config can have: the real
+    protocol_config's (fig3 path, which needs no test set) and
+    OTHER_PROTOCOL_AND_PROBE_KEYS."""
+    from analysis.paper_memory import protocol as P
+
+    cfg = P.protocol_config(stream=42, protocol_seed=0, n_arenas=2, schedule=3,
+                            train_config={}, checkpoint="x", adapter={},
+                            checkpoint_sha256="0" * 64, regression="fig3")
+    return set(cfg) | OTHER_PROTOCOL_AND_PROBE_KEYS
+
+
+def _protocol_key_problems(registry, keys) -> list[str]:
+    """Registered keys whose first part is a protocol or probe config's
+    top-level key (``keys``): the registry applies to those configs too."""
+    return [f"{key!r} is registered, but {key.split('.')[0]!r} is a top-level key of "
+            "protocol or probe configs, which config_hash also drops it from"
+            for key in registry if key.split(".")[0] in keys]
+
+
+def test_the_added_field_registry_is_pinned_and_names_trainconfig_fields():
+    """Round 19 S2, nits 6 and 8 (the reviewer's P8, P9, P10): the registry
+    equals REGISTERED_ADDED_FIELDS exactly, by canonical JSON; every
+    registered key is a TrainConfig field (a misspelt key is refused) whose
+    default is the registered value or the one
+    DEFAULTS_CHANGED_AFTER_REGISTRATION names; and no registered key starts
+    with a protocol or probe config's top-level key. Empty until B17
     registers its fields."""
     from dataclasses import asdict
 
     from hopfield_nav.config import TrainConfig
 
+    reg = store.ADDED_CONFIG_FIELDS
+    problems = (_pinned_registry_problems(reg, REGISTERED_ADDED_FIELDS)
+                + _trainer_default_problems(reg, DEFAULTS_CHANGED_AFTER_REGISTRATION,
+                                            store.flatten(asdict(TrainConfig())))
+                + _protocol_key_problems(reg, _protocol_and_probe_keys()))
+    assert not problems, "; ".join(problems) + f"; {KEEP}"
+
+
+def test_the_registry_checks_refuse_an_edit_a_missing_field_and_a_protocol_key():
+    """Round 19 S2, nits 6 and 8: the three checks above, on fake registries
+    built from a real TrainConfig bool field. An edited value (False to True
+    or to 0), a removed key and an unpinned key are refused; so are a
+    misspelt key, a default that moved without an entry in
+    DEFAULTS_CHANGED_AFTER_REGISTRATION and an entry that does not match
+    TrainConfig; a moved default with its entry passes. "schedule", a
+    TrainConfig field and a protocol config key, is refused; B17's two
+    fields are not protocol or probe keys."""
+    from dataclasses import asdict
+
+    from hopfield_nav.config import TrainConfig
+
     defaults = store.flatten(asdict(TrainConfig()))
-    for key, default in store.ADDED_CONFIG_FIELDS.items():
-        assert not isinstance(default, dict), key
-        if key in defaults:
-            assert store.canonical_json(default) == store.canonical_json(defaults[key]), key
+    key = sorted(k for k, v in defaults.items() if v is False)[0]
+    pinned = {key: False}
+    assert _pinned_registry_problems({key: False}, pinned) == []
+    assert _pinned_registry_problems({key: True}, pinned) == [
+        f"store.ADDED_CONFIG_FIELDS[{key!r}] is True, but it was registered with False"]
+    assert _pinned_registry_problems({key: 0}, pinned) == [
+        f"store.ADDED_CONFIG_FIELDS[{key!r}] is 0, but it was registered with False"]
+    assert _pinned_registry_problems({}, pinned) == [
+        f"{key!r} was registered with False and is gone from store.ADDED_CONFIG_FIELDS"]
+    (extra,) = _pinned_registry_problems({key: False, "other": 1}, pinned)
+    assert "registers 'other', which REGISTERED_ADDED_FIELDS" in extra
+
+    assert _trainer_default_problems({key: False}, {}, defaults) == []
+    (moved,) = _trainer_default_problems({key: True}, {}, defaults)
+    assert moved.startswith(f"TrainConfig's default for {key!r} is False, but {key!r} is "
+                            "registered with True")
+    assert _trainer_default_problems({key: True}, {key: False}, defaults) == []
+    assert _trainer_default_problems({key: True}, {key: True}, defaults) == [
+        f"TrainConfig's default for {key!r} is False, but "
+        "DEFAULTS_CHANGED_AFTER_REGISTRATION says True"]
+    assert _trainer_default_problems({}, {key: False}, defaults) == [
+        f"DEFAULTS_CHANGED_AFTER_REGISTRATION lists {key!r}, which is not registered"]
+    (typo,) = _trainer_default_problems({"meta_per_weight_Lr": False}, {}, defaults)
+    assert typo.startswith("'meta_per_weight_Lr' is registered, but TrainConfig has no "
+                           "field 'meta_per_weight_Lr'")
+    assert _trainer_default_problems({key: {"a": 1}}, {}, defaults) == [
+        f"{key!r} is registered with a mapping; register its leaves"]
+
+    keys = _protocol_and_probe_keys()
+    assert "schedule" in defaults and "schedule" in keys
+    assert len(_protocol_key_problems({"schedule": 100}, keys)) == 1
+    assert len(_protocol_key_problems({"adapter.x": 1}, keys)) == 1
+    assert _protocol_key_problems({"meta_inner_config": "", "meta_per_weight_lr": False,
+                                   key: False}, keys) == []
+
+
+def test_an_added_fields_default_matches_by_type_as_well_as_value(monkeypatch):
+    """Round 19 (the reviewer's X12 and X13): the drop and config_changes
+    compare canonical JSON, not Python ==, so 0 and 0.0 are not a registered
+    False, and True and 1.0 are not a registered 1: such a config hashes
+    with the field and shows it as a change, both ways round."""
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta_flag", False)
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta_count", 1)
+    old = {"anything": 1}
+    assert store.config_hash({**old, "meta_flag": False, "meta_count": 1}) == \
+        store.config_hash(old)
+    for k, v in (("meta_flag", 0), ("meta_flag", 0.0), ("meta_count", True),
+                 ("meta_count", 1.0)):
+        new = {**old, k: v}
+        assert store.config_hash(new) != store.config_hash(old), new
+        assert store.config_changes(old, new) == [f"{k} (absent -> {v!r})"]
+        assert store.config_changes(new, old) == [f"{k} ({v!r} -> absent)"]
+
+
+def test_a_new_nested_block_of_registered_fields_at_their_defaults_reads_as_absent(
+        monkeypatch, tmp_path):
+    """Round 19 nit 5 (the reviewer's P7): a new nested block whose every
+    field is registered and at its default hashes as the older config
+    without the block, as config_changes already said, so a re-plan with
+    newer code is the same run; blocks emptied two levels down go too.
+    Before, the drop left "meta": {} in the hash, and plan_run refused. A
+    block with a field off its default or an unregistered field stays, and
+    so does a block that was empty to begin with."""
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta.inner", "")
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "meta.per_weight_lr", False)
+    monkeypatch.setitem(store.ADDED_CONFIG_FIELDS, "agent.extra.deep", 0)
+    old = {"anything": 1, "save_dir": str(tmp_path / "save"), "agent": {"hidden": 16}}
+    new = {**old, "meta": {"inner": "", "per_weight_lr": False},
+           "agent": {"hidden": 16, "extra": {"deep": 0}}}
+    snapshot = json.dumps(new, sort_keys=True)
+    assert store.config_hash(new) == store.config_hash(old)
+    assert json.dumps(new, sort_keys=True) == snapshot          # the config is not changed
+    assert store.config_changes(old, new) == store.config_changes(new, old) == []
+    for other, change in (({**old, "meta": {"inner": "x", "per_weight_lr": False}},
+                           "meta.inner (absent -> 'x')"),
+                          ({**old, "meta": {"inner": "", "other": 1}},
+                           "meta.other (absent -> 1)")):
+        assert store.config_hash(other) != store.config_hash(old), other
+        assert store.config_changes(old, other) == [change]
+    assert store.config_hash({**old, "meta": {}}) != store.config_hash(old)
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    store.plan_run(rid, "smoke", {"config": old})
+    store.plan_run(rid, "smoke", {"config": new})               # the same run: no error
+
+
+# ---------------------------------------------------------------------------
+# Round 19: the heartbeat and the hook at a start
+# ---------------------------------------------------------------------------
+
+def test_a_failed_first_counted_write_waits_the_interval_as_any_write(monkeypatch,
+                                                                      tmp_path):
+    """Round 19 nit 1 (the reviewer's X6 and P4b): a failed write counts as
+    the write, the first counted one too. After it fails, no beat writes for
+    ``every_s``, so the record on disk keeps the start's no count (a request
+    made then holds none, request_finish's docstring), and the next try,
+    120 s on, writes the count."""
+    clock = Clock()
+    hb = store.Heartbeat(tmp_path, every_s=120, clock=clock)
+    assert hb.beat(force=True, state="running")              # the start's write
+    real = store.atomic_write_json
+    fails = [OSError(5, "Input/output error (test)")]
+
+    def flaky(path, obj, *a, **k):
+        if fails:
+            raise fails.pop()
+        return real(path, obj, *a, **k)
+
+    monkeypatch.setattr(store, "atomic_write_json", flaky)
+    clock.t += 1
+    assert not hb.beat(update=1, env_steps=100)              # the first count fails
+    assert not fails
+    for u in range(2, 21):
+        clock.t += 1
+        assert not hb.beat(update=u, env_steps=100 * u), u
+    assert json.loads((tmp_path / store.HEARTBEAT).read_text())["env_steps"] is None
+    clock.t += 120
+    assert hb.beat(update=21, env_steps=2100)
+    assert json.loads((tmp_path / store.HEARTBEAT).read_text())["env_steps"] == 2100
+
+
+def test_a_hook_started_again_measures_its_rate_within_the_new_attempt(monkeypatch,
+                                                                       tmp_path):
+    """Round 19 nit 3 (the reviewer's P5): a hook object started again from
+    update 0 after its first attempt reached 5000 steps writes no rate in its
+    first counted heartbeat, and then a rate measured from it. Before, it
+    measured from the old attempt's 5000 and wrote about -1.9M steps per
+    second."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    first.fail("RuntimeError: out of memory (test)")
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="again (test)")
+    first.start(cfg)
+    first.heartbeat.stop_thread()
+    first.beat(1, 100)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["env_steps"], hb["steps_per_s"]) == (100, None)
+    time.sleep(0.05)
+    first.beat(2, 200)
+    first.heartbeat.beat(force=True)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert hb["env_steps"] == 200 and hb["steps_per_s"] > 0
+
+
+def _next_link_by_the_same_hook(monkeypatch, tmp_path, drop_heartbeat=False):
+    """A first link at 5000 steps and a request there; a takeover by hook
+    ``b`` reaches 1000 steps, sees the request wait, and ends its link with
+    a resume point at update 10; then ``b`` starts the next link from it, as
+    one process's ``for_dir`` hook would, with heartbeat.json removed first
+    if ``drop_heartbeat``. Returns (run dir, b)."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    store.request_finish(rid, who="jack", reason="flat (test)")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    b = store.TrainingHook(d)
+    b.start(cfg)                        # its claim check reads first's heartbeat
+    b.beat(10, 1000)
+    assert b.finish_requested() is None
+    resume = _resume_point(save, b"update 10")
+    b.mark_link_exit()
+    b.link_done()
+    if drop_heartbeat:
+        (d / store.HEARTBEAT).unlink()
+    monkeypatch.setenv("SLURM_JOB_ID", "778")
+    b.start(cfg, resume_from=resume, update=10, env_steps=1000)
+    b.heartbeat.stop_thread()
+    return d, b
+
+
+def test_a_hook_that_starts_the_next_link_says_again_that_a_request_waits(monkeypatch,
+                                                                          tmp_path,
+                                                                          capsys):
+    """Round 19 (the reviewer's X9): each start forgets that the hook said a
+    request waits for its count, so the next link's log says it too."""
+    d, b = _next_link_by_the_same_hook(monkeypatch, tmp_path)
+    assert b.finish_requested() is None
+    assert capsys.readouterr().err.count("pm: a finish request (by jack") == 2
+
+
+def test_a_start_whose_claim_check_finds_no_heartbeat_carries_nothing(monkeypatch,
+                                                                      tmp_path):
+    """Round 19 (the reviewer's X10): ``_busy`` forgets the heartbeat it read
+    for an earlier start, so a start that finds no heartbeat file carries no
+    count from that old read; it carries its own counters only."""
+    d, b = _next_link_by_the_same_hook(monkeypatch, tmp_path, drop_heartbeat=True)
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["update"], hb["env_steps"]) == (10, 1000)
+    assert (hb.get("attempt_update"), hb.get("attempt_env_steps")) == (None, None)
+
+
+def test_the_fake_trainer_ends_a_continuation_at_its_schedules_end_with_a_request(
+        monkeypatch, tmp_path, capsys):
+    """Round 19 (the reviewer's X11), round 18 N5 in fake_trainer, which the
+    launcher's chain tests run: a link that died inside finish after its
+    last update left a resume point at update 3 of 3; a request then holds
+    that count. The next link continues at update 3, runs none, and ends
+    the run at its schedule's end with no finish, as train_navigate does;
+    the request is left over."""
+    from dataclasses import asdict
+
+    from analysis.paper_memory.tests import fake_trainer as FT
+
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s7"
+    d, save = paths.run_dir(rid), tmp_path / "save"
+    cfg = asdict(FT.FakeConfig(seed=7, updates=3, save_dir=str(save), pm_run_dir=str(d)))
+    store.plan_run(rid, "smoke", {"config": cfg})
+    monkeypatch.setenv("SLURM_JOB_ID", "111")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(3, 300)
+    first.heartbeat.beat(force=True)
+    first.heartbeat.stop_thread()
+    FT._write_resume(FT.FakeConfig(**cfg), 3)                # then killed inside finish
+    assert store.request_finish(rid, who="jack", reason="flat (test)")[
+        "env_steps_at_request"] == 300
+    monkeypatch.setenv("SLURM_JOB_ID", "778")
+    monkeypatch.setattr(store, "_squeue_states", lambda job: [])
+    assert FT.main(["--continue_from", str(save / "resume" / "latest.pt")]) == 0
+    m = store.read_manifest(rid)
+    assert (m["status"], m["end_reason"], m.get("finish")) == ("complete", "schedule_end",
+                                                               None)
+    assert "TRAINING_DONE reason=schedule_end u=3" in capsys.readouterr().out
+    v = store.validate(rid, write=False)
+    assert v.valid and any("is left over" in w for w in v.warnings), (v.problems, v.warnings)
 
 
 def test_a_writable_complete_run_is_a_warning_not_a_refusal(capsys):
