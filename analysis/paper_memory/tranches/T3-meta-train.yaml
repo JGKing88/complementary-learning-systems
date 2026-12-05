@@ -32,13 +32,27 @@
 # measured update at 10 arenas and 16 rows on an A100 is in the build notes
 # (PAPER_MEMORY_BUILD_NOTES.md, B17); it fits that profile's exit floor.
 # Not launched by B17: T3 starts after T2's best in-weights method is known
-# (runbook §1 order step 5). Before launch, settle B17's item 1 for Jack in
-# the build notes: without xi this fresh start with the outer Adam at 3e-4
-# became unstable after 19 updates at 2 arenas (job 31692935).
+# (runbook §1 order step 5). The hold below makes pm plan and pm launch
+# refuse the tranche, and write nothing, until Jack decides T3's method
+# (launcher.py, runbook §11). tests/test_b17_meta.py checks the refusal.
 
 tranche: T3-meta-train
 profile: train-ictx
 note: T3 meta-trainings, without and with xi, seeds 42 and 43 (runbook 4.3)
+hold: >-
+  T3's method waits for Jack's decision. Without xi the meta-training
+  diverges: from a fresh start with the outer Adam at 3e-4, every row
+  overflowed on its first trial from update 20 at 2 arenas (job 31692935),
+  and a diverged row gives the outer step no gradient. From T2's s32M
+  checkpoint no row diverged in 40 updates, but the outer loss did not fall
+  (job 31704519). The options are in
+  the 2026-12-04 daily note (paper_memory/status/daily/2026-12-04.md) under
+  Waiting on Jack: a lower outer lr, a start from T2's pretraining (a
+  meta-train parent link in the contract and the store), or a control on
+  the recurrent weights' growth (a penalty or a clamp). The same decision
+  covers the set-aside rule, the curriculum gate, the float32 G1 gate, the
+  in-sample newest arena and R_none against T2's naive configuration (build
+  notes, B17). Lift this hold only once the tranche matches his decision.
 runs:
   - training: T3-meta-pre-noxi-s42
     contract_kind: meta-train

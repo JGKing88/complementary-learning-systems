@@ -1166,6 +1166,59 @@ def test_the_tranche_names_t3s_four_trainings():
         assert args[args.index("--seed") + 1] == str(store.parse_run_id(s.run_id).seed)
 
 
+def test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it(tmp_path, capsys):
+    """Round 3 item 2: the committed tranche holds T3 until Jack decides its
+    method (the divergence without xi; the options in the 2026-12-04 daily
+    note under Waiting on Jack). pm plan and pm launch --dry-run, called
+    directly and on pm's command line, refuse it with that text and write
+    nothing to the store (conftest's scratch store). A copy with the hold
+    taken out is refused too, naming the committed file, which still holds
+    it."""
+    import yaml
+
+    from analysis.paper_memory import cli, paths
+
+    t, _ = launcher.load_tranche(TRANCHE)
+    text = launcher.tranche_hold(t, TRANCHE)
+    assert text.startswith("T3's method waits for Jack's decision. Without xi the "
+                           "meta-training diverges")
+    for words in ("2026-12-04 daily note", "under Waiting on Jack", "job 31692935",
+                  "job 31704519", "a lower outer lr", "a start from T2's pretraining",
+                  "the set-aside rule", "the curriculum gate", "the float32 G1 gate",
+                  "the in-sample newest arena", "R_none against T2's naive configuration"):
+        assert words in text, words
+
+    def everything():
+        root = paths.root()
+        return sorted(str(p) for p in root.rglob("*")) if root.exists() else []
+
+    def held(where):
+        return (f'tranche T3-meta-train is held: {where} says "{text}"; nothing written (no '
+                "plan, no queue file, no snapshot). pm plan, pm plan --rerun and pm launch "
+                "refuse a tranche while its file or its committed file has a hold")
+
+    before = everything()
+    copy = tmp_path / "T3-meta-train.yaml"
+    raw = yaml.safe_load(TRANCHE.read_text())
+    del raw["hold"]
+    copy.write_text(yaml.safe_dump(raw))
+    for path, where in ((TRANCHE, TRANCHE),
+                        (copy, launcher.COMMITTED_TRANCHES / "T3-meta-train.yaml")):
+        with pytest.raises(launcher.LaunchError) as exc:
+            launcher.plan(path, out=lambda _line: None)
+        assert str(exc.value) == held(where)
+        with pytest.raises(launcher.LaunchError) as exc:
+            launcher.launch(str(path), dry_run=True, out=lambda _line: None)
+        assert str(exc.value) == held(where)
+        capsys.readouterr()
+        assert cli.main(["plan", str(path)]) == 1
+        assert capsys.readouterr().err == f"pm plan: {held(where)}\n"
+        assert cli.main(["launch", str(path), "--dry-run"]) == 1
+        assert capsys.readouterr().err == f"pm launch: {held(where)}\n"
+    assert everything() == before
+    assert not launcher.tranches_dir().exists()
+
+
 #: Every flag where a T3 s42 run differs from T2's pretraining run of its arm
 #: (the tranche's header lists them): (T2's value, T3's), None for absent.
 T3_FROM_T2 = {
