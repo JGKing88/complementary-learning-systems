@@ -2136,6 +2136,279 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 19 (branch `pm-B7-r19`, from b5b20a6 on worktree-pm-wave1): the
+queued launcher items from three reviews, on B4/B5 round 17's counted finish
+request, and a tranche hold for the B17 review's blocker B2 (item 11). Each change has a test in `tests/test_launcher.py` that fails when
+the change is reverted; `smoke/pm_build/B7/tools/mutants_r19.py` reverts
+each one in turn.
+
+- Item 1 (round 18 review N1). `submit_link` records `own_cancel: {job,
+  state}` whenever the caller passes `own_cancel`. When item 11 did not need
+  it the state is None: sacct failed or timed out (so `unstarted_link` said
+  nothing), the link started, or `resume` or `after` skipped the check.
+  Before, a failed sacct left the event with no `own_cancel`, so nobody could
+  tell the submit followed the watchdog's own cancel.
+- Item 2 (round 18 review N2). `lift_stop` renames the stop record into
+  `stops/lifted/` and then writes who lifted it, when and why into the moved
+  file. If that write raises OSError, the stop stays lifted, the chain of a
+  training still gets `stop_lifted` (with `metadata_missing: "ERROR"`), the
+  returned record carries the same key, and stderr says the file lacks
+  them. `moot_stop` returns that record, so it no longer prints "could not
+  lift". If the chain append after the rename fails instead, `moot_stop`
+  prints "lifted the moot stop of complete run RUN, but its chain has no
+  stop_lifted event (ERROR)"; it prints "could not lift" only while the
+  record is still in `stops/`.
+- Item 3 (round 18 review N3). pm finish names every running link of the
+  run ("link jobs X and Y are running it"), and every pending one.
+- Item 4 (B4/B5 round 16 review N1, round 17's wording). Only a start out of
+  planned removes a request, so:
+  - a running training with no resume point is accepted whatever link is
+    live. The round 18 S3 refusal (a running link whose trainer has not
+    started) is gone: that start is a takeover, which keeps the request and
+    trains back to its count;
+  - a failed or killed training with no resume point is refused, with a
+    live link or without: "RUN is killed and has no resume point (PATH): it
+    runs again only after `pm plan --rerun RUN --reason TEXT`, and that start
+    from update 0 is a new attempt, which removes a finish request; nothing
+    recorded. There is nothing to finish before its first resume point".
+  How the B4/B5 builder's proposed wording was checked against the round 17
+  tree (store.request_finish, heartbeat_reached, TrainingHook.finish_requested,
+  set_status, train_navigate's check at a continuation's start):
+  - the module docstring sentence is used as proposed, and the same
+    paragraph's "the trainer reads the request at its next update boundary,
+    or at the start of its next link" now names the count;
+  - the refusal text is used as proposed, but it applies whatever link is
+    live, not only with no running link. set_status refuses failed or killed
+    to running without a resume point (only planned may follow), so a live
+    link's trainer cannot continue the run either;
+  - the recorded line is used, with two changes. The parentheses after the
+    request's path keep code_has's words, as rounds 17 and 18 did. With no
+    count the line ends "; the heartbeat holds no count, so the trainer ends
+    the run at its next update boundary", so the reader knows why there is
+    no count;
+  - one case the proposal did not cover: a running training with no live
+    link and no resume point. pm launch refuses it, with --resume too
+    ("running with no live job and no resume file", `_launch_training`), so
+    only the watchdog's resubmit takes it over (after a node failure, or its
+    own cancel of a stalled link). pm finish accepts it and says exactly
+    that; the test runs it end to end (link 1 dies at update 3 or later
+    with no resume point, pm finish, pm launch refuses, a link takes the run
+    over from update 0, trains back to the count and ends complete there,
+    with no `finish_request_cleared`).
+- Item 5 (round 17 review). The `finish_requested` chain event holds the
+  request's `env_steps_at_request` and `update_at_request`. Its old
+  `env_steps` key (the manifest's, None while a training runs) is gone. No
+  reader used it (B8's watchdog reads only the event's name).
+- Item 6 (round 17 review). `_finish_next(want, has_resume)` says what the
+  next link does at the request's count: a link that resumes ends the run at
+  once if its resume point is there already, and otherwise once it has
+  trained back to the count (up to one resume cadence); a link that takes
+  the run over from update 0 trains back all the way, or ends the run after
+  its first update when the request has no count. For a running link, the
+  line says whether its trainer has started (`trainer_job`): a started one
+  ends the run at the first update boundary at or past the count, "its next
+  one, unless it started below that count, when it trains back to it
+  first". pm launch's note names the count too, and pm finish's help says
+  it. A failed or killed training with no resume mark now gets the pm
+  resume line before any live link is named, since a link's trainer refuses
+  to start such a run without the mark; with the mark, the live link is
+  named as before.
+- Item 7 (round 17 review). FINISH_SINCE is 7b351b2 (B4/B5 round 17 S1 and
+  N2, whose hook acts on a request only at its count). FINISH_READ_SINCE
+  keeps b024b0b (round 15, the first code that reads a request at all), and
+  only pm finish's message uses it: code from b024b0b to 7b351b2 gets "its
+  links read a finish request but not its count: a link that takes the run
+  over from update 0 would end it at its first update, below the count the
+  request records". The live trainings' 9ff3b74 predates both and gets the
+  old "never read" message.
+- Item 8 (B8 round 6b review nit 4). `last_link_unstarted` counts a
+  `trainer_start` of the job as a start (LINK_STARTED: link_start,
+  trainer_start, link_end); its signature is unchanged. How B8's watchdog
+  behaves now: `watchdog.never_started(rid, job)` calls this function, so a
+  chain whose last link lost its `link_start` line to a torn append but has
+  its `trainer_start` reads as started. `decide_link_end` then goes past its
+  never-started rule and judges the end as a started link's: for a run left
+  running, a NODE_FAIL or BOOT_FAIL resubmits, its own stall cancel
+  resubmits, OUT_OF_MEMORY resubmits when a resume point exists, and the
+  rest (CANCELLED, TIMEOUT without progress, no accounting) wait for a
+  person. Before, every such chain waited for a person with "the chain's
+  last link never started". submit_link's item 11 check lets that resubmit
+  through too. watchdog.py is unchanged; its docstrings (lines 92 and 833
+  to 837) still say "no link_start or link_end", and B8 should add
+  trainer_start there.
+- Item 9 (the B4/B5 round 16 builder's flake). conftest's guards stub
+  launcher.slurm_run and store.slurm_run in the test's own process only. A
+  child process (the fake trainer under run_link) ran the cluster's squeue:
+  TrainingHook.start asks squeue whether the previous link's job still
+  runs, and a squeue that timed out twice left the old heartbeat live, so
+  the start refused. A census of the fast suite at b5b20a6 (job 31695581;
+  `smoke/pm_build/B7/r19/plug/slurm_census.py` logs every Slurm command a
+  child runs, then runs the real squeue or sacct and refuses the rest; 1532
+  tests, 0 failures, 13 skipped) found three child calls, all `squeue -h -j
+  JOB -o %A %T`: two from test_launcher's
+  `test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced`
+  (jobs 5001 and 5100) and one from test_watchdog's
+  `test_a_hung_trainer_is_cancelled_and_its_chain_goes_on` (job 5001). No
+  child ran sbatch, scancel, sacct or scontrol. Since two files leak,
+  the fix is a conftest guard, `child_slurm` (autouse, its own
+  MonkeyPatch like the other guards): a directory first on PATH, outside
+  tmp_path, holds a squeue that answers at once as Slurm does for a job it
+  has forgotten ("Invalid job id specified", rc 1, which the store reads as
+  an ended job). That is what the real squeue says for the tests' made-up
+  job ids, so only the timing changes. The other Slurm commands run nothing
+  and exit 1. Every call is logged, and a call of any command but squeue
+  fails the test at teardown. Tests that run a real train_navigate already
+  put their own fake squeue first on PATH (test_pm_run_dir), and still do.
+  A second census plugin (`plug/slurm_census2.py`) puts its wrappers just
+  before /usr/bin, so it logs only the calls that would reach the cluster's
+  Slurm. As its control it logged the same three calls at b5b20a6; over the
+  whole fast suite it logged none at 9a224f7 (job 31698258: 1540 tests, 0
+  failures, 13 skipped) and none at 2021450 (job 31701331: 1544 tests, 0
+  failures, 13 skipped; its control again logged the three).
+- Item 10. pm finish turns a StoreError from `store.request_finish` into one
+  line (whitespace and line breaks folded) that ends "; nothing recorded"
+  unless it says so already, exits 1 and writes nothing. The test
+  monkeypatches request_finish with B4/B5 round 18's kind of refusal (an
+  unreadable heartbeat, "try again"); no store change.
+- Item 11 (the B17 review's blocker B2). The B17 reviewer planned the
+  unapproved T3-meta-train (branch pm-B17-meta) in a scratch store: pm plan
+  planned its 4 runs and pm launch --dry-run printed 4 sbatch lines. Only a
+  YAML comment held it, and MAX_TRAININGS (12) would not stop it beside 4
+  live trainings. A tranche may now give `hold: TEXT` (in TRANCHE_KEYS).
+  `refuse_held` refuses a tranche while its file, or the committed file of
+  the same tranche name (`COMMITTED_TRANCHES`,
+  analysis/paper_memory/tranches/NAME.yaml), has a non-empty hold: "tranche
+  NAME is held: FILE says "TEXT"; nothing written (no plan, no queue file, no
+  snapshot). pm plan and pm launch refuse a tranche while its file or its
+  committed file has a hold". The text is folded to one line. pm plan and
+  pm launch (a real launch, --dry-run and --resume) call it before they take
+  their lock, so not even a lock file is written, and they plan or launch
+  from the text that check read. A hold that is not text (YAML reads `hold:
+  no` as False) is refused too, and so is a committed file of the same name
+  that cannot be read. The committed file counts because `pm launch NAME`
+  reads the store's copy (queue/tranches/NAME.yaml), which pm plan wrote and
+  a hold added after planning does not reach; it also stops a copy of the
+  tranche at another path. What every other reader of tranche files does
+  with a held tranche:
+  - `load_tranche` reads the YAML; `expand` accepts `hold` and checks the
+    rest as before. Both stay pure: the refusal is in `refuse_held`.
+  - The watchdog reads no tranche YAML. Its one tranche read is
+    queue/tranches/NAME.json (the run ids, for a job's thread in the ledger,
+    `_thread_of`); it resubmits links through `submit_link` with the batch
+    record and replaces workers from batch records and todo/ queue files. So
+    it goes on with runs launched before a hold. A new test_watchdog test
+    (`test_a_hold_added_after_launch_leaves_the_watchdog_watching`) holds two
+    launched tranches and shows it resubmitting a training's link after a
+    node failure and replacing a worker that died while a run of its
+    tranche waited.
+  - pm status and pm ledger (B8's) read the watchdog's status files and
+    ledger, not tranche files.
+  - Workers (`pm worker --tranche`) claim todo/ queue files and links
+    (`pm worker --link`) read the training record and batch record; neither
+    reads the YAML, so a worker launched before a hold goes on claiming its
+    tranche's queued runs. The worker's `_plan_again` reads the manifest.
+  - The protocol drivers (protocol.py and the drivers under it) take their
+    arguments from the queue file through the worker and read no tranche
+    file.
+  - `pm plan --rerun RUN` reads the run's manifest, not the tranche file, so
+    a hold does not stop it (see below).
+- Files outside launcher.py. `tests/conftest.py` gains `child_slurm` (item
+  9). `tests/test_watchdog.py` changes one assertion and one docstring
+  sentence of
+  `test_the_watchdogs_own_stall_cancel_before_link_start_is_resubmitted`:
+  with sacct unable to answer, the watchdog's resubmit now records
+  `own_cancel: {job: "5001", state: None}` where round 18 recorded none
+  (item 1). watchdog.py's comment in `resubmit_link` ("nor from a submitted
+  event's own_cancel, which a failed sacct leaves out") is stale for the
+  same reason; the watchdog's choice stays right, since it reads its state
+  file. `tests/test_watchdog.py` also gains
+  `test_a_hold_added_after_launch_leaves_the_watchdog_watching` (item 11).
+  store.py, test_store.py and watchdog.py are untouched.
+
+Tests (Slurm CPU jobs on ou_bcs_normal or pi_fiete, 2 CPUs each, PM_ROOT and
+CLS_RUNS in temp directories, each from a local clone of the branch with
+its full history):
+
+- 2021450 (items 1 to 11, the code handed back): the fast suite
+  (analysis/paper_memory/tests, job 31701329), 1544 tests, 0 failures, 13
+  skipped (test_launcher 257, test_watchdog 145, whose 2 skips are its own
+  on-purpose skip and xfail); test_layering 33 tests, the 4 known failures,
+  none in paper_memory.
+- 2021450, test_launcher and test_watchdog alone (job 31700473): 402
+  tests, 0 failures, 2 skipped (test_launcher 257, test_watchdog 145).
+- 9a224f7 (items 1 to 10): the fast suite (job 31698248), 1540 tests, 0
+  failures, 13 skipped (test_launcher 254, test_watchdog 144);
+  test_layering 33 tests, the 4 known failures, none in paper_memory.
+- b5b20a6 (the base, under the first census plugin, job 31695581): 1532
+  tests, 0 failures, 13 skipped.
+
+Mutants (`smoke/pm_build/B7/tools/mutants_r19.py`), each must fail its
+tests: 32 mutants of the round 19 changes (items 1 to 11, the item 9 one in
+conftest), all caught, each by a failing test, and the restored files
+pass (job 31701330 at 2021450, `mutants_r19_final.out`, which names each
+mutant's first failing test). The first 22 were also all
+caught at 9a224f7 (job 31698256, `mutants_r19.out`) and at the
+work-in-progress commit (job 31697207). The item 11 test in test_watchdog
+is no mutant's target: it guards against the watchdog ever reading a hold.
+
+Decisions the items did not settle:
+
+1. The failed or killed refusal holds whatever link is live (the proposal
+   named only "no running link"), because set_status refuses that run's
+   move back to running without a resume point.
+2. A running training with no live link and no resume point is accepted,
+   with a line that says only the watchdog's resubmit continues it; pm
+   launch refuses it (see below).
+3. The `finish_requested` event drops its `env_steps` key rather than keep
+   it beside the request's count.
+4. `trainer_job` stays: the running-link line says whether the link's
+   trainer has started, since a takeover trains back while a started
+   trainer is at the count already.
+5. Item 9's guard is in conftest, not test_launcher, because test_watchdog
+   leaks too.
+6. Item 10 folds the store's whitespace and adds "; nothing recorded"; an
+   OSError from request_finish (a failed write) still raises as before.
+7. Item 11 also reads the committed tranche file of the same name, so a
+   hold added after pm plan stops `pm launch NAME`, which reads the store's
+   unheld copy. A hold that is not text, and a committed file that cannot
+   be read, are refused rather than read as no hold.
+8. Item 11's hold check runs before pm plan's and pm launch's locks, so a
+   held tranche is refused even while another pm plan or pm launch runs,
+   and writes no lock file.
+
+For Jack or the coordinator:
+
+- A running training with no live link and no resume point (its link died
+  before its first resume point) has no pm launch route: pm launch refuses
+  it, with --resume too ("running with no live job and no resume file").
+  Only the watchdog continues it, after a node failure or its own stall
+  cancel. Any other end waits for a person, and no pm command continues
+  that attempt: `pm stop` and then `pm plan --rerun` start a new one, which
+  removes a finish request. This predates round 19; pm finish now accepts
+  such a run and says so. Is that the intended route?
+- A lifted stop's file name has one-second resolution
+  (`RUN.YYYYmmdd-HHMMSS.json`), so two lifts of one run within a second
+  rename onto the same name and the second replaces the first lifted
+  record (the chain keeps both `stop_lifted` events). Seen while testing
+  item 2; not changed.
+- A hold stops pm plan and pm launch only. `pm plan --rerun RUN` of a run
+  in a held tranche still plans it again: a training then waits for pm
+  launch, which the hold refuses, but a protocol run goes back to todo/,
+  and a worker of that tranche launched before the hold claims it. Workers
+  and the watchdog go on with runs launched before the hold, as item 11
+  asks. Should `--rerun` refuse a held tranche too? It would need the
+  tranche's name from the run's queue record.
+- Runbook §11 shows a tranche file but does not name `hold:`; a sentence
+  there ("a tranche file may give `hold: TEXT`; pm plan and pm launch
+  refuse it until the line is gone") is the coordinator's to add.
+
+Proposed §0.4 rows:
+
+| 12-04 | launcher (B7 round 19): pm finish accepts a running training with no resume point, whatever link is live: the link that takes it over from update 0 keeps the request and trains back to its count (B4/B5 round 17). It refuses a failed or killed training with no resume point, live link or not: that runs again only after `pm plan --rerun`, whose start out of planned removes the request. Its lines name the request's count (`env_steps_at_request`, also in the `finish_requested` chain event) and what the next link does: at once if its resume point is at the count, else after it trains back (up to one resume cadence, or all the way after a takeover from update 0) | round 18 refused a takeover that keeps the request, and said every next link ends the run at once with no further update | none |
+| 12-04 | launcher (B7 round 19): FINISH_SINCE is B4/B5 round 17's 7b351b2, so pm finish refuses runs on round 15 or 16 code (from b024b0b), which read a request but ignore its count; the refusal says so and names a plain scancel as the way to end such a run | the round 17 review's probe: a round 17 request against a round 16 takeover ended at update 1 with 100 env steps; no live training runs that code (the four on 9ff3b74 are refused already) | none |
+| 12-04 | launcher (B7 round 19): `last_link_unstarted` counts a link's `trainer_start` as its start, so a chain whose `link_start` line was torn reads as started; the watchdog (`never_started`) then judges that link's end by the rules for a started link (a node failure is resubmitted) instead of leaving it for a person, and submit_link lets the resubmit through | a torn append made a node failure wait for a person | B8: add trainer_start to the never_started docstrings (watchdog.py lines 92 and 833) |
+| 12-04 | launcher (B7 round 19): a tranche file may give `hold: TEXT`. pm plan and pm launch (`--dry-run` and `--resume` too) refuse a tranche while its file, or the committed file of its name (analysis/paper_memory/tranches/NAME.yaml), has a non-empty hold: they print the text and the file and write nothing, not even a lock file. The watchdog, workers and links read no tranche file, so runs launched before a hold go on; `pm plan --rerun` does not read the hold | the B17 review planned the unapproved T3-meta-train in a scratch store, and pm launch --dry-run printed its 4 sbatch lines; only a YAML comment held it, and MAX_TRAININGS (12) would not stop 4 more trainings | B17: set `hold:` in T3-meta-train.yaml once this lands |
+
 Round 18 (branch `pm-B7-launcher-r18`, from 3d26ade on worktree-pm-wave1):
 the round 17 delta review's items. Each change has a test in
 `tests/test_launcher.py` that fails when the change is reverted;
