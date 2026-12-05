@@ -1,0 +1,87 @@
+# The aided arm's lifetimes (runbook §4.4 runs step 3, D6; B15), contract kind
+# ictx-aided-train, seeds 42 and 43, both forked with --load_checkpoint from
+# the one decode pretraining T4-ictx-gru512-dpre-xi-aided-s42 (complete
+# 2026-12-04, R2 0.993, direction error 3.6 degrees), which serves both seeds.
+#
+# Width 512 before the pilot picks a width: Jack's decision of 2026-12-05
+# (runbook §0.4). Both width pilots were still at 2 arenas, so waiting for the
+# choice would leave GPUs idle for days. If the pilot picks 2048, the aided
+# arm is redone at 2048 (its own width-2048 pretraining, then two lifetimes,
+# under a new model token).
+#
+# Flags: the pretraining's tranche (T4-ictx-aided-dpre-s42.yaml) without the
+# decode_pretrain flags, plus the fork and the main arms' step targets to the
+# 160M cap ("trained until flat" is judged from protocol runs on the step
+# targets, as for the main arms). No --stop_at_gate_n: that is the pilot's.
+# Seed 43 reads stream 43; the fork of a pretraining that trained on no
+# stream arena is allowed (B15, runbook §0.4 12-03).
+tranche: T4-ictx-aided-life-s42s43
+profile: train-ictx
+note: T4 aided arm's lifetimes at hidden 512, seeds 42 and 43
+runs:
+  - training: T4-ictx-gru512-xi-aided-s42
+    contract_kind: ictx-aided-train
+    note: aided lifetimes, seed 42, forked from the decode pretraining, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --input_encoded_state --encoded_state_unit_var
+      --num_rnn_layers 3 --rnn_cell gru
+      --aux_disp_weight 2.0
+      --batch_envs 8 --n_minibatches 1 --sup_epochs 2 --steps_per_rollout 200 --lr 3e-4
+      --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --schedule lifetime:5000,envs=10,k=10,sup=1,beta=0
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --ckpt_every 0
+      --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 42 --print_every 1
+      --hidden_size 512 --sup_accum_chunks 1
+      --load_checkpoint /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-dpre-xi-aided-s42/ckpts/navigate_final.pt
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target
+  - training: T4-ictx-gru512-xi-aided-s43
+    contract_kind: ictx-aided-train
+    note: aided lifetimes, seed 43 on stream 43, forked from the seed-42 decode pretraining, to the 160M cap
+    args: >-
+      --encoder_checkpoint /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4
+      --movement_mode continuous --hopfield_mode continuous
+      --goal_reward 2.0 --goal_radius 1.0 --time_penalty 0.05 --no-continuous_normalize
+      --max_action_norm 1.0 --min_action_norm 0.5 --no-reset_state_on_teleport
+      --init_log_std -1.8 --no-freeze_log_std --no-action_squash --state_dependent_std
+      --action_polar --init_log_kappa 1.85 --log_kappa_max 2.5 --init_speed_mu 0.5 --init_speed_nu 3.0
+      --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining --novelty_scale_cap 10
+      --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20 --no-persistence_realized
+      --env_generator --place_region rect:0,0,858,1716 --wall_seeds 0,10000000 --place_margin 80
+      --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1 --refresh_goal 1
+      --arena_stream /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_43.jsonl.gz
+      --memory_backend none --no-input_hopfield_signal --no-input_goal_in_memory
+      --input_sensory --input_prev_reward --input_prev_action --input_prev_displacement
+      --input_encoded_state --encoded_state_unit_var
+      --num_rnn_layers 3 --rnn_cell gru
+      --aux_disp_weight 2.0
+      --batch_envs 8 --n_minibatches 1 --sup_epochs 2 --steps_per_rollout 200 --lr 3e-4
+      --num_worlds 1 --envs_per_world 20 --env_repeats 1
+      --schedule lifetime:5000,envs=10,k=10,sup=1,beta=0
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
+      --ckpt_every 0
+      --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0
+      --seed 43 --print_every 1
+      --hidden_size 512 --sup_accum_chunks 1
+      --load_checkpoint /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-dpre-xi-aided-s42/ckpts/navigate_final.pt
+      --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M --stop_at_last_step_target

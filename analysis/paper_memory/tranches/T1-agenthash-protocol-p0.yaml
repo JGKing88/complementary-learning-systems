@@ -1,0 +1,114 @@
+# Agent-HaSH on the protocol (runbook §4.1, T1), protocol seed 0 of every configuration (48 of 384 runs).
+# Jack's decision of 2026-12-05: launch with the Fig 3 regression's F gap
+# read as noise in the reference (P and ACC match exactly; the reference
+# lost 2 final-block episodes, the driver none). If Jack later reads it as a
+# driver fault, these runs are redone (runbook §0.4).
+#
+# Protocol runs: the final checkpoint of each seed, 30 arenas at 100 and 200
+# per arena and 10 arenas at 10 and 50. Training-curve points: u50 and u75
+# (the 1M target falls between them), u125, u250, u500 and u1000, each at 10
+# arenas, 100 and 200 per arena. The adapter fixes the oracle store at the
+# first arrival, locked after, and sampled actions (agenthash_adapter.py).
+# Checkpoints come from each training's recorded save_dir (agent_ckpts/).
+# Gate G4: this is the first tranche (12.5%); the rest (T1-agenthash-protocol-p1-7)
+# goes out once these pass the validator with summaries in range.
+tranche: T1-agenthash-protocol-p0
+profile: worker
+note: T1 protocol and training-curve runs, protocol seed 0 (first tranche)
+runs:
+  - pretraining: T1-agenthash-noxi-s42@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u50
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u75
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u125
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u250
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u500
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s42@u1000
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u50
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u75
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u125
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u250
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u500
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s43@u1000
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u50
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u75
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u125
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u250
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u500
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
+  - pretraining: T1-agenthash-noxi-s44@u1000
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0"
