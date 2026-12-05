@@ -32,6 +32,16 @@ environment for every link (only TRAINER_ENV's, such as
 ``PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True`` at width 2048). The
 committed tranches are in ``analysis/paper_memory/tranches/``.
 
+A tranche may give ``hold: TEXT``, why it must not run yet. pm plan and pm
+launch (``--dry-run`` and ``--resume`` included) refuse a tranche while its
+file, or the committed tranche file of the same name, has a non-empty hold:
+they print the text and the file and write nothing (no lock, plan, queue
+file, store copy, snapshot or batch record). The committed file counts
+because ``pm launch NAME`` reads the store's copy from pm plan, which a hold
+added after planning does not reach. Nothing else reads a tranche's YAML: the
+watchdog, workers and links work from the store's run records and batch
+records, so they go on with runs launched before the hold.
+
 A protocol entry may also give ``model`` and ``method`` (the run id's model
 part is ``{model}-{method}``, as in ``T2-iw-ewc-noxi-s42@final--10x200--p3``),
 ``arm`` (it must be the pretraining's), ``driver`` and ``driver_args``, and
@@ -496,7 +506,10 @@ def _read_queue_file(run_id: str) -> tuple[Path | None, dict | None]:
 # Tranches
 # ---------------------------------------------------------------------------
 
-TRANCHE_KEYS = frozenset({"tranche", "profile", "runs", "note"})
+TRANCHE_KEYS = frozenset({"tranche", "profile", "runs", "note", "hold"})
+# The committed tranche files; a hold in one holds its tranche whichever copy
+# pm plan or pm launch reads (``refuse_held``).
+COMMITTED_TRANCHES = REPO_ROOT / "analysis" / "paper_memory" / "tranches"
 TRAINING_KEYS = frozenset({"training", "smoke", "entry", "contract_kind", "method",
                            "note", "profile", "args", "env"})
 # Variables a training's ``env`` may set in its trainer's environment, every
@@ -843,6 +856,47 @@ def load_tranche(path: str | os.PathLike) -> tuple[dict, str]:
     if not isinstance(t, dict):
         raise LaunchError(f"{path}: a tranche is a mapping with tranche, profile and runs")
     return t, text
+
+
+def tranche_hold(t: Mapping, path: str | os.PathLike) -> str | None:
+    """The tranche's ``hold`` folded to one line, or None when the key is
+    missing, null or blank. Any other value is refused (LaunchError): a hold
+    is text that says why the tranche must not run."""
+    h = t.get("hold")
+    if h is None:
+        return None
+    if not isinstance(h, str):
+        raise LaunchError(f"{path}: hold must be text saying why the tranche must not run, "
+                          f"not {h!r}; nothing written")
+    return " ".join(h.split()) or None
+
+
+def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
+    """LaunchError when the tranche ``t``, read from ``path``, is held: its
+    file has a non-empty ``hold``, or the committed file of the same tranche
+    name (COMMITTED_TRANCHES/<name>.yaml) has one. pm plan and pm launch call
+    this before they take their lock, so a held tranche writes nothing."""
+    import yaml
+
+    files = [(Path(path), t)]
+    name = t.get("tranche")
+    if isinstance(name, str) and _NAME_RE.match(name):
+        c = COMMITTED_TRANCHES / f"{name}.yaml"
+        if c.exists() and c.resolve() != Path(path).resolve():
+            try:
+                files.append((c, load_tranche(c)[0]))
+            except (LaunchError, OSError, yaml.YAMLError) as exc:
+                raise LaunchError(
+                    f"tranche {name}: its committed file {c} cannot be read "
+                    f"({' '.join(str(exc).split())}), so whether it holds the tranche is "
+                    "unknown; nothing written") from None
+    for p, tt in files:
+        text = tranche_hold(tt, p)
+        if text is not None:
+            raise LaunchError(
+                f'tranche {name} is held: {p} says "{text}"; nothing written (no plan, '
+                "no queue file, no snapshot). pm plan and pm launch refuse a tranche "
+                "while its file or its committed file has a hold")
 
 
 def expand(t: Mapping) -> list[RunSpec]:
@@ -1276,18 +1330,22 @@ def plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike = REPO_
     find no queue file for a run, and when a worker claimed the first one's
     file from todo/ before the second created its own, the queue held the
     run twice (B7 round 13). ``pm plan --rerun`` takes no lock: it holds the
-    run's queue file under its private name instead (``rerun``)."""
+    run's queue file under its private name instead (``rerun``).
+
+    A held tranche (``refuse_held``) is refused before the lock, so nothing
+    is written; the plan uses the text that check read."""
+    t, text = load_tranche(tranche_path)
+    refuse_held(tranche_path, t)
     lock_path = paths.queue_dir() / PLAN_LOCK
     lock = take_lock(lock_path, "pm plan")
     try:
-        return _plan(tranche_path, code_dir=code_dir, out=out)
+        return _plan(tranche_path, t, text, code_dir=code_dir, out=out)
     finally:
         drop_lock(lock_path, lock)
 
 
-def _plan(tranche_path: str | os.PathLike, *, code_dir: str | os.PathLike,
-          out: Callable[[str], None]) -> int:
-    t, text = load_tranche(tranche_path)
+def _plan(tranche_path: str | os.PathLike, t: dict, text: str, *,
+          code_dir: str | os.PathLike, out: Callable[[str], None]) -> int:
     specs = expand(t)
     problems = []
     paper = sorted({s.kind for s in specs} - set(store.NONPAPER_KINDS))
@@ -3737,24 +3795,27 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
     with a live job, complete runs, and failed or killed runs without a mark
     are left alone. One launch runs at a time (``queue/launch.lock``): two
     at once would count the same live jobs and submit twice the workers. A
-    dry run takes no lock and writes nothing."""
+    dry run takes no lock and writes nothing. A held tranche
+    (``refuse_held``) is refused before the lock, dry run and ``resume``
+    included, so nothing is written or submitted."""
+    path = _resolve_tranche(tranche)
+    t, _text = load_tranche(path)
+    refuse_held(path, t)
     if dry_run:
-        return _launch(tranche, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
+        return _launch(path, t, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
                        resume=resume, out=out)
     lock_path = paths.queue_dir() / LAUNCH_LOCK
     lock = take_lock(lock_path, "pm launch")
     try:
-        return _launch(tranche, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
+        return _launch(path, t, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
                        resume=resume, out=out)
     finally:
         drop_lock(lock_path, lock)
 
 
-def _launch(tranche: str, *, smoke: bool, dry_run: bool, k: int | None,
+def _launch(path: Path, t: dict, *, smoke: bool, dry_run: bool, k: int | None,
             workers: int | None, resume: Sequence[str],
             out: Callable[[str], None]) -> int:
-    path = _resolve_tranche(tranche)
-    t, _text = load_tranche(path)
     specs = expand(t)
     name = t["tranche"]
     for s in specs:

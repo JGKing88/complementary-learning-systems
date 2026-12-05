@@ -5565,3 +5565,135 @@ def test_pm_finish_prints_a_store_refusal_as_one_line(tmp_path, slurm, monkeypat
                        "(JSONDecodeError (test)), so the count of the request cannot be told; "
                        "try again; nothing recorded\n")
     assert store.finish_request(RID) is None and len(launcher.chain_events(RID)) == n
+
+
+# ---------------------------------------------------------------------------
+# A tranche's hold (round 19 item 11, the B17 review's blocker B2)
+# ---------------------------------------------------------------------------
+
+HOLD = "not approved yet:\n  the meta arm waits for a person's review\n"
+HOLD_LINE = "not approved yet: the meta arm waits for a person's review"
+
+
+def _everything() -> dict[str, bytes | None]:
+    """Every path under the store root, directories included (None), with
+    each file's bytes."""
+    root = paths.root()
+    if not root.exists():
+        return {}
+    return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None
+            for p in sorted(root.rglob("*"))}
+
+
+def _with_hold(tp: Path, hold) -> Path:
+    t = yaml.safe_load(tp.read_text())
+    tp.write_text(yaml.safe_dump({**t, "hold": hold}))
+    return tp
+
+
+def _held(where: Path, name: str = "B7-test") -> str:
+    return (f'tranche {name} is held: {where} says "{HOLD_LINE}"; nothing written (no plan, '
+            "no queue file, no snapshot). pm plan and pm launch refuse a tranche while its "
+            "file or its committed file has a hold")
+
+
+def test_pm_plan_and_pm_launch_refuse_a_held_tranche_and_write_nothing(tmp_path, ckpt, slurm,
+                                                                       capsys):
+    """Item 11: the B17 reviewer planned the not-yet-approved T3-meta-train
+    in a scratch store, and pm launch --dry-run printed its sbatch lines;
+    only a YAML comment held it. pm plan and pm launch (a real launch,
+    --dry-run and --resume) refuse a tranche with a non-empty ``hold``
+    before they take their locks: they print the text and the file and
+    write nothing. With the hold blank the same tranche plans and
+    launches."""
+    tp = _with_hold(_tranche(tmp_path, [_training(), _protocol(ckpt)]), HOLD)
+
+    def refused():
+        before = _everything()
+        with pytest.raises(launcher.LaunchError) as exc:
+            launcher.plan(tp, out=_quiet)
+        assert str(exc.value) == _held(tp)
+        for kw in ({}, {"dry_run": True}, {"resume": [RID]}):
+            with pytest.raises(launcher.LaunchError) as exc:
+                _launch(tp, **kw)
+            assert str(exc.value) == _held(tp), kw
+        capsys.readouterr()
+        assert cli.main(["plan", str(tp)]) == 1
+        assert capsys.readouterr().err == f"pm plan: {_held(tp)}\n"
+        assert cli.main(["launch", str(tp), "--smoke", "--dry-run"]) == 1
+        assert capsys.readouterr().err == f"pm launch: {_held(tp)}\n"
+        assert _everything() == before
+        assert not store.manifest_path(RID).exists() and not launcher.tranches_dir().exists()
+        assert slurm.calls == [] and slurm.snapshots == []
+
+    # While another pm plan and pm launch hold their locks, the hold is
+    # found first; and with no lock held, nothing is written either.
+    locks = [(paths.queue_dir() / f, launcher.take_lock(paths.queue_dir() / f, what))
+             for f, what in ((launcher.PLAN_LOCK, "pm plan"),
+                             (launcher.LAUNCH_LOCK, "pm launch"))]
+    refused()
+    for lp, lock in locks:
+        launcher.drop_lock(lp, lock)
+    refused()
+    for blank in ("", " \n ", None):
+        _with_hold(tp, blank)
+        assert launcher.plan(tp, out=_quiet) == 0
+    assert yaml.safe_load((launcher.tranches_dir() / tp.name).read_text())["hold"] is None
+    assert store.read_manifest(RID)["status"] == "planned"
+    rc, _lines = _launch(tp, k=1)
+    assert rc == 0 and slurm.sbatches() and len(slurm.snapshots) == 1
+
+
+def test_a_hold_must_be_text(tmp_path, slurm):
+    """Item 11: a hold that is not text (YAML reads ``hold: no`` as False)
+    is refused as a hold is, so a misread hold never lets a tranche run."""
+    tp = _tranche(tmp_path, [_training()])
+    before = _everything()
+    for value in (False, True, 3, ["a"]):
+        _with_hold(tp, value)
+        for act in (lambda: launcher.plan(tp, out=_quiet), lambda: _launch(tp, dry_run=True)):
+            with pytest.raises(launcher.LaunchError) as exc:
+                act()
+            assert str(exc.value) == (f"{tp}: hold must be text saying why the tranche must "
+                                      f"not run, not {value!r}; nothing written")
+    assert _everything() == before and slurm.calls == []
+
+
+def test_a_hold_in_the_committed_file_holds_a_tranche_planned_before_it(tmp_path, slurm,
+                                                                        monkeypatch):
+    """Item 11: ``pm launch NAME`` reads the store's copy of the tranche,
+    which pm plan wrote before the hold, so a hold in the committed file
+    (analysis/paper_memory/tranches/NAME.yaml) counts too. pm launch by name
+    or by the path of any copy (--dry-run and --resume too) and pm plan of
+    any copy are refused, naming the committed file. A committed file that
+    cannot be read is refused too."""
+    committed = tmp_path / "committed"
+    committed.mkdir()
+    monkeypatch.setattr(launcher, "COMMITTED_TRANCHES", committed)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    assert _launch("B7-test")[0] == 0                   # reads queue/tranches/B7-test.yaml
+    assert len(slurm.sbatches()) == 1
+    cp = committed / "B7-test.yaml"
+    cp.write_text(tp.read_text())
+    _with_hold(cp, HOLD)
+    copy = launcher.tranches_dir() / "B7-test.yaml"
+    before, n = _everything(), len(slurm.calls)
+    for arg in ("B7-test", tp, copy):
+        for kw in ({}, {"dry_run": True}, {"resume": [RID]}):
+            with pytest.raises(launcher.LaunchError) as exc:
+                _launch(arg, **kw)
+            assert str(exc.value) == _held(cp), (arg, kw)
+    for p in (tp, copy, cp):
+        with pytest.raises(launcher.LaunchError) as exc:
+            launcher.plan(p, out=_quiet)
+        assert str(exc.value) == _held(cp), p
+    cp.write_text("tranche: [B7-test\n")
+    with pytest.raises(launcher.LaunchError) as exc:
+        _launch("B7-test", dry_run=True)
+    assert str(exc.value).startswith(f"tranche B7-test: its committed file {cp} cannot be "
+                                     "read (")
+    assert str(exc.value).endswith("so whether it holds the tranche is unknown; nothing written")
+    assert _everything() == before and len(slurm.calls) == n
+    cp.unlink()
+    assert _launch("B7-test", dry_run=True)[0] == 0
