@@ -695,9 +695,12 @@ def run_navigate(
         print(f"  already stopped: cum_env_steps={cum_env_steps} at u{start_update} "
               f"reached the env-step budget {step_targets_io.label(stop_env_steps)}; "
               f"no further update", flush=True)
-    elif start_update and _pm_finish_requested(cfg) is not None:
+    elif (start_update and start_update < n_updates_total
+          and _pm_finish_requested(cfg) is not None):
         # Paper memory round 15: a person's finish, requested between links
         # or before this continuation; the run ends at its resume point.
+        # Round 18 N5: a resume point at the end of the schedule (a link
+        # that died after its last update) ended the run on its own first.
         _fin = _pm_finish_requested(cfg)
         done_reason, first_update = "finish_requested", n_updates_total + 1
         print(f"  already stopped: a person asked to finish the run ({_fin['who']} at "
