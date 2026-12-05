@@ -559,7 +559,8 @@ def test_the_outer_gradient_is_the_mean_arena_loss_gradient_at_the_adapted_weigh
                                   atol=1e-12), n
         else:
             assert torch.equal(before[n], p.detach()), n
-    assert stats["rows"] == 4.0
+    assert stats["rows_kept"] == stats["rows_total"] == 4.0
+    assert stats["rows_diverged"] == stats["outer_skipped"] == stats["dead_updates"] == 0.0
     assert t64.rows == 0 and t64.acc is None
     with pytest.raises(RuntimeError, match="before any lifetime"):
         t64.outer_step(opt)
@@ -585,14 +586,13 @@ def test_outer_step_clips_at_the_trainers_max_grad_norm_and_reports_the_losses()
                          for n in M.ADAPTED))
     assert stats["grad_norm"] > 1e-3 and step == pytest.approx(1e-3, rel=1e-3)
     # 4 rows, 4 inner steps each (block order [0, 0, 1, 1, 0])
-    assert stats["outer_loss"] == pytest.approx(float(np.mean(loss)), rel=1e-12)
-    assert stats["inner_steps"] + stats["inner_skipped"] / 4 == 4.0
-    for k in ("outer_last_arena", "outer_earlier_arenas", "inner_loss_first",
-              "inner_loss_last", "inner_grad_norm"):
+    assert stats["outer_loss_surv"] == pytest.approx(float(np.mean(loss)), rel=1e-12)
+    assert stats["inner_steps_surv"] + stats["inner_skipped_surv"] / 4 == 4.0
+    for k in M.SURVIVOR_MEANS:
         assert math.isfinite(stats[k]) and stats[k] > 0, k
     # the mean arena loss is the mean of the last arena's and the earlier one's
-    assert stats["outer_loss"] == pytest.approx(
-        (stats["outer_last_arena"] + stats["outer_earlier_arenas"]) / 2, rel=1e-6)
+    assert stats["outer_loss_surv"] == pytest.approx(
+        (stats["outer_last_arena_surv"] + stats["outer_earlier_arenas_surv"]) / 2, rel=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -659,8 +659,9 @@ def test_a_row_whose_state_overflows_is_set_aside_and_the_others_are_b11s(monkey
         assert M.compare_weights(live, t0r, LR)["max_over_lr"] > 1.0, r
     named, opt = _named_sgd(agent)
     stats = t.outer_step(opt)
-    assert stats["rows_diverged"] == 1.0 and stats["rows"] == 3.0
-    for k in ("outer_loss", "inner_loss_first", "inner_grad_norm", "grad_norm"):
+    assert (stats["rows_total"], stats["rows_kept"], stats["rows_diverged"]) == (4.0, 3.0, 1.0)
+    assert stats["outer_skipped"] == 0.0
+    for k in (*M.SURVIVOR_MEANS, "grad_norm"):
         assert math.isfinite(stats[k]), k
     assert all(torch.isfinite(named[n]).all() for n in M.ADAPTED)
 
@@ -709,7 +710,8 @@ def test_a_row_whose_outer_loss_is_not_finite_is_left_out_of_the_update(monkeypa
         assert torch.allclose(at.acc[n], ref.acc[n], rtol=1e-6, atol=1e-12), n
     at._note(rec["steps"], out)
     stats = at.outer_step(_named_sgd(agent)[1])
-    assert stats["rows_diverged"] == 1.0 and math.isfinite(stats["outer_loss"])
+    assert stats["rows_diverged"] == 1.0 and math.isfinite(stats["outer_loss_surv"])
+    assert stats["rows_kept"] == 3.0 and stats["rows_total"] == 4.0
 
 
 def test_an_update_whose_rows_were_all_set_aside_takes_no_step(monkeypatch):
@@ -721,11 +723,133 @@ def test_an_update_whose_rows_were_all_set_aside_takes_no_step(monkeypatch):
     before = {n: named[n].detach().clone() for n in M.ADAPTED}
     stats = t.outer_step(opt)
     assert stats["outer_skipped"] == 1.0 and stats["rows_diverged"] == 4.0
+    assert stats["rows_kept"] == 0.0 and stats["dead_updates"] == 1.0
     assert stats["grad_norm"] == 0.0
+    assert all(math.isnan(stats[k]) for k in M.SURVIVOR_MEANS)
     assert all(torch.equal(before[n], named[n]) for n in M.ADAPTED)
     with pytest.raises(RuntimeError, match="before any lifetime"):
         t.outer_step(opt)
 
+
+def _nan_steps_while(monkeypatch, on: dict):
+    """While ``on["nan"]``, every RowAdam step gives every row NaN weights."""
+    orig = M.RowAdam.step
+
+    def step(self, theta, grads, active):
+        new, norms = orig(self, theta, grads, active)
+        if on["nan"]:
+            new = dict(new)
+            new["movement_mean.bias"] = torch.full_like(new["movement_mean.bias"],
+                                                        float("nan"))
+        return new, norms
+    monkeypatch.setattr(M.RowAdam, "step", step)
+
+
+def test_updates_in_a_row_without_a_step_fail_the_run_and_a_step_resets_the_count(
+        monkeypatch):
+    """An update with every row set aside takes no step and leaves the start
+    as it was. DEAD_UPDATES such updates in a row fail the run with a
+    FloatingPointError; an update with a step in between starts the count
+    again, and a continuation carries the count."""
+    assert M.DEAD_UPDATES == 3
+    on = {"nan": True}
+    _nan_steps_while(monkeypatch, on)
+    cfg, agent, t = lifetime_trainer()
+    named, opt = _named_sgd(agent)
+
+    def update():
+        run_lifetime(t, cfg, n=1, k=2)
+        stats = t.outer_step(opt)
+        t.raise_if_dead()
+        return stats
+
+    assert update()["dead_updates"] == 1.0
+    assert update()["dead_updates"] == 2.0
+    on["nan"] = False
+    stats = update()
+    assert stats["outer_skipped"] == 0.0 and stats["dead_updates"] == 0.0
+    on["nan"] = True
+    assert update()["dead_updates"] == 1.0
+    assert update()["dead_updates"] == 2.0
+    saved = t.state_dict()
+    assert saved["dead_updates"] == 2
+    t2 = M.MetaTrainer(cfg, agent)
+    t2.records = []
+    t2.load_state_dict(saved)
+    assert t2.dead_updates == 2
+    run_lifetime(t2, cfg, n=1, k=2)
+    assert t2.outer_step(opt)["dead_updates"] == 3.0
+    with pytest.raises(FloatingPointError, match="last 3 updates was set aside"):
+        t2.raise_if_dead()
+    with pytest.raises(FloatingPointError, match="no outer step was taken"):
+        update()
+    # a resume point from before this round has no count: it starts at 0
+    t3 = M.MetaTrainer(cfg, agent)
+    t3.load_state_dict({k: v for k, v in saved.items() if k != "dead_updates"})
+    assert t3.dead_updates == 0
+
+
+def test_each_update_is_recorded_with_its_surviving_rows(monkeypatch, tmp_path, capsys):
+    """end_update prints the update's line, appends its record to
+    <save_dir>/meta.jsonl and returns what the heartbeat carries: the
+    surviving rows beside the means over them, and the dead count."""
+    cfg, agent, t = lifetime_trainer()
+    _exploding_row(monkeypatch, t, r=0)
+    run_lifetime(t, cfg)
+    named, opt = _named_sgd(agent)
+    losses = {**t.outer_step(opt), "lr": 3e-4}
+    beat = t.end_update(str(tmp_path / "ckpts"), update=7, cum_env_steps=900, env_steps=120,
+                        arenas=2, losses=losses)
+    assert beat == {"meta_rows_kept": 3, "meta_rows_total": 4, "meta_rows_diverged": 1,
+                    "meta_outer_skipped": 0, "meta_dead_updates": 0}
+    line = capsys.readouterr().out
+    assert "u7 meta: arenas=2 rows kept 3 of 4 (set aside 1)" in line
+    assert "means over the 3 surviving rows: outer_loss=" in line
+    recs = [json.loads(x) for x in (tmp_path / "ckpts" / M.RECORD_NAME).read_text()
+            .splitlines()]
+    assert len(recs) == 1
+    rec = recs[0]
+    assert (rec["update"], rec["cum_env_steps"], rec["env_steps"], rec["n_arenas"]) == (
+        7, 900, 120, 2)
+    assert rec["rows_kept"] == 3.0 and rec["rows_total"] == 4.0 and rec["lr"] == 3e-4
+    for k in M.SURVIVOR_MEANS:
+        assert rec[k] == pytest.approx(losses[k]), k
+    # a skipped update says so on its line
+    skipped = dict(rec, rows_kept=0.0, rows_diverged=4.0, outer_skipped=1.0, dead_updates=2.0)
+    assert "outer step: SKIPPED, no row left (2 updates in a row)" in M.format_line(skipped)
+
+
+def test_a_row_set_aside_after_its_steps_ends_at_the_starting_weights(monkeypatch):
+    """Row 1 takes its steps in arena 0, then its state stops being finite
+    during arena 1's first trial: it ends the lifetime at the lifetime's
+    starting weights, not at the weights it had stepped to, and takes no
+    later step."""
+    cfg, agent, t = lifetime_trainer()
+    orig_trunk = M.StackedPolicy.trunk
+    orig_step = M.MetaTrainer.inner_step
+    armed = {"on": False, "steps": 0}
+
+    def trunk(self, params, x, h0=None, alive=None):
+        feats, h = orig_trunk(self, params, x, h0, alive)
+        if armed["on"] and alive is None:              # the collector's forward
+            feats = feats.clone()
+            feats[1] = float("nan")
+        return feats, h
+
+    def inner_step(self, theta, opt, trial, skip=None):
+        out = orig_step(self, theta, opt, trial, skip=skip)
+        armed["steps"] += 1
+        armed["on"] = armed["steps"] >= 2               # after arena 0's two steps
+        return out
+    monkeypatch.setattr(M.StackedPolicy, "trunk", trunk)
+    monkeypatch.setattr(M.MetaTrainer, "inner_step", inner_step)
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    assert rec["diverged"].tolist() == [False, True, False, False]
+    assert [bool(st["active"][1]) for st in rec["steps"]] == [True, True, False, False]
+    for n in M.ADAPTED:
+        assert torch.equal(rec["theta"][n][1], rec["theta0"][n][1]), n
+    assert t.rows == 3
 
 # ---------------------------------------------------------------------------
 # Per-weight inner learning rates
@@ -820,6 +944,8 @@ def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
     # grid v2's naive reference: A_lr1e-3_rst0_ep1 under its v1 name, same lr
     assert M.inner_learner("A_lr1e-3_rst0_ep1")["lr"] == LR
     for bad, match in (("A_lr1e-3_rst1_ep4", "reset_optimizer_each_block"),
+                       # R_none but four passes over each trial
+                       ("A_lr1e-3_rst0_ep4", r"epochs 4 \(not 1\)"),
                        ("B_er_bufinf_rb4", "method"), ("C_ewc_lam100", "method"),
                        ("no_such_id", "0 configurations")):
         with pytest.raises(ValueError, match=match):
@@ -837,7 +963,18 @@ def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
     (lambda c: setattr(c, "teacher_mode", "search_then_goal"), "teacher_mode"),
     (lambda c: setattr(c, "lifetime_order", "random"), "lifetime_order"),
     (lambda c: setattr(c, "obs_dropout", 0.1), "obs_dropout"),
+    (lambda c: setattr(c, "ewc_lambda", 10.0), "ewc_lambda"),
+    (lambda c: setattr(c, "prior_kl_coef", 0.1), "prior_kl_coef"),
+    (lambda c: setattr(c, "synth_rehearsal_steps", 2), "synth_rehearsal_steps"),
+    (lambda c: setattr(c, "hopfield", dataclasses.replace(c.hopfield, place_dropout=0.1)),
+     "hopfield.place_dropout"),
+    (lambda c: setattr(c, "hopfield", dataclasses.replace(c.hopfield, heading_dropout=0.1)),
+     "hopfield.heading_dropout"),
+    (lambda c: setattr(c, "sup_epochs", 4), "sup_epochs 4"),
+    (lambda c: setattr(c, "sup_value_targets", "ppo"), "sup_value_targets 'ppo'"),
+    (lambda c: setattr(c, "sup_accum_chunks", 2), "sup_accum_chunks 2"),
     (lambda c: setattr(c, "meta_inner_config", "C_ewc_lam100"), "method"),
+    (lambda c: setattr(c, "meta_inner_config", "A_lr1e-3_rst0_ep4"), "epochs 4"),
 ])
 def test_a_config_the_inner_loop_cannot_run_is_refused(change, match):
     cfg = small_cfg()
@@ -875,6 +1012,11 @@ def test_train_navigate_refuses_per_weight_lrs_without_an_inner_learner():
         tn._check_b17(cfg, _stages(), fail)
     cfg.meta_inner_config = "R_none"
     tn._check_b17(cfg, _stages(), fail)
+    # a supervised-update flag given at its default does nothing either
+    for k in M.SUPERVISED_FLAGS:
+        with pytest.raises(Refused, match=f"--{k} was given"):
+            tn._check_b17(cfg, _stages(), fail, typed={k, "lr"})
+    tn._check_b17(cfg, _stages(), fail, typed={"lr", "meta_inner_config"})
     cfg.teacher_mode = "search_then_goal"
     with pytest.raises(Refused, match="cannot be meta-trained"):
         tn._check_b17(cfg, _stages(), fail)
@@ -1010,6 +1152,72 @@ def test_the_tranche_names_t3s_four_trainings():
         assert args[args.index("--schedule") + 1] == "lifetime:20000,envs=10,k=10,sup=1,beta=0"
         assert "--meta_per_weight_lr" not in args
         assert args[args.index("--seed") + 1] == str(store.parse_run_id(s.run_id).seed)
+
+
+#: Every flag where a T3 s42 run differs from T2's pretraining run of its arm
+#: (the tranche's header lists them): (T2's value, T3's), None for absent.
+T3_FROM_T2 = {
+    "--schedule": ("lifetime:200000,envs=1,k=1,sup=1,beta=0",
+                   "lifetime:20000,envs=10,k=10,sup=1,beta=0"),
+    "--steps_per_rollout": ("100", "200"),
+    "--lifetime_gate": (None, "0.9"),
+    "--lifetime_gate_window": (None, "200"),
+    "--lifetime_gate_start": (None, "2"),
+    "--meta_inner_config": (None, "R_none"),
+    "--eval_every": ("250", "25"),
+    "--print_every": ("10", "1"),
+    "--sup_epochs": ("2", None),
+    "--sup_value_targets": ("ppo", None),
+}
+
+
+def _flags(args) -> dict:
+    """A run's flags as {flag: its values joined by spaces}."""
+    import shlex
+    toks = shlex.split(args) if isinstance(args, str) else list(args)
+    out, i = {}, 0
+    while i < len(toks):
+        k, vals = toks[i], []
+        i += 1
+        while i < len(toks) and not toks[i].startswith("--"):
+            vals.append(toks[i])
+            i += 1
+        assert k not in out, f"{k} given twice"
+        out[k] = " ".join(vals)
+    return out
+
+
+def test_t3_differs_from_t2_only_in_the_documented_flags():
+    """Each s42 run of T3 is T2's pretraining run of its arm with exactly the
+    flags of T3_FROM_T2 changed, each s43 run is its s42 run with another
+    seed and stream file, and every run steps the start with Adam at 3e-4."""
+    import yaml
+
+    def runs(name):
+        t = yaml.safe_load((TRANCHE.parent / name).read_text())
+        return {r["training"]: _flags(r["args"]) for r in t["runs"]}
+
+    t2, t3 = runs("T2-iw-pretrain-s42.yaml"), runs("T3-meta-train.yaml")
+    for arm in ("noxi", "xi"):
+        a, b = t2[f"T2-iw-pre-{arm}-s42"], t3[f"T3-meta-pre-{arm}-s42"]
+        diff = {k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)}
+        assert diff == T3_FROM_T2, arm
+        c = t3[f"T3-meta-pre-{arm}-s43"]
+        diff = {k for k in set(b) | set(c) if b.get(k) != c.get(k)}
+        assert diff == {"--seed", "--arena_stream"}, arm
+        assert c["--seed"] == "43" and c["--arena_stream"].endswith("stream_43.jsonl.gz")
+    for name, f in t3.items():
+        assert f["--lr"] == "3e-4", name                # the outer Adam's lr
+
+
+def test_b11s_command_line_refuses_a_meta_test():
+    """A meta test goes through meta.py's driver, which checks the parent
+    and fills in its inner learner; B11's own command line refuses one
+    before reading anything."""
+    with pytest.raises(P.ProtocolError, match="python -m analysis.paper_memory.meta"):
+        IW.main(["--run-id", META, "--pretraining", f"{PARENT}@final", "--stream", "42",
+                 "--protocol-seed", "0", "--n-arenas", "10", "--episodes", "10",
+                 "--device", "cpu"])
 
 
 @pytest.mark.skipif(not E4.exists(), reason="E4 is not here")
@@ -1199,7 +1407,16 @@ def test_e2e_a_meta_training_trains_the_start_and_writes_its_checkpoints(meta_ru
     assert "per-weight lr off" in out
     assert "MOVED 1 -> 2" in out
     assert "TRAINING_DONE reason=schedule_end u=5" in out
-    assert "[navigate_u4]" in out                        # the eval at --eval_every 4
+    # the eval at --eval_every 4 plays the start without inner steps
+    assert "[navigate_u4_unadapted] samples=" in out and "[navigate_u4]" not in out
+    assert "[after_navigate_unadapted]" in out
+    for u in range(1, 6):
+        assert f"  u{u} meta: arenas=" in out, u
+    recs = [json.loads(x) for x in (root / "ref" / M.RECORD_NAME).read_text().splitlines()]
+    assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
+    for r in recs:
+        assert r["rows_total"] == 2.0 and r["rows_kept"] + r["rows_diverged"] == 2.0
+        assert {"outer_skipped", "dead_updates", "lr", *M.SURVIVOR_MEANS} <= r.keys()
     for lab in ("40", "80"):
         assert out.count(f"step target {lab} reached") == 1, lab
         ck = _ck(root / "ref" / f"navigate_s{lab}.pt")
@@ -1317,9 +1534,46 @@ def test_e2e_a_persons_finish_ends_a_meta_training_and_the_heartbeat_has_n_arena
     hb = json.loads((d / store.HEARTBEAT).read_text())
     assert m["status"] == "complete" and m["finish"]["who"] == "jack"
     assert hb["state"] == "complete" and hb["n_arenas"] == 2
+    assert hb["meta_rows_total"] == 2 and hb["meta_rows_kept"] + hb["meta_rows_diverged"] == 2
+    assert hb["meta_outer_skipped"] in (0, 1) and "meta_dead_updates" in hb
     assert 1 <= m["finish"]["update"] < 40
     assert f"TRAINING_DONE reason=finish_requested u={m['finish']['update']} " in out
     assert req["status_at_request"] == "running"
     final = _ck(d / "ckpts" / "navigate_final.pt")
     assert final["meta"]["inner"]["config_id"] == "R_none"
     assert store.validate(rid).valid
+
+
+@pytest.mark.slow
+@pytest.mark.usefixtures("repo_contract")
+def test_e2e_a_meta_training_whose_start_diverges_fails_with_the_reason(store_env):
+    """An outer lr of 1e6 makes the start itself diverge: every row of
+    every later update is set aside, no outer step follows, and after
+    DEAD_UPDATES such updates in a row the run fails, with the reason in
+    the store's manifest, the counts in its last heartbeat, and each update
+    in meta.jsonl."""
+    import hopfield_nav.train_navigate as tn
+
+    contract.install()
+    rid = "smoke--T3-meta-pre-xi-s8"
+    d = store.run_path(rid)
+    argv = _train_args(store_env["_ENC"], d / "ckpts", "lifetime:20,envs=2,k=2,sup=1,beta=0",
+                       "--pm_run_dir", str(d), "--lr", "1e6", "--eval_every", "1000")
+    cfg = dataclasses.asdict(tn.build_run(argv[1:])[0])
+    store.plan_run(rid, store.parse_run_id(rid).kind, {"config": cfg})
+    proc = _run(argv, {k: v for k, v in store_env.items() if not k.startswith("_")},
+                check=False)
+    assert proc.returncode != 0
+    assert "FloatingPointError: meta-training: every row of the last 3 updates" in proc.stderr
+    m = store.read_manifest(rid)
+    assert m["status"] == "failed"
+    assert "FloatingPointError: meta-training: every row of the last 3 updates" in str(
+        m["history"][-1])
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert hb["state"] == "failed" and hb["meta_dead_updates"] == 3
+    assert hb["meta_rows_kept"] == 0 and hb["meta_outer_skipped"] == 1
+    recs = [json.loads(x) for x in (d / "ckpts" / M.RECORD_NAME).read_text().splitlines()]
+    assert [r["outer_skipped"] for r in recs[-3:]] == [1.0, 1.0, 1.0]
+    assert [r["dead_updates"] for r in recs[-3:]] == [1.0, 2.0, 3.0]
+    assert recs[0]["outer_skipped"] == 0.0 and len(recs) < 20
+    assert "outer step: SKIPPED, no row left (3 updates in a row)" in proc.stdout

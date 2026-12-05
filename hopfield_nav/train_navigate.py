@@ -615,10 +615,13 @@ def run_navigate(
     # delta against what it started from rather than against a number
     # measured elsewhere on other envs (docs/EXPLORE_FIRST_PLAN.md §1). A
     # fresh run has nothing to score, and a continued run already has it.
+    # B17: a meta-training's evals play the starting weights without any
+    # inner step, so their tags say so (navigate_u25_unadapted).
+    _unadapted = "_unadapted" if getattr(cfg, "meta_inner_config", "") else ""
     if eval_world is not None and parent_ckpt is not None and not start_update:
-        print(f"  [navigate_u0] samples={{'episodes': 0, 'env_steps': 0}}",
+        print(f"  [navigate_u0{_unadapted}] samples={{'episodes': 0, 'env_steps': 0}}",
               flush=True)
-        do_eval(cfg, agent, eval_world, device, "navigate_u0", use_wandb,
+        do_eval(cfg, agent, eval_world, device, f"navigate_u0{_unadapted}", use_wandb,
                 max_steps=eval_max_steps)
 
     # Idea 3: rehearse synthetic lifetimes after every update (§7.6).
@@ -1136,6 +1139,14 @@ def run_navigate(
                 pool=lifetime_ppo.pool_stats(ppo_rollouts))
             print(lifetime_ppo.format_line(_rec), flush=True)
             lifetime_ppo.append(cfg.save_dir, _rec)
+        _meta_beat = {}
+        if meta_trainer is not None:
+            # B17: the surviving rows and the means over them, every update,
+            # on one line and in <save_dir>/meta.jsonl; the heartbeat below
+            # carries the row counts.
+            _meta_beat = meta_trainer.end_update(
+                cfg.save_dir, update=update, cum_env_steps=cum_env_steps,
+                env_steps=n_env_steps_now, arenas=n_life, losses=losses)
 
         if use_wandb:
             import wandb
@@ -1211,7 +1222,11 @@ def run_navigate(
         # A lifetime run's heartbeat carries the arenas per lifetime this
         # update ran (the curriculum's count), for the watchdog (B8).
         _pm_beat(cfg, update, cum_env_steps,
-                 **({"n_arenas": int(n_life)} if is_lifetime else {}))
+                 **({"n_arenas": int(n_life)} if is_lifetime else {}), **_meta_beat)
+        if meta_trainer is not None:
+            # B17: DEAD_UPDATES updates in a row without an outer step fail
+            # the run, with the reason in the store's manifest.
+            meta_trainer.raise_if_dead()
         n_updates_timed += 1
         if update == 1 or update % max(int(getattr(cfg, "print_every", 10)), 1) == 0:
             # Under a state-dependent head there is no single sigma to print;
@@ -1242,10 +1257,10 @@ def run_navigate(
             t_roll_acc = t_ppo_acc = 0.0
 
         if eval_world is not None and update % max(eval_every, 1) == 0:
-            print(f"  [navigate_u{update}] samples={{'episodes': {cum_episodes}, "
-                  f"'env_steps': {cum_env_steps}}}", flush=True)
+            print(f"  [navigate_u{update}{_unadapted}] samples={{'episodes': "
+                  f"{cum_episodes}, 'env_steps': {cum_env_steps}}}", flush=True)
             do_eval(cfg, agent, eval_world, device,
-                    f"navigate_u{update}", use_wandb,
+                    f"navigate_u{update}{_unadapted}", use_wandb,
                     max_steps=eval_max_steps)
             # Eval time is reported by do_eval and must not be charged to the
             # updates that follow it.
@@ -1398,7 +1413,7 @@ def run_navigate(
             return {"status": "link", "update": update,
                     "cum_env_steps": cum_env_steps}
 
-    do_eval(cfg, agent, eval_world, device, "after_navigate", use_wandb,
+    do_eval(cfg, agent, eval_world, device, f"after_navigate{_unadapted}", use_wandb,
             max_steps=eval_max_steps)
 
     for k, v in saved.items():
@@ -2909,7 +2924,7 @@ def build_run(argv: list[str] | None = None):
                     "displacement head carries the dense goal signal)")
     _check_b13(cfg, stages, p.error)
     _check_b16(cfg, p.error)
-    _check_b17(cfg, stages, p.error)
+    _check_b17(cfg, stages, p.error, typed=explicit)
     inweights.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
                     typed=explicit, continuing=args.continue_from is not None)
     decode_pretrain.check(cfg, stages, p.error, load_checkpoint=args.load_checkpoint,
@@ -3091,16 +3106,18 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
                  f"largest lifetime stage's envs ({top})")
 
 
-def _check_b17(cfg: TrainConfig, stages: list[Stage], fail) -> None:
+def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=()) -> None:
     """Refuse a meta-training (--meta_inner_config) that cannot run as one
-    (analysis/paper_memory/meta.py's check), and --meta_per_weight_lr
-    without it. Without either flag nothing is imported."""
+    (analysis/paper_memory/meta.py's check, which also refuses the
+    supervised update's flags when ``typed``, the flags given, holds one),
+    and --meta_per_weight_lr without it. Without either flag nothing is
+    imported."""
     if not getattr(cfg, "meta_inner_config", ""):
         if getattr(cfg, "meta_per_weight_lr", False):
             fail("--meta_per_weight_lr needs --meta_inner_config")
         return
     from analysis.paper_memory.meta import check as meta_check
-    meta_check(cfg, stages, fail)
+    meta_check(cfg, stages, fail, typed=typed)
 
 
 def _check_b16(cfg: TrainConfig, fail) -> None:
