@@ -1264,8 +1264,11 @@ def run_navigate(
                      and gate.held(stop_gate_n))
         # Paper memory round 15: a person's finish (`pm finish`, read from the
         # store run's directory; never set without --pm_run_dir) ends the run
-        # here as --stop_at_gate_n does.
+        # here as --stop_at_gate_n does. Round 18 N5: a run at the end of its
+        # schedule ends on its own (done_reason schedule_end), as it ends at
+        # a step target, its gate or its budget, so the request is not read.
         stop_finish = (not (stop_now or stop_gate or stop_budget)
+                       and update < n_updates_total
                        and _pm_finish_requested(cfg) is not None)
         final_stop = stop_now or stop_gate or stop_budget or stop_finish
         periodic = link.due(update, ckpt_every) or (final_stop and ckpt_every > 0)

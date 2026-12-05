@@ -6624,6 +6624,292 @@ def test_a_malformed_finish_request_it_cannot_record_still_reads_as_none(
     assert store.read_manifest(rid)["status"] == "running"
 
 
+# ---------------------------------------------------------------------------
+# Round 18: the count a finish request holds
+# ---------------------------------------------------------------------------
+
+def _link_at_5000(monkeypatch, tmp_path):
+    """A first link at update 50 (5000 environment steps) whose heartbeat
+    says so, with its heartbeat thread stopped, and no resume point."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    first.beat(50, 5000)
+    first.heartbeat.beat(force=True)
+    first.heartbeat.stop_thread()
+    return rid, d, cfg, save, first
+
+
+def _stale_handle(after=None):
+    """Path.read_text that raises ESTALE for heartbeat.json; with ``after``,
+    only once ``after`` is not empty."""
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == store.HEARTBEAT and (after is None or after):
+            raise OSError(116, "Stale file handle")
+        return real(self, *a, **k)
+
+    return read_text
+
+
+@pytest.mark.parametrize("broken", ["estale", "not json", "a list", "a negative count"])
+def test_a_request_is_refused_while_the_heartbeat_cannot_be_read(monkeypatch, tmp_path,
+                                                                 broken):
+    """Round 18 should-fix 1a (the reviewer's P2 and P2b): a heartbeat file
+    that is there but cannot be read (an NFS ESTALE), is not JSON, is not a
+    JSON object or holds a count that is not one is not "no count".
+    request_finish refuses, says to try again and records nothing. Before
+    round 18 it recorded no count, and a takeover then ended the run at
+    update 1. Once the heartbeat reads again, the request holds 5000."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    p = d / store.HEARTBEAT
+    good = p.read_text()
+    why = {"estale": f"{p} could not be read (OSError(116, 'Stale file handle'))",
+           "not json": f"{p} is not JSON (",
+           "a list": f"{p} is not a JSON object",
+           "a negative count": f"{p} holds env_steps -5, which is not a count"}[broken]
+    with monkeypatch.context() as mp:
+        if broken == "estale":
+            mp.setattr(Path, "read_text", _stale_handle())
+        else:
+            p.write_text({"not json": "{not json", "a list": "[50, 5000]",
+                          "a negative count": json.dumps({**json.loads(good),
+                                                          "env_steps": -5})}[broken])
+        with pytest.raises(store.StoreError) as exc:
+            store.request_finish(rid, who="jack", reason="flat (test)")
+    msg = str(exc.value)
+    assert msg.startswith(f"{rid}: {why}"), msg
+    assert msg.endswith("A finish request holds the count the run has reached, which the "
+                        "heartbeat says; nothing was recorded, try again"), msg
+    assert not (d / store.FINISH_REQUEST).exists()
+    p.write_text(good)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (50, 5000)
+
+
+def test_a_run_with_no_heartbeat_file_gets_a_request_with_no_count(monkeypatch, tmp_path):
+    """Round 18: only a heartbeat that is there and unreadable refuses a
+    request. With no file at all (every write of the hook failed) there is
+    nothing to wait for, and the request holds no count."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    (d / store.HEARTBEAT).unlink()
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"],
+            req["heartbeat_at_request"]) == (None, None, None)
+
+
+def test_the_first_beat_with_a_count_writes_at_once(tmp_path):
+    """Round 18 should-fix 1b (the reviewer's P8), on the heartbeat: a
+    start from update 0 writes a heartbeat with no count, and the first
+    beat that brings one writes at once, whatever the throttle; later beats
+    wait the 120 s again. A write without a count (a hook's next start)
+    lets the next counted beat write at once again."""
+    clock = Clock()
+    hb = store.Heartbeat(tmp_path, every_s=120, clock=clock)
+    assert hb.beat(force=True, state="running")              # the start's write
+    clock.t += 1
+    assert hb.beat(update=1, env_steps=100)                  # the first count
+    clock.t += 1
+    assert not hb.beat(update=2, env_steps=200)
+    rec = json.loads((tmp_path / store.HEARTBEAT).read_text())
+    assert (rec["update"], rec["env_steps"]) == (1, 100)
+    clock.t += 120
+    assert hb.beat(update=3, env_steps=300)
+    clock.t += 1
+    hb.latest.pop("update")
+    hb.latest.pop("env_steps")
+    assert hb.beat(force=True)                               # a write with no count
+    clock.t += 1
+    assert hb.beat(update=1, env_steps=100)
+
+
+def test_a_request_in_a_fresh_links_first_two_minutes_holds_its_count(monkeypatch,
+                                                                      tmp_path):
+    """Round 18 should-fix 1b (P8), on the hook: a fresh link that has run
+    20 updates within its first 120 s has its first update's count in the
+    heartbeat, so a request then holds update 1 (100 steps), not None.
+    Before round 18 the start's write set the throttle clock and the
+    heartbeat held no count for 120 s; T2 updates take about 13 s and T4
+    about 57 s, so a request in that window could end a takeover at update 1
+    after the run had made progress."""
+    rid, d, cfg, save = _save_dir_case(monkeypatch, tmp_path)
+    first = store.TrainingHook(d)
+    first.start(cfg)
+    for u in range(1, 21):
+        first.beat(u, 100 * u)
+    first.heartbeat.stop_thread()
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb["update"], hb["env_steps"]) == (1, 100)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (1, 100)
+
+
+def test_a_takeover_carries_the_count_from_the_heartbeat_its_claim_check_read(
+        monkeypatch, tmp_path):
+    """Round 18 should-fix 1c: start carries the attempt's count from the
+    heartbeat _busy read for the claim check, not from a second read after
+    the move to running. A heartbeat that cannot be read from the move on
+    (an NFS error) leaves the carry at 5000; before round 18 the second read
+    failed on its own and dropped the carry without a word. A start whose
+    one read fails is refused before the move (RunBusy) and changes
+    nothing."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    moved = []
+    real_set_status = store.set_status
+
+    def set_status(*a, **k):
+        out = real_set_status(*a, **k)
+        moved.append(a)
+        return out
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _stale_handle(after=moved))
+        mp.setattr(store, "set_status", set_status)
+        again = store.TrainingHook(d)
+        again.start(cfg)
+        again.heartbeat.stop_thread()
+    assert moved
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert (hb.get("attempt_update"), hb.get("attempt_env_steps")) == (50, 5000)
+    assert store.heartbeat_reached(rid)["env_steps"] == 5000
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    before = store.read_manifest(rid)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _stale_handle())
+        nxt = store.TrainingHook(d)
+        with pytest.raises(store.RunBusy, match=re.escape(
+                f"could not tell from heartbeat {d / store.HEARTBEAT} whether another "
+                "process is still training the run (OSError(116, 'Stale file handle'))")):
+            nxt.start(cfg)
+    assert store.read_manifest(rid) == before
+    assert not (d / store.CLAIM).exists()
+
+
+def test_a_hook_used_again_for_a_new_attempt_starts_with_no_counts(monkeypatch, tmp_path):
+    """Round 18 N2 (the reviewer's P3): one hook object (TrainingHook.for_dir
+    keeps one per run directory per process) takes the run over and carries
+    5000, reaches 6000, reads the request (6000) and then fails; the run is
+    planned again, and the same object starts it from update 0 out of
+    planned. Its first heartbeat holds no count and no carried count, its
+    own counts are None, and it reads the finish request again: set_status
+    removed it, so a beat at 6000 does not end the new attempt. Before round
+    18 the heartbeat kept update 60, 6000 steps and the carried 5000, and
+    the cached request would have ended the new attempt."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    b = store.TrainingHook(d)
+    b.start(cfg)
+    b.beat(60, 6000)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert req["env_steps_at_request"] == 6000
+    assert b.finish_requested() == req
+    b.fail("RuntimeError: out of memory in the final evaluation (test)")
+    store.plan_run(rid, "smoke", {"config": cfg}, reason="again (test)")
+    b.start(cfg)
+    b.heartbeat.stop_thread()
+    hb = json.loads((d / store.HEARTBEAT).read_text())
+    assert {k: hb.get(k) for k in ("update", "episode", "env_steps", "attempt_update",
+                                   "attempt_env_steps")} == dict.fromkeys(
+        ("update", "episode", "env_steps", "attempt_update", "attempt_env_steps"))
+    assert store.heartbeat_reached(rid) is None
+    assert (b.update, b.env_steps) == (None, None)
+    assert store.finish_request(rid) is None
+    assert store.read_manifest(rid)["history"][-1]["finish_request_cleared"]["who"] == "jack"
+    b.beat(60, 6000)
+    assert b.finish_requested() is None
+
+
+def test_a_count_written_as_a_whole_float_reads_as_its_int(monkeypatch, tmp_path):
+    """Round 18 N8: env_steps_at_request 5000.0 (a JSON writer other than
+    Python's may write it so) reads as the int 5000, as round 16 took it:
+    the hook acts at 5000 and the run is valid. request_finish writes ints.
+    A bool, a negative or a fractional count is still no count
+    (test_a_count_that_is_not_a_count_is_no_request)."""
+    assert [store._count(v) for v in (5000.0, 0.0, 5000, 5000.5, -1.0, True,
+                                      float("inf"), float("nan"), "5000")] == [
+        5000, 0, 5000, None, None, None, None, None, None]
+    assert type(store._count(5000.0)) is int
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert type(req["env_steps_at_request"]) is int and type(req["update_at_request"]) is int
+    store.atomic_write_json(d / store.FINISH_REQUEST, {**req, "env_steps_at_request": 5000.0})
+    got = store.finish_request(rid)
+    assert got == req and type(got["env_steps_at_request"]) is int
+    assert first.finish_requested() == req
+    first.finish(end_reason="finish_requested")
+    v = store.validate(rid, write=False)
+    assert v.valid and not any(store.FINISH_REQUEST in w or "finish record" in w
+                               for w in v.warnings), (v.problems, v.warnings)
+
+
+# The reviewer's kill tests for round 17 (k1 to k4), adopted in round 18 N7.
+
+def test_three_takeovers_keep_the_first_links_count(monkeypatch, tmp_path):
+    """Round 18 N7 (the reviewer's k1, which kills a carry lost at the
+    second takeover): three takeovers from update 0, each dying lower than
+    the first link (2000, 1000, 300 steps), all keep 5000 as the attempt's
+    count."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    for r, steps in ((1, 2000), (2, 1000), (3, 300)):
+        monkeypatch.setenv("SLURM_RESTART_COUNT", str(r))
+        h = store.TrainingHook(d)
+        h.start(cfg)
+        h.beat(steps // 100, steps)
+        h.heartbeat.beat(force=True)
+        h.heartbeat.stop_thread()
+        assert store.heartbeat_reached(rid)["env_steps"] == 5000, r
+
+
+@pytest.mark.parametrize("bad", [-1, True, 5000.5, "5000"])
+def test_a_count_that_is_not_a_count_is_no_request(monkeypatch, tmp_path, bad):
+    """Round 18 N7 (the reviewer's k2, which kills a negative and a bool
+    count): env_steps_at_request that is negative, a bool, fractional or
+    text makes the file no request. A whole float is a count (N8)."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    store.atomic_write_json(d / store.FINISH_REQUEST, {**req, "env_steps_at_request": bad})
+    with pytest.raises(store.StoreError, match=re.escape(
+            f"its env_steps_at_request {bad!r} is not a count of environment steps")):
+        store.finish_request(rid)
+
+
+def test_an_unreadable_request_beside_a_finish_record_is_a_problem_once(monkeypatch,
+                                                                        tmp_path):
+    """Round 18 N7 (the reviewer's k3, which kills a duplicate warning): a
+    complete run that ended on a request whose file then holds no count is
+    invalid, and the validator says so as a problem only, not also as a
+    warning."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    first.finish(end_reason="finish_requested")
+    _writable_run(d)
+    store.atomic_write_json(d / store.FINISH_REQUEST, {**req, "env_steps_at_request": "x"})
+    v = store.validate(rid, write=False)
+    store.make_readonly(d)
+    assert not v.valid
+    assert any("is not a count" in p for p in v.problems)
+    assert not any("is not a count" in w for w in v.warnings), v.warnings
+
+
+def test_a_counted_request_waits_while_the_hooks_count_is_unknown(monkeypatch, tmp_path):
+    """Round 18 N7 (the reviewer's k4, which kills acting while the hook has
+    no count): a takeover from update 0 has no count until its first beat,
+    and a request that holds 5000 does not act then; it acts once a beat
+    reaches 5000."""
+    rid, d, cfg, save, first = _link_at_5000(monkeypatch, tmp_path)
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    again = store.TrainingHook(d)
+    again.start(cfg)
+    assert again.env_steps is None
+    assert again.finish_requested() is None
+    again.beat(50, 5000)
+    assert again.finish_requested() == req
+
+
 def test_a_writable_complete_run_is_a_warning_not_a_refusal(capsys):
     """Round 16 item 6: a complete run whose directory or files carry a
     write bit is valid, with a warning in the validator's report, and `pm

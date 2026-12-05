@@ -3269,8 +3269,54 @@ def finish_refusal(contract_kind: str | None) -> str | None:
 
 
 def _count(v) -> int | None:
-    """A non-negative integer count, or None for anything else."""
+    """A non-negative integer count, or None for anything else. A float
+    with no fractional part (5000.0, as a JSON writer other than Python's
+    may write 5000) reads as its int (round 18 N8); a bool is no count."""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+# The heartbeat's counts (Heartbeat.beat, TrainingHook.start's carry).
+HEARTBEAT_COUNTS = (("update", "env_steps"), ("attempt_update", "attempt_env_steps"))
+
+
+def _read_heartbeat(d: Path) -> dict | None:
+    """Run directory ``d``'s heartbeat record, or None when there is no
+    heartbeat file. StoreError, saying why, when the file exists but cannot
+    be read, is not a JSON object, or holds a count field (HEARTBEAT_COUNTS)
+    that is set and is not a count."""
+    p = d / HEARTBEAT
+    try:
+        text = p.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StoreError(f"{p} could not be read ({exc!r})") from None
+    try:
+        hb = json.loads(text)
+    except ValueError as exc:
+        raise StoreError(f"{p} is not JSON ({exc})") from None
+    if not isinstance(hb, dict):
+        raise StoreError(f"{p} is not a JSON object")
+    for k in (k for pair in HEARTBEAT_COUNTS for k in pair):
+        if hb.get(k) is not None and _count(hb[k]) is None:
+            raise StoreError(f"{p} holds {k} {hb[k]!r}, which is not a count")
+    return hb
+
+
+def _reached_in(hb: Any) -> dict | None:
+    """``heartbeat_reached`` of the heartbeat record ``hb``; None when it is
+    not a dict or holds no count."""
+    if not isinstance(hb, dict):
+        return None
+    pairs = [(_count(hb.get(u)), _count(hb.get(s))) for u, s in HEARTBEAT_COUNTS]
+    pairs = [p for p in pairs if p[1] is not None]
+    if not pairs:
+        return None
+    update, steps = max(pairs, key=lambda p: p[1])
+    return {"update": update, "env_steps": steps, "time": hb.get("time"),
+            "job": hb.get("job"), "state": hb.get("state")}
 
 
 def heartbeat_reached(run: str | os.PathLike) -> dict | None:
@@ -3282,36 +3328,31 @@ def heartbeat_reached(run: str | os.PathLike) -> dict | None:
     carries over), whichever has more environment steps; and the
     heartbeat's ``time``, ``job`` and ``state``. Round 17 S1: a finish
     request holds this count, and the run does not finish below it.
+    request_finish reads the heartbeat itself and refuses when it exists
+    but cannot be read (round 18).
 
-    How fresh: the hook writes the heartbeat at its start and then at most
-    every ``every_s`` (HEARTBEAT_EVERY_S, 120 s), from the update loop or
-    from its thread, so while the trainer lives the count is at most
-    ``every_s`` behind the live one, and never ahead of it. After the
-    trainer dies the file keeps its last count. The write is a rename, so
-    the file is never half written. A start out of planned (a new attempt)
-    writes a heartbeat with no count."""
+    How fresh: the hook writes the heartbeat at its start, at once on the
+    first beat that carries a count (round 18), and then at most every
+    ``every_s`` (HEARTBEAT_EVERY_S, 120 s), from the update loop or from its
+    thread. So while the trainer lives, the heartbeat's own count is at most
+    ``every_s`` behind the live one and never ahead of it. The carried
+    count can be ahead of the current link's: a link that took over from
+    update 0 trains back to it. After the trainer dies the file keeps its
+    last count. The write is a rename, so the file is never half written.
+    A start from update 0 out of planned writes a heartbeat with no count."""
     try:
-        hb = json.loads((run_path(run) / HEARTBEAT).read_text())
-    except (OSError, ValueError):
+        return _reached_in(_read_heartbeat(run_path(run)))
+    except StoreError:
         return None
-    if not isinstance(hb, dict):
-        return None
-    pairs = [(_count(hb.get(u)), _count(hb.get(s)))
-             for u, s in (("update", "env_steps"), ("attempt_update", "attempt_env_steps"))]
-    pairs = [p for p in pairs if p[1] is not None]
-    if not pairs:
-        return None
-    update, steps = max(pairs, key=lambda p: p[1])
-    return {"update": update, "env_steps": steps, "time": hb.get("time"),
-            "job": hb.get("job"), "state": hb.get("state")}
 
 
 def finish_request(run: str | os.PathLike) -> dict | None:
     """The finish request in run ``run``'s directory (``request_finish``),
     or None. StoreError for a file that is not a request (it needs
     FINISH_FIELDS as text, and an ``env_steps_at_request`` that is a
-    non-negative integer when it is set); an OSError other than a missing
-    file is the caller's."""
+    non-negative integer when it is set; a float with no fractional part
+    reads as its int, round 18 N8); an OSError other than a missing file is
+    the caller's."""
     p = run_path(run) / FINISH_REQUEST
     try:
         text = p.read_text()
@@ -3326,9 +3367,11 @@ def finish_request(run: str | os.PathLike) -> dict | None:
         raise StoreError(f"{p} is not a finish request: it needs {list(FINISH_FIELDS)} "
                          "as text")
     steps = rec.get("env_steps_at_request")
-    if steps is not None and _count(steps) is None:
-        raise StoreError(f"{p} is not a finish request: its env_steps_at_request "
-                         f"{steps!r} is not a count of environment steps")
+    if steps is not None:
+        if _count(steps) is None:
+            raise StoreError(f"{p} is not a finish request: its env_steps_at_request "
+                             f"{steps!r} is not a count of environment steps")
+        rec["env_steps_at_request"] = _count(steps)
     return rec
 
 
@@ -3339,9 +3382,12 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     (UTC), the account and host that wrote it, the Slurm job if any, the
     run's status, and the most its current attempt has reached as its
     heartbeat says (``heartbeat_reached``): ``update_at_request`` and
-    ``env_steps_at_request``, None when the heartbeat holds no count (the
-    trainer is at update 0, so no progress can be lost), and
-    ``heartbeat_at_request`` (the heartbeat's time, job and state).
+    ``env_steps_at_request``, and ``heartbeat_at_request`` (the heartbeat's
+    time, job and state). The counts are None when no heartbeat with a
+    count has been written yet: the hook writes one at once on the first
+    beat that carries a count (round 18), so None means the attempt is at
+    update 0 and no progress can be lost. They are also None when the run
+    has no heartbeat file at all (a hook whose every write failed).
 
     The trainer ends the run at the first update boundary where its
     environment steps reach ``env_steps_at_request`` (at once when it is
@@ -3357,16 +3403,23 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     the request (round 16 item 4) and trains back to the count before it
     ends the run. A start from update 0 out of planned (a fresh plan, or a
     re-plan with no resume point) is a new attempt: it removes the request,
-    and its history entry keeps it (``finish_request_cleared``). A request
+    and its history entry keeps it (``finish_request_cleared``). A re-plan
+    that keeps its resume point continues out of planned: the request stays
+    and the continuation trains back to the count (round 18 N3). A request
     ends the run only if the trainer acts on it: a run that ends on its own
     first (its last step target, its budget, its gate, the end of its
-    schedule) records no finish (round 16 item 3), and the validator warns
-    that the request is left over.
+    schedule, which train_navigate checks before the request) records no
+    finish (round 16 item 3), and the validator warns that the request is
+    left over.
 
     Refuses: a run that is not a training; an empty ``who`` or ``reason``; a
     planned training (nothing to finish) or a complete one; a training whose
-    contract kind pins its stop (``finish_refusal``); and a second request.
-    Trainings on code before round 15 never read the request."""
+    contract kind pins its stop (``finish_refusal``); a second request; and
+    a run whose heartbeat file exists but cannot be read or holds no valid
+    record (``_read_heartbeat``: an NFS error, say), which records nothing
+    and asks to try again (round 18), since a request without the count
+    could finish the run below the progress the person saw. Trainings on
+    code before round 15 never read the request."""
     for name, text in (("who", who), ("reason", reason)):
         if not (isinstance(text, str) and text.strip()):
             raise StoreError(f"pm finish needs a {name} (runbook §7.3: decisions are "
@@ -3391,7 +3444,14 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     # Round 17 S1: the count comes from the heartbeat, not the manifest,
     # which holds the count at the run's last status move (None after a
     # start from update 0, and an earlier attempt's after a fresh start).
-    hb = heartbeat_reached(d)
+    # Round 18: a heartbeat file that cannot be read refuses the request.
+    # Read as no count, it would let the run finish at once.
+    try:
+        hb = _reached_in(_read_heartbeat(d))
+    except StoreError as exc:
+        raise StoreError(f"{rid}: {exc}. A finish request holds the count the run has "
+                         "reached, which the heartbeat says; nothing was recorded, try "
+                         "again") from None
     rec = {"run_id": rid, "who": who.strip(), "reason": reason.strip()[:2000],
            "time": now_iso(), "written_by": _who(),
            "job": os.environ.get("SLURM_JOB_ID") or None,
@@ -4037,8 +4097,11 @@ class Heartbeat:
 
     ``beat`` is cheap to call every update: it remembers the latest numbers
     and writes only when ``every_s`` has passed since the last write (or with
-    ``force``). The first beat always writes. Steps per second are measured
-    between writes.
+    ``force``). The first beat always writes, and so does the first beat
+    that brings a step count after a write without one (round 18: a start
+    from update 0 writes no count, and a finish request made in the next
+    ``every_s`` would read none). Steps per second are measured between
+    writes.
 
     ``start_thread`` adds a daemon thread that writes the latest numbers
     whenever ``every_s`` passes without a write, so a run whose updates take
@@ -4062,6 +4125,8 @@ class Heartbeat:
         self.writer = dict(writer) if writer is not None else this_writer()
         self.on_write = None
         self._last_t: float | None = None
+        # Whether the last write (landed or not) had a step count.
+        self._wrote_count = False
         # (time, env steps) the next rate is measured from: the last write
         # that had a step count, or the first beat that did.
         self._ref: tuple[float, int] | None = None
@@ -4083,7 +4148,9 @@ class Heartbeat:
             steps = self.latest.get("env_steps")
             if steps is not None and self._ref is None:
                 self._ref = (t, steps)
-            if not force and self._last_t is not None and t - self._last_t < self.every_s:
+            first_count = steps is not None and not self._wrote_count
+            if (not force and not first_count and self._last_t is not None
+                    and t - self._last_t < self.every_s):
                 return False
             sps = None
             if steps is not None and self._ref is not None and t > self._ref[0]:
@@ -4095,7 +4162,8 @@ class Heartbeat:
                    "restart": self.writer.get("restart"), "state": None,
                    "update": None, "episode": None, "env_steps": None,
                    **self.latest, "steps_per_s": sps, **self._gpu.stats()}
-            self._last_t = t
+            # A failed write is tried again ``every_s`` later, as any write.
+            self._last_t, self._wrote_count = t, steps is not None
             try:
                 atomic_write_json(self.path, rec)
             except OSError as exc:
@@ -4527,6 +4595,8 @@ class TrainingHook:
         self._unreadable_seen: set[str] = set()
         # Whether this hook said that a request waits for its count.
         self._finish_wait_said = False
+        # The heartbeat record ``_busy`` last read (None when there was none).
+        self._busy_heartbeat: Any = None
 
     @property
     def open(self) -> bool:
@@ -4541,12 +4611,15 @@ class TrainingHook:
 
     def _busy(self) -> str | None:
         """Why another process may still be training the run, from its
-        heartbeat, or None. Any error in the check counts as busy."""
+        heartbeat, or None. Any error in the check counts as busy. The
+        heartbeat it read (None when there was none) stays in
+        ``_busy_heartbeat``, for ``start``'s carry."""
         p = self.heartbeat.path
+        self._busy_heartbeat = None
         try:
             if not p.exists():
                 return None
-            hb = json.loads(p.read_text())
+            hb = self._busy_heartbeat = json.loads(p.read_text())
             # The heartbeat this hook already judged an ended writer's is not
             # asked about again: an ended job never comes back, and a stale
             # record only gets older.
@@ -4839,6 +4912,7 @@ class TrainingHook:
             busy = self._busy()
             if busy:
                 raise RunBusy(f"{m['run_id']}: {busy}")
+            seen = self._busy_heartbeat
             if not self._holds_claim():
                 raise RunBusy(f"{m['run_id']}: this process's start claim "
                               f"{self.claim_path} is gone or another's; another "
@@ -4850,17 +4924,32 @@ class TrainingHook:
             self._release_claim()
             raise
         self.started, self.ended, self.link_exit = True, False, False
+        # Round 18 N2: this link's counts are its start's counters, or none
+        # until its first beat. A hook object used for an earlier start (one
+        # per run directory per process, ``for_dir``) drops that start's,
+        # and reads the finish request again (set_status may have removed it).
+        for k in ("update", "episode", "env_steps", "attempt_update", "attempt_env_steps"):
+            self.heartbeat.latest.pop(k, None)
+        self.update = self.env_steps = None
+        self._finish, self._finish_wait_said = None, False
         if update is not None:
             self.update = self.heartbeat.latest["update"] = int(update)
         if env_steps is not None:
             self.env_steps = self.heartbeat.latest["env_steps"] = int(env_steps)
-        # Round 17 S1: a start that is no new attempt (a continuation, a
+        # Round 17 S1: a start from running or stopped (a continuation, a
         # resume, a takeover from update 0) carries over the most the
-        # attempt's earlier links reached, read from the heartbeat this
-        # start overwrites, so a finish request made while this link trains
-        # back still holds that count (heartbeat_reached). A start out of
-        # planned is a new attempt and carries nothing.
-        reached = heartbeat_reached(self.run_dir) if m["status"] != "planned" else None
+        # attempt's earlier links reached, from the heartbeat this start
+        # overwrites, so a finish request made while this link trains back
+        # still holds that count (heartbeat_reached). A start out of planned
+        # carries nothing: from update 0 it is a new attempt (set_status
+        # removed any request), and a re-plan that kept its resume point
+        # continues from its own counters and keeps the request (round 18
+        # N3). Round 18: the carry comes from the heartbeat ``_busy`` read
+        # for the claim check just before the move. A second read could
+        # fail on its own and drop the carry; ``_busy`` counts a read error
+        # as busy, so a start whose read fails is refused (RunBusy) before
+        # the move and changes nothing.
+        reached = _reached_in(seen) if m["status"] != "planned" else None
         if reached is not None:
             self.heartbeat.latest.update(attempt_update=reached["update"],
                                          attempt_env_steps=reached["env_steps"])
@@ -4955,7 +5044,9 @@ class TrainingHook:
         ``beat``, or the counters ``start`` got) reach its
         ``env_steps_at_request``, the most the attempt had reached when the
         person asked (round 17 S1); until then this returns None, and says so
-        once. A request with no count acts at once."""
+        once. A request with no count acts at once: no heartbeat with a count
+        had been written when the person asked, so the attempt was at update
+        0 (``request_finish``)."""
         if self._finish is None:
             try:
                 self._finish = finish_request(self.run_dir)
