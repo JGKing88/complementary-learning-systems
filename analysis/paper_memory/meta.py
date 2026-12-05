@@ -937,7 +937,14 @@ class MetaTrainer:
         surviving rows of their outer gradients; returns the update's stats
         for the log. The losses, inner steps and grad norms are means over
         the surviving rows (``SURVIVOR_MEANS``, named ``*_surv``), reported
-        beside ``rows_kept`` of ``rows_total``. An update with no surviving
+        beside ``rows_kept`` of ``rows_total``. ``inner_loss_first_surv`` is
+        each row's loss at its first inner step (the starting weights on its
+        first new-arena trial) and ``inner_loss_last_surv`` its loss at its
+        last step slot, computed before that step is applied (with k = 10 at
+        2 arenas: the weights after 19 steps, on trial 20).
+        ``inner_skipped_surv`` is not a mean: it is the number of step slots
+        the surviving rows did not step, summed over them (the logged name
+        stays). An update with no surviving
         row takes no step (``outer_skipped``) and counts in
         ``dead_updates``, the updates in a row without a step, which
         ``raise_if_dead`` reads."""
@@ -1008,8 +1015,9 @@ class MetaTrainer:
                 "(analysis/paper_memory/meta.py, DEAD_UPDATES)")
 
     def _step_start(self, optimizer) -> torch.Tensor:
-        """One step of the starting weights on the mean of the update's row
-        gradients, clipped; returns the norm before the clip."""
+        """One step of the starting weights on the mean of the outer
+        gradients over the update's surviving rows (``self.rows``, the rows
+        kept), clipped; returns the norm before the clip."""
         named = dict(self.policy.agent.named_parameters())
         for n, p in named.items():
             p.grad = None
@@ -1089,6 +1097,24 @@ def append(save_dir: str, rec: dict) -> str:
     with open(path, "a") as fh:
         fh.write(json.dumps(rec, sort_keys=True) + "\n")
     return path
+
+
+def read(path) -> list[dict]:
+    """The records of a ``meta.jsonl`` in update order, the last one written
+    for each update. A link that starts from a resume point runs the updates
+    after it again and appends their records again, so the file can hold an
+    update more than once; the last record is the one the run went on from
+    (as B16's ``lifetime_ppo.read``)."""
+    import json
+
+    by_update: dict[int, dict] = {}
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rec = json.loads(line)
+                by_update[int(rec["update"])] = rec
+    return [by_update[u] for u in sorted(by_update)]
 
 
 def heartbeat(rec: dict) -> dict:
@@ -1352,7 +1378,8 @@ __all__ = ["ADAPTED", "DEAD_UPDATES", "DEFAULT_INNER_CONFIG", "FAMILY", "MetaTra
            "NOT_ADAPTED", "RECORD_NAME", "RowAdam", "RowsAgent", "SUPERVISED_FLAGS",
            "SURVIVOR_MEANS", "StackedPolicy", "append", "b11_adapted", "check",
            "compare_weights", "driver_args_for", "format_line", "g1_rows", "heartbeat",
-           "inner_learner", "main", "plan_fields", "problems", "record", "row_batches"]
+           "inner_learner", "main", "plan_fields", "problems", "read", "record",
+           "row_batches"]
 
 if __name__ == "__main__":
     sys.exit(main())
