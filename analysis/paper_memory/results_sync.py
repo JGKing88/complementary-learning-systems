@@ -3,6 +3,9 @@
     scripts/pm results-sync              # copy, commit and push
     scripts/pm results-sync --no-push    # copy and commit in the results repository only
     scripts/pm results-sync --dry-run    # print the files and the tree; write nothing
+    scripts/pm results-sync --start [--dry-run] [--snapshot DIR]
+                                         # start the nightly chain (once, by hand)
+    scripts/pm results-sync --chain      # what each job of the chain runs
 
 The pool is not under git. This command copies the store's small files into
 the tree of the branch ``paper-memory-results`` at
@@ -24,48 +27,79 @@ stay out.
 
 **Guards.** The walk opens each directory and file relative to its parent's
 descriptor with ``O_NOFOLLOW``, so it never follows a symlink. It refuses, by
-name, a symlink anywhere the copy set reaches (a run directory, a listed
-file, anything under grids/ or contract/), a file over ``MAX_FILE_BYTES``, a
-copy set over ``MAX_TOTAL_BYTES``, an array or checkpoint suffix, a suffix
-not in ``TEXT_SUFFIXES``, and a file holding a NUL byte. A refusal commits
-nothing. It leaves out, and lists, the temporary files of the store's atomic
-writes (``.<name>.<...>.tmp``) and the entries of runs/ that are not
-directories. A run's ``log`` symlink is never opened: the walk opens only the
-two listed names in a run directory.
+name, a symlink anywhere the copy set reaches (a top-level directory such as
+grids/, a run directory, a listed file, anything under grids/ or contract/),
+a listed name that is not a regular file (a directory called manifest.json,
+say), a file over ``MAX_FILE_BYTES``, an array or checkpoint suffix, a suffix
+not in ``TEXT_SUFFIXES``, and a file holding a NUL byte. It adds up the bytes
+as it reads and refuses at the file that takes the copy set over
+``MAX_TOTAL_BYTES``, before it reads any further. A refusal commits nothing.
+It leaves out, and lists, the temporary files of the store's atomic writes
+(``.<name>.<...>.tmp``) and the entries of runs/ that are not directories. A
+run's ``log`` symlink is never opened: the walk opens only the two listed
+names in a run directory.
 
 **Git.** The branch lives in its own bare repository,
 ``paths.results_repo_dir()``, beside the store on the pool. Every git call
-names that repository with ``--git-dir``, runs inside it, and runs with the
-caller's ``GIT_*`` variables removed (the ssh ones stay), so no call can
-reach the repository, index, HEAD or stash of the checkout the command runs
-from. No call uses an index or a work tree. Python reads the files and
-hashes every blob and tree in git's object format; ``git hash-object -w``
-writes each object the repository lacks, and the sync stops if git's hash of
-any object differs from its own. Every file has mode 100644, so the tree
-depends only on the copied paths and bytes, and the same store gives the
-same tree in any repository. When the branch tip already has that tree the
-sync makes no commit. Otherwise ``git commit-tree`` makes one on the tip,
-and ``git update-ref`` moves the branch only if the tip is still the one the
-sync read. The branch is an orphan: its first commit has no parent, and its
-tree holds only ``results/``.
+names the directory it works on with ``--git-dir`` and runs inside it: the
+results repository (under a temporary name while ``_create`` makes it), or,
+for the bareness check, a local remote. No call runs in the caller's
+directory. Every call runs with ``-c core.hooksPath=/dev/null``, so no hook
+runs, and with git's system and global config switched off
+(``GIT_CONFIG_NOSYSTEM=1``, ``GIT_CONFIG_GLOBAL=/dev/null``), so no setting
+in /etc/gitconfig, ~/.gitconfig or $XDG_CONFIG_HOME/git/config applies: no
+url rewrite (``insteadOf``, ``pushInsteadOf``), hook path, init template,
+object format or signing rule. The caller's ``GIT_*`` variables are removed
+except ``GIT_SSH``, ``GIT_SSH_COMMAND``, ``GIT_SSH_VARIANT`` and
+``GIT_ASKPASS``, so no call can reach the repository, index, HEAD or stash
+of the checkout the command runs from, and no ``git -c`` setting passed
+through the environment (``GIT_CONFIG_COUNT``, ``GIT_CONFIG_PARAMETERS``)
+applies. The repository is made with an empty template (``--template=``),
+so it holds no hook. No call uses an index or a work tree. Python reads the
+files and hashes every blob and tree in git's object format; ``git
+hash-object -w`` writes each object the repository lacks, and the sync stops
+if git's hash of any object differs from its own. Every file has mode
+100644, so the tree depends only on the copied paths and bytes, and the same
+store gives the same tree in any repository. When the branch tip already has
+that tree the sync makes no commit. Otherwise ``git commit-tree`` makes one
+on the tip, and ``git update-ref`` moves the branch only if the tip is still
+the one the sync read. A lock file left by a killed sync stops the move, and
+the error names the file for a person to remove. The branch is an orphan:
+its first commit has no parent, and its tree holds only ``results/``.
 
 **Push.** ``git push --porcelain <remote> REFSPEC``, where ``REFSPEC`` is the
 fixed ``refs/heads/paper-memory-results:refs/heads/paper-memory-results``.
 No function takes a ref name, and ``_checked_refspec`` refuses any refspec
-built from ``BRANCH`` that is not ``REFSPEC``, and main or master outright.
-Without a ``+`` git never forces, and the code never adds ``--force``. A
-rejected push (someone else moved the remote branch) is reported and
-recorded, never retried and never forced. Every sync pushes the branch tip,
-so a sync killed between its commit and its push leaves a commit that the
-next sync pushes. The remote is ``PM_RESULTS_REMOTE`` if set, else the origin
-``REMOTE``. Only the real store's files go to the origin; a local remote must
-be a bare repository. ``--no-push`` never contacts a remote.
+built from ``BRANCH`` that is not ``REFSPEC`` or does not push ``REF`` (the
+ref the commits go to), and main or master outright. There is no ``+``, so
+git never forces, and the code never adds ``--force``. A rejected push
+(someone else moved the remote branch) is reported and recorded, never
+retried and never forced. Every sync pushes the branch tip, so a sync killed
+between its commit and its push leaves a commit that the next sync pushes.
+The remote is ``PM_RESULTS_REMOTE`` if set, else the origin ``REMOTE``, and
+only two kinds pass (``remote_url``): ``REMOTE`` exactly, from the real store
+and never under pytest, and the absolute path of an existing bare repository
+on this machine. Everything else is refused before any write. ``--no-push``
+never contacts a remote.
 
 **Records.** Every sync but a dry run writes one JSON record into
 ``paths.results_sync_dir()`` (``status/results_sync/`` in the store) by
 atomic rename: time, outcome, commit, tree, file count, run count, the
-index's sha256, and whether the push went through. A refused or failed sync
-gets a record too, with the error. Nothing else in the store is written.
+index's sha256, whether the push went through, and the temporary
+directories that killed syncs left beside the repository (``leftovers``,
+reported, never removed). A refused or failed sync gets a record too, with
+the error. Nothing else in the store is written.
+
+**The nightly chain.** ``--start`` submits a 1-CPU job named
+``pm-results-sync`` on mit_normal, with a 10 minute limit, that begins at the
+next 06:00 UTC and runs ``scripts/pm results-sync --chain`` from a code
+snapshot (``scripts/snapshot_code.sh``) with ``PM_ROOT``, ``CLS_RUNS`` and
+``PM_RESULTS_REMOTE`` unset, so it copies the real store to the origin. The
+job first submits its successor from the same snapshot, beginning at the
+next 06:00 UTC, and then syncs, so a failed night does not end the chain.
+Neither the start nor a successor is submitted while a ``pm-results-sync``
+job of this user is pending. ``scancel --name=pm-results-sync -u $USER``
+stops the chain.
 """
 from __future__ import annotations
 
@@ -74,18 +108,20 @@ import errno
 import hashlib
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
 
 import cls_paths
 
-from . import paths, store, testsets
+from . import launcher, paths, store, testsets
 
 BRANCH = "paper-memory-results"
 REF = "refs/heads/paper-memory-results"
@@ -98,7 +134,6 @@ TREE_PREFIX = "results/paper_memory"
 
 REMOTE = "git@github.com:JGKing88/complementary-learning-systems.git"
 REMOTE_ENV = "PM_RESULTS_REMOTE"
-_ORIGIN_NAME = "jgking88/complementary-learning-systems"
 
 # Today runs.csv is 2 KB for 10 runs and a manifest about 15 KB, so 2,600 runs
 # come to about 0.5 MB of index and 40 MB of manifests and summaries.
@@ -114,9 +149,24 @@ GIT_TIMEOUT_S = 120
 PUSH_TIMEOUT_S = 600
 ZERO_SHA = "0" * 40
 _KEEP_GIT_ENV = frozenset({"GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS"})
+# Options before every git command: no hook runs, from any directory.
+_GIT_OPTS = ("-c", "core.hooksPath=/dev/null")
 _STREAM_DIR = re.compile(r"^s(?:0|[1-9][0-9]*)$")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+# The nightly chain (runbook §11): one job a night, each submitting the next.
+CHAIN_NAME = "pm-results-sync"
+CHAIN_PARTITION = "mit_normal"
+CHAIN_TIME = "00:10:00"
+CHAIN_CPUS = 1
+CHAIN_MEM_GB = 2
+CHAIN_HOUR_UTC = 6
+# Unset in the chain's job, so it copies the real store to the origin.
+CHAIN_UNSET = ("PM_ROOT", "CLS_RUNS", REMOTE_ENV)
+# A successor's squeue check is tried this many times, CHAIN_SQUEUE_WAIT_S apart.
+CHAIN_SQUEUE_TRIES = 3
+CHAIN_SQUEUE_WAIT_S = 20.0
 
 
 class SyncError(Exception):
@@ -296,7 +346,9 @@ def _read(dir_fd: int, name: str, rel: str, max_file: int) -> Item:
 
 def _listed_file(dir_fd: int, name: str, rel: str, max_file: int) -> Item | None:
     """A file the copy set names (a manifest, a summary, the index, a hash
-    list), or None if the store has none."""
+    list), or None if the store has none. A directory or anything else under
+    that name is refused, not skipped: a skip would drop the run's manifest
+    from the copy without a word."""
     kind = _kind(dir_fd, name, rel)
     if kind is None:
         return None
@@ -305,18 +357,39 @@ def _listed_file(dir_fd: int, name: str, rel: str, max_file: int) -> Item | None
     return _read(dir_fd, name, rel, max_file)
 
 
-def _whole_dir(dir_fd: int, rel: str, items: list, left_out: list, max_file: int) -> None:
+class _Gathered:
+    """The copy set as the walk reads it. Each file's bytes count toward
+    the total cap as soon as the file is read, so the walk stops at the file
+    that passes the cap and reads nothing after it."""
+
+    def __init__(self, max_total: int):
+        self.items: list[Item] = []
+        self.left_out: list[tuple[str, str]] = []
+        self.total = 0
+        self.max_total = max_total
+
+    def add(self, it: Item | None) -> None:
+        if it is None:
+            return
+        self.total += len(it.data)
+        if self.total > self.max_total:
+            raise Refused(f"the copy set passes the total cap of {self.max_total} bytes at "
+                          f"{it.rel} ({self.total} bytes so far)")
+        self.items.append(it)
+
+
+def _whole_dir(dir_fd: int, rel: str, got: _Gathered, max_file: int) -> None:
     """Every file under a directory, at any depth (grids/, contract/)."""
     for name in sorted(os.listdir(dir_fd)):
         r = f"{rel}/{name}"
         kind = _kind(dir_fd, name, r)
         if kind == "dir":
             with _subdir(dir_fd, name, r) as sub:
-                _whole_dir(sub, r, items, left_out, max_file)
+                _whole_dir(sub, r, got, max_file)
         elif kind == "file" and _is_temp(name):
-            left_out.append((r, "the temporary file of an unfinished atomic write"))
+            got.left_out.append((r, "the temporary file of an unfinished atomic write"))
         elif kind == "file":
-            items.append(_read(dir_fd, name, r, max_file))
+            got.add(_read(dir_fd, name, r, max_file))
         elif kind is not None:
             raise Refused(f"{r} is not a regular file")
 
@@ -328,8 +401,7 @@ def collect(*, max_file: int = MAX_FILE_BYTES, max_total: int = MAX_TOTAL_BYTES)
     runs, (index_dir, index_name) = _rel(paths.runs_dir()), Path(_rel(store.index_path())).parts
     grids, contract_dir = _rel(paths.grids_dir()), _rel(paths.contract_dir())
     testsets_top = _rel(paths.testsets_dir(0).parent)
-    items: list[Item] = []
-    left_out: list[tuple[str, str]] = []
+    got = _Gathered(max_total)
     # The root itself may be reached through a link: the caller named it.
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -337,44 +409,31 @@ def collect(*, max_file: int = MAX_FILE_BYTES, max_total: int = MAX_TOTAL_BYTES)
             for name in sorted(os.listdir(runs_fd)) if runs_fd is not None else []:
                 rel = f"{runs}/{name}"
                 if _kind(runs_fd, name, rel) != "dir":
-                    left_out.append((rel, "not a run directory"))
+                    got.left_out.append((rel, "not a run directory"))
                     continue
                 with _subdir(runs_fd, name, rel) as d:
                     for fname in (store.MANIFEST, store.SUMMARY):
-                        it = _listed_file(d, fname, f"{rel}/{fname}", max_file)
-                        if it is not None:
-                            items.append(it)
+                        got.add(_listed_file(d, fname, f"{rel}/{fname}", max_file))
         with _maybe_dir(root_fd, index_dir) as d:
-            it = None if d is None else _listed_file(d, index_name, f"{index_dir}/{index_name}",
-                                                      max_file)
-            if it is not None:
-                items.append(it)
+            if d is not None:
+                got.add(_listed_file(d, index_name, f"{index_dir}/{index_name}", max_file))
         for top in (grids, contract_dir):
             with _maybe_dir(root_fd, top) as d:
                 if d is not None:
-                    _whole_dir(d, top, items, left_out, max_file)
+                    _whole_dir(d, top, got, max_file)
         with _maybe_dir(root_fd, testsets_top) as ts:
             for name in sorted(os.listdir(ts)) if ts is not None else []:
                 rel = f"{testsets_top}/{name}"
                 if not _STREAM_DIR.match(name) or _kind(ts, name, rel) != "dir":
                     continue                     # only s<stream> directories hold a hash list
                 with _subdir(ts, name, rel) as d:
-                    it = _listed_file(d, testsets.SHA_FILE, f"{rel}/{testsets.SHA_FILE}",
-                                      max_file)
-                    if it is not None:
-                        items.append(it)
+                    got.add(_listed_file(d, testsets.SHA_FILE, f"{rel}/{testsets.SHA_FILE}",
+                                         max_file))
     finally:
         os.close(root_fd)
-    items.sort(key=lambda it: it.rel)
-    total = 0
-    for it in items:
-        total += len(it.data)
-        if total > max_total:
-            raise Refused(f"the copy set passes the total cap of {max_total} bytes at "
-                          f"{it.rel} ({total} bytes so far)")
-    if not items:
+    if not got.items:
         raise Refused(f"the store at {root} holds nothing to copy; check PM_ROOT")
-    return CopySet(root, items, left_out)
+    return CopySet(root, sorted(got.items, key=lambda it: it.rel), got.left_out)
 
 
 # ---------------------------------------------------------------------------
@@ -429,13 +488,21 @@ def build_tree(items: list[Item]) -> tuple[str, dict[str, bytes]]:
 # ---------------------------------------------------------------------------
 
 def _git_env() -> dict[str, str]:
-    """The caller's environment without its GIT_* variables (GIT_DIR,
-    GIT_INDEX_FILE, GIT_WORK_TREE and the rest would point git at the caller's
-    checkout), keeping the ssh ones a push may need, with a fixed identity and
-    no prompts."""
+    """The environment of every git call. The caller's GIT_* variables are
+    removed: GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE and the rest would point
+    git at the caller's checkout, and GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
+    GIT_CONFIG_VALUE_<n> and GIT_CONFIG_PARAMETERS would set config. Four
+    stay, for a push over ssh: GIT_SSH, GIT_SSH_COMMAND, GIT_SSH_VARIANT and
+    GIT_ASKPASS. Git reads no system config (GIT_CONFIG_NOSYSTEM) and no
+    global config (GIT_CONFIG_GLOBAL=/dev/null: neither ~/.gitconfig nor
+    $XDG_CONFIG_HOME/git/config). The identity is fixed, git never prompts
+    for a password, and ssh runs in batch mode unless the caller set GIT_SSH
+    or GIT_SSH_COMMAND. A push to the origin over ssh needs no git config:
+    ssh finds the key in ~/.ssh by itself."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GIT_") or k in _KEEP_GIT_ENV}
-    env.update(GIT_TERMINAL_PROMPT="0",
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0",
                GIT_AUTHOR_NAME=AUTHOR[0], GIT_AUTHOR_EMAIL=AUTHOR[1],
                GIT_COMMITTER_NAME=AUTHOR[0], GIT_COMMITTER_EMAIL=AUTHOR[1])
     if "GIT_SSH" not in env and "GIT_SSH_COMMAND" not in env:
@@ -444,25 +511,42 @@ def _git_env() -> dict[str, str]:
 
 
 def _git(git_dir: Path, args, *, input: bytes | None = None, check: bool = True,
-         timeout: float = GIT_TIMEOUT_S, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    """Run ``git --git-dir=<git_dir> <args>`` inside ``cwd`` (the repository
-    itself unless given), never in the caller's directory. ``git_dir`` is made
-    absolute first, so it means the same inside ``cwd``."""
+         timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess:
+    """Run ``git -c core.hooksPath=/dev/null --git-dir=<git_dir> <args>``
+    inside ``git_dir`` with ``_git_env()``, never in the caller's directory.
+    ``git_dir`` is made absolute first, so it means the same inside itself."""
     git_dir = Path(os.path.abspath(git_dir))
-    cmd = ["git", f"--git-dir={git_dir}", *[str(a) for a in args]]
+    shown = " ".join(str(a) for a in args)
+    cmd = ["git", *_GIT_OPTS, f"--git-dir={git_dir}", *[str(a) for a in args]]
     try:
         r = subprocess.run(cmd, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           cwd=str(cwd or git_dir), env=_git_env(), timeout=timeout)
+                           cwd=str(git_dir), env=_git_env(), timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise GitError(f"{' '.join(cmd[2:])} took longer than {timeout} s") from exc
+        raise GitError(f"git {shown} took longer than {timeout} s") from exc
     if check and r.returncode:
         err = r.stderr.decode(errors="replace").strip()[-800:]
-        raise GitError(f"git {' '.join(cmd[2:])} failed ({r.returncode}): {err}")
+        raise GitError(f"git {shown} failed ({r.returncode}): {err}")
     return r
 
 
 def _out(r: subprocess.CompletedProcess) -> str:
     return r.stdout.decode(errors="replace").strip()
+
+
+def _temp_name(path: Path) -> str:
+    """The name ``_create`` makes the repository under, beside ``path``."""
+    return f".{path.name}.{socket.gethostname()}.{os.getpid()}.init"
+
+
+def leftovers(path: Path) -> list[str]:
+    """The temporary directories that syncs killed in ``_create`` left beside
+    the repository ``path``, from any host and pid. Reported, never removed."""
+    pat = re.compile(rf"^\.{re.escape(path.name)}\..+\.init$")
+    try:
+        names = os.listdir(path.parent)
+    except FileNotFoundError:
+        return []
+    return sorted(str(path.parent / n) for n in names if pat.match(n))
 
 
 def _inside_checkout(path: Path) -> Path | None:
@@ -502,14 +586,36 @@ class ResultsRepo:
 
     @staticmethod
     def _create(path: Path, store_root: Path) -> None:
-        """``git init --bare`` under a temporary name, configured, then renamed
-        into place, so a killed sync never leaves a half-made repository."""
-        tmp = path.with_name(f".{path.name}.{socket.gethostname()}.{os.getpid()}.init")
-        _git(tmp, ["init", "--bare", "--quiet"], cwd=path.parent)
-        _git(tmp, ["config", STORE_KEY, os.path.realpath(store_root)])
-        _git(tmp, ["config", "core.logAllRefUpdates", "true"])
-        _git(tmp, ["symbolic-ref", "HEAD", REF])
-        os.rename(tmp, path)
+        """Make the repository under a temporary name beside ``path``
+        (``_temp_name``): ``mkdir``, ``git init --bare`` with an empty
+        template, the config, then a rename into place, so a killed sync
+        never leaves a half-made repository at ``path``. A failure removes
+        the temporary directory; a kill leaves it, and later syncs report it
+        (``leftovers``) without removing it. When another sync renamed its
+        repository into place first, this one removes its own and goes on
+        with that one, which ``_check`` then checks."""
+        tmp = path.with_name(_temp_name(path))
+        try:
+            os.mkdir(tmp)
+        except FileExistsError as exc:
+            raise SyncError(f"{tmp} exists: a sync with this host and pid was killed while it "
+                            "made the results repository. Check that no pm results-sync "
+                            "runs, then remove it by hand") from exc
+        placed = False
+        try:
+            _git(tmp, ["init", "--bare", "--quiet", "--template="])
+            _git(tmp, ["config", STORE_KEY, os.path.realpath(store_root)])
+            _git(tmp, ["config", "core.logAllRefUpdates", "true"])
+            _git(tmp, ["symbolic-ref", "HEAD", REF])
+            try:
+                os.rename(tmp, path)
+                placed = True
+            except OSError:
+                if not os.path.isdir(path):
+                    raise
+        finally:
+            if not placed:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     def _check(self, store_root: Path) -> None:
         r = self.git("rev-parse", "--is-bare-repository", check=False)
@@ -568,8 +674,20 @@ class ResultsRepo:
         r = self.git("update-ref", "-m", "pm results-sync", REF, new, old or ZERO_SHA,
                      check=False)
         if r.returncode:
+            lock = self.lock_file()
+            if os.path.lexists(lock):
+                raise GitError(
+                    f"the branch's lock file {lock} exists, so git cannot move the branch. "
+                    "A sync running now holds it, or a sync that was killed left it behind. "
+                    f"Check that no pm results-sync runs (squeue --name={CHAIN_NAME} -u $USER, "
+                    "and ps on the node that ran one), then remove the file by hand; the sync "
+                    "never removes it")
             raise GitError(f"the branch moved during the sync (expected {old or 'no branch'}): "
                            f"{r.stderr.decode(errors='replace').strip()}")
+
+    def lock_file(self) -> Path:
+        """The file git holds while it moves the branch."""
+        return self.path.joinpath(*f"{REF}.lock".split("/"))
 
 
 # ---------------------------------------------------------------------------
@@ -578,16 +696,17 @@ class ResultsRepo:
 
 def _checked_refspec() -> str:
     """REFSPEC, the one refspec this module pushes, built from BRANCH and
-    checked against REFSPEC and REF (the ref the commits go to): main and
-    master are refused outright, and anything that is not REFSPEC (another
-    branch, a "+" that would force) is refused too."""
+    checked against REFSPEC and against REF (the ref the commits go to):
+    main and master are refused outright, and so is any spec that is not
+    REFSPEC (another branch; a REFSPEC edited to start with "+", which would
+    force) or that does not push REF to itself."""
     spec = f"refs/heads/{BRANCH}:refs/heads/{BRANCH}"
     names = set(re.split(r"[:/+]", f"{spec}:{REFSPEC}:{REF}"))
     if FORBIDDEN_BRANCHES & names:
         raise PushRefused(f"refusing to push {spec}: main and master are never pushed")
-    if spec != REFSPEC or spec != f"{REF}:{REF}" or spec.startswith("+"):
+    if spec != REFSPEC or spec != f"{REF}:{REF}":
         raise PushRefused(f"refusing to push {spec}: the only refspec pm results-sync "
-                          f"pushes is {REFSPEC}")
+                          f"pushes is {REFSPEC}, and the commits go to {REF}")
     return spec
 
 
@@ -595,36 +714,43 @@ def _real_store() -> Path:
     return cls_paths.DEFAULT_RUNS_ROOT / "paper_memory"
 
 
-def _names_origin(url: str) -> bool:
-    return _ORIGIN_NAME in url.lower()
-
-
-def _is_local(url: str) -> bool:
-    return url.startswith(("/", "./", "../", "file://"))
-
-
 def remote_url(remote: str | None = None) -> str:
     """Where the push goes: ``remote``, else ``PM_RESULTS_REMOTE``, else the
-    origin. Refuses the origin for any store but the real one (a scratch
-    store, a test's store), and a local remote that is not a bare repository
-    (the cls checkout itself, say)."""
+    origin ``REMOTE``. An allow-list of two kinds:
+
+    - ``REMOTE``, character for character, only from the real store, and
+      never under pytest (PYTEST_CURRENT_TEST is set, which a child process
+      of a test inherits too);
+    - the absolute path of an existing bare repository on this machine, from
+      any store. The push gets the path with every symlink resolved.
+
+    Everything else is refused with PushRefused, before any write: another
+    URL (another host, https, the origin spelled another way, a ``file://``
+    URL, an alias such as ``gh:`` that a config could expand), a relative
+    path, and a path that is not a bare repository (the cls checkout, its
+    .git)."""
     url = remote or os.environ.get(REMOTE_ENV) or REMOTE
-    if url.startswith("-"):
-        raise PushRefused(f"refusing the remote {url!r}: it reads as an option")
-    if _names_origin(url) and os.path.realpath(paths.root()) != os.path.realpath(_real_store()):
-        raise PushRefused(f"the store {paths.root()} is not the real store {_real_store()}, "
-                          f"and only the real store's files go to the origin {url}; set "
-                          f"{REMOTE_ENV} to another remote or pass --no-push")
-    if _is_local(url):
-        # git push runs inside the results repository, so a relative path
-        # would mean something else there: the push gets the absolute one.
-        local = Path(os.path.abspath(url.removeprefix("file://")))
-        r = _git(local, ["rev-parse", "--is-bare-repository"], check=False,
-                 cwd=local) if local.is_dir() else None
-        if r is None or r.returncode or _out(r) != "true":
-            raise PushRefused(f"the local remote {url} is not a bare git repository")
-        url = str(local)
-    return url
+    if url == REMOTE:
+        if os.path.realpath(paths.root()) != os.path.realpath(_real_store()):
+            raise PushRefused(f"the store {paths.root()} is not the real store {_real_store()}, "
+                              f"and only the real store's files go to the origin {url}; set "
+                              f"{REMOTE_ENV} to the absolute path of a local bare repository, "
+                              "or pass --no-push")
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            raise PushRefused(f"refusing the network remote {url} under pytest "
+                              f"({os.environ['PYTEST_CURRENT_TEST']}); a test pushes only to "
+                              "a local bare repository")
+        return url
+    if not url.startswith("/"):
+        raise PushRefused(f"refusing the remote {url!r}: pm results-sync pushes only to the "
+                          f"origin {REMOTE} (from the real store) or to the absolute path of "
+                          "a local bare repository")
+    local = Path(os.path.realpath(url))
+    r = _git(local, ["rev-parse", "--is-bare-repository"], check=False) \
+        if local.is_dir() else None
+    if r is None or r.returncode or _out(r) != "true":
+        raise PushRefused(f"the local remote {url} is not a bare git repository")
+    return str(local)
 
 
 def _push(repo: ResultsRepo, url: str) -> tuple[bool, str]:
@@ -666,6 +792,7 @@ class Result:
     remote: str | None = None
     pushed: bool = False
     push: str = ""
+    leftovers: list = field(default_factory=list)
     record: str | None = None
 
     @property
@@ -707,7 +834,8 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
     ``repo`` (the results repository) and ``remote`` default to
     ``paths.results_repo_dir()`` and ``remote_url()``. Raises SyncError, after
     writing a record unless ``dry_run``; a push that did not go through
-    returns with ``pushed`` False."""
+    returns with ``pushed`` False. ``leftovers`` lists the temporary
+    directories that killed syncs left beside the repository."""
     root = paths.root()
     repo_path = Path(os.path.abspath(repo if repo is not None else paths.results_repo_dir()))
     res = Result(time=store.now_iso(), store=str(root), repo=str(repo_path), push_wanted=push)
@@ -722,6 +850,7 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
             url = remote_url(remote)
         res.remote = url
         r = ResultsRepo.open(repo_path, root, create=not dry_run)
+        res.leftovers = leftovers(repo_path)
         parent = None if r is None else r.tip()
         same = parent is not None and r.tree_of(parent) == tree
         if dry_run:
@@ -748,7 +877,11 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
         if not dry_run:
             res.record = str(_write_record(res, err))
         raise err from exc
-    res.record = str(_write_record(res))
+    try:
+        res.record = str(_write_record(res))
+    except OSError as exc:
+        raise SyncError(f"the sync finished ({res.outcome}, commit {res.commit}, pushed "
+                        f"{res.pushed}) but its record could not be written: {exc}") from exc
     return res
 
 
@@ -769,7 +902,9 @@ def _print_plan(res: Result, copy: CopySet, repo_exists: bool, same: bool, out) 
         p(f"  {it.blob}  {len(it.data):>9}  {it.path}")
     for rel, why in copy.left_out:
         p(f"  left out: {rel} ({why})")
-    verdict = ("the branch tip has this tree, so a sync would make no commit" if same
+    for d in res.leftovers:
+        p(f"  left behind by a killed sync: {d}")
+    verdict =("the branch tip has this tree, so a sync would make no commit" if same
                else "a sync would commit this tree")
     p(f"tree    {res.tree} ({verdict})")
 
@@ -778,19 +913,24 @@ def _print_plan(res: Result, copy: CopySet, repo_exists: bool, same: bool, out) 
 # pm results-sync
 # ---------------------------------------------------------------------------
 
-def _cmd_results_sync(args) -> int:
+def _sync_and_report(*, push: bool, dry_run: bool) -> int:
+    """One sync, reported on stdout and stderr; the exit status."""
     try:
-        res = sync(push=not args.no_push, dry_run=args.dry_run)
+        res = sync(push=push, dry_run=dry_run)
     except SyncError as exc:
         print(f"pm results-sync: {exc.outcome}: {exc}", file=sys.stderr)
         return 1
-    if args.dry_run:
+    if dry_run:
         return 0
     what = (f"committed {res.commit} on {res.parent or 'no parent (the first commit)'}"
             if res.new_commit else f"no change since {res.commit}")
     print(f"pm results-sync: {what}; tree {res.tree}, {res.files} files, {res.runs} runs; "
           f"push: {res.push}")
     print(f"record: {res.record}")
+    if res.leftovers:
+        print(f"pm results-sync: syncs killed while making the results repository left "
+              f"{', '.join(res.leftovers)}. Check that no pm results-sync runs, then remove "
+              "them by hand; the sync never removes them.", file=sys.stderr)
     if not res.ok:
         print(f"pm results-sync: the push did not go through ({res.push}). Nothing was "
               f"forced. The branch in {res.repo} holds {res.commit}; a person decides how "
@@ -799,12 +939,180 @@ def _cmd_results_sync(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# The nightly chain
+# ---------------------------------------------------------------------------
+
+def next_begin(now: datetime | None = None) -> datetime:
+    """The first CHAIN_HOUR_UTC:00 UTC after ``now`` (an aware time; the
+    current time if None), as the naive local wall time that sbatch reads
+    ``--begin`` in."""
+    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    t = now.replace(hour=CHAIN_HOUR_UTC, minute=0, second=0, microsecond=0)
+    if t <= now:
+        t += timedelta(days=1)
+    return t.astimezone().replace(tzinfo=None)
+
+
+def chain_args(begin: datetime) -> list[str]:
+    """The sbatch options of a link of the chain."""
+    return [f"--job-name={CHAIN_NAME}", f"--partition={CHAIN_PARTITION}",
+            f"--time={CHAIN_TIME}", f"--cpus-per-task={CHAIN_CPUS}", f"--mem={CHAIN_MEM_GB}G",
+            f"--output={cls_paths.logs_dir() / 'pm_results_sync_%j.out'}",
+            "--open-mode=append", "--no-requeue", f"--begin={begin:%Y-%m-%dT%H:%M:%S}"]
+
+
+def chain_command() -> list[str]:
+    """What a link runs from its snapshot: ``--chain`` with PM_ROOT, CLS_RUNS
+    and PM_RESULTS_REMOTE unset, whatever the shell that submitted it had."""
+    unset = [a for k in CHAIN_UNSET for a in ("-u", k)]
+    return ["env", *unset, "scripts/pm", "results-sync", "--chain"]
+
+
+def _chain_jobs(tries: int, sleep) -> list[tuple[str, str, str]] | None:
+    """launcher.my_jobs(), tried up to ``tries`` times; None if squeue never
+    answered."""
+    for i in range(tries):
+        jobs = launcher.my_jobs()
+        if jobs is not None:
+            return jobs
+        if i + 1 < tries:
+            sleep(CHAIN_SQUEUE_WAIT_S)
+    return None
+
+
+def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bool = False,
+                 now: datetime | None = None, out=print, sleep=time.sleep) -> str | None:
+    """Submit a link of the nightly chain from the snapshot ``code_dir`` (it
+    must record its commit, GIT_COMMIT): a job named CHAIN_NAME on
+    CHAIN_PARTITION with 1 CPU and a CHAIN_TIME limit, beginning at
+    ``next_begin(now)``, running ``chain_command()``. ``after`` is the job id
+    of the link that submits its successor; None for the first link, which
+    a person submits (``--start``). Returns the job id; None for a dry run,
+    which prints the sbatch line and the job script and submits nothing.
+
+    Refuses with launcher.LaunchError, submitting nothing, while another
+    CHAIN_NAME job of this user is pending (squeue -u, the name matched
+    exactly). The first link is also refused while such a job is running,
+    and when squeue does not answer. A successor whose squeue check gets no
+    answer in CHAIN_SQUEUE_TRIES tries is submitted anyway: a lost link ends
+    the chain, while a duplicate chain ends at its next link, which finds
+    the other chain's successor pending."""
+    if code_dir is None:
+        if not dry_run:
+            raise launcher.LaunchError("no code snapshot given; the chain runs only from one")
+        out("would make a code snapshot (scripts/snapshot_code.sh) and submit from it")
+        code = {"sha": "<the snapshot's commit>", "snapshot": "<the snapshot>"}
+    else:
+        code = launcher.tree_code(code_dir)
+    if not code.get("snapshot") or not code.get("sha"):
+        raise launcher.LaunchError(f"{code_dir} is not a code snapshot "
+                                   "(scripts/snapshot_code.sh); the chain runs only from one")
+    jobs = _chain_jobs(1 if after is None else CHAIN_SQUEUE_TRIES, sleep)
+    if jobs is None:
+        if after is None:
+            raise launcher.LaunchError("squeue did not answer; nothing submitted")
+        out(f"pm results-sync: squeue did not answer in {CHAIN_SQUEUE_TRIES} tries, so a "
+            f"pending {CHAIN_NAME} job cannot be ruled out; submitting the successor anyway "
+            "(a duplicate chain ends at its next link)")
+    else:
+        others = [(j, s) for j, n, s in jobs if n == CHAIN_NAME and j != after]
+        pending = [j for j, s in others if s == "PENDING"]
+        if pending:
+            raise launcher.LaunchError(f"a {CHAIN_NAME} job {pending} is pending; nothing "
+                                       "submitted")
+        live = [j for j, s in others if s in launcher.LIVE_STATES]
+        if after is None and live:
+            raise launcher.LaunchError(f"a {CHAIN_NAME} job {live} is live and submits the "
+                                       "next link itself; nothing submitted")
+    begin = next_begin(now)
+    args = chain_args(begin)
+    batch = {"batch": f"results-sync-{datetime.now():%Y%m%d-%H%M%S}", "code": code, "env": {}}
+    script = launcher.job_script(batch, chain_command(), f"nightly {CHAIN_NAME}")
+    if dry_run:
+        out("sbatch " + " ".join(args))
+        out("  # job script:\n" + "\n".join("  # " + ln for ln in script.splitlines()))
+        return None
+    job = launcher.sbatch(args, script)
+    out(f"submitted  {CHAIN_NAME} job {job} from {code['snapshot']} ({code['sha'][:12]}), "
+        f"beginning {begin:%Y-%m-%d %H:%M} local time ({CHAIN_HOUR_UTC:02d}:00 UTC)")
+    return job
+
+
+def start_chain(*, snapshot: str | None, dry_run: bool, out=print) -> int:
+    """``--start``: the chain's first link, submitted by a person once. It
+    makes a code snapshot unless ``snapshot`` names one; a dry run makes
+    none and submits nothing."""
+    code_dir = Path(snapshot) if snapshot else None
+    try:
+        if code_dir is None and not dry_run:
+            code = launcher.snapshot(f"{CHAIN_NAME}-{datetime.now():%Y%m%d-%H%M%S}")
+            code_dir = Path(code["snapshot"])
+        submit_chain(code_dir=code_dir, dry_run=dry_run, out=out)
+    except launcher.LaunchError as exc:
+        print(f"pm results-sync --start: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_chain(out=print) -> int:
+    """``--chain``, a link's command: submit the successor, then sync. Only a
+    job named CHAIN_NAME submits a successor; ``--chain`` run by hand, or
+    inside an interactive job, only syncs. A failed submission does not stop
+    the sync; either failing makes the exit status 1."""
+    rc = 0
+    job, name = os.environ.get("SLURM_JOB_ID"), os.environ.get("SLURM_JOB_NAME")
+    if job and name == CHAIN_NAME:
+        try:
+            submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
+        except Exception as exc:          # noqa: BLE001 -- reported; the sync still runs
+            out(f"pm results-sync: NO SUCCESSOR; the chain ends with job {job} unless a person "
+                f"starts it again (scripts/pm results-sync --start): "
+                f"{type(exc).__name__}: {exc}")
+            rc = 1
+    else:
+        out(f"pm results-sync --chain: not a job named {CHAIN_NAME} (SLURM_JOB_NAME "
+            f"{name!r}), so no successor; one sync")
+    return max(rc, _sync_and_report(push=True, dry_run=False))
+
+
+# ---------------------------------------------------------------------------
+# pm results-sync
+# ---------------------------------------------------------------------------
+
+def _cmd_results_sync(args) -> int:
+    chain = args.start or args.chain
+    if chain and args.no_push:
+        print("pm results-sync: --no-push does not go with --start or --chain; the chain "
+              "always pushes", file=sys.stderr)
+        return 2
+    if args.snapshot and not args.start:
+        print("pm results-sync: --snapshot goes only with --start", file=sys.stderr)
+        return 2
+    if args.chain and args.dry_run:
+        print("pm results-sync: --dry-run goes with --start, not --chain", file=sys.stderr)
+        return 2
+    if args.start:
+        return start_chain(snapshot=args.snapshot, dry_run=args.dry_run)
+    if args.chain:
+        return run_chain()
+    return _sync_and_report(push=not args.no_push, dry_run=args.dry_run)
+
+
 def register(subparsers) -> None:
     p = subparsers.add_parser(
         "results-sync", help="copy the store's small files to the paper-memory-results "
         "branch and push it (runbook §6)")
     p.add_argument("--dry-run", action="store_true",
-                   help="print the files and the tree a sync would commit; write nothing")
+                   help="print the files and the tree a sync would commit; write nothing. "
+                   "With --start: print the sbatch line; submit nothing")
     p.add_argument("--no-push", action="store_true",
                    help="commit in the results repository only; contact no remote")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--start", action="store_true",
+                   help=f"submit the nightly chain's first job ({CHAIN_NAME}, "
+                   f"{CHAIN_PARTITION}, {CHAIN_HOUR_UTC:02d}:00 UTC) from a code snapshot")
+    g.add_argument("--chain", action="store_true",
+                   help="what a job of the chain runs: submit the next night's job, then sync")
+    p.add_argument("--snapshot", help="with --start: an existing code snapshot to run from")
     p.set_defaults(func=_cmd_results_sync)
