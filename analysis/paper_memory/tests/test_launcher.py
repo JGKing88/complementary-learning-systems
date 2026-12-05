@@ -430,9 +430,6 @@ def test_in_weights_runs_go_to_b11s_driver_with_its_method_tokens():
      "neither final nor a step target"),
     ({"pretraining": "T1-agenthash-noxi-s42@final", "checkpoint_path": "rel/navigate_final.pt",
       "schedules": [10], "n_arenas": 10, "protocol_seeds": [0]}, "must be absolute"),
-    # B14 round 2 (S9): ictx has a default driver now; a family with none is refused.
-    ({"pretraining": "T2-meta-pre-noxi-s42@final", "schedules": [10],
-      "n_arenas": 10, "protocol_seeds": [0]}, "no protocol driver for model 'meta'"),
     # B7 round 16: single hyphens join a method's parts (ppo-naive); no other.
     ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "e--wc", "schedules": [10],
       "n_arenas": 10, "protocol_seeds": [0]}, "letters and digits"),
@@ -450,6 +447,18 @@ def test_in_weights_runs_go_to_b11s_driver_with_its_method_tokens():
 ])
 def test_expand_refuses(run, match):
     with pytest.raises(launcher.LaunchError, match=match):
+        launcher.expand({"tranche": "bad", "profile": "worker", "runs": [run]})
+
+
+def test_expand_gives_meta_its_driver_and_refuses_a_family_with_none(monkeypatch):
+    # B14 round 2 (S9) gave ictx a default driver and B17 gave meta one, so every
+    # family has one now. The refusal is tested on meta with its entry removed.
+    run = {"pretraining": "T3-meta-pre-noxi-s42@final", "schedules": [10],
+           "n_arenas": 10, "protocol_seeds": [0]}
+    spec = launcher.expand({"tranche": "m", "profile": "worker", "runs": [run]})[0]
+    assert (spec.driver, spec.module) == ("meta", "analysis.paper_memory.meta")
+    monkeypatch.delitem(launcher.DEFAULT_DRIVER, "meta")
+    with pytest.raises(launcher.LaunchError, match="no protocol driver for model 'meta'"):
         launcher.expand({"tranche": "bad", "profile": "worker", "runs": [run]})
 
 
