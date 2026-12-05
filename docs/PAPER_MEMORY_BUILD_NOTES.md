@@ -1374,7 +1374,11 @@ closes the review's test gaps.
   learned, the first rows set aside came as the loss began to fall (u14 at
   3e-4, u18 at 1e-4). With the spectral-norm probe this points at
   controlling the recurrent norm or starting from T2 (item 1 for Jack).
-  T2_START
+  The T2-start case (round 2's fork rule, `jobs/g2t2.sh`, job 31704519:
+  T2's s32M noxi checkpoint, `--sup_value_targets mc`, 40 updates at
+  outer lr 3e-4 and then 1e-4, logs
+  `smoke/pm_build/B17/g2t2_lr<lr>_noxi_31704519.log` and `.meta.jsonl`)
+  was queued when round 2 was handed back.
 - A meta-training refuses `--sup_epochs`, `--sup_value_targets` and
   `--sup_accum_chunks` (`meta.SUPERVISED_FLAGS`). It takes one outer step per
   update and fits no value head, so they would do nothing. `meta.problems`
@@ -1440,10 +1444,15 @@ scratch, and no test calls `monkeypatch.undo()`.
 - Slow tests on CPU from snapshot pm-build-B17-a7ad500 (job 31702120): 78
   passed, 6 skipped (GPU, scaffold or Agent-HaSH checkpoints), 0 failed.
   The run at cfd0aee (job 31700952) had two failures, both mine: the tiny
-  meta-training has 4 rows per update (two lifetimes of 2), not 2. GPU_SLOW
+  meta-training has 4 rows per update (two lifetimes of 2), not 2. The slow suite with a GPU at 7f61488 (job 31704535) and the CPU
+  slow suite at 7f61488 (job 31704530), which adds the fork test, were
+  queued at hand-back.
 - test_layering from the checkout: the 4 known failures (none in
   train_navigate or paper_memory), the rest passed.
-- GOLDEN
+- The goldens and test_continue on an A100 after round 2's last
+  train_navigate change (job 31704520, snapshot pm-build-B17-7f61488)
+  were queued at hand-back, as were the fast suite (31704529) and both
+  mutation checks (31704532 with 57 mutants, 31704534) at 7f61488.
 - Mutation check (`smoke/pm_build/B17/tools/mutants.py`, 55 mutants, job
   31702122 on snapshot a7ad500): 55 caught, and the tests they name pass
   on the restored tree. Mutants 40 to 55 are round 2's: the dead count
