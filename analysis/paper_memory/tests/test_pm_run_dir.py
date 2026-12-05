@@ -611,3 +611,91 @@ def test_a_finish_between_links_ends_the_next_link_without_an_update(env):
     assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
                                                    "complete"]
     assert m["slurm_jobs"] == ["777", "778"]
+
+
+# ---------------------------------------------------------------------------
+# Round 18: a counted request through the real trainer
+# ---------------------------------------------------------------------------
+
+def test_a_counted_request_ends_a_takeover_at_the_update_whose_beat_reaches_it(
+        env, tmp_path):
+    """Round 18 N7 and should-fix 1b: the first link of a 12-update run with
+    no resume point due (--ckpt_every 0, --resume_every 100) writes its
+    first update's count to the heartbeat at once, and is SIGKILLed then. A
+    request holds that count (update 1). The requeued link takes the run
+    over from update 0 and ends it at update 1: train_navigate beats before
+    it checks the request in the same update, so the hook knows the count
+    when it checks. With the check first it would end at update 2."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s19"
+    env = _fake_squeue(tmp_path, env)
+    extra = (*LONG, "--ckpt_every", "0", "--resume_every", "100")
+    d = _plan(rid, env, None, *extra)
+    hb_path = d / store.HEARTBEAT
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "hopfield_nav.train_navigate",
+         *_argv(env, d, d / "ckpts", *extra)], cwd=REPO_ROOT,
+        env={k: v for k, v in env.items() if not k.startswith("_")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline, hb = time.time() + 300, {}
+    while hb.get("env_steps") is None and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.05)
+        try:
+            hb = json.loads(hb_path.read_text())
+        except FileNotFoundError:
+            pass
+    assert proc.poll() is None, "the link ended before its first counted heartbeat"
+    proc.send_signal(signal.SIGKILL)
+    proc.communicate(timeout=120)
+    assert proc.returncode == -signal.SIGKILL
+    assert hb["update"] == 1 and hb["env_steps"] > 0
+    assert not (d / "ckpts" / "resume" / "latest.pt").exists()
+    req = store.request_finish(rid, who="jack", reason="flat at update 1 (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (1, hb["env_steps"])
+    again = _train(dict(env, SLURM_RESTART_COUNT="1"), d, d / "ckpts", *extra)
+    m, fin = _finished_as_requested(rid, d, req, again.stdout)
+    assert (fin["update"], fin["env_steps"]) == (1, req["env_steps_at_request"])
+    assert [h["status"] for h in m["history"]] == ["planned", "running", "running",
+                                                   "complete"]
+    assert m["history"][2]["reason"].endswith(
+        "started again from update 0 without a resume point")
+
+
+def test_a_run_at_its_schedules_end_ends_on_its_own_with_a_request_on_file(env, tmp_path):
+    """Round 18 N5: a request that the run's last update reaches does not
+    end the run there; the run ends at the end of its schedule on its own
+    (end_reason schedule_end), records no finish, and the validator warns
+    that the request is left over, as fake_trainer does. The request's
+    count is set by hand to the steps at update 3 of this 3-update run (a
+    real heartbeat reaches a later count only 120 s after its first counted
+    write, too long for a test); the continuation from update 1 waits for
+    it at update 2. Before the change the run ended at update 3 with a
+    finish record."""
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s20"
+    ref = tmp_path / "ref"
+    _train(env, None, ref)
+    steps = {u: torch.load(ref / f"navigate_u{u}.pt", map_location="cpu",
+                           weights_only=False)["cum_env_steps"] for u in (1, 2, 3)}
+    assert steps[1] < steps[2] < steps[3]
+    d = _plan(rid, env)
+    near = dict(env, SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+    _train(near, d, d / "ckpts", "--exit_before_slurm_end_min", "5", "--resume_every", "1")
+    req = store.request_finish(rid, who="jack", reason="the pilot's budget (test)")
+    assert (req["update_at_request"], req["env_steps_at_request"]) == (1, steps[1])
+    req = {**req, "update_at_request": 3, "env_steps_at_request": steps[3]}
+    store.atomic_write_json(d / store.FINISH_REQUEST, req)
+    far = dict(env, SLURM_JOB_ID="778", SLURM_JOB_END_TIME=str(int(time.time()) + 10 ** 6))
+    proc = _continue(far, d)
+    m = store.read_manifest(rid)
+    assert (m["status"], m["end_reason"], m.get("finish")) == ("complete", "schedule_end",
+                                                               None), proc.stdout[-3000:]
+    assert m["env_steps"] == steps[3]
+    assert f"TRAINING_DONE reason=schedule_end u=3 cum_env_steps={steps[3]}" in proc.stdout
+    assert "a person asked to finish the run" not in proc.stdout
+    assert proc.stderr.count(f"waits until the run is back at {steps[3]} environment "
+                             "steps") == 1
+    v = store.validate(rid, write=False)
+    assert v.valid and any(f"{store.FINISH_REQUEST} by jack" in w and "is left over" in w
+                           for w in v.warnings), (v.problems, v.warnings)
