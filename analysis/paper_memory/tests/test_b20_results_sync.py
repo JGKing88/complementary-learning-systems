@@ -205,7 +205,8 @@ def test_repo_sits_beside_the_store(pm_root, repo):
 def test_copies_exactly_the_listed_set(store_tree, repo):
     res = rs.sync(push=False)
     assert res.outcome == "committed" and res.ok
-    assert tree_files(repo, res.commit) == sorted(f"{rs.TREE_PREFIX}/{r}" for r in EXPECTED)
+    # The runbook's path, spelled out here rather than read from the module.
+    assert tree_files(repo, res.commit) == sorted(f"results/paper_memory/{r}" for r in EXPECTED)
     for rel in EXPECTED:
         got = subprocess.run(["git", f"--git-dir={repo}", "show", f"{res.commit}:"
                               f"{rs.TREE_PREFIX}/{rel}"], capture_output=True, env=_env())
@@ -268,6 +269,40 @@ def test_guards_refuse_by_name_and_commit_nothing(store_tree, tmp_path, repo, pm
     assert not repo.exists() or tip(repo) is None
     (rec,) = records(pm_root)
     assert rec["outcome"] == "refused" and name in rec["error"] and rec["commit"] is None
+
+
+@pytest.mark.parametrize("where", ["file", "dir"])
+def test_the_open_itself_refuses_a_symlink(store_tree, tmp_path, repo, monkeypatch, where):
+    """O_NOFOLLOW: a symlink that took a file's or a directory's place after
+    the check looked is refused at the open. ``blind`` stands for that check,
+    seeing what the entry was before the swap."""
+    if where == "file":
+        name = f"runs/{RUN_P}/summary.json"
+        os.unlink(store_tree / name)
+        os.symlink(write(tmp_path / "theirs.json", "{}"), store_tree / name)
+    else:
+        name = "runs/T9-x-noxi-s42"
+        write(tmp_path / "outside" / "manifest.json", "{}")
+        os.symlink(tmp_path / "outside", store_tree / name)
+
+    def blind(dir_fd, entry, rel):
+        try:
+            st = os.stat(entry, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        return "dir" if stat.S_ISDIR(st.st_mode) else \
+            "file" if stat.S_ISREG(st.st_mode) else "other"
+
+    monkeypatch.setattr(rs, "_kind", blind)
+    with pytest.raises(rs.Refused, match=f"{name} is a symlink"):
+        rs.sync(push=False)
+    assert not repo.exists() or tip(repo) is None
+
+
+def test_a_relative_repository_path_works(store_tree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    res = rs.sync(push=False, repo=Path("rel.git"))
+    assert res.repo == str(tmp_path / "rel.git") and tip(tmp_path / "rel.git") == res.commit
 
 
 def test_a_refusal_after_a_sync_leaves_the_branch(store_tree, repo):
