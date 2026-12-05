@@ -8,9 +8,10 @@
 #                              T3-meta-<method>-pre-<arm>-s<seed>@<ckpt>--...
 #
 # Flags: T2's pretraining flags (T2-iw-pretrain-s42.yaml, the same network,
-# inputs, head, environment and arena source; written from that file by
-# B17's make_tranche.py, so the two cannot drift) with T4's lifetimes in
-# place of B9's one-trial lifetimes:
+# inputs, head, environment and arena source) with T4's lifetimes in place
+# of B9's one-trial lifetimes. tests/test_b17_meta.py checks that each s42
+# run differs from T2's run of its arm only in the flags listed here, and
+# each s43 run from its s42 run only in --seed and --arena_stream:
 #   --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0   10 arenas at most,
 #       k = 10 trials in each new arena, then the pass; the teacher labels,
 #       the student drives. The step targets and the 160M stop end the run.

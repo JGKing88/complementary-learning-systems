@@ -1989,6 +1989,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args, _ = build_parser().parse_known_args(argv)
+    family = store.model_family(store.parse_run_id(args.run_id).model)
+    if family == "meta":
+        # B17: a meta-protocol run goes through meta.py's driver, which checks
+        # the parent and fills in its inner learner before calling iw_run.
+        raise P.ProtocolError(f"{args.run_id}: this command line runs {MODEL!r} tests; a "
+                              "meta test runs as python -m analysis.paper_memory.meta")
     fixed = {"--run-id", "--checkpoint", "--pretraining", "--stream", "--protocol-seed",
              "--n-arenas", "--episodes", "--log"}
     driver_args, i = [], 0

@@ -124,6 +124,26 @@ INNER_FIELDS = {"method": "none", "arch": "rnn", "epochs": 1, "n_minibatches": 1
                 "reset_optimizer_each_block": False, "given_arena_id": False}
 #: The training kind of a meta-training and the model family of its tests.
 FAMILY = "meta"
+#: A meta-training fails (FloatingPointError) after this many updates in a
+#: row with every row set aside. Such an update takes no outer step, so the
+#: next one starts from the same weights: three in a row are 48 rows (two
+#: lifetimes of 8 per update) set aside at one start, which happens with
+#: probability under 5% for any start whose rows survive 6% of the time or
+#: more, and costs at most three updates (about 26 min at 10 arenas on an
+#: A100) of a 5.5 h link. Job 31692935 went on from u20 to u25 with no step.
+DEAD_UPDATES = 3
+#: train_navigate's flags for the supervised update, which a meta-training
+#: replaces: it takes one outer step per update and fits no value head, so
+#: these would do nothing, and a run that gives one is refused.
+SUPERVISED_FLAGS = ("sup_epochs", "sup_value_targets", "sup_accum_chunks")
+#: The per-update record of a meta-training, in its save_dir (the store run
+#: directory's ckpts/), beside B16's lifetime_ppo.jsonl.
+RECORD_NAME = "meta.jsonl"
+#: The update's stats that are means over the surviving rows only (rows not
+#: set aside), with ``rows_kept`` of ``rows_total`` beside them.
+SURVIVOR_MEANS = ("outer_loss_surv", "outer_last_arena_surv", "outer_earlier_arenas_surv",
+                  "inner_loss_first_surv", "inner_loss_last_surv", "inner_steps_surv",
+                  "inner_grad_norm_surv")
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +242,12 @@ def problems(cfg, stages) -> list[str]:
         if float(getattr(cfg.hopfield, k, 0.0) or 0.0) != 0.0:
             out.append(f"hopfield.{k} {getattr(cfg.hopfield, k)}; the inner and outer "
                        "losses would not see it")
+    from hopfield_nav.config import TrainConfig
+    default = TrainConfig()
+    for k in SUPERVISED_FLAGS:
+        if getattr(cfg, k, getattr(default, k)) != getattr(default, k):
+            out.append(f"{k} {getattr(cfg, k)!r}; the meta-training replaces the "
+                       "supervised update (one outer step per update, no value head)")
     if getattr(cfg, "warm_start_only", None):
         out.append("--warm_start_only trains nothing")
     try:
@@ -231,10 +257,15 @@ def problems(cfg, stages) -> list[str]:
     return out
 
 
-def check(cfg, stages, fail) -> None:
+def check(cfg, stages, fail, typed=()) -> None:
     """``train_navigate``'s check of a meta-training (``--meta_inner_config``
-    set): every problem in one message."""
+    set): every problem in one message. ``typed``, the flags given on the
+    command line, refuses a supervised-update flag given at its default
+    value too."""
     bad = problems(cfg, stages)
+    bad += [f"--{k} was given; the meta-training replaces the supervised update, so "
+            "it would do nothing" for k in SUPERVISED_FLAGS
+            if k in typed and not any(b.startswith(f"{k} ") for b in bad)]
     if bad:
         fail("--meta_inner_config: this run cannot be meta-trained:\n  "
              + "\n  ".join(bad))
@@ -595,12 +626,16 @@ class MetaTrainer:
             self.alpha_opt = torch.optim.Adam(list(self.log_alpha.values()),
                                               lr=float(cfg.ppo.lr))
         self.records: list | None = None
+        # updates in a row with every row set aside (no outer step)
+        self.dead_updates = 0
+        self.dead_limit = DEAD_UPDATES
         self._reset()
 
     def _reset(self) -> None:
         self.acc = None
         self.alpha_acc = None
         self.rows = 0
+        self.rows_total = 0
         self.lifetimes = 0
         self.stats: dict[str, list] = {"outer": [], "outer_last": [], "outer_earlier": [],
                                        "inner_first": [], "inner_last": [],
@@ -779,6 +814,8 @@ class MetaTrainer:
         dev = next(iter(theta.values())).device
         dt = next(iter(theta.values())).dtype
         self.lifetimes += 1
+        rows_run = int(next(iter(theta.values())).shape[0])
+        self.rows_total += rows_run
         n_arenas = len(set(int(j) for j in order))
         dir_sum = opt.dir_sum
         if keep is not None and not bool(keep.all()):
@@ -790,7 +827,7 @@ class MetaTrainer:
             if not idx.numel():
                 empty = torch.zeros(0, dtype=torch.float64, device=dev)
                 return {"loss": empty, "loss_last": empty, "n_arenas": n_arenas,
-                        "dropped": 0}
+                        "dropped": 0, "rows_run": rows_run}
         w = self.arena_weights(trials, order).to(dev)
         last = max(int(j) for j in order)
         leaves = {n: t.detach().requires_grad_(True) for n, t in theta.items()}
@@ -850,7 +887,7 @@ class MetaTrainer:
                 self.alpha_acc[n] += ga.double().sum(0, keepdim=True)
         self.rows += int(fin.sum())
         return {"loss": loss, "loss_last": loss_last, "n_arenas": n_arenas,
-                "dropped": int((~fin).sum())}
+                "dropped": int((~fin).sum()), "rows_run": rows_run}
 
     def _note(self, steps: list, outer: dict, keep: torch.Tensor | None = None) -> None:
         """The lifetime's stats, over the rows in ``keep`` (``outer`` holds
@@ -882,17 +919,25 @@ class MetaTrainer:
             self.stats["inner_grad_norm"].extend(norms[act].tolist())
 
     def outer_step(self, optimizer) -> dict:
-        """One step of the starting weights on the mean over the update's rows
-        of their outer gradients; returns the update's losses for the log."""
+        """One step of the starting weights on the mean over the update's
+        surviving rows of their outer gradients; returns the update's stats
+        for the log. The losses, inner steps and grad norms are means over
+        the surviving rows (``SURVIVOR_MEANS``, named ``*_surv``), reported
+        beside ``rows_kept`` of ``rows_total``. An update with no surviving
+        row takes no step (``outer_skipped``) and counts in
+        ``dead_updates``, the updates in a row without a step, which
+        ``raise_if_dead`` reads."""
         if not self.lifetimes:
             raise RuntimeError("outer_step before any lifetime of this update")
         out = {}
-        if not self.rows:
+        skipped = not self.rows
+        if skipped:
             # every row of the update was set aside: no step
-            out["outer_skipped"] = 1.0
             gn = torch.zeros(())
+            self.dead_updates += 1
         else:
             gn = self._step_start(optimizer)
+            self.dead_updates = 0
         if self.per_weight and self.rows:
             la = [self.log_alpha[n] for n in ADAPTED]
             for n, t in zip(ADAPTED, la):
@@ -909,17 +954,44 @@ class MetaTrainer:
             return float(np.mean(xs)) if len(xs) else float("nan")
 
         s = self.stats
-        out = {"outer_loss": mean(s["outer"]), "outer_last_arena": mean(s["outer_last"]),
-               "outer_earlier_arenas": mean(s["outer_earlier"]),
-               "inner_loss_first": mean(s["inner_first"]),
-               "inner_loss_last": mean(s["inner_last"]),
-               "inner_steps": mean(s["inner_steps"]),
-               "inner_skipped": float(sum(s["inner_skipped"])),
-               "inner_grad_norm": mean(s["inner_grad_norm"]),
-               "grad_norm": float(gn), "rows": float(self.rows),
-               "rows_diverged": float(sum(s["rows_diverged"])), **out}
+        out = {"rows_total": float(self.rows_total), "rows_kept": float(self.rows),
+               "rows_diverged": float(sum(s["rows_diverged"])),
+               "outer_skipped": float(skipped), "dead_updates": float(self.dead_updates),
+               "outer_loss_surv": mean(s["outer"]),
+               "outer_last_arena_surv": mean(s["outer_last"]),
+               "outer_earlier_arenas_surv": mean(s["outer_earlier"]),
+               "inner_loss_first_surv": mean(s["inner_first"]),
+               "inner_loss_last_surv": mean(s["inner_last"]),
+               "inner_steps_surv": mean(s["inner_steps"]),
+               "inner_skipped_surv": float(sum(s["inner_skipped"])),
+               "inner_grad_norm_surv": mean(s["inner_grad_norm"]),
+               "grad_norm": float(gn), **out}
         self._reset()
         return out
+
+    def end_update(self, save_dir: str, *, update: int, cum_env_steps: int, env_steps: int,
+                   arenas: int, losses: dict) -> dict:
+        """``train_navigate``'s report of an update: the line (every
+        update), the record in ``<save_dir>/meta.jsonl``, and the extras the
+        heartbeat carries (``heartbeat``)."""
+        rec = record(update=update, cum_env_steps=cum_env_steps, env_steps=env_steps,
+                     arenas=arenas, losses=losses)
+        print(format_line(rec), flush=True)
+        append(save_dir, rec)
+        return heartbeat(rec)
+
+    def raise_if_dead(self) -> None:
+        """Fail the run (FloatingPointError, which the store records as the
+        run's failure) once ``dead_limit`` updates in a row took no outer
+        step. With no step the starting weights stay as they were, so every
+        later lifetime starts where these diverged."""
+        if self.dead_updates >= self.dead_limit:
+            raise FloatingPointError(
+                f"meta-training: every row of the last {self.dead_updates} updates was "
+                "set aside (its state, inner step or outer loss stopped being finite), "
+                "so no outer step was taken and the starting weights did not change; "
+                f"the run stops after {self.dead_limit} such updates in a row "
+                "(analysis/paper_memory/meta.py, DEAD_UPDATES)")
 
     def _step_start(self, optimizer) -> torch.Tensor:
         """One step of the starting weights on the mean of the update's row
@@ -939,8 +1011,10 @@ class MetaTrainer:
 
     def state_dict(self) -> dict:
         """What a checkpoint and the resume point keep: the inner learner's
-        record, and with per-weight lrs, log alpha and its optimizer."""
-        out = {"inner": dict(self.inner), "per_weight_lr": self.per_weight}
+        record, the updates in a row without an outer step, and with
+        per-weight lrs, log alpha and its optimizer."""
+        out = {"inner": dict(self.inner), "per_weight_lr": self.per_weight,
+               "dead_updates": int(self.dead_updates)}
         if self.per_weight:
             out["log_alpha"] = {n: t.detach().cpu() for n, t in self.log_alpha.items()}
             out["alpha_opt"] = self.alpha_opt.state_dict()
@@ -953,11 +1027,66 @@ class MetaTrainer:
         if bool(state.get("per_weight_lr")) != self.per_weight:
             raise ValueError("the saved meta-training and this run disagree on "
                              "--meta_per_weight_lr")
+        self.dead_updates = int(state.get("dead_updates", 0))
         if self.per_weight:
             with torch.no_grad():
                 for n, t in self.log_alpha.items():
                     t.copy_(state["log_alpha"][n].to(t.device))
             self.alpha_opt.load_state_dict(state["alpha_opt"])
+
+
+# ---------------------------------------------------------------------------
+# The per-update record
+# ---------------------------------------------------------------------------
+
+def record(*, update: int, cum_env_steps: int, env_steps: int, arenas: int,
+           losses: dict) -> dict:
+    """One update of a meta-training for ``<save_dir>/meta.jsonl``: the
+    update's counters, the arenas per lifetime, and ``outer_step``'s stats
+    (with the trainer's lr)."""
+    return {"update": int(update), "cum_env_steps": int(cum_env_steps),
+            "env_steps": int(env_steps), "n_arenas": int(arenas),
+            **{k: float(v) for k, v in losses.items()}}
+
+
+def format_line(rec: dict) -> str:
+    """The record on one line, printed every update: the surviving rows
+    first, then the means over them."""
+    kept, total = int(rec["rows_kept"]), int(rec["rows_total"])
+    if rec["outer_skipped"]:
+        step = "SKIPPED, no row left"
+        if rec["dead_updates"] > 1:
+            step += f" ({int(rec['dead_updates'])} updates in a row)"
+    else:
+        step = f"grad_norm={rec['grad_norm']:.3f}"
+    surv = " ".join(f"{k[:-len('_surv')]}={rec[k]:.3f}" for k in SURVIVOR_MEANS)
+    return (f"  u{rec['update']} meta: arenas={rec['n_arenas']} rows kept {kept} of {total} "
+            f"(set aside {int(rec['rows_diverged'])}) | outer step: {step} | means over "
+            f"the {kept} surviving rows: {surv}")
+
+
+def append(save_dir: str, rec: dict) -> str:
+    """Append ``rec`` as one JSON line to ``<save_dir>/meta.jsonl``."""
+    import json
+    import os
+
+    os.makedirs(save_dir, exist_ok=True)
+    path = os.path.join(save_dir, RECORD_NAME)
+    with open(path, "a") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    return path
+
+
+def heartbeat(rec: dict) -> dict:
+    """What a meta-training adds to its heartbeat (the store's
+    heartbeat.json, beside ``n_arenas``): the update's surviving rows and
+    rows set aside, whether its outer step was skipped, and how many updates
+    in a row were."""
+    return {"meta_rows_kept": int(rec["rows_kept"]),
+            "meta_rows_total": int(rec["rows_total"]),
+            "meta_rows_diverged": int(rec["rows_diverged"]),
+            "meta_outer_skipped": int(rec["outer_skipped"]),
+            "meta_dead_updates": int(rec["dead_updates"])}
 
 
 # ---------------------------------------------------------------------------
@@ -1205,10 +1334,11 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-__all__ = ["ADAPTED", "DEFAULT_INNER_CONFIG", "FAMILY", "MetaTrainer", "NOT_ADAPTED",
-           "RowAdam", "RowsAgent", "StackedPolicy", "b11_adapted", "check",
-           "compare_weights", "driver_args_for", "g1_rows", "inner_learner", "main",
-           "plan_fields", "problems", "row_batches"]
+__all__ = ["ADAPTED", "DEAD_UPDATES", "DEFAULT_INNER_CONFIG", "FAMILY", "MetaTrainer",
+           "NOT_ADAPTED", "RECORD_NAME", "RowAdam", "RowsAgent", "SUPERVISED_FLAGS",
+           "SURVIVOR_MEANS", "StackedPolicy", "append", "b11_adapted", "check",
+           "compare_weights", "driver_args_for", "format_line", "g1_rows", "heartbeat",
+           "inner_learner", "main", "plan_fields", "problems", "record", "row_batches"]
 
 if __name__ == "__main__":
     sys.exit(main())
