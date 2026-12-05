@@ -924,6 +924,174 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
 | `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
+Round 18 (branch `pm-B45-r18`, from b5b20a6). No contract change:
+contract.yaml, contract.py and the contract kinds are untouched, and the
+finish request and the heartbeat keep their fields. `request_finish` gains
+one refusal, the heartbeat one extra write per start, and train_navigate no
+longer reads a request at the last update of its schedule. Each change has
+a test that fails when the change is reverted (the list is at the end of
+this block). Every test, revert check and mutant ran in a Slurm job from a
+code snapshot (N9).
+
+- Should-fix 1: a request with no count acts at once, and round 17 also
+  recorded no count after the trainer had made progress, in two cases.
+  - (a) An unreadable heartbeat. `heartbeat_reached` swallowed OSError and
+    ValueError and returned None, so an ESTALE during pm finish (the
+    reviewer's P2) or a heartbeat that is not JSON (P2b) recorded no count,
+    and a takeover ended the run at update 1, valid. Now `request_finish`
+    reads the heartbeat itself (`_read_heartbeat`) and refuses, recording
+    nothing, when the file exists but cannot be read, is not JSON, is not a
+    JSON object, or holds a count field that is set and is not a count. The
+    error (StoreError), for B7's `pm finish`:
+    `{run_id}: {why}. A finish request holds the count the run has reached,
+    which the heartbeat says; nothing was recorded, try again`, where `why`
+    is one of `{path} could not be read ({exc!r})`, `{path} is not JSON
+    ({exc})`, `{path} is not a JSON object`, or `{path} holds {field}
+    {value!r}, which is not a count`. A missing heartbeat file still gives
+    a request with no count: a training that has started always wrote one,
+    unless every write failed, and then no count was ever shown.
+    `heartbeat_reached` itself stays lenient for other readers.
+  - (b) The first 120 s of a link. The start's forced write set the
+    throttle clock, so no update beat reached the file for 120 s (P8: after
+    20 updates the heartbeat still held None; T2 updates take about 13 s,
+    T4 about 57 s). Now `Heartbeat.beat` writes at once on the first beat
+    that brings a step count after a write without one, whatever the
+    throttle, and then waits the 120 s again. A start from update 0 writes
+    no count, so its first update's beat writes; a continuation's start
+    already carries its counters, so nothing changes for it. A failed write
+    counts as the write, so a failing disk is tried again 120 s later as
+    before. The other heartbeat writers (protocol, ictx_probe, the
+    launcher's worker, fake_driver) write a count in their first forced
+    write, so they write no more often than before.
+  - (c) The start's carry read. Round 17 read the heartbeat a second time,
+    after the move to running, and a failed read dropped the carry without
+    a word. Of the two options given, I chose to carry from the heartbeat
+    that `_busy()` reads for the claim check just before the move
+    (`_busy_heartbeat`). Why: one read then decides both the claim and the
+    carry, so the two cannot disagree, and `_busy` already counts any
+    error in its read as busy, so a start whose read fails is refused
+    (RunBusy) before the move and changes nothing. That gives the second
+    option's refusal with no second read that could fail on its own and
+    fail a training's start.
+  - So a request's None now means no heartbeat with a count has been
+    written yet: the attempt is at update 0. The `request_finish` and
+    `finish_requested` docstrings and the round 17 notes say so.
+  - Not changed, and conservative: a request made in the moment between a
+    start out of planned from update 0 and its first heartbeat write (the
+    reviewer's P1) reads the earlier attempt's heartbeat. The new attempt
+    then trains back to that count, or the request is left over if the run
+    ends first; it never finishes below what the person saw.
+- A hook object used for a second start (N2, P3). `TrainingHook.for_dir`
+  keeps one hook per run directory per process, and its heartbeat's
+  `latest` kept the earlier start's `update`, `env_steps` and
+  `attempt_*`. Every start now drops those (and `episode`) and resets the
+  hook's own counts, then applies its counters and the carry. It does this
+  at every start, not only out of planned: a takeover from update 0 has no
+  count of its own either. It also drops the cached finish request, which
+  set_status may have removed, so the next `finish_requested` reads the
+  file again.
+- Out-of-planned starts (N3). The start's comment, the `request_finish`
+  docstring and the round 17 notes now say that only a start from update 0
+  out of planned is a new attempt; a re-plan that keeps its resume point
+  continues, keeps the request and carries nothing (P4). The round 17 note
+  on a cap below the count gave the wrong reason; the config hash pins the
+  cap (P9).
+- N4: the round 17 note that an old request's manifest count "is at most
+  the live count" is corrected (after a failure, and after a fresh re-plan,
+  it is above it, and such a request now waits).
+- The schedule end before the request (N5). train_navigate checked only the
+  step target, the gate and the budget before the request, so a run whose
+  last update reached a request's count was recorded as finish_requested.
+  It now reads the request only before the last update
+  (`update < n_updates_total`), as fake_trainer checks the schedule end
+  first. The same holds between links: a continuation whose resume point is
+  at the last update (a link that died after its last update, inside
+  finish, say) acted on a request in its "already stopped" check; it now
+  checks `start_update < n_updates_total` first and ends schedule_end.
+  fake_trainer had the same gap and also never finished a continuation at
+  its last update; it now ends one schedule_end before it reads a request.
+  The goldens are unchanged (results below).
+- N6: `heartbeat_reached`'s docstring says the heartbeat's own count is
+  never ahead of the live one, and the carried count can be ahead of the
+  current link's by design.
+- Test gaps (N7). The reviewer's kill tests k1 to k4 are now tests in
+  test_store.py (`test_three_takeovers_keep_the_first_links_count`,
+  `test_a_count_that_is_not_a_count_is_no_request`,
+  `test_an_unreadable_request_beside_a_finish_record_is_a_problem_once`,
+  `test_a_counted_request_waits_while_the_hooks_count_is_unknown`); k2
+  tests 5000.5 instead of 5000.0 (N8). Two new slow tests drive the real
+  train_navigate with a counted request. In
+  `test_a_counted_request_ends_a_takeover_at_the_update_whose_beat_reaches_it`
+  the first link writes its first count at once and is SIGKILLed, a
+  request holds update 1, and the takeover ends at update 1, which needs
+  the beat before the check in the same update (with the check first it
+  would end at update 2). In
+  `test_a_run_at_its_schedules_end_ends_on_its_own_with_a_request_on_file`
+  a continuation waits for the count at update 2 and ends at its schedule
+  end at update 3 with no finish (N5). Its count is set by hand to the
+  steps at update 3, since a real heartbeat shows a later count only 120 s
+  after its first counted write.
+- Whole float counts (N8). `_count` reads a float with no fractional part
+  as its int, so `finish_request` takes 5000.0 again (round 16 did) and
+  returns 5000; bools, negatives, fractional values, infinities and text
+  are still no count. `request_finish` writes ints.
+- N3 interim: not built. `set_stopped` is in launcher.py, which B4/B5 may
+  not edit, and a store-side re-read in set_status would change every stop
+  path, the hook's `fail` included, which needs the coordinator's word
+  first. The N3 design note now has the reviewer's caveat on POSIX fcntl
+  locks.
+- Tests. New in `tests/test_store.py`:
+  `test_a_request_is_refused_while_the_heartbeat_cannot_be_read` (ESTALE,
+  not JSON, a list, a negative count),
+  `test_a_run_with_no_heartbeat_file_gets_a_request_with_no_count`,
+  `test_the_first_beat_with_a_count_writes_at_once`,
+  `test_a_request_in_a_fresh_links_first_two_minutes_holds_its_count`,
+  `test_a_takeover_carries_the_count_from_the_heartbeat_its_claim_check_read`,
+  `test_a_hook_used_again_for_a_new_attempt_starts_with_no_counts`,
+  `test_a_count_written_as_a_whole_float_reads_as_its_int`, and the four
+  adopted kill tests above. New slow tests in `tests/test_pm_run_dir.py`:
+  the two above and
+  `test_a_continuation_at_its_schedules_end_ends_on_its_own_with_a_request_on_file`.
+- Revert checks, in job 31696543 (script
+  `/orcd/scratch/orcd/003/jackking/b45r18/r18_mutants.py`, which applies
+  each change to a job-local copy of the snapshot and runs all of
+  test_store.py, plus the three new slow tests for the train_navigate
+  changes; the unmutated baseline passed, 262 and 3). Each revert, applied
+  alone, fails its tests (9 of 9):
+  - R1 `request_finish` reading the heartbeat leniently (should-fix 1a): 4
+    failed.
+  - R2 no write at the first count (1b): 3 failed in test_store, 2 of the 3
+    slow tests failed.
+  - R3 the carry from a second read after the move (1c): 1 failed.
+  - R4 the hook's counts kept at a start (N2): 1 failed.
+  - R5 the cached request kept at a start (N2): 1 failed.
+  - R6 the request read at the last update (N5): 1 slow test failed.
+  - R7 a whole float read as no count (N8): 1 failed.
+  - R8 a whole float returned as a float (N8): 1 failed.
+  - R9 the request read at a resume point at the last update (N5): 1 slow
+    test failed.
+  The same job ran the five round 17 mutants that outlived the round 17
+  tests (N7): M4 (negative count), M5 (bool count), M8 (duplicate
+  warning), M9 (acting while the hook's count is unknown) and M17 (the
+  count lost at a second takeover) are all killed now, M17 by
+  `test_three_takeovers_keep_the_first_links_count`. Job 31696544 ran the
+  reviewer's other 19 round 17 mutants (B1 to B6, M1 to M3, M6, M7, M10 to
+  M16, M18), rewritten where round 18 moved their lines, on the round 18
+  code: 19 of 19 killed by test_store.py, baseline 262 passed.
+- Suite results, from snapshot `pm-B45-r18-b` (code 51e11e8: b5b20a6 with
+  round 18 on top). The fast suite in job 31696541: 1,463 passed, 0
+  failed, 7 skipped, 1 xfailed. The paper_memory slow tests on CPU in job
+  31697834: 75 passed, 6 skipped (tests that need a GPU or the real
+  scaffold skip on CPU), the three new ones included. The goldens and
+  test_continue wait for an A100 (jobs 31698561 and 31696542; the second
+  also runs the slow set on the GPU).
+- Proposed §0.4 row: "12-04 | a finish request needs a readable heartbeat
+  (pm finish refuses and records nothing when heartbeat.json is there but
+  unreadable), the hook writes a link's first counted heartbeat at once,
+  and a run at the end of its schedule ends on its own with a request on
+  file (B4/B5 round 18) | a request in a link's first 120 s or during an
+  NFS error recorded no count and could end a takeover at update 1 | none".
+
 Round 17 (branch `pm-B45-r17`, from 07b8495, rebased onto
 worktree-pm-wave1). No contract change: contract.yaml, contract.py and the
 contract kinds are untouched. The finish request gains two fields
@@ -946,14 +1114,19 @@ when the change is reverted (the list is at the end of this block).
     (`store.heartbeat_reached`): `update_at_request`,
     `env_steps_at_request`, and `heartbeat_at_request` (the heartbeat's
     time, job and state, so a reader can judge how fresh the count was).
-    The count is None when the heartbeat holds none, which happens only
-    before a link's first counted write; the trainer is then at update 0.
-    The manifest is not a fallback: after a fresh start it still holds the
-    earlier attempt's count. How fresh and how reliable the heartbeat is:
-    the hook writes it at its start and then at most every `every_s` (120
-    s), from the update loop or from its thread, so while the trainer lives
-    the count is at most 120 s behind the live one and never ahead of it;
-    after the trainer dies the file keeps its last count. Each write is a
+    The count is None when no heartbeat with a count has been written yet.
+    (Corrected in round 18: in round 17 that was not only at update 0. The
+    start's write set the throttle clock, so no update reached the file for
+    120 s, and an unreadable heartbeat also read as None. Round 18
+    should-fix 1 closes both, so None now means update 0.) The manifest is
+    not a fallback: after a fresh start it still holds the earlier attempt's
+    count. How fresh and how reliable the heartbeat is: the hook writes it
+    at its start, at once at the first counted beat (since round 18), and
+    then at most every `every_s` (120 s), from the update loop or from its
+    thread, so while the trainer lives the heartbeat's own count is at most
+    120 s behind the live one and never ahead of it. The carried count
+    (next item) can be ahead of the current link's count by design (round 18
+    N6). After the trainer dies the file keeps its last count. Each write is a
     rename, so the file is never half written. The heartbeat is the only
     live count the store keeps of a running training (the manifest has
     none), so its count is the progress a person can have seen.
@@ -965,7 +1138,10 @@ when the change is reverted (the list is at the end of this block).
     start that is not out of planned: a continuation, a resume, or a
     takeover from update 0. `heartbeat_reached` takes whichever of the
     heartbeat's own counts and the carried ones has more steps. A start out
-    of planned is a new attempt and carries nothing.
+    of planned carries nothing. (Corrected in round 18 N3: "a start out of
+    planned is a new attempt" holds only from update 0. A re-plan that keeps
+    its resume point continues out of planned: it keeps the request, carries
+    nothing, and trains back from its own counters, the reviewer's P4.)
   - The hook acts on a request only once its own count (the last `beat`, or
     the counters `start` got from the resume point) reaches
     `env_steps_at_request`; until then `finish_requested` returns None and
@@ -980,16 +1156,28 @@ when the change is reverted (the list is at the end of this block).
     the end of its schedule) ends with that reason, records no finish, and
     the validator warns that the request is left over (round 16 item 3).
     That covers a takeover whose schedule ends before it is back at the
-    count. A run whose cap is below the count after a re-plan cannot
-    happen: a re-plan's start from update 0 removes the request. The
-    trainer checks the cap, the gate and the budget before the request at
-    each boundary, so the run's own reason wins when both are due.
+    count. A re-plan cannot put the cap below the count: the config hash
+    pins the cap, and plan_run refuses a re-plan with another config under
+    the same id (the reviewer's P9: a re-plan with a lower
+    stop_at_env_steps is refused). (Corrected in round 18 N3: round 17 gave
+    the reason as "a re-plan's start from update 0 removes the request",
+    which misses a re-plan that keeps its resume point.) The trainer checks
+    the cap, the gate and the budget before the request at each boundary,
+    and since round 18 (N5) the end of its schedule too, so the run's own
+    reason wins when both are due.
   - `finish_request` refuses an `env_steps_at_request` that is not a
     non-negative integer (the hook then treats the file as no request and
     records it, round 16 item 5). A request from round 15 or 16 code holds
-    the manifest's count, which is at most the live count, so it acts at
-    the next boundary as it did. The four live trainings run 9ff3b74, whose
-    links never read a request, so none of this reaches them.
+    the manifest's count at the run's last status move. (Corrected in round
+    18 N4: round 17 said that count is at most the live count. It is not.
+    After a failure the manifest holds the failed link's count, above a
+    resume point below it; after a fresh re-plan it holds the earlier
+    attempt's count, 4000 in
+    `test_a_request_made_while_a_takeover_trains_back_holds_the_attempts_count`.
+    Such a request now waits until the run is back at that count, or is
+    left over if the run ends on its own first.) The four live trainings
+    run 9ff3b74, whose links never read a request, so none of this reaches
+    them.
   - The validator warns when a finish record has fewer environment steps
     than its request's `env_steps_at_request` ("it finished below the
     progress the person saw").
@@ -1033,10 +1221,14 @@ when the change is reverted (the list is at the end of this block).
     test that.
   - The four live trainings (9ff3b74) would not take the lock, so pm stop
     against them stays exposed whatever is built now.
+  - POSIX fcntl locks drop when the process closes any descriptor on the
+    lock file, so the design must keep one descriptor open and never open
+    that file elsewhere (the reviewer's caveat, added in round 18).
   The design for a later round: `store._manifest_lock(d)`, a context
   manager that opens `paths.root()/locks/<run_id>.lock` (making the
-  directory), takes `fcntl.lockf(LOCK_EX)` once per process with a depth
-  count and a `threading.RLock`, and releases it at the outermost exit.
+  directory) once per process and keeps that descriptor open, takes
+  `fcntl.lockf(LOCK_EX)` with a depth count and a `threading.RLock`, and
+  releases it at the outermost exit.
   set_status, record_checkpoint, record_derived, record_code, refuse_start,
   relabel_stopped, `_unreadable_request`, the validator's verdict and the
   reinstall's re-stamp take it around their read and their write. The wait
