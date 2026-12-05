@@ -1180,6 +1180,7 @@ def test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it(tmp_path, capsy
 
     t, _ = launcher.load_tranche(TRANCHE)
     text = launcher.tranche_hold(t, TRANCHE)
+    assert text is not None, "the committed T3 tranche has no hold"
     assert text.startswith("T3's method waits for Jack's decision. Without xi the "
                            "meta-training diverges")
     for words in ("2026-12-04 daily note", "under Waiting on Jack", "job 31692935",
