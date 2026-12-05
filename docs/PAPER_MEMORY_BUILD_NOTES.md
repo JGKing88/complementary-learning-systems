@@ -912,6 +912,344 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | 12-04 | both protocol drivers end a planned run parent_changed right after the plan, before the model load, the ξ load and the scaffold check | a parent run again with another scaffold would otherwise end its downstream runs refused, left planned on a stale sha256 | a few lines per driver |
 | 12-04 | `protocol` and `store` keep public names (`git_code`, `sigterm_handler`, `stop`, `play`, `Killed`, `flatten`) that call the private ones | other drivers then need no private attribute access, and tests that patch the private names keep working | none |
 
+**B17: the meta-learned in-weights agents (T3).** `meta.py`, `meta_jobs.py`,
+`tranches/T3-meta-train.yaml`, `tests/test_b17_meta.py`. Branch
+`pm-B17-meta`, cut from 5b141d7.
+
+- How a meta-training runs. `--meta_inner_config <grid id>` makes
+  train_navigate's lifetime stage a meta-training: `MetaTrainer.run_lifetime`
+  replaces `lifetime.run_lifetime`, nothing is packed for PPO, and
+  `MetaTrainer.outer_step(optimizer)` replaces `sup_update`. Without the flag
+  train_navigate runs as before and imports nothing from `meta.py`.
+  `_check_b17` refuses a config the inner loop cannot run and lists every
+  problem in one message (`meta.problems`): another network (a GRU, two
+  layers, tanh, a memory, an auxiliary head, a frozen spread), more than one
+  stage, a stage without sup=1 or k, β other than 0, a teacher other than
+  goal, an order other than stream, a loss term the inner and outer losses
+  would not see (observation dropout, EWC, prior KL, synthetic rehearsal,
+  place or heading dropout), `--warm_start_only`, an unknown grid id, and
+  `--meta_per_weight_lr` without `--meta_inner_config`.
+- The lifetime is T4's: arenas in stream order, k = 10 trials in each new
+  arena, then one trial in each earlier arena, trials capped at 200 steps,
+  and the curriculum gate from 2 arenas to 10. Two things differ. The state
+  resets at the start of every trial. Each of the 8 rows (`--batch_envs 8`)
+  has its own copy of the weights. An update runs two lifetimes
+  (`--envs_per_world 20` at `envs=10`), one after the other.
+- The inner step is B11's naive cloning learner with B10 grid v2's R_none
+  (lr 1.25e-4, method none, no reset at block boundaries, no arena id). The
+  loss is the masked mean over the trial's labelled steps of -(log
+  p(heading) + 0.2 log p(speed)). The row's gradient is clipped to norm 1.0,
+  and Adam with torch's defaults takes one step. Its moments start with the
+  lifetime and carry across arenas. A trial with no labelled step takes no
+  step and does not advance Adam's count, as `CloneLearner.learn` skips such
+  an episode. Trials of the pass take no step. The store and value heads get
+  no gradient. `inner_learner(id)` refuses a grid entry that is not one plain
+  cloning step: another method, a block reset or a given arena id.
+- One forward pass runs every row. The plan's tool was `functional_call`
+  with `vmap`, but vmap has no batching rule for `aten::rnn_relu`. So
+  `StackedPolicy` writes the one-layer ReLU RNN as `baddbmm` over stacked
+  weights of shape (rows, ...), and runs the polar head's own `forward` on a
+  stand-in module that holds the stacked head weights. A test checks it
+  against `NavAgent.forward` row by row, without and with ξ.
+- A finished row's state stays fixed. The collector stops a row at its goal
+  (`freeze_done_state=True`) and pads the rest of its trial. The first G2
+  job (31680279, snapshot 6fe2013) failed with a NaN at a fresh width-1024
+  start: the trunk kept stepping the ReLU state on the padding, the state
+  grew without bound, and 0 × inf in the masked loss gave NaN. The trunk now
+  keeps a row's state after its last alive step, as the collector does. The
+  padding test fails without it (mutant 30).
+- A row that diverges is set aside. The second G2 job (31685007, snapshot
+  b23bbb0) still failed with a NaN at 10 arenas from a fresh start, now in
+  the collector. A diagnostic job (31686668, `nan_probe.py` in B17's
+  scratch scripts, tuning set 9001, 8 rows, 10 arenas) found the cause in
+  the learner itself: from a fresh width-1024 start without ξ, plain steps
+  raise the recurrent matrix's largest singular value from 1.15 to 1.95 by
+  step 41 in the fastest row, and from step 35 the ReLU state of three rows
+  reaches 1e4 to 1e15 within a trial and then overflows. With ξ the fresh
+  start survives 100 steps (state up to 8e5, recovered); from T2's s32M
+  checkpoint every row stays below 15 for 100 steps (singular value 7.4,
+  steady). B11's learner would diverge the same way from such a start. So
+  `RowsAgent` now checks every collector step: a row whose features, move
+  distribution or store logits are not finite is set aside, and so is a
+  row whose inner step gives weights that are not finite, or whose outer
+  loss or gradient is not finite. A row set aside holds the lifetime's
+  starting weights, acts from zero features (the heads' biases) for the
+  rest of the lifetime, takes no more steps, and is left out of the outer
+  gradient and the update's mean. Every computation is separate per row,
+  so the other rows are unchanged; a test checks that they still end
+  where B11's learner does. The log line counts `rows_diverged`, and an
+  update whose rows were all set aside takes no step (`outer_skipped`).
+  The rule keeps a run alive and visible; it does not make a fresh start
+  stable (G2 below).
+- The outer loss. At the end of the lifetime, each row's cloning loss on
+  every arena is taken at the row's adapted weights, on the trials the
+  lifetime recorded (the new-arena trials and the pass). Per arena it is the
+  masked mean NLL over the labelled steps of all its trials. The loss is the
+  mean over the arenas that have labels, so the oldest arena weighs as much
+  as the newest. The update is first-order: the gradient at the adapted
+  weights stands in for the gradient at the start. The update averages the
+  gradients of its 16 rows and takes one step of the trainer's own Adam at
+  `--lr` 3e-4, clipped at `ppo.max_grad_norm` 1.0. The outer forward runs in
+  chunks of 32 trials to bound memory, and the gradient does not depend on
+  the chunk size (tested at 32 and 2).
+- Per-weight learning rates (`--meta_per_weight_lr`, off). Each adapted
+  weight gets its own inner lr α = exp(log α), shared by the rows and
+  starting at the inner learner's lr. The inner step is α times Adam's
+  direction. The first-order gradient of log α is -α g (the sum of the row's
+  Adam directions), and its own Adam at `--lr` steps it. B11's learner has
+  one lr, so the protocol driver refuses such a parent.
+- Checkpoints and continuation. Checkpoints and resume points carry `meta`:
+  the inner learner's record and, with per-weight lrs, log α and its
+  optimizer. A continuation refuses another inner learner or per-weight
+  setting. Step targets, resume points, heartbeats (n_arenas comes from the
+  gate) and a person's `pm finish` are train_navigate's own; the slow tests
+  run each through a meta-training.
+- Testing a meta-trained start. The `meta` driver
+  (`launcher.DRIVERS["meta"]`, `DEFAULT_DRIVER["meta"]`) is B11's `iw_run`
+  with two more checks in `plan_fields` and `main`. The parent must be a
+  meta-training of this module without per-weight lrs. A naive test runs
+  the parent's own inner learner, and a naive test without `--grid-config`
+  gets it. Run ids are
+  `T3-meta-<method>-pre-<arm>-s<seed>@<ckpt>--<n>x<schedule>--p<seed>`,
+  contract kind meta-protocol. A test with another method
+  (`T3-meta-ewc-pre-...`) passes its driver arguments to B11's `iw_run`
+  unchanged, so B11's learner runs that method with the configuration the
+  tranche gives (`--grid-config C_ewc_lam100`, say), as in an iw test.
+  B11's adapter accepts the family:
+  `inweights_adapter.FAMILIES = ("iw", "meta")`, and the plan's contract
+  kind is `<family>-protocol`. The contract's meta-protocol and meta-train
+  kinds do not pin `meta_inner_config` or `meta_per_weight_lr`, so the
+  driver checks both.
+- The tranche. `T3-meta-train.yaml` holds T3's four trainings (no ξ and ξ,
+  seeds 42 and 43), contract kind meta-train, profile train-ictx, written by
+  `make_tranche.py` from T2's pretraining flags with T4's lifetimes in place
+  of B9's one-trial lifetimes. Not launched. A test expands it, builds each
+  run's command through the launcher and runs it through train_navigate's
+  checks.
+
+**B17: gate G1** (runbook §4.3: a 2-arena lifetime ends at the weights B11's
+learner reaches). `meta.g1_rows` cuts each row's new-arena trials from the
+lifetime record to the row's alive steps, as B11's adapter builds its
+batches. It runs B11's `CloneLearner` on them in trial order from the row's
+starting weights and compares the adapted weights. The gate is the inner
+loop replayed in float64 against B11's learner in float64 on the same
+batches. The live float32 run is compared with B11's learner in float32,
+and the yardstick for that is B11's learner in float32 against itself in
+float64.
+
+- The tolerance. In float64 the two learners differ only in the order of
+  their sums, about 1e-16 of a value. Twenty Adam steps of at most one lr
+  each turn that into about 1e-11 of a step. The gate is 1e-6 of a step,
+  which leaves that margin and still catches a real difference: the G1
+  test fails with speed weight 1 (mutant 10). A sum instead of a mean does
+  not move the weights at all here, because every row's gradient norm is
+  above the clip and Adam ignores scale; the loss test catches it (mutant
+  9). Float32 gets no fixed number. Adam divides a
+  gradient entry by its running size, so a rounding difference in a tiny
+  entry becomes a difference of up to a whole step, and 200-step recurrent
+  trials at width 1024 compound float32 rounding in the gradient. The fair
+  comparison is how far rounding moves B11's own learner.
+- CPU, width 16 (the tests): replay 2.2e-13 of a step, live float32 1.2e-4,
+  every row moved at least 5.8 steps. Through B11's whole adapter
+  (`InWeightsAdapter` with `CloneLearner`, replaying the lifetime's episodes
+  with B11's `_ReplayRng`): 1.2e-4 of a step.
+- Width 1024 (job 31689699, snapshot pm-build-B17-6e9dd7f, A100 80GB and
+  the job's CPU, tuning set 9001 of stream 42, 8 rows, 21 trials, 19 or 20
+  inner steps per row, `smoke/pm_build/B17/g1_*_31689699.json`). Each
+  number is the largest difference over all entries and rows, in steps
+  (one step = the lr, 1.25e-4). The share of entries and the relative L2
+  difference describe the float32 run against B11 in float32.
+
+| start, arm, device | float64 replay vs B11 | float32 run vs B11 in float32 | yardstick: B11 float32 vs float64 | entries over 1% of a step (run) | relative L2 (run) | least movement of a row | lifetime |
+|---|---|---|---|---|---|---|---|
+| T2 s32M, noxi, A100 | 9.7e-11 | 1.37 | 1.68 | 2.2% | 0.25% | 17.2 | 30 s |
+| T2 s32M, xi, A100 | 9.0e-11 | 6.61 | 5.21 | 53% | 2.8% | 15.7 | 30 s |
+| fresh, noxi, A100 | 2.2e-11 | 0.0138 | 0.0111 | 8.9e-05% | 0.00028% | 19.4 | 30 s |
+| fresh, xi, A100 | 2.5e-11 | 0.2 | 0.0239 | 0.061% | 0.013% | 17.9 | 30 s |
+| T2 s32M, noxi, CPU | 8.6e-11 | 0.0828 | 0.979 | 0.011% | 0.0078% | 17.4 | 63 s |
+| T2 s32M, xi, CPU | 8.8e-11 | 3.49 | 5.04 | 10% | 0.93% | 16.7 | 76 s |
+
+  The float64 gate holds everywhere, at 2e-11 to 1e-10 of a step. In float32
+  the run's difference from B11 is the size of the yardstick in five of
+  the six cases. With ξ from a fresh start it is 0.2 of a step against a
+  yardstick of 0.024, still in 0.06% of the entries. The snapshot before
+  the set-aside rule (b23bbb0, job 31684999) gave the same numbers to the
+  last digit, and no row was set aside in any of these lifetimes.
+
+**B17: G2** (timing and memory of one update at 10 arenas and 16 rows, job
+31689696, A100 80GB, snapshot pm-build-B17-6e9dd7f, the tranche's own
+flags through `meta_jobs g2-args`: `--lifetime_gate_start 10`, 3 updates
+from a fresh start, a scratch save directory, outside the store; logs
+`smoke/pm_build/B17/g2_{noxi,xi}_31689696.log`).
+
+| arm | seconds per update (u1, u2, u3) | environment steps per update | steps per second | GPU peak, allocated and reserved | rows set aside of 16 |
+|---|---|---|---|---|---|
+| no ξ | 515, 499, 469 | 402k, 409k, 406k | 780 to 870 | 1.5 GB, 1.8 GB | 3, 8, 10 |
+| ξ | 461, 441, 447 | 377k, 330k, 338k | 750 to 820 | 5.9 GB, 6.6 GB | 0, 0, 0 |
+
+- Nearly all of an update is the two lifetimes (collection, 100 inner
+  steps per row and the outer gradient); the outer step takes 0.1 s. Most
+  trials of a fresh start run to the 200-step cap, so these updates are
+  close to the longest a 10-arena update can take. A whole job of 3
+  updates took 1616 s (no ξ) and 1430 s (ξ), the scaffold build included.
+- The longest update, 8.6 min, is under train-ictx's update_min of 13.3
+  min, so that profile's exit floor (32 min) holds two updates and the
+  save. The tranche keeps train-ictx.
+- At 2 arenas (job 31692935, the tranche's own gate start, no ξ, 40
+  updates from a fresh start) an update takes 50 to 60 s for about 60k
+  steps, about 1030 steps per second, GPU peak 1.0 GB. The outer loss
+  fell from 3.4 to 1.8 over 19 updates. No row was set aside until update
+  14; then 1, 0, 0, 0, 2 and 4 rows, and from update 20 on all 16 rows on
+  their first trial. The start itself had become unstable, and with no
+  row left no outer step could change it, so every later update was
+  wasted (cancelled at update 25). So the tranche as written (fresh start,
+  outer Adam at 3e-4) should not be launched until item 1 for Jack is
+  settled. Three 40-update diagnostics at 2 arenas, without ξ, were
+  still queued at hand-back (`jobs/g2x.sh`, logs
+  `smoke/pm_build/B17/g2x_<tag>_noxi_<job>.log`): outer lr 1e-4 (job
+  31696120), outer lr 3e-5 (job 31696122), and a start from T2's s32M
+  checkpoint with `--load_checkpoint` at 3e-4 (job 31696123).
+- Budget. At 750 to 1030 steps per second, 160M steps take 43 to 59 h per
+  training on one A100, so T3's four trainings take about 170 to 240 GPU
+  h, inside §10's 200 to 500 for T3 with room for its 128 tests. Memory
+  limits nothing: at most 6.6 GB of 80 is reserved.
+
+**B17: G3's measurement** (`meta_jobs g3`). It runs the in-weights protocol
+on tuning sets 9001 and 9002 only (it refuses a test set before reading
+anything): 10 arenas, schedule 10 (10 store episodes, so 10 inner steps,
+per arena), naive with the inner learner. It runs once from a meta-trained
+checkpoint and once from a plain pretraining checkpoint, and pairs the
+block-end success on the current arena, and on the earlier arenas, over the
+20 (seed, arena) pairs. The smoke (job 31683681, snapshot 5900558, T2's
+s32M checkpoints as both sides, 3 arenas × 2 episodes) gives a paired
+difference of exactly 0 for both arms, and one run takes 6 to 7 s.
+
+**B17: files outside `meta.py`, `meta_jobs.py`, the tranche and the tests.**
+
+- `hopfield_nav/train_navigate.py`: the hooks above (`MetaTrainer` built
+  and resumed, the lifetime switch, no packing, `outer_step`, `meta` in
+  checkpoints, resume points and `navigate_final.pt`, the return dict),
+  `_add_b17_args`, the CFG_FIELDS entries and `_check_b17`. The golden test
+  and test_continue passed on an A100 after the last change to this file
+  (job 31683679, snapshot 5900558: 29 passed).
+- `hopfield_nav/config.py`: `meta_inner_config: str = ""` and
+  `meta_per_weight_lr: bool = False`.
+- `hopfield_nav/tests/test_layering.py`: one DEFERRED_UPWARD_IMPORTS entry,
+  train_navigate's deferred import of `analysis.paper_memory.meta`.
+- `analysis/paper_memory/inweights_adapter.py`: `FAMILIES`, `learner_spec`
+  accepts both families, and `_plan` takes the contract kind and model from
+  the family.
+- `analysis/paper_memory/launcher.py`: the DRIVERS and DEFAULT_DRIVER lines
+  only.
+- `analysis/paper_memory/tests/test_launcher.py`: B14 round 2's case "no
+  protocol driver for model 'meta'" assumed meta had no default driver. It
+  is now its own test: meta expands to the meta driver, and with meta's
+  entry removed the refusal still fires.
+- This file: the modules and flags rows and these sections.
+
+**B17: tests.** `tests/test_b17_meta.py` has 46 fast tests and 5 slow ones
+(the slow ones run tiny CPU meta-trainings through train_navigate:
+checkpoints and step targets, a link continuation and a per-weight-lr
+continuation bit for bit, refusals, and a person's finish with the
+heartbeat's n_arenas). No B17 test calls `monkeypatch.undo()`, and every
+run exported PM_ROOT and CLS_RUNS to scratch.
+
+- Fast suite from the checkout at 6e9dd7f (job 31689766, `pytest
+  analysis/paper_memory/tests -m "not slow"`): 1456 passed, 5 skipped (4
+  need a GPU, 1 needs Agent-HaSH's run.json), 0 failed. The same suite from
+  snapshot b23bbb0 (job 31685064) had one failure, B14 round 2's launcher
+  case that assumed meta had no driver, now its own test.
+- Slow and GPU tests from snapshot pm-build-B17-6e9dd7f (job 31689708,
+  A100, `-m slow`): 80 passed, 3 skipped (two need Agent-HaSH's
+  checkpoints, one a xi parity store).
+- test_layering from the checkout: 4 failed, 29 passed, the 4 known
+  failures, none in paper_memory or train_navigate.
+- The golden test and test_continue: 29 passed on an A100 (job 31683679,
+  snapshot 5900558), after the last change to train_navigate.py and
+  config.py.
+- The merge into origin/worktree-pm-wave1 at 5662199 (four B4/B5 round 16
+  commits after this branch's base): `git merge-tree` reports no conflict,
+  and its tree (767a7bc, unpacked to scratch) passed the fast suite with
+  1486 passed, 6 skipped, 0 failed (job 31691938).
+- Mutation check (`smoke/pm_build/B17/tools/mutants.py`, on a copy of
+  snapshot 6e9dd7f, job 31689704): 39 mutants, 39 caught, and the tests
+  they name pass again on the restored tree. The mutants cover the stacked
+  forward (no hidden bias, tanh, ξ unscaled, a swapped head), the clip and
+  Adam (uncapped coefficient, no square root, every row counting a step,
+  eps ×100), the inner loss (sum for mean, speed weight 1), the inner loop
+  (steps on the pass, trials collected with the starting weights), the
+  outer loss and step (arenas not averaged, the gradient at the start, a
+  sum over rows, no clip), per-weight α (sign, directions, restore), the
+  checks (any teacher, a block reset, the driver's two refusals and its
+  default, the adapter's contract kind, train_navigate's refusal),
+  meta_jobs (G1 on a test set, G2's gate start), the padding freeze, the
+  set-aside rule (nine mutants), and a continuation that does not restore
+  the meta state. The first run (job 31683684, snapshot 5900558) missed
+  the sum-for-mean mutant, which Adam and the clip hide from the weights;
+  the loss test now reads the recorded loss and grad norm.
+
+**B17: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | T3's inner learner is B10 grid v2's R_none, B11's naive cloning learner: one step per new-arena trial at lr 1.25e-4, the row's gradient clipped at 1.0, Adam with torch's defaults and moments kept across arenas, no step on a pass trial or on a trial with no label | a naive test of a meta-trained start then runs the learner the start was meta-trained for (G1), and R_none is grid v2's naive reference | another `--meta_inner_config` in the tranche |
+| 12-04 | the outer step is one step of the trainer's Adam at 3e-4, clipped at 1.0, on the mean of the update's 16 row gradients | the plan names first-order meta-learning but no outer optimizer; these are T2's and T4's optimizer settings. Provisional: without ξ this start diverged after 19 updates at this lr (job 31692935, item 1 for Jack) | flag values in the tranche |
+| 12-04 | the 16 rows of an update run as two lifetimes of 8, one after the other, summed into one outer step, not as one batch of 16 | train_navigate runs one stream lifetime per 8-row block (`--envs_per_world 20` at `envs=10`), as T4 does, so the 16 rows see two lifetimes' arenas; one batch of 16 would put every row in the same arenas | a 16-row collector batch |
+| 12-04 | the outer loss is each arena's masked mean cloning NLL over the trials the lifetime recorded (the new-arena trials and the pass), at the adapted weights, then the mean over the arenas | each arena weighs the same, so forgetting the oldest counts as much as failing the newest; reusing the trials costs no extra episodes | a change in `outer_gradient` |
+| 12-04 | the meta-trainings start from a fresh initialisation, not from T2's pretraining | the plan meta-trains the starting weights; a start from T2's checkpoint would make T3 a fine-tuning of T2's selection, and meta-train has no parent link in the contract or the store. Provisional, as the row above | a parent link for meta-train (B7, B4/B5) and `--load_checkpoint` in the tranche |
+| 12-04 | per-weight inner lrs are off in all four trainings; when on, α is per adapted weight, shared by the rows, starts at the inner lr and is learned as log α by its own Adam at `--lr` | the plan: one flag, off in the first run | the flag |
+| 12-04 | the meta-training fits no value head, so a PPO test of a meta-trained start begins with an untrained critic, unlike T2's starts | the outer loss is the cloning loss; fitting the critic is a second loss the plan does not name | a value regression in the outer step |
+| 12-04 | "until flat" for T3: every training runs toward 160M; a person ends one with `pm finish` when G3's measurement at the step targets changes by under 0.02 across the last three targets (the plan's flattening rule, §5.2) | the trainer cannot run G3 itself (it needs a protocol run per tuning set); the step-target checkpoints are what G3 reads | none until the runs start |
+| 12-04 | G3 for T3: `meta_jobs g3` on tuning sets 9001 and 9002, 10 arenas, schedule 10, naive with the inner learner, the meta-trained checkpoint against T2's pretraining of the same arm and seed at the same step target (T2's final reported beside it); it beats the plain start when the paired mean difference in current-arena success over the 20 (seed, arena) pairs is above 0 by more than twice its standard error. Read at 32M, the last target within a quarter of the 160M budget; if it fails there, report before the runs pass 64M | the plan's G3 compares the two starts after the same 10 steps; equal steps make it a fair comparison, and 32M is "by a quarter of the budget" | none until the runs start |
+| 12-04 | run ids: trainings `T3-meta-pre-<arm>-s<seed>`, tests `T3-meta-<method>-pre-<arm>-s<seed>@<ckpt>--<n>x<schedule>--p<seed>`, contract kinds meta-train and meta-protocol, driver `meta` (DRIVERS and DEFAULT_DRIVER) | store.py names a parent after its family; the driver is B11's `iw_run` with the meta checks | renaming before launch |
+| 12-04 | the meta driver refuses a parent that meta-trained per-weight lrs, and a naive test that names another grid configuration than the parent's inner learner | B11's learner has one lr; plain steps at test are the inner learner's | a per-weight learner in B11 |
+| 12-04 | the contract's meta-train and meta-protocol kinds do not pin `meta_inner_config` or `meta_per_weight_lr`, so `meta.problems` and the driver check them | B7 owns the contract | a contract entry |
+| 12-04 | the stacked forward is the ReLU RNN written as `baddbmm` over stacked weights, not `torch.func.functional_call` with `vmap` | vmap has no batching rule for `aten::rnn_relu`; a test checks the stacked forward against `NavAgent.forward` row by row | none |
+| 12-04 | a finished row's state stays fixed over its padding, as the collector's `freeze_done_state` | without it the padding drove a fresh width-1024 start's ReLU state to infinity and the loss to NaN (job 31680279) | none |
+| 12-04 | a row whose collector step, inner step or outer loss is not finite is set aside for the rest of its lifetime: it holds the starting weights, acts from zero features, takes no step and is left out of the outer gradient and the update's mean; the log counts `rows_diverged`, and an update with no row left takes no step | plain steps from a fresh width-1024 start overflow the ReLU state after about 35 steps (job 31686668); without this one row's NaN ends the training, and B11's learner has no rule for it to copy | a few lines in `RowsAgent`, `inner_step` and `outer_gradient` |
+| 12-04 | G1 is gated in float64 at 1e-6 of a step, and the float32 run is reported against B11's own learner in float32 against float64 | in float64 only the order of sums differs; in float32 Adam turns rounding in tiny gradient entries into differences of up to a step, so the fair float32 comparison is rounding's effect on B11's learner itself | none |
+| 12-04 | T3's tranche uses profile train-ictx (5.5 h links, exit floor 32 min, resume point every 2 updates) | an update at 10 arenas and 16 rows takes at most 8.6 min on an A100 (job 31689696), under the profile's update_min of 13.3 min | a profile change in the tranche |
+
+**B17: for Jack.**
+
+1. The meta-training as written diverges. Without ξ, from a fresh
+   width-1024 start with the outer Adam at 3e-4, the start itself became
+   unstable after 19 updates at 2 arenas: from update 20 every row's ReLU
+   state overflowed on its first trial, so no outer step followed and the
+   run could never recover (job 31692935). At 10 arenas the rows set aside
+   rose 3, 8, 10 of 16 over three updates (job 31686668 found the
+   mechanism: plain steps grow the recurrent matrix until the state
+   overflows). With ξ no row was set aside in three 10-arena updates. A
+   row that diverges gives no gradient, so the outer step never sees the
+   cost of the growth. From T2's s32M checkpoint every row stayed stable
+   for 100 plain steps. The choices: a lower outer lr (a tranche flag), a
+   start from T2's pretraining (needs a parent link for meta-train in the
+   contract and the store, like the aided arm's decode pretraining), or a
+   penalty on the recurrent weights' growth (a new loss). The three
+   2-arena diagnostics listed under G2 (outer lr 1e-4 and 3e-5, and the
+   s32M start) test the first two; they had not started when B17 was
+   handed back, so read their logs for `rows_diverged` over 40 updates.
+   Do not launch the tranche before this is decided.
+2. The curriculum may stay at 2 arenas. The gate reads known_reached
+   (success on follow-up and pass trials) and moves at 0.9. In a
+   meta-training the state resets every trial, so that success comes only
+   from at most 9 plain steps at lr 1.25e-4. G2's fresh start read 0.22 at
+   10 arenas. If n_arenas in the heartbeats has not moved by the 16M
+   target, decide whether to lower the gate or fix the lifetime at 10
+   arenas (`--lifetime_gate_start 10`).
+3. Float32. On T2's s32M checkpoints the float32 inner loop and B11's
+   float32 learner differ by up to 1.4 steps (no ξ) and 6.6 steps (ξ) in
+   their largest entry, with a relative L2 difference of 0.25% and 2.8%.
+   That is the size of B11's own float32-against-float64 difference (1.7
+   and 5.2 steps). A protocol run's naive test therefore follows the
+   inner loop's trajectory only up to float32 rounding.
+4. A PPO test of a meta-trained start begins with an untrained critic
+   (the meta-training fits no value head), unlike T2's starts.
+5. A test with the best method names that method's grid configuration in
+   its tranche (`--grid-config`); the meta driver checks only naive tests.
+6. Cost. 160M steps take 43 to 59 h per training on one A100 (G2), so
+   the four trainings take about 170 to 240 GPU h of T3's 200 to 500.
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
