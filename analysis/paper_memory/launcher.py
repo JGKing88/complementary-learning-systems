@@ -144,15 +144,21 @@ of that link (``submit_link``'s ``own_cancel``, B7 round 18).
 A person's finish (B7 round 17, on B4/B5 round 15's store). ``pm finish RUN
 --reason TEXT`` ends a training early on purpose, complete, with its
 resume point and navigate_final.pt, so its checkpoints are tested
-(``finish_run``, ``store.request_finish``). The trainer reads the request
-at its next update boundary, or at the start of its next link. It is
-refused for the contract kinds that pin their stop, for a run whose code
-predates the request (``FINISH_SINCE``): a plain scancel of its live link
-is that run's way to end with testable step targets, and for a run with no
-resume point whose trainer has not started (``trainer_job``): its start
-from update 0 would remove the request. A finish is never
-a stop: no stop record, a ``finish_requested`` chain event, and the last
-link's outcome ``training_done`` with the finish.
+(``finish_run``, ``store.request_finish``). The request holds the most the
+run's current attempt had reached by its heartbeat
+(``env_steps_at_request``), and the trainer ends the run at the first update
+boundary at or past that count (B4/B5 round 17): a running trainer at its
+next one, a link that resumes at its start if its resume point is there
+already and otherwise after it trains back to the count. It is refused for
+the contract kinds that pin their stop, for a run whose code predates the
+counted request (``FINISH_SINCE``): a plain scancel of its live link is that
+run's way to end with testable step targets, and for a failed or killed run
+with no resume point: it runs again only after `pm plan --rerun`, and that
+start out of planned removes the request. A running training with no resume
+point keeps the request through a link that takes it over from update 0,
+which trains back to the request's count before it ends the run. A finish
+is never a stop: no stop record, a ``finish_requested`` chain event, and the
+last link's outcome ``training_done`` with the finish.
 
 Maintenance. ``fit_window`` shortens or holds any job whose limit would cross
 2026-12-15 00:00 to 21:00 (runbook §8.2); a held job carries ``--begin`` at
@@ -2290,22 +2296,27 @@ def sacct_state(job: str) -> str | None:
     return None
 
 
+LINK_STARTED = ("link_start", "trainer_start", "link_end")
+
+
 def last_link_unstarted(run_id: str) -> str | None:
-    """The job of the chain's last ``submitted`` event when no ``link_start``
-    or ``link_end`` of that job comes after it, whatever else does (a
-    ``finish_requested``, a ``scancel``, a ``stopped``); None when that link
-    started or the chain has no submit. It calls no Slurm command: whether
-    the job is still pending or ended is sacct's answer (``unstarted_link``).
-    This is the one rule for "the chain's last link never started": the
-    launcher's ``unstarted_link`` and the watchdog both use it (B7 round 18
-    S2; B8 round 6)."""
+    """The job of the chain's last ``submitted`` event when no event of that
+    job in LINK_STARTED (``link_start``, ``trainer_start``, ``link_end``)
+    comes after it, whatever else does (a ``finish_requested``, a
+    ``scancel``, a ``stopped``); None when that link started or the chain
+    has no submit. A ``trainer_start`` counts on its own, so a link whose
+    ``link_start`` line was torn (a node died mid-append; ``chain_events``
+    skips the line) still reads as started (B7 round 19 item 8). It calls no
+    Slurm command: whether the job is still pending or ended is sacct's
+    answer (``unstarted_link``). This is the one rule for "the chain's last
+    link never started": the launcher's ``unstarted_link`` and the watchdog
+    both use it (B7 round 18 S2; B8 round 6)."""
     ev = chain_events(run_id)
     sub = next((i for i in range(len(ev) - 1, -1, -1) if ev[i]["event"] == "submitted"), None)
     if sub is None or not ev[sub].get("job"):
         return None
     job = str(ev[sub]["job"])
-    if any(e["event"] in ("link_start", "link_end") and str(e.get("job")) == job
-           for e in ev[sub + 1:]):
+    if any(e["event"] in LINK_STARTED and str(e.get("job")) == job for e in ev[sub + 1:]):
         return None
     return job
 
@@ -2338,8 +2349,12 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
     checked: its link started. ``own_cancel``: a job the caller cancelled
     itself (the watchdog's scancel of a link that hung before its
     link_start). When the unstarted link is exactly that job, the link is
-    submitted, and its ``submitted`` event records ``own_cancel``; any other
-    unstarted job still refuses (B7 round 18 S1)."""
+    submitted, and its ``submitted`` event records ``own_cancel`` with
+    sacct's state; any other unstarted job still refuses (B7 round 18 S1).
+    When the refusal did not need it (sacct failed or timed out, so
+    ``unstarted_link`` says nothing), the event still records it, with state
+    None, so a reader can tell the submit followed the caller's own cancel
+    (B7 round 19 item 1)."""
     stop = None if dry_run else person_stop(run_id)
     if stop is not None:
         raise LaunchError(f"{run_id}: {_stopped_note(run_id, stop)}")
@@ -2366,10 +2381,16 @@ def submit_link(run_id: str, batch: Mapping, link: int, *, reason: str,
         out("  # job script:\n" + "\n".join("  # " + ln for ln in script.splitlines()))
         return None
     job = sbatch(args, script)
+    # B7 round 19 item 1: the event names the caller's own cancel whenever
+    # one is passed. State None: item 11 did not need it (sacct failed or
+    # timed out, the link started, or --resume or a chain submits).
+    own = None if own_cancel is None else (
+        {"job": passed[0], "state": passed[1]} if passed else
+        {"job": str(own_cancel), "state": None})
     chain_event(run_id, "submitted", job=job, link=link, batch=batch["batch"],
                 reason=reason, time_min=fit.time_min, window=fit.action,
                 begin=None if fit.begin is None else fit.begin.isoformat(), sbatch=args,
-                **({"own_cancel": {"job": passed[0], "state": passed[1]}} if passed else {}))
+                **({"own_cancel": own} if own else {}))
     out(f"submitted  {link_name(run_id)} job {job} (link {link}; {reason}; window "
         f"{fit.describe()})")
     return job
@@ -2876,7 +2897,16 @@ def lift_stop(run_id: str, why: str, *, moot: bool = False) -> dict | None:
     None if there was none or another reader lifted it first. The record
     moves by one rename, so of two readers that both read it (a worker and
     pm launch meeting the same moot stop), one moves it and the other finds
-    it already gone and writes nothing (B7 round 18 N5)."""
+    it already gone and writes nothing (B7 round 18 N5).
+
+    The rename lifts the stop; who lifted it, when and why are written into
+    the moved file after it. If that write fails, the stop stays lifted, the
+    chain of a training still gets its ``stop_lifted`` event (B8's watchdog
+    reads the chain, not the file), with ``metadata_missing`` naming the
+    error, the returned record carries the same key, and stderr says the
+    file lacks them (B7 round 19 item 2). An OSError before the rename
+    leaves the stop in place; one from the chain append after it propagates
+    (``moot_stop`` says the stop is lifted)."""
     stop = person_stop(run_id)
     if stop is None:
         return None
@@ -2888,11 +2918,21 @@ def lift_stop(run_id: str, why: str, *, moot: bool = False) -> dict | None:
         os.rename(stop_path(run_id), dest)
     except FileNotFoundError:
         return None                                          # already lifted
-    _write_json(dest, lifted)
+    missing = None
+    try:
+        _write_json(dest, lifted)
+    except OSError as exc:
+        missing = f"{type(exc).__name__}: {exc}"
+        lifted["lifted"]["metadata_missing"] = missing
+        print(f"pm: lifted the pm stop of {run_id} (moved to {dest}), but could not write "
+              f"who lifted it, when and why into that file ({missing}); "
+              + ("the chain's stop_lifted event records them" if stop.get("shape") ==
+                 "training" else "nothing else records them"), file=sys.stderr, flush=True)
     if stop.get("shape") == "training":
         chain_event(run_id, "stop_lifted", by=lifted["lifted"]["by"], why=why,
                     stopped_by=stop.get("by"), stopped_at=stop.get("time"),
-                    **({"moot": True} if moot else {}))
+                    **({"moot": True} if moot else {}),
+                    **({"metadata_missing": missing} if missing else {}))
     return lifted
 
 
@@ -2904,13 +2944,22 @@ def moot_stop(run_id: str, how: str) -> dict | None:
     Returns the lifted record, or None: there was none, another reader
     lifted it first (``lift_stop``; nothing printed), or it could not be
     moved (printed on stderr: a worker or link goes on, and the next reader
-    of the complete run tries again)."""
+    of the complete run tries again). A lift whose metadata write failed
+    returns the record with ``metadata_missing`` (``lift_stop`` prints it).
+    An OSError after the move (the chain append) is printed as a lift that
+    the chain does not record, never as "could not lift" (B7 round 19 item
+    2)."""
     try:
         return lift_stop(run_id, f"the run completed anyway ({how}), so the stop is moot",
                          moot=True)
     except OSError as exc:
-        print(f"pm queue: could not lift the moot stop of complete run {run_id}: "
-              f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        err = f"{type(exc).__name__}: {exc}"
+        if stop_path(run_id).exists():
+            print(f"pm queue: could not lift the moot stop of complete run {run_id}: {err}",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"pm queue: lifted the moot stop of complete run {run_id}, but its chain "
+                  f"has no stop_lifted event ({err})", file=sys.stderr, flush=True)
         return None
 
 
@@ -2966,12 +3015,21 @@ def end_stopped(run_id: str, stop: Mapping, *, sent: bool = False,
 
 # The first commits whose code reads a person's stop record (B7 round 16:
 # a link refuses to start or chain, submit_link refuses) and a person's
-# finish request (B4/B5 round 15 item 2: train_navigate ends at the next
-# update boundary, TrainingHook records the finish). A run's links run the
-# code it first ran (``run_link`` refuses another), so the run's recorded
-# commit says what its live and later links read (``code_has``).
+# finish request with its count (B4/B5 round 17 S1, 7b351b2: the request
+# holds env_steps_at_request, and TrainingHook acts on it only at that
+# count, so a takeover from update 0 trains back first). Round 15 and 16
+# code (from b024b0b) reads a request but ignores its count: a takeover
+# there ends the run at its first update, below what the person saw (the
+# round 17 review's probe), so pm finish refuses it too (B7 round 19). A
+# run's links run the code it first ran (``run_link`` refuses another), so
+# the run's recorded commit says what its live and later links read
+# (``code_has``).
 STOP_SINCE = "3c5645134a4a6687eee2c6319e110a5237125dd6"
-FINISH_SINCE = "b024b0b2e2b75d6c8f1a484db8997b20837558fa"
+FINISH_SINCE = "7b351b2fba353bda3fe7763cb1a25f3cf14adcf9"
+# The first commit whose code reads a finish request at all (B4/B5 round
+# 15 item 2): code from it to FINISH_SINCE acts on a request at once,
+# whatever its count. Only pm finish's refusal message uses it.
+FINISH_READ_SINCE = "b024b0b2e2b75d6c8f1a484db8997b20837558fa"
 # The trainers that read a finish request; any other entry trains on.
 FINISH_ENTRIES = frozenset({"hopfield_nav.train_navigate"})
 
@@ -3210,34 +3268,77 @@ def trainer_job(m: Mapping) -> str | None:
     return None
 
 
+def _link_jobs(jobs: Sequence[str]) -> str:
+    """"link job 7", or "link jobs 7 and 8" when there are more (B7 round 19
+    item 3: pm finish names every link it finds, a duplicate too)."""
+    jobs = [str(j) for j in jobs]
+    if len(jobs) == 1:
+        return f"link job {jobs[0]}"
+    return "link jobs " + ", ".join(jobs[:-1]) + f" and {jobs[-1]}"
+
+
+def _finish_next(want: int | None, has_resume: bool) -> str:
+    """What the next link of a training with a finish request does, from the
+    request's count ``want`` (``env_steps_at_request``, None when the
+    heartbeat held none) and whether the run has a resume point (B7 round 19
+    item 6, on B4/B5 round 17). A link that resumes checks the request at its
+    start, so it ends the run at once if its resume point is at the count;
+    otherwise it trains back to the count, up to one resume cadence, since
+    the heartbeat's count is never ahead of the live one, which is less than
+    one resume cadence past the last resume point. A link that takes a
+    running training over from update 0 keeps the request and trains back
+    all the way; with no count it ends the run after its first update."""
+    end = "complete, with its resume point and navigate_final.pt"
+    if has_resume and want is None:
+        return f"ends it at once, {end}, with no further update"
+    if has_resume:
+        return (f"ends it, {end}, at the first update boundary at or past {want} "
+                "environment steps: at once, with no further update, if its resume point "
+                "is there already, and otherwise once it has trained back to that count "
+                "from its resume point (up to one resume cadence)")
+    if want is None:
+        return f"takes it over from update 0 and ends it after its first update, {end}"
+    return (f"takes it over from update 0 and trains back to {want} environment steps "
+            f"before it ends it, {end}")
+
+
 def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) -> int:
     """``pm finish RUN --reason TEXT``: a person decides that training
     ``run_id`` ends early, complete, with testable checkpoints
-    (``store.request_finish``; runbook §0.4 12-04). The trainer reads the
-    request at its next update boundary and ends there with its resume
-    point and navigate_final.pt, as --stop_at_gate_n ends it; a training
-    with no running link ends at the start of its next link, with no further
-    update. A finish is never a stop: nothing goes to ``queue/stops/``, the
-    chain records ``finish_requested``, the link that ends the run records
-    outcome ``training_done`` with the finish (``run_link``), and pm launch
-    names it as a finish.
+    (``store.request_finish``; runbook §0.4 12-04). The request holds the
+    most the run's current attempt had reached by its heartbeat
+    (``env_steps_at_request``, None while the heartbeat holds no count), and
+    the trainer ends the run at the first update boundary at or past that
+    count, with its resume point and navigate_final.pt, as --stop_at_gate_n
+    ends it (B4/B5 round 17). A running trainer ends it at its next update
+    boundary, once it is back at the count if it took the run over below
+    it; a link that resumes the run ends it at its start if its resume point
+    is at the count, and otherwise after it trains back, up to one resume
+    cadence; a link that takes a running training over from update 0 trains
+    back all the way (``_finish_next``). A finish is never a stop: nothing
+    goes to ``queue/stops/``, the chain records ``finish_requested`` with
+    the request's count, the link that ends the run records outcome
+    ``training_done`` with the finish (``run_link``), and pm launch names it
+    as a finish.
 
     Refused, with nothing recorded: a run that is not a training; a training
     that is planned or complete; a training whose contract kind pins its
     stop (``store.finish_refusal``: ictx-ppo-train, ictx-ppo-tune,
-    ictx-decode-pretrain, iw-transplant); a
-    trainer that never reads a request (FINISH_ENTRIES); a run whose code
-    does not contain FINISH_SINCE, or whose code git cannot place
-    (``code_has``): its links never read a request, so the run would train
-    on to its cap, and the message names a plain scancel of its live link as
-    the way to end it with its step targets testable, and asks for one more
-    look at squeue; pm finish run from a code snapshot (no .git), which
-    names a git checkout as the place to run it; a training with no resume
-    point whose next link starts
-    from update 0 and removes the request: no running link, or a running
-    link whose trainer has not started yet (``trainer_job``, B7 round 18
-    S3); and any refusal of the store (planned, complete, a second
-    request)."""
+    ictx-decode-pretrain, iw-transplant); a trainer that never reads a
+    request (FINISH_ENTRIES); a run whose code does not contain
+    FINISH_SINCE, or whose code git cannot place (``code_has``): code from
+    before FINISH_READ_SINCE never reads a request, and round 15 and 16 code
+    reads it but not its count, and the message names a plain scancel of
+    its live link as the way to end it with its step targets testable, and
+    asks for one more look at squeue; pm finish run from a code snapshot (no
+    .git), which names a git checkout as the place to run it; a failed or
+    killed training with no resume point, which runs again only after `pm
+    plan --rerun`, as a new attempt whose start removes the request (B7
+    round 19); and any refusal of the store (planned, complete, a second
+    request, a heartbeat it cannot read), printed as one line. A running
+    training with no resume point is accepted, with a live link or none:
+    the link that takes it over from update 0 keeps the request (B4/B5
+    round 16 item 4), and pm finish says which link that is."""
     if not (isinstance(reason, str) and reason.strip()):
         raise LaunchError("pm finish needs --reason (runbook §7.3: a decision is logged)")
     try:
@@ -3270,20 +3371,27 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
             f"{REPO_ROOT} has no .git, so whether the run's code {str(sha)[:12]} reads a "
             "finish request cannot be told. Nothing recorded")
     if not has:
+        if has is None:
+            what = ("so whether its links read a finish request cannot be told, and one may "
+                    "be ignored while the run trains on to its cap")
+        elif code_has(sha, FINISH_READ_SINCE)[0]:
+            # B7 round 19 item 7: round 15 and 16 code acts on a request at
+            # once, whatever its count.
+            what = ("so its links read a finish request but not its count: a link that takes "
+                    "the run over from update 0 would end it at its first update, below the "
+                    "count the request records")
+        else:
+            what = ("so its links never read a finish request: one would be ignored and the "
+                    "run would train on to its cap")
         raise LaunchError(
-            f"{run_id}: {how}, "
-            + ("so its links never read a finish request: one would be ignored and the run "
-               "would train on to its cap" if has is False else
-               "so whether its links read a finish request cannot be told, and one may be "
-               "ignored while the run trains on to its cap")
-            + f". Nothing recorded. To end it now, cancel its live link with a plain scancel "
-            f"(`squeue -n {name}` finds the job): that leaves the run running at its resume "
-            "point, so its recorded step targets stay testable (runbook §0.4 12-04). Then "
-            f"check `squeue -n {name}` once more: a link that gets the SIGTERM within "
-            f"{TIME_LIMIT_SLACK_S:.0f} s of its time limit, after its resume point advanced, "
-            "reads it as its time limit and submits the next link, which needs a scancel "
-            "too. `pm stop` would mark it killed instead, and the store tests none of a "
-            "killed training's checkpoints")
+            f"{run_id}: {how}, {what}. Nothing recorded. To end it now, cancel its live link "
+            f"with a plain scancel (`squeue -n {name}` finds the job): that leaves the run "
+            "running at its resume point, so its recorded step targets stay testable "
+            f"(runbook §0.4 12-04). Then check `squeue -n {name}` once more: a link that gets "
+            f"the SIGTERM within {TIME_LIMIT_SLACK_S:.0f} s of its time limit, after its resume "
+            "point advanced, reads it as its time limit and submits the next link, which needs "
+            "a scancel too. `pm stop` would mark it killed instead, and the store tests none "
+            "of a killed training's checkpoints")
     jobs = my_jobs()
     if jobs is None:
         raise LaunchError(f"squeue did not answer, so {run_id}'s live link cannot be "
@@ -3291,52 +3399,75 @@ def finish_run(run_id: str, reason: str, *, out: Callable[[str], None] = print) 
     live = {j: st for j, n, st in jobs if n == name and st in LIVE_STATES}
     running = sorted(j for j, st in live.items() if st in HOLDING_STATES)
     has_resume = resume_path(run_id).exists()
-    if not running and not has_resume:
+    if not has_resume and m["status"] in ("failed", "killed"):
+        # B7 round 19 item 4 (B4/B5 round 16 review N1): only a start out of
+        # planned removes a request, and a failed or killed training with no
+        # resume point has no other way on (set_status needs the resume point
+        # to move it back to running).
         raise LaunchError(
-            f"{run_id} has no running link and no resume point ({resume_path(run_id)}), so "
-            "its next link starts from update 0, and a start from update 0 removes a finish "
-            "request; nothing recorded. There is nothing to finish before its first resume "
-            "point")
-    if not has_resume:
-        # B7 round 18 S3: a running link with no resume point starts its
-        # trainer from update 0, and that start removes the request. Only a
-        # trainer that has started (its TrainingHook.start moved the run to
-        # running under the link's job) reads it.
-        started = trainer_job(m)
-        if started not in running:
-            raise LaunchError(
-                f"{run_id} has no resume point ({resume_path(run_id)}), and the trainer of "
-                f"its running link job {running[0]} has not started: the run's last move to "
-                "running names "
-                + (f"job {started}" if started else f"no job (it is {m['status']})")
-                + ". The trainer starts from update 0, and that start removes a finish "
-                "request; nothing recorded. Run pm finish again once the trainer has started "
-                f"(the run's last move to running then names job {running[0]})")
-        running = [started]
-    rec = store.request_finish(run_id, who=store._who(), reason=reason)
+            f"{run_id} is {m['status']} and has no resume point ({resume_path(run_id)}): it "
+            f"runs again only after `pm plan --rerun {run_id} --reason TEXT`, and that start "
+            "from update 0 is a new attempt, which removes a finish request; nothing "
+            "recorded. There is nothing to finish before its first resume point")
+    try:
+        rec = store.request_finish(run_id, who=store._who(), reason=reason)
+    except store.StoreError as exc:
+        # B7 round 19 item 10: a refusal of the store (a second request, a
+        # heartbeat it cannot read) is one line; it writes nothing.
+        msg = " ".join(str(exc).split())
+        raise LaunchError(msg if "nothing recorded" in msg.lower()
+                          else f"{msg}; nothing recorded") from None
+    want = rec.get("env_steps_at_request")
     chain_event(run_id, "finish_requested", by=rec["who"], reason=rec["reason"],
-                status=m["status"], env_steps=m.get("env_steps"))
+                status=m["status"], env_steps_at_request=want,
+                update_at_request=rec.get("update_at_request"))
     out(f"finish     {run_id}: request recorded by {rec['who']} at {rec['time']} "
-        f"({paths.run_dir(run_id) / store.FINISH_REQUEST}), {how}")
+        f"({paths.run_dir(run_id) / store.FINISH_REQUEST}; {how}); "
+        + (f"the trainer ends the run at the first update boundary at or past {want} "
+           "environment steps, the most this attempt had reached by its heartbeat"
+           if want is not None else
+           "the heartbeat holds no count, so the trainer ends the run at its next update "
+           "boundary"))
     stop = person_stop(run_id)
     pending = sorted(set(live) - set(running))
-    nxt = ("ends it at once, complete, with no further update (its resume point and "
-           "navigate_final.pt)")
+    nxt = _finish_next(want, has_resume)
+    started = trainer_job(m)
     if stop is not None:
         when = (f"a person stopped it ({stop_reason(stop)}), so no link starts until "
                 f"{resume_cmd(run_id)} lifts the stop; the next link then {nxt}")
         if m["status"] == "failed" or (m["status"] == "killed" and not stop_ended(m, stop)):
             when += (f", after `pm resume {run_id} --reason TEXT` answers its "
                      f"{m['status']} end (runbook §9.3)")
-    elif running:
-        when = (f"link job {running[0]} is running it: the trainer reads the request at its "
-                "next update boundary and ends there, complete, with its resume point and "
-                "navigate_final.pt")
-    elif pending:
-        when = f"link job {pending[0]} has not started; when it does, it {nxt}"
-    elif m["status"] in ("failed", "killed"):
+    elif m["status"] in ("failed", "killed") and resume_mark(run_id, m) is None:
         when = (f"it is {m['status']}: after `pm resume {run_id} --reason TEXT` (runbook "
-                f"§9.3), its next link (`pm launch {run_tranche(run_id) or 'TRANCHE'}`) {nxt}")
+                "§9.3), its next link "
+                + ("" if live else f"(`pm launch {run_tranche(run_id) or 'TRANCHE'}`) ") + nxt)
+    elif running:
+        verb = "is" if len(running) == 1 else "are"
+        if started in running:
+            ends = ("ends the run, complete, with its resume point and navigate_final.pt, "
+                    + (f"at the first update boundary at or past {want} environment steps: "
+                       "its next one, unless it started below that count, when it trains "
+                       "back to it first" if want is not None else
+                       "at its next update boundary"))
+            when = (f"{_link_jobs(running)} {verb} running it, and its trainer, which started "
+                    f"under job {started}, {ends}")
+        else:
+            when = (f"{_link_jobs(running)} {verb} running it, and its trainer has not "
+                    f"started; when it does, it {nxt}")
+    elif pending:
+        one = len(pending) == 1
+        when = (f"{_link_jobs(pending)} {'has' if one else 'have'} not started; when "
+                f"{'it' if one else 'one'} does, it {nxt}")
+    elif not has_resume:
+        # Running, with no live link and no resume point: pm launch refuses
+        # it (``_resume_training``), so only the watchdog's resubmit takes it
+        # over from update 0.
+        when = (f"no link is live, and it has no resume point, which pm launch needs to "
+                "continue a running training: only the watchdog submits its next link, "
+                f"after a node failure or its own cancel of a stalled link, and that link "
+                f"{nxt}. Any other end waits for a person, and a new attempt (`pm plan "
+                "--rerun`) removes the request at its start")
     elif (gone := unstarted_link(run_id)) is not None:
         # B7 round 18 N3: its last link was cancelled before it started (or
         # its node failed), so only --resume submits the next one.
@@ -3454,7 +3585,10 @@ def _launch_training(s: RunSpec, batch: dict, jobs, resume: Sequence[str],
         req = store.finish_request(rid)
         if req is not None:
             out(f"note       {rid}: a person asked to finish it (pm finish, {req['who']} at "
-                f"{req['time']}: {req['reason']}); its next link ends it complete")
+                f"{req['time']}: {req['reason']}); its next link ends it complete, "
+                + (f"at the first update boundary at or past {req['env_steps_at_request']} "
+                   "environment steps" if req.get("env_steps_at_request") is not None else
+                   "at its next update boundary"))
     stop = person_stop(rid)
     if stop is not None and rid not in resume:
         out(f"skip       {rid}: {_stopped_note(rid, stop)}")
@@ -5164,10 +5298,12 @@ def register(subparsers) -> None:
     s.add_argument("--reason", required=True, help="why it is stopped; logged")
     s.set_defaults(func=_cmd_stop)
     f = subparsers.add_parser("finish", help="record a person's decision to end a training "
-                              "early, complete, at its next update boundary or the start "
-                              "of its next link (its resume point and navigate_final.pt); "
-                              "refused for the contract kinds that pin their stop and for "
-                              "code before the finish request")
+                              "early, complete (its resume point and navigate_final.pt), at "
+                              "the first update boundary at or past the environment steps "
+                              "its heartbeat showed; refused for the contract kinds that pin "
+                              "their stop, for code before the counted request "
+                              "(FINISH_SINCE) and for a failed or killed training with no "
+                              "resume point")
     f.add_argument("run_id")
     f.add_argument("--reason", required=True, help="why it ends now; logged")
     f.set_defaults(func=_cmd_finish)
