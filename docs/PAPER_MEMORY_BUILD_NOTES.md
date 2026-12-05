@@ -2613,6 +2613,186 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 19b (branch `pm-B7-r19b`: round 19's three commits rebased onto
+9e6307c on worktree-pm-wave1, where B4/B5 round 18 has landed, as 39e0bfe,
+7f83355 and fbef585; then the delta review's fixes in fc0a4b9, 55af36c,
+0317ab6 and 4205c7d). Each change has a test in `tests/test_launcher.py`
+that fails when the change is reverted;
+`smoke/pm_build/B7/tools/mutants_r19b.py` reverts each one in turn, with
+round 19's 32 mutants and the review's survivors.
+
+- Item 1 (S1). pm finish no longer doubles B4/B5 round 18's refusal phrase.
+  `NOTHING_RECORDED` (`\bnothing (was )?recorded\b`, any case) tells whether
+  a store refusal already says it wrote nothing, so round 18's refusal of an
+  unreadable heartbeat ("...; nothing was recorded, try again") goes out as
+  the store wrote it, folded to one line. A flag on the store's refusal
+  would need a change to store.py, which is B4/B5's module, so the match
+  stays on the text. The item 10 test now makes round 18's real refusal (a
+  heartbeat holding `{not json`) and checks the whole line. A second
+  request, whose refusal does not say it, still gets "; nothing recorded".
+  The first request's reason has a line break, which the second's refusal
+  quotes, so the fold is still tested without the monkeypatched message.
+- Item 2 (S2). pm finish refuses a training with a person's stop and no
+  resume point. Such a run still reads running when pm stop's wait ran out
+  or squeue failed. No link can act on a request there: the link the stop
+  cancelled ends the run killed, and `pm launch --resume`, the stop's lift,
+  refuses a running training with no resume file. Round 18 refused this
+  case and round 19 dropped the refusal. The message: "RUN has a person's
+  stop (REASON) and no resume point (PATH), so no link can act on a finish
+  request: the link the stop cancelled ends the run killed, `pm launch
+  --resume` refuses a running training with no resume file, and a killed
+  training with no resume point runs again only after `pm plan --rerun RUN
+  --reason TEXT`, whose start from update 0 is a new attempt that removes
+  the request; nothing recorded". The test checks it with no live link and
+  with the cancelled link still in squeue, and checks that `pm launch
+  --resume` refuses the run.
+- Item 3 (S3). A test for each of the review's surviving mutants. R1: a
+  failed run as well as a killed one (parametrized). R2 and R3: a request
+  with no count (no heartbeat file, the one case round 18 records none); a
+  takeover ends the run after its first update, a resume at once. R4: a
+  protocol run's lift whose metadata write fails says "nothing else records
+  them". R7: child_slurm's check fails on a child's sbatch. R8: every Slurm
+  command a child could run resolves to the fake one. R9: the real
+  COMMITTED_TRANCHES is this package's tranches/ directory, and each
+  committed tranche's name is its file's name, since the hold check looks
+  the file up by name. R12: item 1's test. R13: the every-link test names
+  two pending links before it names two running ones.
+- Item 4 (the coordinator's decision). `pm plan --rerun RUN` refuses a run
+  whose tranche is held, with the message pm plan and pm launch give (it
+  now names --rerun), and changes nothing. `run_hold` finds the tranche's
+  name with `run_tranche` and reads the store's planned copy
+  (queue/tranches/NAME.yaml) and the committed file of that name. The test
+  is the review's case: a tranche held after planning, whose killed
+  protocol run's queue file a worker had sent to done/. The file stays out
+  of todo/, and with the hold blank the rerun goes through. This answers
+  round 19's open question on `--rerun`.
+- Item 5. FINISH_SINCE is B4/B5 round 18's landed trainer commit 0aaa439 (on
+  worktree-pm-wave1; its branch commit was f962c9a). Round 17 code (7b351b2,
+  now FINISH_COUNT_SINCE) is refused. Its TrainingHook.start carries the
+  attempt's earlier count into a takeover or a resume, but an attempt's
+  first link writes no count to its heartbeat for up to 120 s, whatever
+  updates it has made. A request made then holds no count. If that link
+  ends before it reads the request, the next link ends the run below the
+  first link's progress: at once at its resume point, or after its first
+  update when it takes the run over from update 0. The refusal says this.
+  The commits test checks that 0aaa439 adds round 18's first-count write to
+  store.py and that 7b351b2 does not contain 0aaa439. No live run is
+  affected: the four live trainings run 9ff3b74 and are refused either way.
+- Item 6. While the run's tranche is held, pm finish names no pm launch,
+  which the hold refuses (`--resume` too). Each of the four lines that named
+  one (a person's stop, a failed or killed run waiting for pm resume, a last
+  link that ended before it started, no live link) now says the tranche is
+  held and the request acts once the hold is lifted and the next link
+  starts. The request is still recorded: a hold stops launches, not
+  requests. The test holds a training between links (its chain's next
+  submit failed), with and without a person's stop.
+- Item 7. The round 15 and 16 refusal names both cases: "a link that
+  resumes from a point below the count, or takes the run over from update
+  0, ends the run at its first update, below the count the request
+  records".
+- Item 8. conftest's `pytest_configure` puts the child Slurm first on the
+  test process's PATH for the whole run, before any fixture of any scope
+  runs and before the test modules are imported. A module-scoped fixture's
+  child (the slow tests' trainers under b9_runs, b13_runs and the b15 and
+  b16 fixtures) and a child given an environment captured at import now
+  find it. `child_slurm` (autouse) only checks the log over the test's own
+  span. `pytest_sessionfinish` fails the run on any call but squeue in the
+  whole log, which covers a module fixture's child, and
+  `pytest_unconfigure` restores PATH.
+  Census (`smoke/pm_build/B7/r19b/plug/census_b7.py`, after the review's
+  census_plugin.py): from pytest_configure, a directory of wrappers sits on
+  PATH just before /usr/bin, so it logs only a call that would reach the
+  cluster's Slurm, from collection or from any fixture scope, and answers
+  it itself (squeue rc 1, the rest exit 1). A probe file
+  (`plug/test_zz_b7_census_probe.py`, copied untracked into each census
+  clone, marked slow) runs squeue from a module-scoped fixture's child and
+  from a child given an environment captured at import. The slow pass is
+  `-m slow` over test_b9_inweights, test_b13_lifetimes, test_b15_decode,
+  test_b16_ppo and the probe: 44 slow tests and the 2 probe tests.
+  - Control, fbef585 (round 19, before item 8; job 31711790): the slow pass,
+    46 tests, 0 failures, logged 2 calls: the probe's module fixture child
+    (`squeue -h -j 5001 -o %A %T`, in its setup) and its import-time-env
+    child (the same command, with no test name, since that environment was
+    captured before pytest set one). The four slow fixtures' own children
+    ran no Slurm command.
+  - fc0a4b9 (job 31711789): the fast suite (`-m "not slow"`, 1497 tests, 1
+    failure, the rerun race test fixed in 4205c7d, which runs no child) and
+    the slow pass (46 tests, 0 failures) logged 0 calls.
+  - 4205c7d (job 31714149): the fast suite (1497 tests, 0 failures) and the
+    slow pass (46 tests, 0 failures) logged 0 calls.
+- Item 9. The comment at submit_link and round 19's item 1 note name round
+  17's item 11 (the unstarted-link check). Round 19's suite counts were of
+  the whole suite (their jobs ran without `-m "not slow"`); the round 19
+  block now says so.
+- One older test changes. `test_a_rerun_racing_a_workers_claim` fakes a
+  worker that claims the queue file inside find_queue_file. run_hold finds
+  a protocol run's tranche through run_tranche, which reads that file, so
+  pm plan --rerun now looks for it twice, and the fake failed its claim on
+  the second look (job 31712186, at 55af36c). It now claims after the look
+  rerun makes for its rename, which is the race the test is about.
+- Files outside launcher.py: `tests/conftest.py` (item 8; its unused
+  CHILD_SLURM_REFUSED is gone). store.py, watchdog.py, cli.py and
+  protocol.py are untouched.
+
+Tests (Slurm CPU jobs on ou_bcs_normal or pi_fiete, 2 CPUs each, PM_ROOT and
+CLS_RUNS in temp directories, each from a local clone of the branch with
+its full history; counts from each job's junit file):
+
+- 4205c7d (the code handed back): the fast suite (`python -m pytest -q -m
+  "not slow" -p no:cacheprovider -rs analysis/paper_memory/tests`, job
+  31714147), 1497 tests, 0 failures, 7 skipped (6 skips and 1 xfail);
+  test_layering 33 tests, the 4 known failures, none in paper_memory.
+- 4205c7d, test_launcher and test_watchdog alone (job 31714042): 413
+  tests, 0 failures, 2 skipped (test_launcher 268, test_watchdog 145). The
+  11 new test ids are round 19b's; none of round 19's went missing.
+- fbef585 (round 19 rebased onto 9e6307c, before any round 19b change),
+  test_launcher and test_watchdog (job 31709702): 402 tests, 0 failures, 2
+  skipped.
+- 55af36c (job 31712186): the fast suite failed one test,
+  `test_a_rerun_racing_a_workers_claim` (see above); 4205c7d fixes it.
+
+Mutants (`smoke/pm_build/B7/tools/mutants_r19b.py`), each must fail its
+tests: 49 in all. They are round 19's 32 (mutant 17 now puts FINISH_SINCE
+back at 7b351b2, mutant 20 removes the PATH line from `_child_slurm_on`,
+mutant 30 has the unreadable committed file read as no hold), the review's
+9 survivors (R1, R2, R3, R4, R7, R8, R9, R12 and R13; R7, R8 and R12
+re-expressed on round 19b's code), and 8 of round 19b's (33 to 40: the
+regex without "was", no S2 refusal, no hold check in rerun, round 17 code
+read as round 15 and 16 code, pm launch named under a hold, the round 15
+and 16 refusal naming only the takeover, the child Slurm put on PATH in
+child_slurm's setup as in round 19, and no session failure). All 49 were
+caught, each by a failing test, and the restored files pass (job 31714148
+at 4205c7d, `mutants_r19b_4205c7d.out`, which names each mutant's first
+failing test; also all 49 at 55af36c, job 31712187, `mutants_r19b.out`).
+
+Decisions the items did not settle:
+
+1. Item 1 matches the store's text rather than a flag on its refusal,
+   because the flag needs store.py, B4/B5's module. A store refusal that
+   says "nothing recorded" or "nothing was recorded" in any case passes as
+   it is; any other gets the suffix.
+2. The S2 refusal comes after the failed or killed one, so it is the one
+   a running training meets; a killed run with a stop keeps the older
+   message, which says the same next step.
+3. pm finish reads the hold before it records the request. A tranche file
+   that cannot be read for its hold refuses pm finish with nothing
+   recorded, as it refuses pm plan and pm launch.
+4. Under a hold pm finish still records the request and says when it acts.
+
+Proposed §0.4 rows:
+
+| 12-04 | launcher (B7 round 19b): pm finish refuses a training with a person's stop and no resume point (pm stop's wait ran out or squeue failed, so it still reads running): the link the stop cancelled ends it killed, and `pm launch --resume`, the stop's lift, refuses a running training with no resume file, so nothing would act on the request | round 19 accepted it and said `pm launch --resume` lifts the stop and the next link takes over; the review's probe showed that launch refusing | none |
+| 12-04 | launcher (B7 round 19b): `pm plan --rerun RUN` refuses a run whose tranche is held (in the store's planned copy or the committed file of its name), with the hold's text and file, and changes nothing. While the run's tranche is held, pm finish still records a request but names no pm launch: it says the request acts once the hold is lifted and the next link starts | a killed protocol run of a held tranche went back to todo/, where a worker launched before the hold claimed it; pm finish named a pm launch the hold refused | none |
+| 12-04 | launcher (B7 round 19b): FINISH_SINCE is B4/B5 round 18's 0aaa439, so pm finish refuses runs on round 17 code (7b351b2) too: there an attempt's first link writes no count to its heartbeat for up to 120 s, and a request made then can end the run below that link's progress if the link ends before it reads the request | round 17's no-count window; the four live trainings run 9ff3b74 and are refused either way | none |
+
+Round 19's rows (below, in its block) change as follows. The pm finish row:
+a training with a person's stop and no resume point is refused too (the
+first row here). The FINISH_SINCE row: FINISH_SINCE is 0aaa439, round 17
+code is refused as well, and the round 15 and 16 refusal names a link that
+resumes below the count as well as a takeover. The hold row: `pm plan
+--rerun` refuses a held tranche's run, and pm finish names no pm launch
+under a hold (the second row here). The trainer_start row is unchanged.
+
 Round 19 (branch `pm-B7-r19`, from b5b20a6 on worktree-pm-wave1): the
 queued launcher items from three reviews, on B4/B5 round 17's counted finish
 request, and a tranche hold for the B17 review's blocker B2 (item 11). Each change has a test in `tests/test_launcher.py` that fails when
@@ -2620,9 +2800,11 @@ the change is reverted; `smoke/pm_build/B7/tools/mutants_r19.py` reverts
 each one in turn.
 
 - Item 1 (round 18 review N1). `submit_link` records `own_cancel: {job,
-  state}` whenever the caller passes `own_cancel`. When item 11 did not need
-  it the state is None: sacct failed or timed out (so `unstarted_link` said
-  nothing), the link started, or `resume` or `after` skipped the check.
+  state}` whenever the caller passes `own_cancel`. When B7 round 17's item
+  11 (the unstarted-link check in submit_link, `unstarted_link`) did not
+  need it, the state is None: sacct failed or timed out (so `unstarted_link`
+  said nothing), the link started, or `resume` or `after` skipped the
+  check.
   Before, a failed sacct left the event with no `own_cancel`, so nobody could
   tell the submit followed the watchdog's own cancel.
 - Item 2 (round 18 review N2). `lift_stop` renames the stop record into
@@ -2710,7 +2892,8 @@ each one in turn.
   rest (CANCELLED, TIMEOUT without progress, no accounting) wait for a
   person. Before, every such chain waited for a person with "the chain's
   last link never started". submit_link's item 11 check lets that resubmit
-  through too. watchdog.py is unchanged; its docstrings (lines 92 and 833
+  through too (that check is round 17's item 11). watchdog.py is
+  unchanged; its docstrings (lines 92 and 833
   to 837) still say "no link_start or link_end", and B8 should add
   trainer_start there.
 - Item 9 (the B4/B5 round 16 builder's flake). conftest's guards stub
@@ -2718,10 +2901,12 @@ each one in turn.
   child process (the fake trainer under run_link) ran the cluster's squeue:
   TrainingHook.start asks squeue whether the previous link's job still
   runs, and a squeue that timed out twice left the old heartbeat live, so
-  the start refused. A census of the fast suite at b5b20a6 (job 31695581;
+  the start refused. A census of the whole suite at b5b20a6 (job 31695581;
   `smoke/pm_build/B7/r19/plug/slurm_census.py` logs every Slurm command a
   child runs, then runs the real squeue or sacct and refuses the rest; 1532
-  tests, 0 failures, 13 skipped) found three child calls, all `squeue -h -j
+  tests, 0 failures, 13 skipped; the job ran analysis/paper_memory/tests
+  without `-m "not slow"`, so the count holds the slow tests too) found
+  three child calls, all `squeue -h -j
   JOB -o %A %T`: two from test_launcher's
   `test_a_link_slurm_ends_at_its_time_limit_chains_if_the_resume_point_advanced`
   (jobs 5001 and 5100) and one from test_watchdog's
@@ -2739,9 +2924,13 @@ each one in turn.
   A second census plugin (`plug/slurm_census2.py`) puts its wrappers just
   before /usr/bin, so it logs only the calls that would reach the cluster's
   Slurm. As its control it logged the same three calls at b5b20a6; over the
-  whole fast suite it logged none at 9a224f7 (job 31698258: 1540 tests, 0
-  failures, 13 skipped) and none at 2021450 (job 31701331: 1544 tests, 0
-  failures, 13 skipped; its control again logged the three).
+  whole suite (slow tests included) it logged none at 9a224f7 (job 31698258:
+  1540 tests, 0 failures, 13 skipped) and none at 2021450 (job 31701331:
+  1544 tests, 0 failures, 13 skipped; its control again logged the three).
+  The first census put its wrappers on PATH in a function-scoped fixture
+  and the second only during each test's call phase, so a child started in
+  a module-scoped fixture's setup (the slow tests' trainers) was outside
+  both; round 19b's census covers every scope.
 - Item 10. pm finish turns a StoreError from `store.request_finish` into one
   line (whitespace and line breaks folded) that ends "; nothing recorded"
   unless it says so already, exits 1 and writes nothing. The test
@@ -2806,18 +2995,24 @@ Tests (Slurm CPU jobs on ou_bcs_normal or pi_fiete, 2 CPUs each, PM_ROOT and
 CLS_RUNS in temp directories, each from a local clone of the branch with
 its full history):
 
-- 2021450 (items 1 to 11, the code handed back): the fast suite
+Round 19b correction: the jobs below ran analysis/paper_memory/tests
+without `-m "not slow"`, so their counts are of the whole suite, slow tests
+included, not of the fast suite. The fast suite (`-m "not slow"`) on round
+19's tree gives 1466 tests (1459 passed, 6 skipped, 1 xfailed: the round
+19 review's job 31703574, on its landing tree 190e0c8).
+
+- 2021450 (items 1 to 11, the code handed back): the whole suite
   (analysis/paper_memory/tests, job 31701329), 1544 tests, 0 failures, 13
   skipped (test_launcher 257, test_watchdog 145, whose 2 skips are its own
   on-purpose skip and xfail); test_layering 33 tests, the 4 known failures,
   none in paper_memory.
 - 2021450, test_launcher and test_watchdog alone (job 31700473): 402
   tests, 0 failures, 2 skipped (test_launcher 257, test_watchdog 145).
-- 9a224f7 (items 1 to 10): the fast suite (job 31698248), 1540 tests, 0
+- 9a224f7 (items 1 to 10): the whole suite (job 31698248), 1540 tests, 0
   failures, 13 skipped (test_launcher 254, test_watchdog 144);
   test_layering 33 tests, the 4 known failures, none in paper_memory.
-- b5b20a6 (the base, under the first census plugin, job 31695581): 1532
-  tests, 0 failures, 13 skipped.
+- b5b20a6 (the base, under the first census plugin, job 31695581): the
+  whole suite, 1532 tests, 0 failures, 13 skipped.
 
 Mutants (`smoke/pm_build/B7/tools/mutants_r19.py`), each must fail its
 tests: 32 mutants of the round 19 changes (items 1 to 11, the item 9 one in
