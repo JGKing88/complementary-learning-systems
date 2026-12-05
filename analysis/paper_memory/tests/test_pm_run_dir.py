@@ -699,3 +699,41 @@ def test_a_run_at_its_schedules_end_ends_on_its_own_with_a_request_on_file(env, 
     v = store.validate(rid, write=False)
     assert v.valid and any(f"{store.FINISH_REQUEST} by jack" in w and "is left over" in w
                            for w in v.warnings), (v.problems, v.warnings)
+
+
+def test_a_continuation_at_its_schedules_end_ends_on_its_own_with_a_request_on_file(
+        env, tmp_path):
+    """Round 18 N5, between links: the first link is SIGKILLed inside
+    TrainingHook.finish, after its last update and its resume point there;
+    a request comes after. The next link continues at the last update, runs
+    none, and ends the run at the end of its schedule, with no finish and
+    the request left over: the run had ended on its own before the person
+    asked. Before the change its "already stopped" check acted on the
+    request."""
+    import signal
+    contract.install()
+    rid = "smoke--T0-toy-noxi-s21"
+    env = _fake_squeue(tmp_path, env)
+    extra = ("--resume_every", "1")
+    d = _plan(rid, env, None, *extra)
+    script = tmp_path / "kill_in_finish.py"
+    script.write_text(_KILL_IN_FINISH)
+    proc = subprocess.run([sys.executable, str(script), *_argv(env, d, d / "ckpts", *extra)],
+                          cwd=REPO_ROOT, capture_output=True, text=True, timeout=600,
+                          env={k: v for k, v in env.items() if not k.startswith("_")})
+    assert proc.returncode == -signal.SIGKILL, proc.stderr[-3000:]
+    resume = torch.load(d / "ckpts" / "resume" / "latest.pt", map_location="cpu",
+                        weights_only=False)
+    assert resume["update"] == 3 and store.read_manifest(rid)["status"] == "running"
+    req = store.request_finish(rid, who="jack", reason="flat (test)")
+    assert req["env_steps_at_request"] <= resume["cum_env_steps"]
+    proc = _continue(env, d, SLURM_JOB_ID="778")
+    m = store.read_manifest(rid)
+    assert (m["status"], m["end_reason"], m.get("finish")) == ("complete", "schedule_end",
+                                                               None), proc.stdout[-3000:]
+    assert m["env_steps"] == resume["cum_env_steps"]
+    assert "TRAINING_DONE reason=schedule_end u=3 " in proc.stdout
+    assert "a person asked to finish the run" not in proc.stdout
+    v = store.validate(rid, write=False)
+    assert v.valid and any(f"{store.FINISH_REQUEST} by jack" in w and "is left over" in w
+                           for w in v.warnings), (v.problems, v.warnings)

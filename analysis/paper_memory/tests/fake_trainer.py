@@ -166,6 +166,11 @@ def main(argv=None) -> int:
         # The launcher's tests read the training's env from this line.
         print(f"fake trainer: PYTORCH_CUDA_ALLOC_CONF="
               f"{os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}", flush=True)
+        if start >= cfg.updates:
+            # A resume point at the end of the schedule (a link that died
+            # after its last update): no further update, and the run ends on
+            # its own, as train_navigate (round 18 N5).
+            return _finish(cfg, hook, start, "schedule_end")
         if resume and hook.finish_requested() is not None:
             # A person's finish between links: no further update.
             return _finish(cfg, hook, start, "finish_requested")
