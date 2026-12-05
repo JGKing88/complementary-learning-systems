@@ -924,6 +924,192 @@ import, `store.flatten`, the pool's refusal and `--pool`'s help) killed all
 | `T4-ictx-gru512-dpre-xi-aided-s42` | the aided arm's decode pretraining (B15, contract kind `ictx-decode-pretrain`), serving seeds 42 and 43 |
 | `T4-ictx-gru512-xi-aided-s43` | the aided lifetimes of seed 43 (contract kind `ictx-aided-train`), forked from the pretraining above |
 
+Round 19 (branch `pm-B45-r19b`, from 9e6307c on worktree-pm-wave1). It
+was built as `pm-B45-r19` from ad3cc20 (the tree landed as 11ec08e); by the
+final suite worktree-pm-wave1 had gained 9e6307c (round 18's §0.4 rows, two
+lines in the runbook), so the round's commit was cherry-picked onto it as
+`pm-B45-r19b` and the suite rerun there. The two code trees are the same.
+The round takes the delta review's two should-fix items, its useful nits
+and its test gaps. No contract change, no change to a current run: the
+registry is still empty, so every config hash is the one round 18
+computed. Each change has a test that fails when the change is reverted
+(results at the end of this block); every test, revert check and mutant
+ran in a Slurm job from a code snapshot.
+
+- S1: a heartbeat that is not UTF-8. `_read_heartbeat` read the file with
+  `read_text` inside a try that caught only OSError, so its
+  UnicodeDecodeError escaped: `request_finish` raised it instead of its
+  StoreError (pm finish showed a traceback), and `heartbeat_reached`
+  raised where b5b20a6 returned None. It now reads bytes in the OSError
+  try and decodes UTF-8 inside the JSON try, so such a file is
+  `{path} is not JSON ('utf-8' codec can't decode ...)`: request_finish
+  refuses with "nothing was recorded, try again" and heartbeat_reached
+  returns None. The test's ESTALE helper now makes both `read_text` and
+  `read_bytes` fail.
+- S2: a registered value never changes. The registered value is what an
+  absent key meant when the runs planned before the registration were
+  planned, so editing it would re-read all of their manifests without a
+  word (the reviewer's P9) and fail the ones planned since. test_store.py
+  pins every registered value in an append-only literal,
+  `REGISTERED_ADDED_FIELDS`; `test_the_added_field_registry_is_pinned_and_names_trainconfig_fields`
+  requires the registry to equal it exactly by canonical JSON (a key
+  edited, removed, retyped or added without its line fails), and every
+  failure message ends "keep the registered value; never edit it". The
+  registry comment says the same. A test cannot see that the literal only
+  grows across commits; the comments above both say so, and review
+  enforces it.
+  - The TrainConfig-default check. I kept it, since at registration it
+    catches a registered value that is not TrainConfig's default, and
+    gave it an explicit way out for later: an append-only literal
+    `DEFAULTS_CHANGED_AFTER_REGISTRATION`, field to TrainConfig's new
+    default. A registered field whose TrainConfig default is not its
+    registered value fails, with a message that says to keep the
+    registered value and, if the default changed on purpose, to add the
+    field there; an entry that does not match TrainConfig's default, or
+    names an unregistered field, fails too. With an entry, newer configs
+    hold the field off its registered value, so they hash with it and
+    differ from the older runs, as they should. A default change also
+    changes what `contract.check` (`_with_defaults`) and
+    `cfg_from_checkpoint` fill into an older config that lacks the field,
+    for this field as for any TrainConfig field, so such a change needs
+    its own review whatever the registry does; the entry is where it is
+    recorded.
+- X12 and X13: the drop and `config_changes` already compared canonical
+  JSON, but no test told False from 0, so the reviewer's mutants to Python
+  `==` lived. `test_an_added_fields_default_matches_by_type_as_well_as_value`
+  registers False and 1 and shows that 0, 0.0, True and 1.0 hash with the
+  field and show as a change both ways round. The registry comment says
+  values match by type too.
+- Nit 8: the default check refuses a registered key TrainConfig lacks (a
+  misspelt `meta_per_weight_Lr`, the reviewer's P8), with a message that a
+  registered key is a TrainConfig field's dotted name as `store.flatten`
+  writes it. It also refuses a mapping value.
+- Nit 5: a new nested block. Supported: after a leaf is dropped, each block
+  on its path that the drop left empty is dropped too, walking back up, so
+  a block whose every field is registered and at its default hashes as
+  the older config without the block, which `config_changes` already said
+  (`flatten` ignores an empty mapping). A block with a field off its
+  default or an unregistered field stays, and so does a block that was
+  empty to begin with, so no older config's hash moves. Test:
+  `test_a_new_nested_block_of_registered_fields_at_their_defaults_reads_as_absent`
+  (two levels, a re-plan that is the same run, the reviewer's P7).
+- Nit 6: not scoped. The launcher hashes protocol configs through
+  `config_hash` with no run kind (`_prepare`, and the rebuild check before
+  a launch), and launcher.py is B7's. A kind flag would leave the
+  launcher's protocol hash on a different rule from plan_run's unless
+  `config_hash`'s default skipped the rule, which would give
+  `config_hash` and `config_changes` opposite defaults. So the rule still
+  applies to every config, the registry comment says so, and the test
+  above refuses a registered key whose first part is a top-level key of a
+  protocol or probe config: the keys of the real `protocol_config` (its
+  fig3 path, which needs no test set) and a literal for the keys that path
+  does not give (the k10pass keys, the three adapters' `config_keys`, the
+  in-context probe's own keys). `schedule`, a TrainConfig field and a
+  protocol key (the reviewer's P10), is refused; B17's two fields are not
+  protocol or probe keys.
+- Nit 1: a failed first counted write. `request_finish`'s docstring, the
+  hook's `finish_requested` and the Heartbeat docstring now say that a
+  request's None also means the first counted write failed: a failed write
+  counts as the write, the next try is 120 s later, and until then a
+  request reads the start's record, which has no count, and acts at the
+  next update boundary (the reviewer's P4b). The round 18 note "A failed
+  write counts as the write" stands; this is its cost.
+  `test_a_failed_first_counted_write_waits_the_interval_as_any_write`
+  kills X6.
+- Nit 3: the rate after a second start. `Heartbeat.forget_counts` drops
+  the count fields and the rate's reference point, and every start calls
+  it in place of round 18's loop. A hook started again from update 0
+  measured from the old attempt's 5000 and wrote about -1.9M steps per
+  second (P5); now its first counted heartbeat has no rate and the next
+  one a positive rate
+  (`test_a_hook_started_again_measures_its_rate_within_the_new_attempt`).
+- Nit 2: I restored the old leniency. `heartbeat_reached` reads with
+  `_read_heartbeat(d, counts=False)`, which still refuses an unreadable
+  file, text that is not JSON and a record that is not an object, but
+  leaves count fields to `_reached_in`, which reads a field that is not a
+  count as no count. So a good update/env_steps pair beside a bad
+  `attempt_*` field is returned, as b5b20a6 did (P2). Only
+  `request_finish` checks every count field. The function has no non-test
+  caller; leniency matches its docstring ("stays lenient for other
+  readers").
+- Nit 7: manifests planned with B17 code (once its two fields are
+  registered) store a hash without the default-valued registered fields,
+  so code from before round 18 computes a different hash for them, and its
+  validator reports "config hashes to ...". Validate, re-plan and start
+  such runs with round 18 code or later.
+- Nit 4: no action (N3, documented in round 18).
+- Test gaps. Each of the reviewer's surviving mutants now has a test that
+  kills it:
+  - X2 (the strict read skips the attempt pair) and X5 (`heartbeat_reached`
+    lets StoreError through):
+    `test_a_request_is_refused_while_the_heartbeat_cannot_be_read` gains
+    the cases "not utf-8" and "a bad attempt count" and asserts
+    heartbeat_reached in every case (None, or the good pair beside a bad
+    attempt field).
+  - X6: the failed first counted write test above.
+  - X8 (episode kept at a start): the round 18 N2 test beats with episode
+    7 in the first attempt.
+  - X9 (the wait flag kept at a start):
+    `test_a_hook_that_starts_the_next_link_says_again_that_a_request_waits`.
+  - X10 (`_busy_heartbeat` not reset):
+    `test_a_start_whose_claim_check_finds_no_heartbeat_carries_nothing`.
+    Both use one hook for a takeover link and then the next link, as one
+    process's `for_dir` hook would.
+  - X11 (fake_trainer's schedule end first):
+    `test_the_fake_trainer_ends_a_continuation_at_its_schedules_end_with_a_request`
+    in test_store.py runs fake_trainer's `main` in the test process on a
+    resume point at its last update with a request on file. The
+    reviewer's set for X11 (test_launcher and test_watchdog, not slow)
+    has no such case, so it still leaves X11 alive.
+  - X12 and X13: the canonical JSON test above.
+- Revert checks (script `/orcd/scratch/orcd/003/jackking/b45r19/r19_mutants.py`,
+  which applies each change to a job-local copy of the snapshot and runs
+  all of test_store.py; the unmutated baseline passed, 275). On snapshot
+  `pm-B45-r19b-a` (30a476f) in job 31708604: 20 of 20 killed, each by the
+  test named above, and job 31708239 on snapshot `pm-B45-r19-a` (40a0746)
+  failed the same tests for every mutant.
+  - R1 reading the heartbeat as text (S1): the "not utf-8" case failed.
+  - R2 `heartbeat_reached` strict (nit 2): the "a bad attempt count" case.
+  - R3 the rate's reference kept at a start (nit 3): the rate test.
+  - R4 an emptied block kept (nit 5): the nested block test.
+  - The reviewer's X1 to X16, rewritten where round 19 moved their lines:
+    all 16 killed, X2, X5, X6 and X8 to X13 by the tests listed above.
+  Job 31708605 (and 31708241 on snapshot a) reran round 18's store
+  reverts R1 to R5, R7, R8 and R10 to R13 (R4 and R12 rewritten where round
+  19 moved their lines) and round 17's M4, M5, M8, M9 and M17 on the round
+  19 code: 16 of 16 killed.
+- Suite results, from snapshot `pm-B45-r19b-a` (30a476f: 9e6307c with
+  round 19 on top), CPU jobs on A100 nodes. The fast suite in job 31708598
+  (node3806): 1,476 passed, 0 failed, 7 skipped, 1 xfailed. Job 31711090
+  repeated it with the skip reasons listed (the same counts): four tests
+  that need a GPU (node3806 shows a CPU job none), Agent-HaSH's
+  run.json not here, the launcher test that reads the repository's own
+  history (a snapshot has no .git) and the watchdog test that skips on
+  purpose. None of the seven touches this round's code. Round 18's job on
+  node3804 skipped 3 and did not list them; the count fits the last three
+  with the four GPU tests run there, but that is not checked. The
+  paper_memory slow tests in job 31708599 (node3804): 78 passed, 3 skipped,
+  as in round 18. The goldens and test_continue in job 31708600 (node3804):
+  33 passed and 28 passed. The seven manifests' hashes, read only (job
+  31708613, the round 18 script `hash_check.py` copied to
+  `/orcd/scratch/orcd/003/jackking/b45r19/`): all seven stored hashes
+  equal the round 17 formula and this code's `config_hash`, with the
+  registry empty and with B17's two fields registered, and the
+  B17-built config shows no change: ALL OK. Snapshot `pm-B45-r19-a` gave
+  the same in jobs 31708102 (test_store.py, 275 passed), 31708237 (fast:
+  1,476 passed, 7 skipped, 1 xfailed), 31708242 (slow: 78 and 3) and
+  31708243 (goldens 33, test_continue 28).
+- Round 18's A100 job 31699930 (goldens, test_continue and the slow set on
+  snapshot `pm-B45-r18-c`, node3810) ended after the round 18 notes were
+  written: 33 passed, 28 passed, and 78 passed with 3 skipped.
+- Proposed §0.4 rows:
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-04 | a registered added config field's value never changes: test_store.py pins each in an append-only literal (REGISTERED_ADDED_FIELDS) that the registry must equal, and a later change of the field's TrainConfig default is recorded in an append-only DEFAULTS_CHANGED_AFTER_REGISTRATION entry while the registered value stays (B4/B5 round 19 S2) | a changed registered value re-reads every manifest planned before the registration and fails those planned since | a deliberate default change needs one more literal entry |
+| 12-04 | a nested block that the added-field drop leaves empty is dropped too, so a new block of registered fields at their defaults reads as absent (B4/B5 round 19 nit 5) | the empty block stayed in the hash, so plan_run refused a re-plan that config_changes called the same run | none while the registry is empty |
+| 12-04 | the added-field rule applies to every config, protocol and probe configs included; a registered key may not start with a protocol or probe config's top-level key (B4/B5 round 19 nit 6) | the launcher hashes protocol configs through config_hash with no run kind, and launcher.py is B7's | a TrainConfig field named like a protocol key (schedule) cannot be registered |
+
 Round 18 (branch `pm-B45-r18`, from b5b20a6). No contract change:
 contract.yaml, contract.py and the contract kinds are untouched, and the
 finish request and the heartbeat keep their fields. `request_finish` gains
