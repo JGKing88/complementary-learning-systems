@@ -1759,7 +1759,8 @@ the T2-start result:
     whether a T2 start's outer step can beat T2's weights over a longer run
     is open.
 
-**B17 round 4** (branch `pm-B17-r4`, from 9a65463). The delta
+**B17 round 4** (branch `pm-B17-r4b`, on `worktree-pm-wave1` db72839,
+the landing of rounds 1 to 3; first built as `pm-B17-r4` from 9a65463). The delta
 review of rounds 2 and 3 said land, with no blockers. Round 4 takes its
 three should-fix items and six nits; all are in the notes, the rows, the
 hold text and one reader.
