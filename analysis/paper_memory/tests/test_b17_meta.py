@@ -344,9 +344,9 @@ def test_pass_trials_take_no_step_and_each_trial_runs_on_the_weights_so_far():
     called = []
     real = t.inner_step
 
-    def spy(theta, opt, trial):
+    def spy(theta, opt, trial, skip=None):
         called.append(len(t._collected))
-        return real(theta, opt, trial)
+        return real(theta, opt, trial, skip=skip)
 
     t._collected = []
     orig_trial = M._trial
@@ -363,6 +363,7 @@ def test_pass_trials_take_no_step_and_each_trial_runs_on_the_weights_so_far():
     assert order == [0, 0, 1, 1, 0]
     assert called == [i + 1 for i, kd in enumerate(kinds) if int(kd) != RETURN] == [1, 2, 3, 4]
     rec = t.records[0]
+    assert not rec["diverged"].any()
     theta = {n: v.clone() for n, v in rec["theta0"].items()}
     opt = t.new_optimizer(theta)
     gap_from_start = 0.0
@@ -592,6 +593,138 @@ def test_outer_step_clips_at_the_trainers_max_grad_norm_and_reports_the_losses()
     # the mean arena loss is the mean of the last arena's and the earlier one's
     assert stats["outer_loss"] == pytest.approx(
         (stats["outer_last_arena"] + stats["outer_earlier_arenas"]) / 2, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# A row that diverges
+# ---------------------------------------------------------------------------
+
+def _exploding_row(monkeypatch, trainer, r: int = 0, gain: float = 1e8):
+    """Row ``r`` of every stacked start gets ``gain`` times the identity as
+    its recurrent weights, so its ReLU state overflows within a trial."""
+    stack = trainer.policy.stack
+
+    def exploding(rows, dtype=None):
+        theta = stack(rows, dtype)
+        w = theta["rnn.weight_hh_l0"]
+        w[r] = gain * torch.eye(w.shape[-1], dtype=w.dtype)
+        return theta
+    monkeypatch.setattr(trainer.policy, "stack", exploding)
+
+
+def _nan_at_step(monkeypatch, at: int, rows):
+    """RowAdam's step number ``at`` (from 0) returns NaN weights for ``rows``."""
+    orig = M.RowAdam.step
+    calls = []
+
+    def step(self, theta, grads, active):
+        new, norms = orig(self, theta, grads, active)
+        if len(calls) == at:
+            new = dict(new)
+            new["movement_mean.bias"] = new["movement_mean.bias"].clone()
+            new["movement_mean.bias"][list(rows)] = float("nan")
+        calls.append(1)
+        return new, norms
+    monkeypatch.setattr(M.RowAdam, "step", step)
+
+
+def _named_sgd(agent):
+    named = dict(agent.named_parameters())
+    return named, torch.optim.SGD([named[n] for n in M.ADAPTED], lr=1.0)
+
+
+def test_a_row_whose_state_overflows_is_set_aside_and_the_others_are_b11s(monkeypatch):
+    """A row whose ReLU state overflows during a trial is set aside: every
+    action stays finite, the row holds its starting weights, takes no step
+    and is left out of the outer gradient and the update's mean. The other
+    rows end where B11's learner does on their own batches."""
+    cfg, agent, t = lifetime_trainer()
+    _exploding_row(monkeypatch, t, r=0)
+    _, rollouts, _ = run_lifetime(t, cfg)
+    rec = t.records[0]
+    assert rec["diverged"].tolist() == [True, False, False, False]
+    for r in rollouts:
+        assert torch.isfinite(r.move_actions).all() and torch.isfinite(r.obs).all()
+    assert not any(bool(st["active"][0]) for st in rec["steps"])
+    for n in M.ADAPTED:
+        assert torch.equal(rec["theta"][n][0], rec["theta0"][n][0]), n
+        assert torch.isfinite(t.acc[n]).all(), n
+    assert t.rows == 3
+    for r in (1, 2, 3):
+        t0r = {n: v[r] for n, v in rec["theta0"].items()}
+        ref = M.b11_adapted(agent, t.inner, M.row_batches(rec, r), theta0_row=t0r,
+                            dtype=torch.float32)
+        live = {n: v[r] for n, v in rec["theta"].items()}
+        assert M.compare_weights(live, ref, LR)["max_over_lr"] < 5e-2, r
+        assert M.compare_weights(live, t0r, LR)["max_over_lr"] > 1.0, r
+    named, opt = _named_sgd(agent)
+    stats = t.outer_step(opt)
+    assert stats["rows_diverged"] == 1.0 and stats["rows"] == 3.0
+    for k in ("outer_loss", "inner_loss_first", "inner_grad_norm", "grad_norm"):
+        assert math.isfinite(stats[k]), k
+    assert all(torch.isfinite(named[n]).all() for n in M.ADAPTED)
+
+
+def test_a_row_whose_step_gives_weights_that_are_not_finite_is_set_aside(monkeypatch):
+    """One arena (k = 3, no pass): row 1's last inner step gives NaN weights,
+    and no trial follows to show it. The step's check sets the row aside, so
+    the outer gradient and the update's mean leave it out."""
+    cfg, agent, t = lifetime_trainer()
+    _nan_at_step(monkeypatch, at=2, rows=[1])
+    run_lifetime(t, cfg, n=1, k=3)
+    rec = t.records[0]
+    assert rec["diverged"].tolist() == [False, True, False, False]
+    assert bool(rec["steps"][-1]["diverged"][1])
+    for n in M.ADAPTED:
+        assert torch.equal(rec["theta"][n][1], rec["theta0"][n][1]), n
+        assert torch.isfinite(t.acc[n]).all(), n
+    assert t.rows == 3
+
+
+def test_a_row_whose_outer_loss_is_not_finite_is_left_out_of_the_update(monkeypatch):
+    """A row that ran its lifetime but whose outer loss is not finite (its
+    adapted weights blow up on an earlier trial's replay; here row 2's
+    outer sums are made NaN) is dropped from the update and counted; the
+    other rows' gradients are the same as without it."""
+    cfg, agent, t = lifetime_trainer()
+    run_lifetime(t, cfg)
+    rec = t.records[0]
+    ref = M.MetaTrainer(cfg, agent)
+    ref.outer_gradient(rec["theta"], rec["trials"], rec["order"],
+                       ref.new_optimizer(rec["theta"]),
+                       keep=torch.tensor([True, True, False, True]))
+    orig = M.StackedPolicy.nll_sums
+
+    def nan_row_2(self, params, obs, *a, **kw):
+        sums = orig(self, params, obs, *a, **kw)
+        if obs.shape[1] > 1:                       # the outer loss's call
+            sums = sums * torch.tensor([1.0, 1.0, float("nan"), 1.0]).view(-1, 1)
+        return sums
+    monkeypatch.setattr(M.StackedPolicy, "nll_sums", nan_row_2)
+    at = M.MetaTrainer(cfg, agent)
+    out = at.outer_gradient(rec["theta"], rec["trials"], rec["order"],
+                            at.new_optimizer(rec["theta"]))
+    assert out["dropped"] == 1 and at.rows == 3 and len(out["loss"]) == 3
+    for n in M.ADAPTED:
+        assert torch.allclose(at.acc[n], ref.acc[n], rtol=1e-6, atol=1e-12), n
+    at._note(rec["steps"], out)
+    stats = at.outer_step(_named_sgd(agent)[1])
+    assert stats["rows_diverged"] == 1.0 and math.isfinite(stats["outer_loss"])
+
+
+def test_an_update_whose_rows_were_all_set_aside_takes_no_step(monkeypatch):
+    cfg, agent, t = lifetime_trainer()
+    _nan_at_step(monkeypatch, at=2, rows=[0, 1, 2, 3])
+    run_lifetime(t, cfg, n=1, k=3)
+    assert t.rows == 0 and t.records[0]["diverged"].all()
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    stats = t.outer_step(opt)
+    assert stats["outer_skipped"] == 1.0 and stats["rows_diverged"] == 4.0
+    assert stats["grad_norm"] == 0.0
+    assert all(torch.equal(before[n], named[n]) for n in M.ADAPTED)
+    with pytest.raises(RuntimeError, match="before any lifetime"):
+        t.outer_step(opt)
 
 
 # ---------------------------------------------------------------------------
