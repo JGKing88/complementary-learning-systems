@@ -805,8 +805,7 @@ def test_each_update_is_recorded_with_its_surviving_rows(monkeypatch, tmp_path, 
     line = capsys.readouterr().out
     assert "u7 meta: arenas=2 rows kept 3 of 4 (set aside 1)" in line
     assert "means over the 3 surviving rows: outer_loss=" in line
-    recs = [json.loads(x) for x in (tmp_path / "ckpts" / M.RECORD_NAME).read_text()
-            .splitlines()]
+    recs = M.read(tmp_path / "ckpts" / M.RECORD_NAME)
     assert len(recs) == 1
     rec = recs[0]
     assert (rec["update"], rec["cum_env_steps"], rec["env_steps"], rec["n_arenas"]) == (
@@ -820,6 +819,40 @@ def test_each_update_is_recorded_with_its_surviving_rows(monkeypatch, tmp_path, 
     assert M.heartbeat(skipped) == {"meta_rows_kept": 0, "meta_rows_total": 4,
                                     "meta_rows_diverged": 4, "meta_outer_skipped": 1,
                                     "meta_dead_updates": 2}
+
+
+def test_a_resumed_links_rerun_updates_are_read_once_with_the_last_record(tmp_path):
+    """Round 4 (the review's nit 6): a link that starts from a resume point
+    runs the updates after it again and appends their records again, so
+    meta.jsonl holds those updates twice. ``M.read`` returns each update
+    once, in update order, with the record written last, as B16's
+    ``lifetime_ppo.read`` does."""
+    save = str(tmp_path / "ckpts")
+    cfg, agent, t = lifetime_trainer()
+    _named, opt = _named_sgd(agent)
+
+    def update(trainer, u, cum):
+        run_lifetime(trainer, cfg)
+        losses = {**trainer.outer_step(opt), "lr": 3e-4}
+        trainer.end_update(save, update=u, cum_env_steps=cum, env_steps=100, arenas=2,
+                           losses=losses)
+
+    resume = None
+    for u in (1, 2, 3, 4):              # link 1: a resume point after u2, gone after u4
+        update(t, u, 100 * u)
+        if u == 2:
+            resume = copy.deepcopy(t.state_dict())
+    t2 = M.MetaTrainer(cfg, agent)
+    t2.load_state_dict(resume)
+    for u in (3, 4, 5):                 # link 2, from the resume point
+        update(t2, u, 100 * u + 7)
+    path = tmp_path / "ckpts" / M.RECORD_NAME
+    raw = [json.loads(x) for x in path.read_text().splitlines()]
+    assert [r["update"] for r in raw] == [1, 2, 3, 4, 3, 4, 5]
+    recs = M.read(path)
+    assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
+    assert [r["cum_env_steps"] for r in recs] == [100, 200, 307, 407, 507]
+    assert recs == raw[:2] + raw[4:]
 
 
 def test_a_row_set_aside_after_its_steps_ends_at_the_starting_weights(monkeypatch):
@@ -1186,7 +1219,8 @@ def test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it(tmp_path, capsy
     for words in ("2026-12-04 daily note", "under Waiting on Jack", "job 31692935",
                   "job 31704519", "a lower outer lr", "a start from T2's pretraining",
                   "the set-aside rule", "the curriculum gate", "the float32 G1 gate",
-                  "the in-sample newest arena", "R_none against T2's naive configuration"):
+                  "the in-sample newest arena", "R_none against T2's naive configuration",
+                  "the missing NaN guard in B11's learner"):
         assert words in text, words
 
     def everything():
@@ -1488,7 +1522,7 @@ def test_e2e_a_meta_training_trains_the_start_and_writes_its_checkpoints(meta_ru
     assert "[after_navigate_unadapted]" in out
     for u in range(1, 6):
         assert f"  u{u} meta: arenas=" in out, u
-    recs = [json.loads(x) for x in (root / "ref" / M.RECORD_NAME).read_text().splitlines()]
+    recs = M.read(root / "ref" / M.RECORD_NAME)
     assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
     for r in recs:
         # 2 rows (--batch_envs 2) in each of 2 lifetimes (4 envs in blocks of 2)
@@ -1538,6 +1572,9 @@ def test_e2e_a_link_continuation_is_the_uninterrupted_run_bit_for_bit(meta_runs)
     for p in sorted((root / "ref").glob("navigate_s*.pt")):
         _same_weights(_ck(p)["agent_state_dict"],
                       _ck(root / "link" / p.name)["agent_state_dict"], p.name)
+    # Round 4: the two links' meta.jsonl, read, is the uninterrupted run's.
+    ref, link = M.read(root / "ref" / M.RECORD_NAME), M.read(root / "link" / M.RECORD_NAME)
+    assert [r["update"] for r in link] == [1, 2, 3, 4, 5] and link == ref
 
 
 @pytest.mark.slow
@@ -1667,7 +1704,7 @@ def test_e2e_a_meta_training_whose_start_diverges_fails_with_the_reason(store_en
     assert hb["state"] == "failed" and hb["meta_dead_updates"] == 3
     assert hb["meta_rows_kept"] == 0 and hb["meta_rows_total"] == 4
     assert hb["meta_outer_skipped"] == 1
-    recs = [json.loads(x) for x in (d / "ckpts" / M.RECORD_NAME).read_text().splitlines()]
+    recs = M.read(d / "ckpts" / M.RECORD_NAME)
     assert [r["outer_skipped"] for r in recs[-3:]] == [1.0, 1.0, 1.0]
     assert [r["dead_updates"] for r in recs[-3:]] == [1.0, 2.0, 3.0]
     assert recs[0]["outer_skipped"] == 0.0 and len(recs) < 20

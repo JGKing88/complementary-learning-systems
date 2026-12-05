@@ -1396,8 +1396,13 @@ closes the review's test gaps.
   step, and their tags say so: `[navigate_u25_unadapted]`,
   `[after_navigate_unadapted]` and `[navigate_u0_unadapted]` for a fork, the
   same in wandb's `phase_tag` (the `eval/...` keys are unchanged). The log
-  parsers in `analysis/` match `[navigate_u<N>]` and skip these lines, so no
-  script reads the start's score as an adapted agent's.
+  parsers in `analysis/` that read eval lines (explore_first, idea3,
+  nav_p2, nav_tri's joint_curve) match `[navigate_u<N>]` or
+  `navigate_u<N>]` and skip these lines. (Narrowed in round 4: one does
+  not. `analysis/nav_tri/collect_results.py` matches an unbracketed
+  `navigate_u(\d+)` and would read `navigate_u25_unadapted` as u25; it
+  reads only nav_tri logs, never a meta-training's, so it is left as it
+  is.)
 - B11's command line (`python -m analysis.paper_memory.inweights_adapter`)
   refuses a meta run id before reading anything and names meta's driver.
   The launcher already refused it (a driver runs only its `models`).
@@ -1573,9 +1578,16 @@ diagnostic and collects every proposed §0.4 row in one table.
   notes, B17). Lift this hold only once the tranche matches his decision."
   pm plan and pm launch (`--dry-run` and `--resume` too) refuse the tranche
   with that text and write nothing, in any store, scratch included. A copy
-  with the hold taken out is refused too, for the committed file's hold, so
-  only a commit that removes the hold from
-  `analysis/paper_memory/tranches/T3-meta-train.yaml` lets T3 run.
+  under the same tranche name with the hold taken out is refused too, for
+  the committed file's hold. (Corrected in round 4: this said no copy could
+  plan T3. B7's `held_by` finds the committed file by the copy's
+  `tranche:` name, so a copy renamed, say to `tranche: T3-meta-train-copy`,
+  with the hold taken out is not held; the delta reviewer's probe, job
+  31729843, showed it. B7 round 20, in progress, holds every run id that a
+  held committed tranche lists; once it lands, no copy of any name plans
+  T3's runs until a commit lifts the hold from
+  `analysis/paper_memory/tranches/T3-meta-train.yaml`.) Round 4 adds the
+  missing NaN guard in B11's learner to the hold text.
 - B7 round 19's child Slurm guard. The conftest puts fake Slurm commands
   first on PATH for the whole test run and fails the run if any child runs
   one but squeue. B17's slow tests start train_navigate children with the
@@ -1603,21 +1615,27 @@ diagnostic and collects every proposed §0.4 row in one table.
 | fresh | 3e-4 | 31692935 | from u14; all 16 from u20 to u25 (cancelled), no outer step from u20 | 3.36 at u1, 1.8 by u19 |
 | fresh | 1e-4 | 31696120 | 19 rows in 10 of 40 updates, at most 6 (u29); no update lost every row | 3.36 at u1, 1.9 to 2.05 over u31 to u40 |
 | fresh | 3e-5 | 31696122 | none | 3.36 at u1, 3.26 at u40, 2.6 to 4.9 throughout |
-| T2 s32M | 3e-4 | 31704519 | none | 1.312 at u1; mean 1.297 over u1 to u10, 1.349 over u31 to u40 (sd 0.053) |
-| T2 s32M | 1e-4 | 31704519 | none | 1.312 at u1; mean 1.271 over u1 to u10, 1.256 over u31 to u40 (sd 0.039) |
+| T2 s32M | 3e-4 | 31704519 | none | 1.312 at u1; mean 1.297 over u1 to u10, 1.349 over u31 to u40 (sd over u31 to u40 0.077) |
+| T2 s32M | 1e-4 | 31704519 | none | 1.312 at u1; mean 1.271 over u1 to u10, 1.256 over u31 to u40 (sd over u31 to u40 0.031) |
 
   A T2 start removes the divergence over 40 updates, and its outer loss
   starts below where the fresh 1e-4 run ended. The outer step did not
-  lower it: flat at 1e-4, drifting up at 3e-4. The start's own loss also
+  lower it: flat at 1e-4, and up by 0.052 at 3e-4, about 2 standard
+  errors (about 0.026), so weak evidence of a rise. The start's own loss
   got worse. The first inner loss of a lifetime (the first new-arena trial
-  at the starting weights, before any inner step) went from a mean of 1.35
-  over u1 to u10 to 2.60 over u31 to u40 at 1e-4, and from 2.58 to 17.75
-  at 3e-4, while the loss after the lifetime's last inner step stayed at
-  1.30 to 1.38. The first-order outer gradient is taken at the adapted
-  weights, so nothing in it holds the start's own loss down; the start
-  moves away from T2's weights and the inner steps (about 20 per lifetime)
-  make up the difference. Logs:
-  `smoke/pm_build/B17/g2t2_lr<lr>_noxi_31704519.log` and `.meta.jsonl`.
+  at the starting weights, before any inner step) went from a mean of
+  1.355 over u1 to u10 to 2.599 over u31 to u40 at 1e-4, and from 2.576
+  to 17.751 at 3e-4. The loss at the lifetime's last step slot, computed
+  before that step is applied (the weights after 19 steps, on trial 20),
+  went from 1.322 to 1.304 at 1e-4 and from 1.327 to 1.384 at 3e-4. At
+  3e-4 the inner gradient norm rose from 20.7 to 207. The objective scores
+  only the adapted weights, at first order or second, so nothing in it
+  holds the start's own loss down; the start moves away from T2's weights
+  and the inner steps (about 20 per lifetime) make up the difference. A
+  second-order gradient of the same objective would not hold it down
+  either. (Round 3 credited the drift to the first-order gradient; the
+  delta review traced it to the objective, corrected in round 4.) Logs: `smoke/pm_build/B17/g2t2_lr<lr>_noxi_31704519.log` and
+  `.meta.jsonl`.
 - The golden job. Rounds 1 and 2 ran only `test_golden_agenthash_run.py`
   with test_continue (29 tests). `jobs/golden.sh` now runs
   `test_golden_task_run.py` and `test_golden.py` too, as B4/B5's golden
@@ -1670,20 +1688,22 @@ test calls `monkeypatch.undo()`.
     12 of 12 caught, and all of test_b17_meta.py passes on the restored
     tree.
 
-**B17: every proposed runbook §0.4 row, for landing.** Round 1's 17 rows,
-round 2's 9 and round 3's 3, dated 12-04 as asked (round 2's and 3's were
-decided on 12-05). The last column now says what each changes for running
-work; the live T2 and T4 trainings run from pinned snapshots, and T3 is
-held and unplanned. Marks: **Provisional** (2 rows) and **Waits on Jack's
-T3 decision** (8 rows: the set-aside rule in two rows, the curriculum gate,
-the float32 G1 gate in two rows, the in-sample newest arena, R_none
-against T2's naive configuration, and the fresh start, which is also
-provisional).
+**B17: every proposed runbook §0.4 row, for landing** (updated in round
+4; this table replaces the per-round tables above). Round 1's 17 rows,
+round 2's 9, round 3's 3 and round 4's 1, dated 12-04 as asked (rounds 2
+to 4 decided theirs on 12-05). The last column says what each changes for
+running work; the live T2 and T4 trainings run from pinned snapshots, and
+T3 is held and unplanned. Marks: **Provisional** (2 rows: the outer step
+at 3e-4 and the fresh start) and **Waits on Jack's T3 decision** (10
+rows: the outer step at 3e-4, the fresh start, the set-aside rule in two
+rows, the curriculum gate, the float32 G1 gate in two rows, the in-sample
+newest arena, R_none against T2's naive configuration, and a protocol
+test whose plain steps diverge).
 
 | date | decision | why | what it changes for running work |
 |---|---|---|---|
 | 12-04 | **Waits on Jack's T3 decision (R_none against T2's naive configuration).** T3's inner learner is B10 grid v2's R_none, B11's naive cloning learner: one step per new-arena trial at lr 1.25e-4, the row's gradient clipped at 1.0, Adam with torch's defaults and moments kept across arenas, no step on a pass trial or on a trial with no label (B17 round 1) | a naive test of a meta-trained start then runs the learner the start was meta-trained for (G1), and R_none is grid v2's naive reference; the review notes that T2 selects its own naive configuration, which may differ | none; another `--meta_inner_config` in the held tranche |
-| 12-04 | **Provisional.** The outer step is one step of the trainer's Adam at 3e-4, clipped at 1.0, on the mean of the update's 16 row gradients (B17 round 1) | the plan names first-order meta-learning but no outer optimizer, and these are T2's and T4's optimizer settings; without ξ a fresh start diverged after 19 updates at this lr (job 31692935), and from T2's s32M checkpoint the outer loss drifted up at it (job 31704519) | none; a flag in the held tranche |
+| 12-04 | **Provisional, and waits on Jack's T3 decision (a lower outer lr is one of the options).** The outer step is one step of the trainer's Adam at 3e-4, clipped at 1.0, on the mean of the outer gradients over the update's surviving rows (`_step_start` divides by the rows kept) (B17 round 1) | the plan names first-order meta-learning but no outer optimizer, and these are T2's and T4's optimizer settings; without ξ a fresh start diverged after 19 updates at this lr (job 31692935), and from T2's s32M checkpoint the outer loss rose by about 2 standard errors at it (job 31704519) | none; a flag in the held tranche |
 | 12-04 | The 16 rows of an update run as two lifetimes of 8, one after the other, summed into one outer step (B17 round 1) | train_navigate runs one stream lifetime per 8-row block (`--envs_per_world 20` at `envs=10`), as T4 does, so the 16 rows see two lifetimes' arenas; one batch of 16 would put every row in the same arenas | none |
 | 12-04 | **Waits on Jack's T3 decision (the in-sample newest arena).** The outer loss is each arena's masked mean cloning NLL over the trials the lifetime recorded (the new-arena trials and the pass) at the adapted weights, then the mean over the arenas; for the newest arena these are the trials its inner steps trained on (B17 round 1) | each arena weighs the same, so forgetting the oldest counts as much as failing the newest; reusing the trials costs no extra episodes | none; a change in `outer_gradient` before launch |
 | 12-04 | **Provisional, and waits on Jack's T3 decision.** The meta-trainings start from a fresh initialisation, not from T2's pretraining (B17 round 1) | the plan meta-trains the starting weights, and meta-train has no parent link in the contract or the store; a T2 start set no row aside in 40 updates but did not lower the outer loss (job 31704519) | none; a T2 start needs a meta-train parent link (B7, B4/B5) and `--load_checkpoint` in the tranche |
@@ -1704,24 +1724,113 @@ provisional).
 | 12-04 | The means over surviving rows are named `*_surv` and always reported beside `rows_kept` of `rows_total` (B17 round 2) | a survivor mean read alone looks healthy while rows are lost (job 31692935, u14 to u19) | none |
 | 12-04 | **Waits on Jack's T3 decision (the set-aside rule).** Set-aside rows keep acting from zero features, their steps count toward the step targets and the 160M cap, and their trials count in the curriculum gate's window (B17 round 2) | round 1's behaviour, kept until Jack decides (round 2's item 8) | none; a mask in the step count and the gate |
 | 12-04 | A meta-training refuses `--sup_epochs`, `--sup_value_targets` and `--sup_accum_chunks`, given or set, except that a fork may give the default value to reset an inherited one (a T2 start needs `--sup_value_targets mc`) (B17 round 2) | it replaces the supervised update, so they would do nothing; T2's pretraining has `--sup_value_targets ppo`, which a fork inherits | none: train_navigate refuses them only with `--meta_inner_config` |
-| 12-04 | A meta-training's evals are tagged `_unadapted` (B17 round 2) | they play the start without any inner step; the existing log parsers then skip them | none: other runs' eval tags are unchanged |
+| 12-04 | A meta-training's evals are tagged `_unadapted` (B17 round 2) | they play the start without any inner step; the log parsers that match `[navigate_u<N>]` or `navigate_u<N>]` skip them (`analysis/nav_tri/collect_results.py` matches an unbracketed `navigate_u(\d+)`, but reads only nav_tri logs) | none: other runs' eval tags are unchanged |
 | 12-04 | B11's command line refuses a meta run id (B17 round 2) | only meta's driver checks the parent and fills in its inner learner | none: no protocol run has a meta id |
 | 12-04 | The T3 tranche is checked against T2's flags by a test, not written by a script (B17 round 2) | the script round 1 named was not in the tree | none |
 | 12-04 | **Waits on Jack's T3 decision (the float32 G1 gate).** Float32 G1 stays a report beside its yardstick, with no pass criterion (B17 round 2) | Jack's to set (round 2's item 9); B11's own learner moves up to 5.2 steps under float32 rounding | none |
 | 12-04 | B17's two TrainConfig fields are registered in `store.ADDED_CONFIG_FIELDS` at TrainConfig's defaults (`meta_inner_config` "", `meta_per_weight_lr` False) and pinned in test_store.py's `REGISTERED_ADDED_FIELDS`, in the commit that adds them (B17 round 3) | B4/B5 round 18's rule for a field added after runs were planned; without it every planned training's config would hash otherwise under B17's code | none for the 7 planned trainings: under B17's code they hash as stored and `config_changes` finds no change (job 31725863); a manifest planned from this code on hashes without the two fields at their defaults, so code from before B4/B5 round 18 cannot validate it (B4/B5 round 19 nit 7) |
-| 12-04 | The T3 tranche is held with `hold:` naming Jack's decision, in place of the header comment (B17 round 3) | B7 round 19's key: pm plan and pm launch refuse a held tranche and write nothing; the comment stopped nothing (the B17 review planned T3 in a scratch store) | none for running work; T3 cannot be planned in any store, scratch included, until a commit removes the hold from the committed file |
+| 12-04 | The T3 tranche is held with `hold:` naming Jack's decision, in place of the header comment (B17 round 3) | B7 round 19's key: pm plan and pm launch refuse a held tranche and write nothing; the comment stopped nothing (the B17 review planned T3 in a scratch store) | none for running work; no copy under the same tranche name plans in any store, scratch included, until a commit removes the hold from the committed file; a copy renamed with the hold taken out is not held (job 31729843) until B7 round 20, in progress, holds every run id a held committed tranche lists |
 | 12-04 | **Waits on Jack's T3 decision (the curriculum gate).** T3 uses T4's curriculum: the lifetime moves from 2 arenas toward 10 when known_reached reaches 0.9 over a window of 200 lifetimes (`--lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2`) (B17 round 1, a row from round 3) | T3's lifetimes are T4's; but a meta-training resets the state every trial, so success comes only from at most 9 plain steps, and a fresh start read known_reached 0.22 at 10 arenas (G2), so the gate may never open | none; tranche flags before launch (a lower gate, or `--lifetime_gate_start 10` for a fixed 10-arena lifetime) |
+| 12-04 | **Waits on Jack's T3 decision (a protocol test whose plain steps diverge).** B11's learner has no NaN guard (no finite check in `inweights_adapter.py` or `hopfield_nav/training/clone_methods.py`), so a protocol test whose plain steps make the weights or the state non-finite ends as a failed run. B17 adds no guard; Jack decides whether such a test counts as a failure with 0 success or is set aside and reported (B17 round 4) | a meta-trained start is trained for at most 90 plain steps in a lifetime (10 arenas, at most 9 steps each), and a 30x200 test takes about 6,000; the same gap applies to T2's in-weights tests, which run the same learner | none for running trainings; until Jack decides, a diverged in-weights test, T2's or T3's, ends as a failed run |
 
 **B17 round 3: for Jack.** Items 1 to 9 above still stand. Item 1 now has
 the T2-start result:
 
-10. A start from T2's s32M checkpoint did not diverge in 40 updates at
-    either outer lr, but the meta-training did not improve it: the outer
-    loss stayed flat at 1e-4 and rose at 3e-4, and the start's own
-    first-trial loss rose (1.35 to 2.60 at 1e-4) while the adapted loss
-    stayed at about 1.3. So a T2 start solves the stability problem and
-    leaves open whether the outer step can do better than T2's weights in
-    a longer run; 40 updates are 2.3M env steps of a 160M budget.
+10. (Rewritten in round 4 after the delta review.) A start from T2's s32M
+    checkpoint set no row aside in 40 updates at either outer lr, but the
+    meta-training did not improve it. The outer loss was flat at 1e-4
+    (1.271 over u1 to u10, 1.256 over u31 to u40) and rose by 0.052 at
+    3e-4 (1.297 to 1.349), about 2 standard errors (about 0.026), so weak
+    evidence of a rise. The start's own loss on the first new-arena trial
+    rose from 1.355 to 2.599 at 1e-4 and from 2.576 to 17.751 at 3e-4. The
+    loss at the last step slot of a lifetime (the weights after 19 steps,
+    on trial 20) went from 1.322 to 1.304 and from 1.327 to 1.384. At 3e-4
+    the inner gradient norm rose from 20.7 to 207. The cause is the
+    objective: it scores only the adapted weights, whether its gradient is
+    taken at first order or second, so nothing holds the start's own loss
+    down. That matters for the protocol, whose metrics count first-episode
+    success in each new arena, played before any step in that arena; in
+    the first arena that is the start itself. The reviewer's round 1 control with inner lr 0 (job 31697761, 30
+    updates, fresh start) had no row diverge, the start's W_hh spectral
+    norm rose only from 1.153 to 1.189, and the start's loss fell from 8.85
+    to 2.85; so without inner steps the outer step trains the start itself
+    and stays stable. 40 updates are 2.3M env steps of a 160M budget, so
+    whether a T2 start's outer step can beat T2's weights over a longer run
+    is open.
+
+**B17 round 4** (branch `pm-B17-r4`, from 9a65463). The delta
+review of rounds 2 and 3 said land, with no blockers. Round 4 takes its
+three should-fix items and six nits; all are in the notes, the rows, the
+hold text and one reader.
+
+- B11's learner has no NaN guard: no finite check in `inweights_adapter.py`
+  or `hopfield_nav/training/clone_methods.py`, so a protocol test whose
+  plain steps diverge ends as a failed run. It matters most for a
+  meta-trained start, trained for at most 90 plain steps in a lifetime,
+  against about 6,000 in a 30x200 test. It is now item 11 for Jack, a row
+  marked "Waits on Jack's T3 decision" (which notes the same gap in T2's
+  in-weights tests), and a clause of the hold text.
+- The hold claim is corrected in round 3's bullet and in the hold's row: a
+  copy under the same tranche name is held, a renamed copy is not (job
+  31729843), until B7 round 20 holds every run id a held committed tranche
+  lists.
+- The outer step's row now waits on Jack's T3 decision too (a lower outer
+  lr is one of the hold's options) and says the mean is over the surviving
+  rows, as `_step_start` divides by the rows kept; its docstring now says
+  so.
+- The T2-start table gives the sd over u31 to u40 (0.077 at 3e-4, 0.031
+  at 1e-4; round 3 gave the sd over all 40 updates beside that label). The
+  paragraph under it and item 10 say what the last inner loss is (the loss
+  at the last step slot, computed before that step is applied), give the
+  3e-4 rise as about 2 standard errors, put the drift down to the
+  objective rather than the first-order gradient, and add the inner-lr-0
+  control (job 31697761).
+- `meta.read(path)` returns a meta.jsonl's records in update order, the
+  last one written for each update, as B16's `lifetime_ppo.read` does. A
+  link that starts from a resume point runs the updates after it again and
+  appends their records again, so the file can hold an update twice. Every
+  test that reads meta.jsonl now uses it; no other code reads the file.
+- The `_unadapted` claim in round 2's bullet and its row is narrowed:
+  `analysis/nav_tri/collect_results.py` matches an unbracketed
+  `navigate_u(\d+)` and would read `navigate_u25_unadapted` as u25, but it
+  reads only nav_tri logs.
+- `inner_skipped_surv` is not a mean: it is the number of step slots the
+  surviving rows did not step, summed over them. `outer_step`'s docstring
+  says so, and what `inner_loss_first_surv` and `inner_loss_last_surv`
+  measure; the logged names stay.
+
+The hold text now ends: "The same decision covers the set-aside rule, the
+curriculum gate, the float32 G1 gate, the in-sample newest arena, R_none
+against T2's naive configuration, and the missing NaN guard in B11's
+learner: a protocol test whose plain steps diverge ends as a failed run,
+and a 30x200 test takes about 6,000 plain steps against at most 90 in a
+meta lifetime (build notes, B17). Lift this hold only once the tranche
+matches his decision."
+
+**B17 round 4: files outside `meta.py` and its tests.**
+`analysis/paper_memory/tranches/T3-meta-train.yaml` (the hold text) and
+this file.
+
+**B17 round 4: tests.** `tests/test_b17_meta.py` has 62 fast tests and 7
+slow ones. New: `test_a_resumed_links_rerun_updates_are_read_once_with_the_last_record`
+runs four updates as link 1 (a resume point after u2), then u3 to u5 as
+link 2 from that resume point, through `end_update`; the file holds u3 and
+u4 twice, and `meta.read` returns u1 to u5 with link 2's u3 and u4. The
+slow link test now also checks that the two links' meta.jsonl, read, is
+the uninterrupted run's. The hold test also checks the NaN guard clause.
+
+- The suites and mutation checks at the final code commit follow in the
+  next commit.
+
+**B17 round 4: for Jack.** Items 1 to 10 above still stand.
+
+11. B11's learner has no NaN guard, so a protocol test whose plain steps
+    diverge ends as a failed run. A meta-trained start is trained for at
+    most 90 plain steps in a lifetime, and a 30x200 test takes about
+    6,000, so a T3 test meets far more steps than its start was trained
+    for. The decision: does a diverged test count as a failure with 0
+    success, or is it set aside and reported? T2's in-weights tests run
+    the same learner and have the same gap.
 
 **B21: goal-vector decoder for failed revisits (12-08).** Branch
 `pm-B21-goaldecode-r1` (23d1934 to 4b50054), landed as 0320d24 to ddf2999.

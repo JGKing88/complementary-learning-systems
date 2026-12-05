@@ -51,8 +51,11 @@ hold: >-
   meta-train parent link in the contract and the store), or a control on
   the recurrent weights' growth (a penalty or a clamp). The same decision
   covers the set-aside rule, the curriculum gate, the float32 G1 gate, the
-  in-sample newest arena and R_none against T2's naive configuration (build
-  notes, B17). Lift this hold only once the tranche matches his decision.
+  in-sample newest arena, R_none against T2's naive configuration, and the
+  missing NaN guard in B11's learner: a protocol test whose plain steps
+  diverge ends as a failed run, and a 30x200 test takes about 6,000 plain
+  steps against at most 90 in a meta lifetime (build notes, B17). Lift this
+  hold only once the tranche matches his decision.
 runs:
   - training: T3-meta-pre-noxi-s42
     contract_kind: meta-train
