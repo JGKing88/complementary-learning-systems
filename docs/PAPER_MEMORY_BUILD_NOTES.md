@@ -49,6 +49,7 @@ temporary directory so no test touches the real store.
 | `ictx_equivalence.py` | B14 | the acceptance test against B13's lifetimes: `record_lifetime`, `replay`, `compare`, `run_checkpoint` and a CLI for real checkpoints on a GPU |
 | `ictx_probe.py` | B14 | the arena-identity probe (plan §2.7), pre-registered below: `play_rows`, `run_lifetimes`, `analyse`, `probe_run(run_id, ...)` (one part per test set), `pool_run(run_id)` (pools the parts) and a CLI (`--pool`; `--analyse` reads a states file again) |
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
+| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -2913,6 +2914,136 @@ rows 13 and 14 again.
     with the wrong cause (the review's f1). A training that ended through
     the finish (outcome `training_done` with the finish, the manifest
     complete) needs nothing.
+
+## The results sync (B20)
+
+`results_sync.py` gives `pm results-sync` (runbook §6, the durability
+paragraph). It copies the store's small files into the tree of the branch
+`paper-memory-results` at `results/paper_memory/<the same relative path>`,
+commits when that tree changed, and pushes the branch. Branch `pm-B20`, from
+`worktree-pm-wave1` at b5b20a6. Nobody has run it against the real store
+except as a dry run, and the origin has no `paper-memory-results` branch:
+Jack makes the first push after review.
+
+- `scripts/pm results-sync` copies, commits and pushes. `--no-push` commits
+  in the results repository and contacts no remote. `--dry-run` runs every
+  check a sync runs, prints each file with its blob hash, size and path in
+  the branch, the tree hash and whether a sync would commit it, and writes
+  nothing.
+- The copy set, relative to the store's root: `runs/<id>/manifest.json`,
+  `runs/<id>/summary.json`, `index/runs.csv`, every file under `grids/` and
+  `contract/` (`contract/retired/` included), and
+  `testsets/s<stream>/sha256.json`. On 12-04 the real store's set was 21
+  files, 213,317 bytes, 10 runs, tree 41899b57 (the dry run in job
+  31707331, under an audit hook that raised at any write or child
+  process). The store has no `grids/` yet.
+- A symlink anywhere the copy set reaches (a run directory, a listed file,
+  anything under grids/ or contract/) stops the sync and names it, and so do
+  an array or checkpoint suffix, a suffix not on the text list, a NUL byte,
+  a file over 8 MiB and a set over 256 MiB. A refused sync commits nothing.
+  The walk opens every directory and file against its parent's descriptor
+  with `O_NOFOLLOW`, so a symlink is refused at the open too, and it opens
+  only `manifest.json` and `summary.json` in a run directory, never `log`.
+  It leaves out, and lists, the store's half-written temp files
+  (`.<name>.<...>.tmp`) and entries of runs/ that are not directories.
+- The repository is bare, at `paths.results_repo_dir()`: beside the store
+  and named after it, so the real one is
+  `/orcd/pool/003/jackking/cls_runs/paper_memory_results.git` and a scratch
+  store under PM_ROOT gets its own. Its config records the store it copies
+  (`pmresultssync.store`), and the sync refuses a repository made for
+  another store, one that is not bare, and one inside a git checkout.
+- No git call can touch a checkout: `_git` is the module's only subprocess
+  call, every call has `--git-dir=<the results repository>`, runs inside it,
+  and drops the caller's `GIT_*` variables except the ssh ones. Nothing uses
+  an index or a work tree. Python hashes every blob and tree in git's
+  format, `git hash-object -w` writes the objects the repository lacks, and
+  the sync stops if git's hash of any object differs from Python's. `git
+  commit-tree` makes the commit and `git update-ref <new> <old>` moves the
+  branch only if no one moved it meanwhile. Commits carry a fixed identity,
+  `pm results-sync <pm-results-sync@invalid>`.
+- The branch is an orphan: the first commit has no parent and every tree
+  holds only `results/`. The same paths and bytes give the same tree in any
+  repository (every file at mode 100644).
+- The push is `git push --porcelain <remote>
+  refs/heads/paper-memory-results:refs/heads/paper-memory-results`, never
+  forced. No function takes a ref name; `_checked_refspec` refuses any other
+  refspec, a `+`, and main or master, before the sync writes anything. A
+  rejected push leaves the local commit, writes a record with `pushed`
+  false and exits 1; the next sync tries again and nothing ever forces.
+  Every sync pushes the branch tip, so one killed between its commit and its
+  push is finished by the next. The remote is `PM_RESULTS_REMOTE` or the
+  origin, and the origin takes only the real store's files
+  (`cls_paths.DEFAULT_RUNS_ROOT/paper_memory`); a local remote must be a
+  bare repository.
+- Each sync but a dry run writes one record,
+  `status/results_sync/sync_<UTC>_<pid>.json`, by atomic rename: time,
+  outcome, commit, parent, tree, files, bytes, runs, the index's sha256,
+  pushed and git's answer. A refused or failed sync gets one too, with the
+  error. Nothing else in the store is written.
+- Speed (job 31707331): a synthetic store of 2,600 runs (5,211 files,
+  47.7 MB) took 46.9 s for its first sync into a new repository, one object
+  per `hash-object` call; after one summary changed, 1.7 s; with no change,
+  0.6 s. The real store's first sync took 0.3 s.
+- Scheduling is not built. A compute node reaches the origin: job 31705499
+  on node1609 (mit_normal) ran `git ls-remote` of the origin over ssh in
+  batch mode and saw 121 refs, none of them `paper-memory-results`. Nodes of
+  pi_fiete and ou_bcs_normal, where the watchdog chain runs, were not
+  tested. The command needs no `.git` in the code tree, so it runs from a
+  snapshot.
+
+**Tests.** `tests/test_b20_results_sync.py`, every one on conftest's scratch
+store with a bare repository in tmp_path as the remote. Its autouse fixture
+fails a test at any git call that names GitHub or the origin before git
+runs, points HOME at tmp_path and sets `GIT_SSH_COMMAND=false`, so a broken
+guard cannot reach GitHub. The acceptance list, test by test:
+- exactly the listed set, with the symlinks, arrays and files outside the
+  list left out: `test_copies_exactly_the_listed_set` (paths spelled out,
+  every blob compared with the file), and the twelve cases of
+  `test_guards_refuse_by_name_and_commit_nothing`;
+- no commit for no change, one commit touching only the changed summary:
+  `test_no_change_no_commit_then_one_commit_for_a_changed_summary`;
+- the same tree from two fresh repositories, and the same as `git add` of
+  the files in a plain repository:
+  `test_same_store_same_tree_in_two_fresh_repos_and_as_git_add` (its store
+  holds `x-y.json`, `x.json` and `x/`, whose order differs between a plain
+  sort and git's);
+- an oversized file refused by name with nothing committed:
+  `test_oversized_file_is_refused_by_name`,
+  `test_total_cap_is_refused_naming_the_file_that_passes_it`,
+  `test_cli_refuses_a_file_over_the_real_cap` (8 MiB plus one byte);
+- non-fast-forward refused without force, remote unchanged:
+  `test_non_fast_forward_is_refused_without_force`,
+  `test_a_branch_someone_else_made_first_is_not_overwritten`;
+- no other ref through the interface: `test_no_function_takes_a_ref_name`,
+  `test_the_push_uses_only_the_fixed_refspec` (the one push argv), and the
+  six cases of `test_any_other_ref_is_refused_before_any_write` (BRANCH,
+  REFSPEC or REF patched to main, master, another name or a `+`);
+- the caller's checkout byte for byte: `test_the_calling_checkout_is_untouched`
+  (a repository with a staged change, an unstaged one, an untracked file and
+  a stash, the sync run from inside it with GIT_DIR, GIT_WORK_TREE,
+  GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY and GIT_COMMON_DIR pointing at it;
+  every file under it compared, then status and stash list);
+- killed between commit and push: `test_a_sync_killed_before_its_push_is_finished_by_the_next`
+  (a child process SIGKILLed at `_push` and at `update_ref`; no record, no
+  temp file, the next sync pushes one commit);
+- a dry run writes nothing: `test_dry_run_writes_nothing_anywhere` (every
+  file under tmp_path compared, TMPDIR empty, an audit hook on this
+  process's writes, and its child processes only `git rev-parse` and `git
+  config --get`), with and without a repository.
+
+**Mutants.** `smoke/pm_build/B20/tools/mutants.py` reverts one guard at a
+time in a scratch copy of a snapshot and runs the B20 tests.
+
+**What the reviewer should check.**
+1. The copy set against runbook §6: `EXPECTED` in the test file and
+   `collect()`. The decisions it makes are in the report as §0.4 rows
+   (contract/retired/ copied, provenance.json not, a refusal rather than a
+   skip).
+2. That `_git` is the only subprocess call and that every git argv starts
+   with `--git-dir`.
+3. `_checked_refspec` and `_push`: the push argv is fixed and has no force.
+4. `remote_url`: the origin only for the real store.
+5. That the store sees only the records (`test_only_the_record_is_written_in_the_store`).
 
 ## Where code runs
 
