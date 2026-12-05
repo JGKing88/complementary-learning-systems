@@ -31,7 +31,9 @@
 # measured update at 10 arenas and 16 rows on an A100 is in the build notes
 # (PAPER_MEMORY_BUILD_NOTES.md, B17); it fits that profile's exit floor.
 # Not launched by B17: T3 starts after T2's best in-weights method is known
-# (runbook §1 order step 5).
+# (runbook §1 order step 5). Before launch, settle B17's item 1 for Jack in
+# the build notes: without xi this fresh start with the outer Adam at 3e-4
+# became unstable after 19 updates at 2 arenas (job 31692935).
 
 tranche: T3-meta-train
 profile: train-ictx
