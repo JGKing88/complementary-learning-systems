@@ -93,3 +93,22 @@ def capacity_dir() -> Path:
     """T5's Hebbian capacity results (B19). They feed the keys experiment and
     the main Agent-HaSH section, not Figure 6."""
     return root() / "capacity"
+
+
+def results_sync_dir() -> Path:
+    """One record per ``pm results-sync`` (B20): time, commit, tree, file
+    count, pushed or not. The only place in the store the sync writes."""
+    return status_dir() / "results_sync"
+
+
+def results_repo_dir() -> Path:
+    """The bare git repository that holds the ``paper-memory-results`` branch,
+    the nightly copy of the store's small files (runbook §6, B20).
+
+    It sits beside the store, not in it, and takes the store's directory name,
+    so each store has its own: the real store's is
+    ``/orcd/pool/003/jackking/cls_runs/paper_memory_results.git``, on the pool
+    because home has a file quota, and a scratch store under PM_ROOT gets a
+    scratch repository next to it."""
+    r = root()
+    return r.parent / f"{r.name}_results.git"
