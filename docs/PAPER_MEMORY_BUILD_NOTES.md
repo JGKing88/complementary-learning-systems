@@ -1357,11 +1357,35 @@ closes the review's test gaps.
   31692935 (the training stream, not tuning sets) lost every row from u20.
   The reviewer's second training probe (inner lr 0, job 31697761) had not
   finished when round 2 was handed back.
+- Round 1's divergence diagnostics (2 arenas, no ξ, a fresh start, 40
+  updates of 16 rows, the tranche's flags through `jobs/g2x.sh`, logs
+  `smoke/pm_build/B17/g2x_<tag>_noxi_<job>.log`). At outer lr 1e-4 (job
+  31696120) the outer loss went from 3.36 at u1 to 1.9 to 2.05 over u31 to
+  u40, falling from u16. Rows were set aside in 10 of the 40 updates (u18,
+  u23, u24, u27 to u30, u33, u35, u40), 19 rows in all, at most 6 of 16
+  (u29). No update lost every row and no outer step was skipped. At outer lr
+  3e-5 (job 31696122) no row was set aside in any update, but the outer loss
+  stayed between 2.6 and 4.9 with no trend (3.36 at u1, 3.26 at u40) and
+  the first inner loss of a lifetime stayed at 8 to 11: it had not started
+  to learn. At 3e-4 (job 31692935, round 1) the loss fell to 1.8 by u19
+  and from u20 every row was set aside. So a lower outer lr trades learning
+  for stability: 3e-4 learns and then collapses, 1e-4 learns with sporadic
+  divergence, 3e-5 is stable and flat over 40 updates. In both runs that
+  learned, the first rows set aside came as the loss began to fall (u14 at
+  3e-4, u18 at 1e-4). With the spectral-norm probe this points at
+  controlling the recurrent norm or starting from T2 (item 1 for Jack).
+  T2_START
 - A meta-training refuses `--sup_epochs`, `--sup_value_targets` and
   `--sup_accum_chunks` (`meta.SUPERVISED_FLAGS`). It takes one outer step per
   update and fits no value head, so they would do nothing. `meta.problems`
   refuses a value other than TrainConfig's default, and `meta.check` with
-  train_navigate's typed flags also refuses one given at its default.
+  train_navigate's typed flags also refuses one given at its default,
+  except in a fork. A start from T2's pretraining (`--load_checkpoint`)
+  inherits T2's `--sup_value_targets ppo`, so there the default value given
+  (`--sup_value_targets mc`) resets the parent's, and an inherited value is
+  refused with that hint. Round 1's T2-start diagnostic (job 31696123)
+  failed in 8 s on B9's check for the same inherited flag; a slow test now
+  forks a T2-like parent.
 - The evals of a meta-training play the starting weights without any inner
   step, and their tags say so: `[navigate_u25_unadapted]`,
   `[after_navigate_unadapted]` and `[navigate_u0_unadapted]` for a fork, the
@@ -1383,7 +1407,8 @@ closes the review's test gaps.
 - `hopfield_nav/train_navigate.py`: `meta_trainer.end_update` after the
   update's stats (the line, `meta.jsonl`, the heartbeat extras), the extras
   in `_pm_beat`, `meta_trainer.raise_if_dead()` after the heartbeat, the
-  `_unadapted` eval tags, and `_check_b17(..., typed=explicit)`.
+  `_unadapted` eval tags, and `_check_b17(..., typed=explicit,
+  forking=args.load_checkpoint is not None)`.
 - `analysis/paper_memory/inweights_adapter.py`: `main` refuses a meta run id.
 - `analysis/paper_memory/tranches/T3-meta-train.yaml`: the header names the
   test that checks the flags against T2's instead of `make_tranche.py`.
@@ -1445,7 +1470,7 @@ scratch, and no test calls `monkeypatch.undo()`.
 | 12-05 | each update's row counts and survivor means go to `<save_dir>/meta.jsonl` and a line in the log, and the row counts to the heartbeat (`meta_*`) | under `WANDB_MODE=disabled` these were on stdout only; the store has no metrics file, and B16's `lifetime_ppo.jsonl` is the same pattern in the same directory | the record's fields |
 | 12-05 | the means over surviving rows are named `*_surv` and always reported beside `rows_kept` of `rows_total` | a survivor mean read alone looks healthy while rows are lost (job 31692935, u14 to u19) | renaming |
 | 12-05 | set-aside rows keep acting from zero features, their steps count toward the step targets and the cap, and their trials count in the curriculum gate's window | round 1's behaviour, kept; whether they should count is Jack's (item 8) | a mask in the step count and the gate |
-| 12-05 | a meta-training refuses `--sup_epochs`, `--sup_value_targets` and `--sup_accum_chunks`, given or set | it replaces the supervised update, so they would do nothing | the check |
+| 12-05 | a meta-training refuses `--sup_epochs`, `--sup_value_targets` and `--sup_accum_chunks`, given or set, except that a fork may give the default value to reset an inherited one (a T2 start needs `--sup_value_targets mc`) | it replaces the supervised update, so they would do nothing; T2's pretraining has `--sup_value_targets ppo`, which a fork inherits | the check |
 | 12-05 | a meta-training's evals are tagged `_unadapted` | they play the start without any inner step; the existing log parsers then skip them | the tag |
 | 12-05 | B11's command line refuses a meta run id | only meta's driver checks the parent and fills in its inner learner | the check |
 | 12-05 | the tranche is checked against T2's flags by a test, not written by a script | the script round 1 named was not in the tree | a script and a regeneration test |
