@@ -357,8 +357,31 @@ def canonical_json(obj: Any) -> str:
 # ``config_changes`` reads an absent registered key as its default, so a
 # config built by newer code (the field at its default) is the run an older
 # manifest (the field absent) planned. A registered key with any other
-# value hashes and compares as before. Register a field here in the commit
-# that adds it to TrainConfig.
+# value hashes and compares as before. Values match by canonical JSON, so
+# the type must match too: 0 is not a registered False, nor 1.0 a 1.
+#
+# Register a field here in the commit that adds it to TrainConfig, by its
+# TrainConfig name. A registered value never changes, even if TrainConfig's
+# default changes later: it is what an absent key meant when the runs
+# planned before the registration were planned, and a new value would
+# re-read every one of their manifests without a word, and fail the
+# manifests planned since, which hold the old value. Keep the registered
+# value; never edit it, and never remove a key. test_store.py pins every
+# registered value in an append-only literal (REGISTERED_ADDED_FIELDS) and
+# checks each key against TrainConfig (round 19 S2).
+#
+# A new nested block can be registered by its leaves: a block that the drop
+# leaves empty goes too, so a block whose every field is registered and at
+# its default reads as absent (round 19 nit 5). A block that was empty to
+# begin with stays.
+#
+# The rule applies to every config ``config_hash`` and ``config_changes``
+# see, protocol and probe configs included: the launcher hashes protocol
+# configs through ``config_hash`` with no run kind, so the rule cannot be
+# scoped to trainings here. A protocol or probe config's top-level keys
+# include some TrainConfig names (``schedule``, say), so test_store.py
+# refuses to register a key whose first part is a protocol or probe config's
+# top-level key (round 19 nit 6).
 ADDED_CONFIG_FIELDS: dict[str, Any] = {}
 
 
@@ -373,8 +396,9 @@ def _added_default(key: str) -> Any:
 
 def _without_added_defaults(config: Any) -> Any:
     """``config`` without the registered added fields (ADDED_CONFIG_FIELDS)
-    that hold their default; the object itself when none is registered or it
-    is not a mapping. Nested mappings on a dropped key's path are copied, so
+    that hold their default, and without a nested block that the drop left
+    empty; the object itself when none is registered or it is not a
+    mapping. Nested mappings on a dropped key's path are copied, so
     ``config`` is never changed."""
     if not ADDED_CONFIG_FIELDS:
         return config
@@ -386,16 +410,21 @@ def _without_added_defaults(config: Any) -> Any:
     for key in ADDED_CONFIG_FIELDS:
         default = _added_default(key)
         *path, leaf = key.split(".")
-        node = out
+        nodes = [out]                    # the mappings from the top to the leaf's
         for part in path:
-            if not isinstance(node.get(part), Mapping):
-                node = None
+            if not isinstance(nodes[-1].get(part), Mapping):
                 break
-            node[part] = dict(node[part])
-            node = node[part]
-        if (node is not None and leaf in node
-                and canonical_json(node[leaf]) == canonical_json(default)):
-            del node[leaf]
+            nodes[-1][part] = dict(nodes[-1][part])
+            nodes.append(nodes[-1][part])
+        else:
+            node = nodes[-1]
+            if leaf in node and canonical_json(node[leaf]) == canonical_json(default):
+                del node[leaf]
+                # Round 19 nit 5: walk back up, dropping each block left empty.
+                for parent, part in zip(reversed(nodes[:-1]), reversed(path)):
+                    if parent[part]:
+                        break
+                    del parent[part]
     return out
 
 
@@ -3333,27 +3362,31 @@ def _count(v) -> int | None:
 HEARTBEAT_COUNTS = (("update", "env_steps"), ("attempt_update", "attempt_env_steps"))
 
 
-def _read_heartbeat(d: Path) -> dict | None:
+def _read_heartbeat(d: Path, counts: bool = True) -> dict | None:
     """Run directory ``d``'s heartbeat record, or None when there is no
     heartbeat file. StoreError, saying why, when the file exists but cannot
-    be read, is not a JSON object, or holds a count field (HEARTBEAT_COUNTS)
-    that is set and is not a count."""
+    be read, is not UTF-8 JSON (round 19 S1: a UnicodeDecodeError too), is
+    not a JSON object, or, with ``counts``, holds a count field
+    (HEARTBEAT_COUNTS) that is set and is not a count. Without ``counts``
+    such a field is left in the record (``heartbeat_reached`` reads it as no
+    count)."""
     p = d / HEARTBEAT
     try:
-        text = p.read_text()
+        raw = p.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise StoreError(f"{p} could not be read ({exc!r})") from None
     try:
-        hb = json.loads(text)
+        hb = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         raise StoreError(f"{p} is not JSON ({exc})") from None
     if not isinstance(hb, dict):
         raise StoreError(f"{p} is not a JSON object")
-    for k in (k for pair in HEARTBEAT_COUNTS for k in pair):
-        if hb.get(k) is not None and _count(hb[k]) is None:
-            raise StoreError(f"{p} holds {k} {hb[k]!r}, which is not a count")
+    if counts:
+        for k in (k for pair in HEARTBEAT_COUNTS for k in pair):
+            if hb.get(k) is not None and _count(hb[k]) is None:
+                raise StoreError(f"{p} holds {k} {hb[k]!r}, which is not a count")
     return hb
 
 
@@ -3381,7 +3414,9 @@ def heartbeat_reached(run: str | os.PathLike) -> dict | None:
     heartbeat's ``time``, ``job`` and ``state``. Round 17 S1: a finish
     request holds this count, and the run does not finish below it.
     request_finish reads the heartbeat itself and refuses when it exists
-    but cannot be read (round 18).
+    but cannot be read (round 18). This reader stays lenient: a count field
+    that is not a count reads as no count, so a good pair beside a bad
+    field is still returned, as before round 18 (round 19 nit 2).
 
     How fresh: the hook writes the heartbeat at its start, at once on the
     first beat that carries a count (round 18), and then at most every
@@ -3393,7 +3428,7 @@ def heartbeat_reached(run: str | os.PathLike) -> dict | None:
     last count. The write is a rename, so the file is never half written.
     A start from update 0 out of planned writes a heartbeat with no count."""
     try:
-        return _reached_in(_read_heartbeat(run_path(run)))
+        return _reached_in(_read_heartbeat(run_path(run), counts=False))
     except StoreError:
         return None
 
@@ -3436,10 +3471,14 @@ def request_finish(run_id: str | os.PathLike, *, who: str, reason: str) -> dict:
     heartbeat says (``heartbeat_reached``): ``update_at_request`` and
     ``env_steps_at_request``, and ``heartbeat_at_request`` (the heartbeat's
     time, job and state). The counts are None when no heartbeat with a
-    count has been written yet: the hook writes one at once on the first
+    count has been written yet. The hook writes one at once on the first
     beat that carries a count (round 18), so None means the attempt is at
-    update 0 and no progress can be lost. They are also None when the run
-    has no heartbeat file at all (a hook whose every write failed).
+    update 0 and no progress can be lost, or the first counted write
+    failed: a failed write counts as the write, the next try is
+    ``every_s`` (120 s) later, and until then a request reads the start's
+    record, which has no count, and the run ends at its next update
+    boundary (round 19 nit 1). They are also None when the run has no
+    heartbeat file at all (a hook whose every write failed).
 
     The trainer ends the run at the first update boundary where its
     environment steps reach ``env_steps_at_request`` (at once when it is
@@ -4164,7 +4203,11 @@ class Heartbeat:
 
     A write that fails with OSError (a full or unmounted disk) is printed to
     stderr and retried ``every_s`` later; it stops neither the thread nor the
-    training.
+    training. A failed first counted write counts as the write too, so the
+    record on disk holds no count until the retry (round 19 nit 1).
+
+    ``forget_counts`` drops an earlier attempt's counts and the point the
+    rate is measured from (TrainingHook.start).
     """
 
     def __init__(self, run_dir: str | os.PathLike, every_s: float = HEARTBEAT_EVERY_S,
@@ -4227,6 +4270,20 @@ class Heartbeat:
             if self.on_write is not None:
                 self.on_write(rec)
             return True
+
+    # The counts one attempt writes; ``forget_counts`` drops them.
+    COUNT_KEYS = ("update", "episode", "env_steps", "attempt_update", "attempt_env_steps")
+
+    def forget_counts(self) -> None:
+        """Drop the counts (COUNT_KEYS) and the rate's reference point, so the
+        next write holds only what the caller gives it and the next rate is
+        measured within it. Round 19 nit 3: a hook started again from update 0
+        measured from the earlier attempt's count and wrote a rate of about
+        -1.9M steps per second."""
+        with self._lock:
+            for k in self.COUNT_KEYS:
+                self.latest.pop(k, None)
+            self._ref = None
 
     def _due_in(self) -> float:
         with self._lock:
@@ -4986,8 +5043,8 @@ class TrainingHook:
         # until its first beat. A hook object used for an earlier start (one
         # per run directory per process, ``for_dir``) drops that start's,
         # and reads the finish request again (set_status may have removed it).
-        for k in ("update", "episode", "env_steps", "attempt_update", "attempt_env_steps"):
-            self.heartbeat.latest.pop(k, None)
+        # Round 19 nit 3: its heartbeat measures the rate afresh too.
+        self.heartbeat.forget_counts()
         self.update = self.env_steps = None
         self._finish, self._finish_wait_said = None, False
         if update is not None:
@@ -5104,7 +5161,7 @@ class TrainingHook:
         person asked (round 17 S1); until then this returns None, and says so
         once. A request with no count acts at once: no heartbeat with a count
         had been written when the person asked, so the attempt was at update
-        0 (``request_finish``)."""
+        0, or its first counted write had failed (``request_finish``)."""
         if self._finish is None:
             try:
                 self._finish = finish_request(self.run_dir)
