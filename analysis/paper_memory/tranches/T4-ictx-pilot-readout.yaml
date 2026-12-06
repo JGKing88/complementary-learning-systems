@@ -1,0 +1,26 @@
+# The width pilot's readout (runbook §4.4 runs step 1): the size is picked by
+# final success at 10 arenas averaged over 100 and 200 per arena, on the
+# tuning sets (protocol seeds 9001 and 9002). Both pilots (hidden 512 and
+# 2048, with xi, seed 42) are still training, so this scores their latest
+# step targets, 64M and 128M, as evidence for Jack's width choice at review
+# R2. The final readout repeats it at each pilot's final checkpoint.
+tranche: T4-ictx-pilot-readout
+profile: worker
+note: T4 width pilot readout at 64M and 128M on the tuning sets
+runs:
+  - pretraining: T4-ictx-gru512-pilot-xi-s42@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+  - pretraining: T4-ictx-gru512-pilot-xi-s42@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+  - pretraining: T4-ictx-gru2048-pilot-xi-s42@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+  - pretraining: T4-ictx-gru2048-pilot-xi-s42@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
