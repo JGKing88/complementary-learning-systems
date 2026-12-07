@@ -1,0 +1,124 @@
+# The in-context agent's training-curve points (runbook §4.4 runs step 5),
+# second tranche: the four main-arm trainings (width 512, without and with
+# xi, seeds 42 and 43) at 1M to 32M with protocol seeds 1 to 7, and at 64M
+# with protocol seeds 0 to 7, 10 arenas, 100 and 200 per arena (400 runs).
+# T4-ictx-curve-p0 (seed 0 at 1M to 32M) passed G4 on 2026-12-07: 48 valid,
+# no NaN, success in range. The width pilot's readout picks 512 by the
+# runbook's rule, the width these trainings run at. The 128M and 160M
+# targets follow when they exist.
+tranche: T4-ictx-curve-rest-to64M
+profile: worker
+note: T4 in-context main-arm curve points, seeds 1-7 at 1M-32M and 0-7 at 64M
+runs:
+  - pretraining: T4-ictx-gru512-noxi-s42@1M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@2M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@4M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@8M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@32M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@1M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@2M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@4M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@8M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@32M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s42@1M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@2M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@4M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@8M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@32M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s42@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s43@1M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@2M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@4M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@8M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@32M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "1-7"
+  - pretraining: T4-ictx-gru512-xi-s43@64M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
