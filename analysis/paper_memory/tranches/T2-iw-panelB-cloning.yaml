@@ -1,0 +1,300 @@
+# T2 panel B, cloning (runbook §4.2 step 4): every cloning method at its
+# selected configuration, without and with xi, 100 and 200 per arena, 10
+# arenas, protocol seeds 0 to 7 on the test sets, from each arm's native
+# pretraining at its final checkpoint: 10 methods x 2 arms x 2 schedules x 8
+# seeds = 320 runs. Selection (2026-12-07, from the 648 tuning runs, all
+# valid): per method, arm and schedule (plan §2.6, "reselected ... for each
+# schedule"), over tuning seeds 9001 and 9002, by the suite's rule as
+# cosyne2027/cl_results.py:152-169 computes it: current = success on the last
+# arena after the last block (a[N-1][N-1]) at least 0.5, then the best mean
+# retention on the earlier arenas (a[N-1][:N-1]). Every cell chose by that
+# rule (none fell back). One cell depends on reading "current" as the
+# summary's P (the diagonal mean) instead: lwf noxi at 100 per arena picks
+# G_lwf_a10 (index 45) by the suite's code and G_lwf_a0.1 (43) by P. These runs use G_lwf_a10; the other
+# reading is a runbook §0.4 row for Jack (16 runs to redo if he picks P).
+# The PPO part (64 runs) waits for Jack at R3: no PPO configuration reaches
+# 0.5, so its selection is the registered fallback, which is his.
+tranche: T2-iw-panelB-cloning
+profile: worker
+note: T2 panel B, cloning methods at their selected configurations, test sets
+runs:
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: clear
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "D_clear_cc1.0"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: clear
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "D_clear_cc1.0"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: clear
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "D_clear_cc0.01"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: clear
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "D_clear_cc0.1"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "E_derpp_a0.1"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: derpp
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "E_derpp_a0.1"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: derpp
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "E_derpp_a0.1"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: derpp
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "E_derpp_a0.1"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_buf200_rb4"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_bufinf_rb4"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: er
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_bufinf_rb4"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: er
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_buf200_rb4"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "C_ewc_lam100"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ewc
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "C_ewc_lam100000"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ewc
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "C_ewc_lam10"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ewc
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "C_ewc_lam100000"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "G_lwf_a10"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: lwf
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "G_lwf_a1"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: lwf
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "G_lwf_a0.1"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: lwf
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "G_lwf_a0.1"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: multihead
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "M_multihead"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: multihead
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "M_multihead"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: multihead
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "M_multihead"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: multihead
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "M_multihead"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "A_lr3e-4_rst0_ep4"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: naive
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "A_lr3e-4_rst1_ep4"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "A_lr3e-3_rst0_ep4"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: naive
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "A_lr3e-3_rst1_ep4"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: si
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "F_si_lam10"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: si
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "F_si_lam10000"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: si
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "F_si_lam10000"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: si
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "F_si_lam10000"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N2_xdgsi_g0.5_lam1000000"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N2_xdgsi_g0.5_lam10000"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N2_xdgsi_g0.5_lam10000"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdgsi
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N2_xdgsi_g0.5_lam10000"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N_xdg_g0.9"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: xdg
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N_xdg_g0.5"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdg
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N_xdg_g0.5"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: xdg
+    schedules: [200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "N_xdg_g0.9"]
