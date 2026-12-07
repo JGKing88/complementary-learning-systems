@@ -1,0 +1,63 @@
+# The in-context agent's main arms on the protocol (runbook §4.4 runs step 5),
+# and their last training-curve point. The four main-arm trainings (width
+# 512, without and with xi, seeds 42 and 43) ran to the last step target,
+# 160M, with the lifetime curriculum at 2 arenas.
+#   - Protocol runs at the final checkpoint: 30 arenas at 100 and 200 per
+#     arena, and 10 arenas at 10 and 50, protocol seeds 0 to 7 (128 runs).
+#   - The curve point at 160M: 10 arenas, 100 and 200 per arena, protocol
+#     seeds 0 to 7 (64 runs). The points 1M to 128M are in the curve tranches.
+# The training structure run out to 30 arenas (32 runs) is not here; it needs
+# the lifetime protocol order, not the test protocol.
+# Launched by the orchestrator's script once all four trainings are complete.
+tranche: T4-ictx-main-final
+profile: worker
+note: T4 in-context main arms, protocol runs at final and the 160M curve point
+runs:
+  - pretraining: T4-ictx-gru512-noxi-s42@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s42@160M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@160M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s42@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s42@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s42@160M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s43@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s43@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s43@160M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
