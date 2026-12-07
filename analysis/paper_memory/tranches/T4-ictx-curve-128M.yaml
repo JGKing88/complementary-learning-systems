@@ -1,0 +1,25 @@
+# The in-context agent's training-curve points at 128M (runbook §4.4 runs
+# step 5): the four main-arm trainings (width 512, without and with xi, seeds
+# 42 and 43), 10 arenas, 100 and 200 per arena, protocol seeds 0 to 7 (64
+# runs). The earlier points (1M to 64M, 448 runs) are complete. 160M follows
+# when the trainings reach it.
+tranche: T4-ictx-curve-128M
+profile: worker
+note: T4 in-context main-arm curve points at 128M, protocol seeds 0-7
+runs:
+  - pretraining: T4-ictx-gru512-noxi-s42@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-noxi-s43@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s42@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-s43@128M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
