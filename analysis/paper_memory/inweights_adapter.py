@@ -20,8 +20,9 @@ store-allowed episode it takes one learning update:
   ``rollout/collector.py`` computes it, from the parent's config. The knobs
   runbook §7.4 lets the tuner move come from one configuration of the
   in-weights PPO grid (``grids/iw_ppo_grid_v1.json``, one knob at a time
-  around Agent-HaSH's run, ``AGENTHASH_PPO``), named by a tuning id's --gNN
-  or by --grid-config cNN; only a smoke run may set them by flags. The
+  around Agent-HaSH's run, ``AGENTHASH_PPO``; c13 is in
+  ``grids/iw_ppo_grid_v2.json``), named by a tuning id's --gNN or by
+  --grid-config cNN; only a smoke run may set them by flags. The
   discount and GAE lambda are the parent's, which the contract pins. The lr
   is constant (Agent-HaSH's run had no warmup), and freeze_spread means what
   train_navigate's freeze_log_std means: the spread's global parameters stop
@@ -101,7 +102,11 @@ the grid file's ``configs``, two digits; a final run names its configuration
 with ``--grid-config``. The grid file is the method's: B10's cloning grid
 (``inweights_methods_grid_v2.json``, ids like C_ewc_lam100) for a cloning
 token, the PPO grid (``iw_ppo_grid_v1.json``, ids c00 to c12) for a PPO
-token, so an id of the other grid is refused.
+token, so an id of the other grid is refused. The PPO grid's v2
+(``iw_ppo_grid_v2.json``) holds v1's 13 configurations and c13, which
+divides the advantages by their sd without subtracting their mean
+(``PPOConfig.adv_center`` off); it was added on 12-08, after c00 to c12 ran
+under v1. A c13 run names v2 with ``--grid``, and the selection reads v2.
 """
 from __future__ import annotations
 
@@ -166,6 +171,11 @@ AGENTHASH_PPO = {"lr": 1e-4, "ppo_epochs": 10, "clip_coef": 0.15, "ent_coef": 0.
 #: The in-weights PPO grid (round 2) and the PPO knobs its configurations set.
 PPO_GRID_PATH = Path(__file__).resolve().parent / "grids" / "iw_ppo_grid_v1.json"
 PPO_GRID_KNOBS = ("lr", "ppo_epochs", "clip_coef", "ent_coef", "vf_coef")
+#: The PPO grid's v2: v1's 13 configurations and c13, std-only advantages
+#: (knob ``adv_center``). c00 to c12 ran under v1, whose file stays as it was,
+#: so their runs keep its sha256; a c13 run names this file with --grid, and
+#: ``select_ppo_config`` reads it by default.
+PPO_GRID_V2_PATH = PPO_GRID_PATH.with_name("iw_ppo_grid_v2.json")
 #: The learner record a run directory gets (``InWeightsAdapter.log``).
 LEARNER_LOG = "learner.jsonl"
 #: The motion summary's fields (``rollout/diagnostics.RegimeDiagnostics``).
@@ -367,18 +377,58 @@ def _clone_spec(token: str, opts, rid, protocol_seed: int, n_arenas: int) -> dic
                       "episode with a labelled step; none after an episode without one"}
 
 
+def _grid_file(path: str | os.PathLike) -> Path:
+    """A grid file's path. A relative one is from the repository root, the
+    form a run records (``ppo_grid_record``)."""
+    p = Path(path)
+    return p if p.is_absolute() else method_grid.REPO / p
+
+
 def load_ppo_grid(path: str | os.PathLike | None = None) -> dict:
-    """The in-weights PPO grid (``grids/iw_ppo_grid_v1.json``), checked: its
-    configs must be ``ppo_grid.ofat`` of its axes, as B16's grid is."""
+    """The in-weights PPO grid (``grids/iw_ppo_grid_v1.json`` by default),
+    checked: its configs must be ``ppo_grid.ofat`` of its axes, as B16's
+    grid is. A grid that names a base in ``extends`` (v2 extends v1) must
+    also pass ``_extension_problems``."""
     from .ppo_grid import ofat
 
-    path = Path(path) if path is not None else PPO_GRID_PATH
+    path = _grid_file(path) if path is not None else PPO_GRID_PATH
     grid = json.loads(path.read_text())
     grid["_path"] = str(path.resolve())
     if grid.get("configs") != ofat(grid["axes"]):
         raise P.ProtocolError(f"{path}: its configs are not the one-at-a-time expansion "
                               "of its axes")
+    if "extends" in grid:
+        problems = _extension_problems(grid)
+        if problems:
+            raise P.ProtocolError(f"{path}: " + "; ".join(problems))
     return grid
+
+
+def _extension_problems(grid: dict) -> list[str]:
+    """How a grid breaks the rule for extending its base (``extends``: the
+    base's file and sha256). The base file must still have that sha256, and
+    the grid must start with the base's axes and hold its held knobs and
+    selection numbers unchanged. Its configurations are then the base's, at
+    the same index and id, each with the added knobs at their centers,
+    followed by the new ones. A base configuration run under the base file
+    is then the same learner as under the grid, and the grid's selection
+    can take its scores."""
+    ext = grid["extends"]
+    base_path = _grid_file(ext["file"])
+    if method_grid.file_sha256(base_path) != ext["sha256"]:
+        return [f"its base {ext['file']} no longer has the sha256 it extends "
+                f"({ext['sha256']})"]
+    base = load_ppo_grid(base_path)
+    out = []
+    n = len(base["axes"])
+    if grid["axes"][:n] != base["axes"]:
+        out.append(f"its first {n} axes are not {base['name']}'s")
+    if grid["held"] != base["held"]:
+        out.append(f"its held knobs are not {base['name']}'s")
+    for k in ("usable_p", "fallback_margin"):
+        if grid["selection"][k] != base["selection"][k]:
+            out.append(f"its selection's {k} is not {base['name']}'s")
+    return out
 
 
 #: Runbook 4.2 step 2: the current-arena success a configuration needs.
@@ -424,8 +474,11 @@ def select_config(scores: dict, *, center: str | None = None,
 
 def select_ppo_config(scores: dict, grid: dict | None = None) -> tuple[str, str]:
     """``select_config`` with the PPO grid's registered selection: its
-    usable_p, its fallback_margin and its center (``configs[0]``)."""
-    grid = load_ppo_grid() if grid is None else grid
+    usable_p, its fallback_margin and its center (``configs[0]``). The grid
+    is v2 by default (``PPO_GRID_V2_PATH``), so c13 competes with c00 to c12.
+    v2 holds v1's selection and center, so without a c13 score it selects
+    what v1 selects."""
+    grid = load_ppo_grid(PPO_GRID_V2_PATH) if grid is None else grid
     sel = grid["selection"]
     known = {c["id"] for c in grid["configs"]}
     unknown = sorted(set(scores) - known)
@@ -491,6 +544,8 @@ def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
         ppo.update({k: v[k] for k in PPO_GRID_KNOBS})
         ppo.update({k: held[k] for k in ("n_minibatches", "max_grad_norm", "target_kl",
                                          "lr_warmup_updates", "adv_norm_real_steps")})
+        if "adv_center" in v:                       # v2's knob; v1 keeps the default
+            ppo["adv_center"] = bool(v["adv_center"])
         init_log_kappa, eps = v["init_log_kappa"], float(v["epsilon"])
         anneal = int(held["epsilon_anneal_episodes"]) if eps > 0 else 0
         args = dict(held["ppo_ewc_method_args"]) if method != "none" else {}
@@ -512,6 +567,12 @@ def _ppo_spec(token: str, opts, rid, tc, protocol_seed: int) -> dict:
         args = parse_method_args(opts.method_args)
         if method == "none" and args:
             raise P.ProtocolError("--method-args for ppo-naive")
+    # PPOConfig.adv_center came after runs were planned. The spec records it
+    # only when off, so a configuration that keeps the default records the
+    # spec it recorded before the field existed (store.ADDED_CONFIG_FIELDS
+    # applies to a TrainConfig's own keys, not to learner_config).
+    if not bool(ppo.pop("adv_center", True)):
+        ppo["adv_center"] = False
     if ppo.get("adaptive_kl") is not None:
         raise P.ProtocolError("ppo.adaptive_kl is a trainer schedule this learner does "
                               "not run")
@@ -1769,7 +1830,9 @@ def _driver_parser(**kw) -> argparse.ArgumentParser:
                    help="evaluation episodes one at a time (same actions, slower)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--grid", default=None,
-                   help="cloning: the grid file (default: B10's v2)")
+                   help="the grid file (default: B10's v2 for cloning, iw_ppo_grid_v1 "
+                        "for PPO; a PPO grid's relative path is from the repository "
+                        "root)")
     p.add_argument("--grid-config", default=None,
                    help="cloning: the configuration id (a tuning id's --gNN names it)")
     p.add_argument("--method-args", default=None,
