@@ -251,7 +251,7 @@ class _Live:
 def play_rows(model: InContextModel, queues: list[list[Episode]], keys: list[P.Keys],
               xi: list | None, *, h0: torch.Tensor | None = None,
               passes: tuple[int, ...] = (), keep_inputs: bool = False, on_step=None,
-              trace=None) -> dict:
+              trace=None, on_forward=None) -> dict:
     """Play every row's episodes in order on the row's own carried state, all
     rows in one forward pass per step.
 
@@ -266,6 +266,12 @@ def play_rows(model: InContextModel, queues: list[list[Episode]], keys: list[P.K
     for rows of one episode. ``keep_inputs``: also keep the input x of every
     tagged episode's last forward pass and of each kept pass (round 2, G2).
     ``trace(rows, x, h, out)``, if given, sees every forward pass (for tests).
+    ``on_forward(rows, obs, x, out, acts)``, if given, sees every forward pass
+    after its actions are drawn and before any env steps: the rows that took
+    it, their ``Obs`` (each env still at the position the pass read), the
+    input, the policy's outputs (``out[3]`` is the new state) and the sampled
+    actions. It reads and changes nothing the episodes use (B21's goal
+    decoder records steps through it).
 
     Returns ``states`` {tag: (D,) float32} at the end of every tagged episode,
     ``pass_states`` {(row, n): (D,)} and ``early`` {(row, n): bool} (the
@@ -368,6 +374,8 @@ def play_rows(model: InContextModel, queues: list[list[Episode]], keys: list[P.K
             if trace is not None:
                 trace(list(active), x, h, out)
             acts = sample_actions(out[0], [o.rng for o in obs])
+            if on_forward is not None:
+                on_forward(list(active), obs, x, out, acts)
             n_forward += len(active)
             still = []
             for n, r in enumerate(active):

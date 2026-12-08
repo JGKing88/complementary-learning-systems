@@ -89,6 +89,12 @@ def xi_tables_dir() -> Path:
     return root() / "xi_tables"
 
 
+def diagnostics_dir() -> Path:
+    """Diagnostics that read store checkpoints and write nothing else in the
+    store (B21's goal decoder writes under ``diagnostics/goal_decode``)."""
+    return root() / "diagnostics"
+
+
 def capacity_dir() -> Path:
     """T5's Hebbian capacity results (B19). They feed the keys experiment and
     the main Agent-HaSH section, not Figure 6."""
