@@ -892,6 +892,284 @@ def test_a_row_set_aside_after_its_steps_ends_at_the_starting_weights(monkeypatc
     assert t.rows == 3
 
 # ---------------------------------------------------------------------------
+# The penalty on recurrent weight growth (round 5)
+# ---------------------------------------------------------------------------
+
+def penalty_trainer(end=0.0, start=0.0, sigma_max=0.0, rows=4, seed=0):
+    cfg = small_cfg("noxi", rows)
+    cfg.meta_whh_end_coef = end
+    cfg.meta_whh_start_coef = start
+    cfg.meta_whh_sigma_max = sigma_max
+    agent = small_agent(cfg, seed)
+    t = M.MetaTrainer(cfg, agent)
+    t.records = []
+    return cfg, agent, t
+
+
+def _hinge_grads(w, coef, sigma_max):
+    """coef * relu(sigma - sigma_max)^2 per matrix of ``w`` and its gradient,
+    by autograd through torch's spectral norm in float64."""
+    leaf = w.detach().double().clone().requires_grad_(True)
+    pen = coef * torch.relu(torch.linalg.matrix_norm(leaf, ord=2) - sigma_max) ** 2
+    (g,) = torch.autograd.grad(pen.sum(), leaf)
+    return pen.detach(), g
+
+
+def test_the_penalty_is_the_squared_hinge_on_the_largest_singular_value():
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(4, 6, 6, generator=g, dtype=torch.float64)
+    sig = torch.linalg.matrix_norm(w, ord=2)
+    tau = float(sig.sort().values[1:3].mean())          # two matrices below, two above
+    ref, gref = _hinge_grads(w, 3.0, tau)
+    pen, grad, sigma = M.whh_penalty(w, 3.0, tau)
+    assert torch.allclose(sigma, sig, rtol=1e-12)
+    assert torch.allclose(pen, ref, rtol=1e-10, atol=0)
+    assert torch.allclose(grad, gref, rtol=1e-8, atol=1e-12)
+    below = sig <= tau
+    assert int(below.sum()) == 2
+    assert (pen[below] == 0).all() and (grad[below] == 0).all()
+    assert (grad[~below].abs().sum((1, 2)) > 0).all()
+    # off: sigma only
+    pen0, grad0, sigma0 = M.whh_penalty(w, 0.0, tau)
+    assert (pen0 == 0).all() and (grad0 == 0).all()
+    assert torch.allclose(sigma0, sig, rtol=1e-12)
+    # one matrix, as the start's
+    p1, g1, s1 = M.whh_penalty(w[3], 3.0, tau)
+    assert torch.allclose(p1, pen[3]) and torch.allclose(g1, grad[3]) and s1.dim() == 0
+    # a matrix that is not finite carries no direction
+    w[0, 1, 2] = float("inf")
+    for coef in (3.0, 0.0):
+        pen, grad, sigma = M.whh_penalty(w, coef, 0.0)
+        assert math.isnan(float(sigma[0])) and float(pen[0]) == 0.0
+        assert torch.isfinite(grad).all() and (grad[0] == 0).all()
+        assert torch.allclose(sigma[1:], sig[1:], rtol=1e-12)
+
+
+def test_off_by_default_the_update_is_unchanged_and_sigma_is_logged(tmp_path, capsys):
+    """Without the penalty the outer step is the cloning gradient's mean over
+    the surviving rows, as before round 5, and the update still logs the
+    start's sigma and every row's sigma at the lifetime's end."""
+    cfg, agent, t = lifetime_trainer()
+    assert (t.whh_end_coef, t.whh_start_coef, t.whh_sigma_max) == (0.0, 0.0, 0.0)
+    assert "recurrent-weight penalty off" in t.describe()
+    run_lifetime(t, cfg)
+    rec = t.records[0]
+    assert t.pen_acc is None and t.pen_rows == 4
+    assert torch.equal(rec["whh_end"], rec["theta"][M.WHH])
+    sig_end = torch.linalg.matrix_norm(rec["theta"][M.WHH], ord=2)
+    assert torch.allclose(rec["whh_sigma_end"], sig_end, rtol=1e-6)
+    want = {n: (t.acc[n] / t.rows) for n in M.ADAPTED}
+    t.max_grad_norm = 1e12
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    stats = t.outer_step(opt)
+    for n in M.ADAPTED:
+        assert torch.equal(named[n].detach(), before[n] - want[n].to(before[n].dtype)), n
+    assert stats["whh_penalty"] == 0.0
+    assert stats["whh_sigma_start"] == pytest.approx(
+        float(torch.linalg.matrix_norm(before[M.WHH], ord=2)), rel=1e-6)
+    assert stats["whh_sigma_end_mean"] == pytest.approx(float(sig_end.mean()), rel=1e-6)
+    assert stats["whh_sigma_end_max"] == pytest.approx(float(sig_end.max()), rel=1e-6)
+    losses = {**stats, "lr": 3e-4}
+    t.end_update(str(tmp_path), update=3, cum_env_steps=10, env_steps=10, arenas=2,
+                 losses=losses)
+    line = capsys.readouterr().out
+    assert "| W_hh sigma: start=" in line and "end over all 4 rows mean=" in line
+    rec = M.read(tmp_path / "meta.jsonl")[0]
+    for k in M.WHH_STATS:
+        assert rec[k] == pytest.approx(stats[k]), k
+
+
+def test_the_end_penalty_steps_the_start_by_its_gradient_at_each_rows_end_weights():
+    """The end penalty is taken at each row's adapted recurrent matrix, its
+    gradient is averaged over every row of the update and added to the
+    cloning gradient's mean on the recurrent matrix only (first order)."""
+    cfg, agent, t = penalty_trainer(end=2.0, sigma_max=0.5)
+    assert "penalty 2 at the lifetime's end and 0 at the start" in t.describe()
+    run_lifetime(t, cfg)
+    rec = t.records[0]
+    assert not rec["diverged"].any()
+    ref, g = _hinge_grads(rec["theta"][M.WHH], 2.0, 0.5)
+    assert (ref > 0).all()
+    assert torch.allclose(t.pen_acc, g.sum(0), rtol=1e-4, atol=1e-7)
+    assert t.pen_rows == 4
+    clone = {n: t.acc[n] / t.rows for n in M.ADAPTED}
+    t.max_grad_norm = 1e12
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    stats = t.outer_step(opt)
+    for n in M.ADAPTED:
+        step = (before[n] - named[n].detach()).double()
+        want = clone[n] + (g.sum(0) / 4 if n == M.WHH else 0.0)
+        assert torch.allclose(step, want, rtol=1e-4, atol=1e-6), n
+    assert stats["whh_penalty"] == pytest.approx(float(ref.mean()), rel=1e-4)
+    assert stats["outer_skipped"] == 0.0 and stats["rows_kept"] == 4.0
+
+
+def test_the_start_penalty_steps_the_start_on_its_own_top_singular_direction():
+    cfg, agent, t = penalty_trainer(start=0.5, sigma_max=0.1)
+    run_lifetime(t, cfg)
+    assert t.pen_acc is None
+    clone = {n: t.acc[n] / t.rows for n in M.ADAPTED}
+    t.max_grad_norm = 1e12
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    ref, g0 = _hinge_grads(before[M.WHH], 0.5, 0.1)
+    stats = t.outer_step(opt)
+    for n in M.ADAPTED:
+        step = (before[n] - named[n].detach()).double()
+        want = clone[n] + (g0 if n == M.WHH else 0.0)
+        assert torch.allclose(step, want, rtol=1e-4, atol=1e-6), n
+    assert stats["whh_penalty"] == pytest.approx(float(ref), rel=1e-4)
+    assert stats["whh_sigma_start"] == pytest.approx(
+        float(torch.linalg.matrix_norm(before[M.WHH], ord=2)), rel=1e-6)
+
+
+def test_a_row_set_aside_in_a_trial_counts_in_the_penalty_at_its_last_finite_weights(
+        monkeypatch):
+    """Row 1 takes its steps in arena 0, then its state stops being finite
+    in arena 1's first trial. It still ends at the starting weights and
+    leaves the cloning gradient, but the end penalty takes its recurrent
+    matrix as it was when it was set aside, not the start's."""
+    cfg, agent, t = penalty_trainer(end=1.0, sigma_max=0.0)
+    orig_trunk = M.StackedPolicy.trunk
+    orig_step = M.MetaTrainer.inner_step
+    orig_aside = M.RowsAgent.set_aside
+    armed = {"on": False, "steps": 0}
+    seen = {}
+
+    def trunk(self, params, x, h0=None, alive=None):
+        feats, h = orig_trunk(self, params, x, h0, alive)
+        if armed["on"] and alive is None:
+            feats = feats.clone()
+            feats[1] = float("nan")
+        return feats, h
+
+    def inner_step(self, theta, opt, trial, skip=None):
+        out = orig_step(self, theta, opt, trial, skip=skip)
+        armed["steps"] += 1
+        armed["on"] = armed["steps"] >= 2
+        return out
+
+    def set_aside(self, bad):
+        seen.setdefault("w", self.params[M.WHH].detach().clone())
+        return orig_aside(self, bad)
+    monkeypatch.setattr(M.StackedPolicy, "trunk", trunk)
+    monkeypatch.setattr(M.MetaTrainer, "inner_step", inner_step)
+    monkeypatch.setattr(M.RowsAgent, "set_aside", set_aside)
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    assert rec["diverged"].tolist() == [False, True, False, False]
+    assert torch.equal(rec["theta"][M.WHH][1], rec["theta0"][M.WHH][1])
+    assert torch.equal(rec["whh_end"][1], seen["w"][1])
+    assert not torch.equal(seen["w"][1], rec["theta0"][M.WHH][1])
+    for r in (0, 2, 3):
+        assert torch.equal(rec["whh_end"][r], rec["theta"][M.WHH][r]), r
+    _, g = _hinge_grads(rec["whh_end"], 1.0, 0.0)
+    assert torch.allclose(t.pen_acc, g.sum(0), rtol=1e-4, atol=1e-7)
+    assert t.rows == 3 and t.pen_rows == 4
+
+
+def test_a_row_whose_step_is_not_finite_counts_in_the_penalty_at_its_weights_before_it(
+        monkeypatch):
+    cfg, agent, t = penalty_trainer(end=1.0, sigma_max=0.0)
+    orig = M.RowAdam.step
+    before_step = []
+
+    def step(self, theta, grads, active):
+        new, norms = orig(self, theta, grads, active)
+        before_step.append(theta[M.WHH].clone())
+        if len(before_step) == 3:
+            new = dict(new)
+            new["movement_mean.bias"] = new["movement_mean.bias"].clone()
+            new["movement_mean.bias"][1] = float("nan")
+        return new, norms
+    monkeypatch.setattr(M.RowAdam, "step", step)
+    run_lifetime(t, cfg, n=1, k=3)
+    rec = t.records[0]
+    assert rec["diverged"].tolist() == [False, True, False, False]
+    for n in M.ADAPTED:
+        assert torch.equal(rec["theta"][n][1], rec["theta0"][n][1]), n
+    assert torch.equal(rec["whh_end"][1], before_step[2][1])
+    assert not torch.equal(before_step[2][1], rec["theta0"][M.WHH][1])
+    assert torch.equal(rec["whh_end"][0], rec["theta"][M.WHH][0])
+
+
+def test_an_update_with_every_row_set_aside_steps_on_the_penalty_alone(monkeypatch):
+    """With the penalty on, an update whose rows were all set aside steps the
+    start's recurrent matrix on the penalty's gradient at the rows' last
+    finite weights; the other weights stay. It still counts as a dead
+    update. Above every sigma the penalty has no gradient and nothing
+    steps, as without it."""
+    _nan_steps_while(monkeypatch, {"nan": True})
+    cfg, agent, t = penalty_trainer(end=1.0, sigma_max=0.0)
+    run_lifetime(t, cfg, n=1, k=3)
+    rec = t.records[0]
+    assert t.rows == 0 and rec["diverged"].all()
+    # set aside at their first step, so at the start's recurrent matrix
+    assert torch.equal(rec["whh_end"], rec["theta0"][M.WHH])
+    _, g = _hinge_grads(rec["whh_end"], 1.0, 0.0)
+    t.max_grad_norm = 1e12
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    t.dead_updates = 2
+    stats = t.outer_step(opt)
+    assert stats["outer_skipped"] == 0.0 and stats["rows_kept"] == 0.0
+    assert stats["dead_updates"] == 3.0 and stats["whh_penalty"] > 0
+    step = (before[M.WHH] - named[M.WHH].detach()).double()
+    assert torch.allclose(step, g.sum(0) / 4, rtol=1e-4, atol=1e-6)
+    for n in M.ADAPTED:
+        if n != M.WHH:
+            assert torch.equal(before[n], named[n].detach()), n
+    with pytest.raises(FloatingPointError, match="only the recurrent-weight penalty stepped"):
+        t.raise_if_dead()
+    cfg, agent, t = penalty_trainer(end=1.0, start=1.0, sigma_max=1e6)
+    run_lifetime(t, cfg, n=1, k=3)
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    stats = t.outer_step(opt)
+    assert stats["outer_skipped"] == 1.0 and stats["whh_penalty"] == 0.0
+    assert stats["grad_norm"] == 0.0
+    assert all(torch.equal(before[n], named[n].detach()) for n in M.ADAPTED)
+
+
+def test_train_navigate_maps_the_penalty_flags_and_refuses_them_without_an_inner_learner():
+    import hopfield_nav.train_navigate as tn
+    from hopfield_nav.config import TrainConfig
+
+    class Refused(Exception):
+        pass
+
+    def fail(msg):
+        raise Refused(msg)
+
+    assert M.PENALTY_FIELDS == ("meta_whh_end_coef", "meta_whh_start_coef",
+                                "meta_whh_sigma_max")
+    for k in M.PENALTY_FIELDS:
+        assert getattr(TrainConfig(), k) == 0.0
+        assert store.ADDED_CONFIG_FIELDS[k] == 0.0
+        assert tn.CFG_FIELDS[k] == (k,)
+        cfg = small_cfg()
+        cfg.meta_inner_config = ""
+        setattr(cfg, k, 1.0)
+        with pytest.raises(Refused, match=f"--{k} needs --meta_inner_config"):
+            tn._check_b17(cfg, _stages(), fail)
+        cfg.meta_inner_config = "R_none"
+        tn._check_b17(cfg, _stages(), fail)
+    args = tn.build_parser().parse_args([])
+    assert all(getattr(args, k) is None for k in M.PENALTY_FIELDS)
+    args = tn.build_parser().parse_args(["--meta_whh_end_coef", "2", "--meta_whh_start_coef",
+                                         "0.5", "--meta_whh_sigma_max", "1.5"])
+    assert (args.meta_whh_end_coef, args.meta_whh_start_coef, args.meta_whh_sigma_max) == (
+        2.0, 0.5, 1.5)
+    # every config planned before round 5 hashes as before; a penalty does not
+    base = dataclasses.asdict(TrainConfig())
+    old = {k: v for k, v in base.items() if k not in M.PENALTY_FIELDS}
+    assert store.config_hash(base) == store.config_hash(old)
+    assert store.config_hash({**base, "meta_whh_end_coef": 1.0}) != store.config_hash(old)
+
+
+# ---------------------------------------------------------------------------
 # Per-weight inner learning rates
 # ---------------------------------------------------------------------------
 
@@ -1015,6 +1293,11 @@ def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
     (lambda c: setattr(c, "sup_accum_chunks", 2), "sup_accum_chunks 2"),
     (lambda c: setattr(c, "meta_inner_config", "C_ewc_lam100"), "method"),
     (lambda c: setattr(c, "meta_inner_config", "A_lr1e-3_rst0_ep4"), "epochs 4"),
+    (lambda c: setattr(c, "meta_whh_end_coef", -1.0), "meta_whh_end_coef -1.0"),
+    (lambda c: setattr(c, "meta_whh_start_coef", float("inf")), "meta_whh_start_coef inf"),
+    (lambda c: setattr(c, "meta_whh_sigma_max", float("nan")), "meta_whh_sigma_max nan"),
+    (lambda c: (setattr(c, "meta_per_weight_lr", True), setattr(c, "meta_whh_end_coef", 1.0)),
+     "--meta_per_weight_lr with a recurrent-weight penalty"),
 ])
 def test_a_config_the_inner_loop_cannot_run_is_refused(change, match):
     cfg = small_cfg()
@@ -1507,7 +1790,18 @@ def meta_runs(tmp_path_factory):
                                    "--sup_value_targets", "mc"), env)
     out["fork_bad"] = _run(_train_args(enc, root / "fork_bad", sched, "--load_checkpoint",
                                        parent), env, check=False)
+    # Round 5: the recurrent-weight penalty, uninterrupted and as two links.
+    five = "lifetime:5,envs=2,k=2,sup=1,beta=0"
+    out["pen"] = _run(_train_args(enc, root / "pen", five, *PEN_FLAGS), env)
+    out["pen1"] = _run(_train_args(enc, root / "pen_link", five, *PEN_FLAGS,
+                                   "--exit_before_slurm_end_min", "5"), near())
+    out["pen2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
+                        str(root / "pen_link" / "resume" / "latest.pt")], far)
     return out
+
+
+PEN_FLAGS = ("--meta_whh_end_coef", "1.0", "--meta_whh_start_coef", "0.5",
+             "--meta_whh_sigma_max", "0.25")
 
 
 def _same_weights(a, b, what):
@@ -1602,6 +1896,43 @@ def test_e2e_per_weight_lrs_train_and_continue_bit_for_bit(meta_runs):
             assert torch.equal(torch.as_tensor(sa[i][k]), torch.as_tensor(sb[i][k])), (i, k)
     _same_weights(_ck(root / "alpha" / "navigate_final.pt")["agent_state_dict"],
                   _ck(root / "alpha_link" / "navigate_final.pt")["agent_state_dict"], "final")
+
+
+@pytest.mark.slow
+def test_e2e_the_recurrent_weight_penalty_trains_is_recorded_and_continues_bit_for_bit(
+        meta_runs):
+    """Round 5: the penalty's flags reach the config, the checkpoint and the
+    trainer, every update logs the recurrent matrix's sigma and the penalty,
+    the start ends elsewhere than without the penalty, and a link
+    continuation keeps the penalty and is the uninterrupted run bit for
+    bit."""
+    root = meta_runs["root"]
+    out = meta_runs["pen"].stdout
+    assert ("recurrent-weight penalty 1 at the lifetime's end and 0.5 at the start, "
+            "times relu(sigma - 0.25)^2") in out
+    assert "recurrent-weight penalty off" in meta_runs["ref"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=5" in out
+    for u in range(1, 6):
+        assert f"  u{u} meta: arenas=" in out and "| W_hh sigma: start=" in out, u
+    recs = M.read(root / "pen" / "meta.jsonl")
+    assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
+    for r in recs:
+        assert r["whh_penalty"] > 0 and r["whh_sigma_start"] > 0.25
+        assert r["whh_sigma_end_max"] >= r["whh_sigma_end_mean"] > 0.25
+    for r in M.read(root / "ref" / "meta.jsonl"):
+        assert r["whh_penalty"] == 0.0 and r["whh_sigma_start"] > 0
+    final = _ck(root / "pen" / "navigate_final.pt")
+    assert (final["config"]["meta_whh_end_coef"], final["config"]["meta_whh_start_coef"],
+            final["config"]["meta_whh_sigma_max"]) == (1.0, 0.5, 0.25)
+    ref = _ck(root / "ref" / "navigate_final.pt")
+    assert all(ref["config"][k] == 0.0 for k in M.PENALTY_FIELDS)
+    assert not torch.equal(final["agent_state_dict"][M.WHH], ref["agent_state_dict"][M.WHH])
+    assert "LINK_DONE u=1 " in meta_runs["pen1"].stdout
+    assert "TRAINING_DONE reason=schedule_end u=5" in meta_runs["pen2"].stdout
+    link = _ck(root / "pen_link" / "navigate_final.pt")
+    assert link["config"]["meta_whh_end_coef"] == 1.0
+    _same_weights(final["agent_state_dict"], link["agent_state_dict"], "final")
+    assert M.read(root / "pen_link" / "meta.jsonl") == recs
 
 
 @pytest.mark.slow

@@ -389,6 +389,11 @@ ADDED_CONFIG_FIELDS: dict[str, Any] = {
     # B11: PPOConfig.adv_center (hopfield_nav/config.py), the std-only
     # advantage switch; True is the old normalisation.
     "ppo.adv_center": True,
+    # B17 round 5: the meta-training's penalty on recurrent weight growth
+    # (hopfield_nav/config.py); 0.0 is off.
+    "meta_whh_end_coef": 0.0,
+    "meta_whh_start_coef": 0.0,
+    "meta_whh_sigma_max": 0.0,
 }
 
 

@@ -2685,6 +2685,21 @@ def _add_b17_args(p: argparse.ArgumentParser) -> None:
                    help="With --meta_inner_config: meta-train a per-weight inner "
                         "learning rate too (the plastic network's alpha). Off by "
                         "default.")
+    g.add_argument("--meta_whh_end_coef", type=float, default=None, metavar="C",
+                   help="With --meta_inner_config: add C * relu(sigma - "
+                        "--meta_whh_sigma_max)^2 to each row's outer loss, sigma "
+                        "the largest singular value of the row's recurrent matrix "
+                        "at the lifetime's end (a row set aside: its last finite "
+                        "weights). Its first-order gradient steps the start, "
+                        "like the cloning loss's. 0 (the default) is off.")
+    g.add_argument("--meta_whh_start_coef", type=float, default=None, metavar="C",
+                   help="With --meta_inner_config: add C * relu(sigma - "
+                        "--meta_whh_sigma_max)^2 to the outer loss, sigma the "
+                        "largest singular value of the starting weights' "
+                        "recurrent matrix. 0 (the default) is off.")
+    g.add_argument("--meta_whh_sigma_max", type=float, default=None, metavar="S",
+                   help="The threshold of both recurrent-weight penalties "
+                        "(default 0: the penalty is C * sigma^2).")
 
 
 def _add_b16_args(p: argparse.ArgumentParser) -> None:
@@ -2729,6 +2744,9 @@ CFG_FIELDS.update({
 CFG_FIELDS.update({
     "meta_inner_config": ("meta_inner_config",),
     "meta_per_weight_lr": ("meta_per_weight_lr",),
+    "meta_whh_end_coef": ("meta_whh_end_coef",),
+    "meta_whh_start_coef": ("meta_whh_start_coef",),
+    "meta_whh_sigma_max": ("meta_whh_sigma_max",),
 })
 
 
@@ -3119,11 +3137,14 @@ def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=(),
     (analysis/paper_memory/meta.py's check, which also refuses the
     supervised update's flags when ``typed``, the flags given, holds one,
     unless ``forking`` (--load_checkpoint), where the default value resets
-    the parent's), and --meta_per_weight_lr without it. Without either flag
-    nothing is imported."""
+    the parent's), and --meta_per_weight_lr or a recurrent-weight penalty
+    without it. Without --meta_inner_config nothing is imported."""
     if not getattr(cfg, "meta_inner_config", ""):
         if getattr(cfg, "meta_per_weight_lr", False):
             fail("--meta_per_weight_lr needs --meta_inner_config")
+        for k in ("meta_whh_end_coef", "meta_whh_start_coef", "meta_whh_sigma_max"):
+            if float(getattr(cfg, k, 0.0) or 0.0) != 0.0:
+                fail(f"--{k} needs --meta_inner_config")
         return
     from analysis.paper_memory.meta import check as meta_check
     meta_check(cfg, stages, fail, typed=typed, forking=forking)

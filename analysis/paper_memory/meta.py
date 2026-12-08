@@ -50,8 +50,9 @@ new weights are not finite. A row set aside holds the lifetime's starting
 weights, acts from zero features for the rest of the lifetime, takes no
 more steps, and is left out of the outer gradient and of the update's
 mean; the log counts it (``rows_diverged``). An update whose rows were all
-set aside takes no outer step (``outer_skipped``). The other rows'
-computation is unchanged.
+set aside takes no outer step (``outer_skipped``), unless the recurrent-
+weight penalty below gives it a gradient. The other rows' computation is
+unchanged.
 
 Outer loss
 ----------
@@ -65,6 +66,18 @@ at its adapted weights stands in for the gradient at the starting weights.
 An update averages the rows of its lifetimes (two lifetimes of 8 rows, run
 one after the other) and takes one step of the trainer's own optimizer
 (Adam at ``--lr``), clipped at ``ppo.max_grad_norm``.
+
+A penalty on recurrent weight growth (round 5, off by default) can join the
+outer loss: ``c * relu(sigma - --meta_whh_sigma_max)^2``, sigma the largest
+singular value of the recurrent matrix. With ``--meta_whh_end_coef`` it is
+taken at each row's weights at the lifetime's end and averaged over every
+row of the update, so a row set aside, which has no cloning loss, still
+counts, at its last finite weights; its first-order gradient steps the
+start like the cloning loss's. With ``--meta_whh_start_coef`` it is taken
+at the starting weights. Plain inner steps are sign-like and grow the
+recurrent matrix along a near-rank-one direction until a trial's ReLU state
+overflows, and a row set aside gives no cloning gradient, so without the
+penalty the outer step never sees the cost of that growth.
 
 With ``--meta_per_weight_lr`` each adapted weight has its own inner learning
 rate alpha (the plastic network's alpha), shared by the rows and
@@ -144,6 +157,14 @@ RECORD_NAME = "meta.jsonl"
 SURVIVOR_MEANS = ("outer_loss_surv", "outer_last_arena_surv", "outer_earlier_arenas_surv",
                   "inner_loss_first_surv", "inner_loss_last_surv", "inner_steps_surv",
                   "inner_grad_norm_surv")
+#: The recurrent matrix, whose growth the optional penalty bounds.
+WHH = "rnn.weight_hh_l0"
+#: The penalty's TrainConfig fields (round 5), all 0.0 (off) by default.
+PENALTY_FIELDS = ("meta_whh_end_coef", "meta_whh_start_coef", "meta_whh_sigma_max")
+#: The update's recurrent-matrix stats (round 5), logged with or without the
+#: penalty. The end values are over every row of the update, a row set aside
+#: at its last finite weights; the start value is the start before the step.
+WHH_STATS = ("whh_sigma_start", "whh_sigma_end_mean", "whh_sigma_end_max", "whh_penalty")
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +203,40 @@ def inner_learner(config_id: str, grid_path=None) -> dict:
             "max_grad_norm": float(grid["fixed"]["max_grad_norm"]),
             "speed_weight": float(SPEED_WEIGHT), **_adam_defaults(),
             "grid": method_grid.grid_record(grid, c["id"])}
+
+
+# ---------------------------------------------------------------------------
+# The penalty on recurrent weight growth (round 5)
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def top_singular(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The largest singular value of each matrix of ``w`` (..., H, H) and its
+    left and right singular vectors: ``(sigma (...), u (..., H), v (...,
+    H))``. For a simple largest value, d sigma / d w = u v^T."""
+    U, S, Vh = torch.linalg.svd(w, full_matrices=False)
+    return S[..., 0], U[..., :, 0], Vh[..., 0, :]
+
+
+@torch.no_grad()
+def whh_penalty(w: torch.Tensor, coef: float, sigma_max: float):
+    """``coef * relu(sigma - sigma_max)^2`` for each matrix of ``w`` (..., H,
+    H), and its gradient: ``(penalty (...), grad (..., H, H), sigma (...))``.
+    With ``coef`` 0 only sigma is computed, and penalty and grad are zeros.
+    A matrix that is not finite gets sigma NaN, penalty 0 and a zero
+    gradient (it carries no direction)."""
+    fin = torch.isfinite(w).flatten(-2).all(-1)
+    safe = torch.where(fin[..., None, None], w, torch.zeros_like(w))
+    if coef == 0.0:
+        sigma = torch.linalg.matrix_norm(safe, ord=2)
+        zero = torch.zeros_like(sigma)
+        return zero, torch.zeros_like(w), torch.where(fin, sigma, torch.full_like(sigma,
+                                                                                  math.nan))
+    sigma, u, v = top_singular(safe)
+    excess = torch.where(fin, (sigma - sigma_max).clamp_min(0.0), torch.zeros_like(sigma))
+    pen = coef * excess * excess
+    grad = (2.0 * coef * excess)[..., None, None] * u[..., :, None] * v[..., None, :]
+    return pen, grad, torch.where(fin, sigma, torch.full_like(sigma, math.nan))
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +305,16 @@ def problems(cfg, stages) -> list[str]:
                        "supervised update (one outer step per update, no value head)")
     if getattr(cfg, "warm_start_only", None):
         out.append("--warm_start_only trains nothing")
+    for k in PENALTY_FIELDS:
+        v = float(getattr(cfg, k, 0.0) or 0.0)
+        if not (math.isfinite(v) and v >= 0.0):
+            out.append(f"{k} {v!r}; the recurrent-weight penalty takes a finite value "
+                       ">= 0")
+    if getattr(cfg, "meta_per_weight_lr", False) and any(
+            float(getattr(cfg, k, 0.0) or 0.0) > 0.0
+            for k in ("meta_whh_end_coef", "meta_whh_start_coef")):
+        out.append("--meta_per_weight_lr with a recurrent-weight penalty; the penalty's "
+                   "gradient would reach the start but not log alpha")
     try:
         inner_learner(cfg.meta_inner_config)
     except (ValueError, KeyError, OSError) as exc:
@@ -454,6 +519,9 @@ class RowsAgent:
         self.rnn = policy.agent.rnn
         p0 = next(iter(params.values()))
         self.diverged = torch.zeros(p0.shape[0], dtype=torch.bool, device=p0.device)
+        # Each row's recurrent matrix when it was set aside (its last finite
+        # weights), for the recurrent-weight penalty; None until a row is.
+        self.whh_last: torch.Tensor | None = None
 
     @property
     def obs_dim(self) -> int:
@@ -466,12 +534,20 @@ class RowsAgent:
         return self
 
     def set_aside(self, bad: torch.Tensor) -> None:
-        """Mark rows ``bad`` (R,) diverged and give them the starting weights."""
+        """Mark rows ``bad`` (R,) diverged and give them the starting weights.
+        A row newly set aside keeps its recurrent matrix as it was in
+        ``whh_last`` (the caller passes finite weights: the inner step's
+        divergence gives the row its weights before the step first)."""
         if self.theta0 is None:
             raise FloatingPointError(f"rows {torch.nonzero(bad).flatten().tolist()} "
                                      "diverged, and there are no starting weights to "
                                      "give them")
         bad = bad.to(self.diverged.device)
+        new = bad & ~self.diverged
+        if bool(new.any()):
+            w = self.params[WHH].detach()
+            self.whh_last = (w.clone() if self.whh_last is None
+                             else torch.where(new.view(-1, 1, 1), w, self.whh_last))
         self.diverged = self.diverged | bad
         self.params = {n: torch.where(bad.view(-1, *([1] * (v.dim() - 1))), self.theta0[n], v)
                        for n, v in self.params.items()}
@@ -643,6 +719,10 @@ class MetaTrainer:
         # updates in a row with every row set aside (no outer step)
         self.dead_updates = 0
         self.dead_limit = DEAD_UPDATES
+        # the penalty on recurrent weight growth (round 5); 0.0 is off
+        self.whh_end_coef = float(getattr(cfg, "meta_whh_end_coef", 0.0) or 0.0)
+        self.whh_start_coef = float(getattr(cfg, "meta_whh_start_coef", 0.0) or 0.0)
+        self.whh_sigma_max = float(getattr(cfg, "meta_whh_sigma_max", 0.0) or 0.0)
         self._reset()
 
     def _reset(self) -> None:
@@ -651,18 +731,27 @@ class MetaTrainer:
         self.rows = 0
         self.rows_total = 0
         self.lifetimes = 0
+        # the end penalty's gradient summed over every row run, and its rows
+        self.pen_acc = None
+        self.pen_rows = 0
         self.stats: dict[str, list] = {"outer": [], "outer_last": [], "outer_earlier": [],
                                        "inner_first": [], "inner_last": [],
                                        "inner_steps": [], "inner_skipped": [],
-                                       "inner_grad_norm": [], "rows_diverged": []}
+                                       "inner_grad_norm": [], "rows_diverged": [],
+                                       "whh_end": [], "pen_end": []}
 
     def describe(self) -> str:
         i = self.inner
+        pen = "off"
+        if self.whh_end_coef or self.whh_start_coef:
+            pen = (f"{self.whh_end_coef:g} at the lifetime's end and {self.whh_start_coef:g} "
+                   f"at the start, times relu(sigma - {self.whh_sigma_max:g})^2")
         return (f"meta-training: inner {i['config_id']} (lr {i['lr']:g}, clip "
                 f"{i['max_grad_norm']:g}, Adam betas {i['betas']} eps {i['eps']:g}, "
                 f"grid {i['grid']['name']} v{i['grid']['version']}), outer Adam at lr "
                 f"{self.cfg.ppo.lr:g} clip {self.max_grad_norm:g}, first-order, "
-                f"per-weight lr {'on' if self.per_weight else 'off'}")
+                f"per-weight lr {'on' if self.per_weight else 'off'}, recurrent-weight "
+                f"penalty {pen}")
 
     # -- the inner loop ------------------------------------------------------
 
@@ -770,15 +859,28 @@ class MetaTrainer:
             # A row set aside during the trial holds the starting weights.
             theta = rows_agent.params
             if int(kinds[t]) != RETURN:
+                prev = theta
                 theta, st = self.inner_step(theta, opt, tr, skip=rows_agent.diverged)
+                bad = st["diverged"]
+                if bool(bad.any()):
+                    # The rows' last finite weights, which set_aside keeps for
+                    # the penalty before it gives them the starting weights.
+                    theta = {n: torch.where(bad.view(-1, *([1] * (v.dim() - 1))), prev[n], v)
+                             for n, v in theta.items()}
                 rows_agent.params = theta
-                if bool(st["diverged"].any()):
-                    rows_agent.set_aside(st["diverged"])
+                if bool(bad.any()):
+                    rows_agent.set_aside(bad)
                     theta = rows_agent.params
                 steps.append(st)
         keep = ~rows_agent.diverged
         outer = self.outer_gradient(theta, trials, order, opt, keep=keep)
         self._note(steps, outer, keep)
+        # Every row's recurrent matrix at the lifetime's end; a row set aside
+        # at its last finite weights.
+        w_end = theta[WHH].detach()
+        if rows_agent.whh_last is not None:
+            w_end = torch.where(rows_agent.diverged.view(-1, 1, 1), rows_agent.whh_last, w_end)
+        sigma_end = self.end_penalty(w_end)
         if self.records is not None:
             self.records.append({
                 "order": list(order), "diverged": rows_agent.diverged.cpu(),
@@ -787,8 +889,25 @@ class MetaTrainer:
                 "trials": [tuple(x.detach().cpu() for x in tr) for tr in trials],
                 "steps": [{k2: v.detach().cpu() for k2, v in st.items()} for st in steps],
                 "outer": {k2: (v.detach().cpu() if torch.is_tensor(v) else v)
-                          for k2, v in outer.items() if k2 != "grads"}})
+                          for k2, v in outer.items() if k2 != "grads"},
+                "whh_end": w_end.cpu(), "whh_sigma_end": sigma_end.cpu()})
         return rollouts, order
+
+    def end_penalty(self, w_end: torch.Tensor) -> torch.Tensor:
+        """The end penalty of one lifetime: each row's recurrent matrix at
+        the lifetime's end ``w_end`` (R, H, H), a row set aside at its last
+        finite weights. Adds each row's gradient (taken at ``w_end``, so
+        first-order for the start) to the update's sum over every row run,
+        and its sigma and penalty to the stats; returns sigma (R,). With the
+        coefficient 0, only sigma is computed."""
+        pen, grad, sigma = whh_penalty(w_end, self.whh_end_coef, self.whh_sigma_max)
+        if self.whh_end_coef:
+            g = grad.double().sum(0)
+            self.pen_acc = g if self.pen_acc is None else self.pen_acc + g
+        self.pen_rows += int(w_end.shape[0])
+        self.stats["whh_end"].extend(sigma.cpu().tolist())
+        self.stats["pen_end"].extend(pen.cpu().tolist())
+        return sigma
 
     # -- the outer loss ------------------------------------------------------
 
@@ -945,20 +1064,32 @@ class MetaTrainer:
         ``inner_skipped_surv`` is not a mean: it is the number of step slots
         the surviving rows did not step, summed over them (the logged name
         stays). An update with no surviving
-        row takes no step (``outer_skipped``) and counts in
-        ``dead_updates``, the updates in a row without a step, which
-        ``raise_if_dead`` reads."""
+        row counts in ``dead_updates``, the updates in a row with every row
+        set aside, which ``raise_if_dead`` reads; without the recurrent-weight
+        penalty it takes no step (``outer_skipped``).
+
+        The penalty (round 5, off by default) adds to the outer gradient of
+        the recurrent matrix: ``meta_whh_end_coef`` times the mean over every
+        row run in the update (rows set aside included, at their last finite
+        weights) of the gradient of relu(sigma - sigma_max)^2 at the row's
+        end weights, and ``meta_whh_start_coef`` times the same gradient at
+        the start. An update with no surviving row then steps on the
+        penalty alone if its gradient is not zero. ``WHH_STATS`` are logged
+        with or without the penalty."""
         if not self.lifetimes:
             raise RuntimeError("outer_step before any lifetime of this update")
         out = {}
-        skipped = not self.rows
+        pen_grad, whh = self._penalty_grad()
+        skipped = not self.rows and pen_grad is None
         if skipped:
-            # every row of the update was set aside: no step
+            # every row of the update was set aside and no penalty: no step
             gn = torch.zeros(())
-            self.dead_updates += 1
         else:
-            gn = self._step_start(optimizer)
+            gn = self._step_start(optimizer, pen_grad)
+        if self.rows:
             self.dead_updates = 0
+        else:
+            self.dead_updates += 1
         if self.per_weight and self.rows:
             la = [self.log_alpha[n] for n in ADAPTED]
             for n, t in zip(ADAPTED, la):
@@ -986,9 +1117,50 @@ class MetaTrainer:
                "inner_steps_surv": mean(s["inner_steps"]),
                "inner_skipped_surv": float(sum(s["inner_skipped"])),
                "inner_grad_norm_surv": mean(s["inner_grad_norm"]),
-               "grad_norm": float(gn), **out}
+               "grad_norm": float(gn), **whh, **out}
         self._reset()
         return out
+
+    def _penalty_grad(self) -> tuple[torch.Tensor | None, dict]:
+        """The penalty's gradient on the start's recurrent matrix (None when
+        the penalty is off or its gradient is zero) and ``WHH_STATS``."""
+        w0 = dict(self.policy.agent.named_parameters())[WHH].detach()
+        pen0, g0, s0 = whh_penalty(w0, self.whh_start_coef, self.whh_sigma_max)
+        ends = [x for x in self.stats["whh_end"] if math.isfinite(x)]
+        pen_end = float(np.mean(self.stats["pen_end"])) if self.stats["pen_end"] else 0.0
+        stats = {"whh_sigma_start": float(s0),
+                 "whh_sigma_end_mean": float(np.mean(ends)) if ends else float("nan"),
+                 "whh_sigma_end_max": float(np.max(ends)) if ends else float("nan"),
+                 "whh_penalty": pen_end + float(pen0)}
+        grad = None
+        if self.whh_end_coef and self.pen_acc is not None and self.pen_rows:
+            grad = self.pen_acc / self.pen_rows
+        if self.whh_start_coef:
+            g0 = g0.double()
+            grad = g0 if grad is None else grad + g0
+        if grad is not None and not bool(grad.abs().sum() > 0):
+            grad = None
+        return grad, stats
+
+    def _step_start(self, optimizer, pen_grad: torch.Tensor | None = None) -> torch.Tensor:
+        """One step of the starting weights on the mean of the outer
+        gradients over the update's surviving rows (``self.rows``, the rows
+        kept), plus the penalty's gradient on the recurrent matrix
+        (``pen_grad``) if any, clipped; returns the norm before the clip.
+        With no surviving row the step is the penalty's alone."""
+        named = dict(self.policy.agent.named_parameters())
+        for n, p in named.items():
+            p.grad = None
+        params = [named[n] for n in ADAPTED]
+        for n, p in zip(ADAPTED, params):
+            g = (self.acc[n] / self.rows) if self.rows else torch.zeros_like(p, dtype=torch.float64)
+            if n == WHH and pen_grad is not None:
+                g = g + pen_grad.to(g.device)
+            p.grad = g.to(p.dtype)
+        gn = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        return gn
 
     def end_update(self, save_dir: str, *, update: int, cum_env_steps: int, env_steps: int,
                    arenas: int, losses: dict) -> dict:
@@ -1003,31 +1175,21 @@ class MetaTrainer:
 
     def raise_if_dead(self) -> None:
         """Fail the run (FloatingPointError, which the store records as the
-        run's failure) once ``dead_limit`` updates in a row took no outer
-        step. With no step the starting weights stay as they were, so every
-        later lifetime starts where these diverged."""
+        run's failure) once ``dead_limit`` updates in a row had every row set
+        aside. Without the recurrent-weight penalty such an update takes no
+        outer step, so the starting weights stay as they were and every later
+        lifetime starts where these diverged; with it, the penalty's steps
+        alone did not bring a row back."""
         if self.dead_updates >= self.dead_limit:
+            penalty = bool(self.whh_end_coef or self.whh_start_coef)
+            what = ("only the recurrent-weight penalty stepped the start, and no row "
+                    "survived" if penalty else
+                    "so no outer step was taken and the starting weights did not change")
             raise FloatingPointError(
                 f"meta-training: every row of the last {self.dead_updates} updates was "
-                "set aside (its state, inner step or outer loss stopped being finite), "
-                "so no outer step was taken and the starting weights did not change; "
-                f"the run stops after {self.dead_limit} such updates in a row "
+                f"set aside (its state, inner step or outer loss stopped being finite), "
+                f"{what}; the run stops after {self.dead_limit} such updates in a row "
                 "(analysis/paper_memory/meta.py, DEAD_UPDATES)")
-
-    def _step_start(self, optimizer) -> torch.Tensor:
-        """One step of the starting weights on the mean of the outer
-        gradients over the update's surviving rows (``self.rows``, the rows
-        kept), clipped; returns the norm before the clip."""
-        named = dict(self.policy.agent.named_parameters())
-        for n, p in named.items():
-            p.grad = None
-        params = [named[n] for n in ADAPTED]
-        for n, p in zip(ADAPTED, params):
-            p.grad = (self.acc[n] / self.rows).to(p.dtype)
-        gn = torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-        return gn
 
     # -- resume --------------------------------------------------------------
 
@@ -1082,9 +1244,14 @@ def format_line(rec: dict) -> str:
     else:
         step = f"grad_norm={rec['grad_norm']:.3f}"
     surv = " ".join(f"{k[:-len('_surv')]}={rec[k]:.3f}" for k in SURVIVOR_MEANS)
+    whh = ""
+    if "whh_sigma_start" in rec:
+        whh = (f" | W_hh sigma: start={rec['whh_sigma_start']:.3f} end over all {total} "
+               f"rows mean={rec['whh_sigma_end_mean']:.3f} max={rec['whh_sigma_end_max']:.3f}"
+               f" penalty={rec['whh_penalty']:.4g}")
     return (f"  u{rec['update']} meta: arenas={rec['n_arenas']} rows kept {kept} of {total} "
             f"(set aside {int(rec['rows_diverged'])}) | outer step: {step} | means over "
-            f"the {kept} surviving rows: {surv}")
+            f"the {kept} surviving rows: {surv}{whh}")
 
 
 def append(save_dir: str, rec: dict) -> str:
