@@ -1046,9 +1046,16 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
     by_t = []
     for lo, hi in zip(T_BINS[:-1], T_BINS[1:]):
         m = rv & (steps["t"] >= lo) & (steps["t"] < hi)
-        by_t.append({"t": [int(lo), int(hi)], "state": dm(preds["state"], m),
-                     "position_reference": dm(ref_rv, m),
-                     **{name: dm(preds[name], m) for name in alt}})
+        row = {"t": [int(lo), int(hi)], "state": dm(preds["state"], m),
+               "position_reference": dm(ref_rv, m),
+               **{name: dm(preds[name], m) for name in alt}}
+        # split by outcome: is the vector there at the start of a failed
+        # revisit and lost, or never there?
+        for tag, mo in (("failed", fail), ("succeeded", succ)):
+            row[tag] = {("position_reference" if name == "ref" else name):
+                        dm(preds[name], m & mo) for name in ("state", "top", *alt, "ref")
+                        if preds.get(name) is not None}
+        by_t.append(row)
     decode["revisit_by_step"] = by_t
 
     # behaviour per revisit step, pooled
@@ -1236,6 +1243,18 @@ def markdown(s: dict) -> str:
                      f"| {_f(ms.get('ang_allo_median'), 1)} | {_f(ms.get('r2_goal'))} | "
                      f"{_f(mdv('revisit_failed'), 1)} | {_f(mdv('revisit_succeeded'), 1)} | "
                      f"{_f(mdv('prefind'), 1)} |")
+    keys = ["position_reference", "state", "succfit_top", *(f"readout_{k}" for k in ro)]
+    lines += ["", "## Median angle error by step within the revisit trial", "",
+              "| steps | " + " | ".join(f"failed: {k}" for k in keys) + " | "
+              + " | ".join(f"succeeded: {k}" for k in keys) + " |",
+              "|---|" + "---|" * (2 * len(keys))]
+    for b in d.get("revisit_by_step", []):
+        cells = []
+        for tag in ("failed", "succeeded"):
+            for k in keys:
+                m = (b.get(tag) or {}).get(k) or {}
+                cells.append(f"{_f(m.get('ang_allo_median'), 1)} ({m.get('n', 0)})")
+        lines.append(f"| {b['t'][0]} to {b['t'][1] - 1} | " + " | ".join(cells) + " |")
     lines += ["", "## Behaviour on revisit trials (median of trial medians, degrees)", "",
               "| trials | n | decode error | mean direction vs decoded | mean direction vs "
               "true | action vs decoded | action vs true |", "|---|---|---|---|---|---|---|"]
