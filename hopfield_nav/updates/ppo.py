@@ -204,7 +204,8 @@ def _pool_rollouts(
 
 
 def normalize_advantages(advantages: torch.Tensor, alive: torch.Tensor | None,
-                         real_steps_only: bool = False) -> torch.Tensor:
+                         real_steps_only: bool = False,
+                         center: bool = True) -> torch.Tensor:
     """Advantages over the pool, shifted to mean 0 and scaled to sd 1.
 
     By default the mean and sd are taken over every cell of the pool. A row
@@ -215,7 +216,20 @@ def normalize_advantages(advantages: torch.Tensor, alive: torch.Tensor | None,
     alone and leaves the padding at 0. With no alive mask both rules are the
     same arithmetic. With a mask and no padding they differ only in the
     order of summation (equal bit for bit in test_b16_ppo, on CPU).
+
+    ``center=False`` (``PPOConfig.adv_center`` off, B11) skips the shift:
+    the advantages are divided by the sd alone, so their mean keeps its sign
+    and becomes mean / sd. On a pool of one episode the shift would erase
+    whether the episode went better or worse than the critic expected. The
+    sd is taken over the same cells as above, and padding stays at 0. The
+    default path below is unchanged.
     """
+    if not center:
+        if real_steps_only and alive is not None:
+            keep = alive > 0
+            std = advantages[keep].std().clamp_min(1e-8)
+            return torch.where(keep, advantages / std, torch.zeros_like(advantages))
+        return advantages / advantages.std().clamp_min(1e-8)
     if real_steps_only and alive is not None:
         keep = alive > 0
         real = advantages[keep]
@@ -308,7 +322,8 @@ def ppo_update(
     # inject minibatch-dependent bias into the policy gradient).
     advantages = normalize_advantages(
         advantages, alive_mask,
-        real_steps_only=bool(getattr(cfg, "adv_norm_real_steps", False)))
+        real_steps_only=bool(getattr(cfg, "adv_norm_real_steps", False)),
+        center=bool(getattr(cfg, "adv_center", True)))
 
     effective_bc_weight = cfg.store_bc_weight * aux_scale
 
