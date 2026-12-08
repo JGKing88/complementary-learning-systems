@@ -43,7 +43,11 @@ that carry across arenas; the vector needs that as well as the goal.
 the fit split's mean and standard deviation, with lambda = the number of
 features (the arena-identity probe's estimator, ``ictx_probe.standardise``
 and ``ridge_predict``, solved in the primal because the samples outnumber
-the features; a test checks that the two agree). Fit and score are
+the features; a test checks that the two agree), with one change: a scale
+below ``SD_FLOOR_FRAC`` of the median scale is raised to it. Without the
+floor, a GRU unit nearly saturated on the fit arenas (a float16 state
+quantises it further) is divided by a tiny scale and blows up on the scored
+arenas; the 2048-wide pilot's tuning run gave R^2 of -800. Fit and score are
 **arena-disjoint**: the sets split into two folds (tuning: 9001 | 9002; test:
 0-3 | 4-7); each fold's steps are scored by the decoder fit on the other
 fold. Goals are drawn per arena, so on unseen arenas the input cannot name
@@ -127,6 +131,8 @@ DEFAULT_STRIDE = 4
 LAMBDA_PER_FEATURE = 1.0
 #: The whole-state decoder is also fit at these multiples of lambda.
 LAMBDA_SENSITIVITY = (100.0, 10000.0)
+#: A feature's scale is at least this fraction of the median scale (gram).
+SD_FLOOR_FRAC = 0.1
 THRESHOLDS_DEG = (30.0, 45.0, 60.0)
 HEADLINE_DEG = 45.0
 #: Arena-disjoint folds by protocol seed.
@@ -497,11 +503,16 @@ def _device(device):
     return torch.device(device)
 
 
-def gram(X: np.ndarray, Y: np.ndarray, rows: np.ndarray, device="cpu") -> dict:
+def gram(X: np.ndarray, Y: np.ndarray, rows: np.ndarray, device="cpu",
+         sd_floor: float = SD_FLOOR_FRAC) -> dict:
     """Sufficient statistics of ridge on ``X[rows]`` standardised by their
     own mean and standard deviation (ddof 0, a constant feature keeps scale
     1, as ``ictx_probe.standardise``), and ``Y[rows]`` centred: the
-    standardised Gram matrix, X^T (Y - mean Y), the means and the scales."""
+    standardised Gram matrix, X^T (Y - mean Y), the means and the scales.
+    A scale below ``sd_floor`` x the median scale of the non-constant
+    features is raised to that (``n_floored`` counts them): a unit nearly
+    constant on the fit arenas would otherwise blow up on the scored ones.
+    ``sd_floor`` 0 is the probe's estimator exactly."""
     import torch
     dev = _device(device)
     rows = np.asarray(rows, dtype=np.int64)
@@ -527,11 +538,18 @@ def gram(X: np.ndarray, Y: np.ndarray, rows: np.ndarray, device="cpu") -> dict:
     cov = xx / n - torch.outer(mu, mu)
     var = torch.diagonal(cov).clone()
     tiny = 1e-10 * torch.clamp(mu * mu, min=1.0)
-    sd = torch.where(var > tiny, torch.sqrt(torch.clamp(var, min=0.0)),
-                     torch.ones_like(var))
+    ok = var > tiny
+    sd = torch.where(ok, torch.sqrt(torch.clamp(var, min=0.0)), torch.ones_like(var))
+    n_floored = 0
+    if sd_floor > 0 and bool(ok.any()):
+        floor = float(sd_floor) * torch.median(sd[ok])
+        low = ok & (sd < floor)
+        n_floored = int(low.sum())
+        sd = torch.where(low, floor, sd)
     G = n * cov / torch.outer(sd, sd)
     xyc = (xy - n * torch.outer(mu, ybar)) / sd[:, None]
-    return {"G": G, "xy": xyc, "mu": mu, "sd": sd, "ybar": ybar, "n": n, "D": D}
+    return {"G": G, "xy": xyc, "mu": mu, "sd": sd, "ybar": ybar, "n": n, "D": D,
+            "n_floored": n_floored}
 
 
 def solve(g: dict, lo: int = 0, hi: int | None = None,
@@ -657,6 +675,7 @@ def crossfit(X: np.ndarray, Y: np.ndarray, fold: np.ndarray, fit_mask: np.ndarra
         if len(fit) < 2 or not len(sc):
             continue
         g = gram(X, Y, fit, device)
+        n_fit[f"floored_{f}"] = int(g["n_floored"])
         for name, (lo, hi) in blocks.items():
             for s in (LAMBDA_PER_FEATURE, *sensitivity.get(name, ())):
                 out[(name, s)][sc] = predict(solve(g, lo, hi, s), X, sc)
