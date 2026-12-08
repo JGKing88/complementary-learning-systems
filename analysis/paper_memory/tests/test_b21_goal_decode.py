@@ -265,6 +265,13 @@ def test_a_state_that_holds_the_goal_vector_decodes_it(goal_run):
     # random actions track no decode, before the find or after
     mdv = s["step_behaviour"]["prefind"]["mean_dir_vs_decode_median"]
     assert 70 < mdv["state"] < 110 and 70 < mdv["succfit"] < 110
+    # the decode by step within the trial, split by outcome
+    b0 = s["decode"]["revisit_by_step"][0]
+    assert b0["t"] == [0, 1]
+    assert b0["failed"]["state"]["n"] + b0["succeeded"]["state"]["n"] == b0["state"]["n"]
+    late = [b for b in s["decode"]["revisit_by_step"] if b["t"][0] >= 20]
+    assert all(b["failed"]["state"]["ang_allo_median"] < 10 for b in late
+               if b["failed"]["state"]["n"] > 20)
 
 
 def test_a_fixed_readout_is_applied_without_a_fit(goal_run):
