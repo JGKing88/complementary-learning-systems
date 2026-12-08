@@ -386,6 +386,9 @@ ADDED_CONFIG_FIELDS: dict[str, Any] = {
     # B17: the meta-training's two TrainConfig fields (hopfield_nav/config.py).
     "meta_inner_config": "",
     "meta_per_weight_lr": False,
+    # B11: PPOConfig.adv_center (hopfield_nav/config.py), the std-only
+    # advantage switch; True is the old normalisation.
+    "ppo.adv_center": True,
 }
 
 

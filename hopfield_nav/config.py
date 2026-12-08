@@ -459,6 +459,13 @@ class PPOConfig:
     # lifetimes (rows padded to the longest) counts its padding as zeros.
     # Without padding the two rules give the same numbers.
     adv_norm_real_steps: bool = False
+    # Paper memory B11: subtract the advantages' mean before dividing by
+    # their sd. Off, the advantages keep their mean and are divided by the
+    # sd alone. An update on one episode (the in-weights agent's test-time
+    # PPO) loses with the mean whether the episode went better or worse
+    # than the critic expected: a 2-step episode gets +0.707 and -0.707
+    # whatever its returns.
+    adv_center: bool = True
 
 
 @dataclass
