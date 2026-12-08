@@ -29,12 +29,15 @@ drawn from), the input, the action, the policy's mean direction, the
 position and the heading.
 
 **Targets.** The allocentric goal vector (goal minus position, arena cells),
-the egocentric one (rotated by the heading: forward, right) and the goal's
-arena-local cell. A decoder that knows the position but not the goal still
-predicts part of the vector (the mean goal minus the position), so the
-vector's R^2 and angle error have no zero chance line. The position-only
-reference gives that line: it predicts (the fit fold's mean goal) minus the
-true position, rotated by the true heading. The goal cell's chance R^2 is 0.
+the egocentric one (rotated by the heading: forward, right), the goal's
+arena-local cell and the agent's own arena-local position. A decoder that
+knows the position but not the goal still predicts part of the vector (the
+mean goal minus the position), so the vector's R^2 and angle error have no
+zero chance line. The position-only reference gives that line: it predicts
+(the fit fold's mean goal) minus the true position, rotated by the true
+heading. The goal cell's and the position's chance R^2 is 0. The position
+target says whether the state places the agent in arena-local coordinates
+that carry across arenas; the vector needs that as well as the goal.
 
 **Decoder.** Ridge regression with an intercept on features standardised by
 the fit split's mean and standard deviation, with lambda = the number of
@@ -53,27 +56,39 @@ head reads), and the controls through the same pipeline: ``input`` (the
 policy's input at that step alone), ``zero_state`` (the network's state
 after one pass from the zero state on that input, when the adapter has one),
 ``prefind`` (the state decoder fit and scored on pre-find steps), and the
-position-only reference.
+position-only reference. A model may also carry a fixed linear readout of the
+vector, trained with the model (``DecodeAdapter.readouts``; the aided arm's
+``goal_disp_head``). It is applied as it is, with no fit and so no split,
+and shows what a readout trained on many arenas gets from the same recorded
+states.
 
-**Behaviour.** Per revisit step: the angle between the action and the
-decoded vector (``follow``), and between the action and the true vector
-(``align``); Agent-HaSH's exploit diagnostic calls the cosines of these
-follow_q and align_true (``analysis/nav_tri/behavior_probe.py``). The same
-with the policy's mean direction. Per revisit trial: the median of each
-angle over its kept steps. A failed revisit trial **decodes** if its median
-decode error is at most the threshold, **follows** if its median follow angle
-is, and is a **swap** if the decoded vector's median angle to another found
+**Behaviour.** Per revisit step: the angle between the policy's mean
+direction and the decoded vector (``follow_mean``), and between the mean
+direction and the true vector (``align_mean``); Agent-HaSH's exploit
+diagnostic calls the cosines of these follow_q and align_true
+(``analysis/nav_tri/behavior_probe.py``). The same with the sampled action
+(``follow``, ``align``). The headline uses the mean direction: the sampled
+action adds the policy's own spread, which on the in-context arms puts even
+successful revisits 70 to 75 degrees off the goal at the median. Per revisit
+trial: the median of each angle over its kept steps. A failed revisit trial
+**decodes** if its median decode error is at most the threshold and
+**follows** if its median follow angle is (the 2 x 2). The same 2 x 2 is
+counted with each control's decode in place of the state's, which gives the
+count a goal-blind decoder reaches in each cell. A trial is
+**swap-consistent** if the decoded vector's median angle to another found
 goal's vector (that goal's arena-local cell minus the current position) is at
-most the threshold and below its median error to its own goal. Swap takes
-precedence over the 2 x 2. The swap's chance comes from foil goals: as many
-goal cells as the trial has other found goals, from arenas of the other fold
-(never in the lifetime). The thresholds are a grid (``THRESHOLDS_DEG``; the
-headline at ``HEADLINE_DEG``), and every control is scored by the same rule
-so that the pass rate of a goal-blind decoder sits beside the state's.
+most the threshold and below its median error to its own goal. Swaps are
+counted beside the 2 x 2 (and, as a variant, carved out before it), against
+a chance count from foil goals: as many goal cells as the trial has other
+found goals, from arenas of the other fold (never in the lifetime). The
+thresholds are a grid (``THRESHOLDS_DEG``; the headline at
+``HEADLINE_DEG``). Movement: the speed between consecutive kept steps of a
+trial (cells per step) and the share of steps below ``STUCK_SPEED``.
 
 **Adapters.** ``DecodeAdapter`` is all the analysis needs from a model:
 ``play`` the lifetime plans and report each kept step (``StepBatch``), the
-state's feature blocks, and optionally the zero-state control.
+state's feature blocks, and optionally the zero-state control and fixed
+readouts.
 ``InContextDecodeAdapter`` implements it for the in-context agent on top of
 ``ictx_probe.play_rows``.
 
@@ -99,7 +114,7 @@ import numpy as np
 from . import paths, store, testsets, xi_tables
 from . import protocol as P
 
-VERSION = 1
+VERSION = 2
 ORDER_TAG = "pm.goal_decode.order.v1"
 FOIL_TAG = "pm.goal_decode.foil.v1"
 #: The episode field of every key is EPISODE_BASE + the lifetime index.
@@ -120,7 +135,11 @@ FOLDS = {"tune": (tuple(testsets.TUNE_SEEDS[:1]), tuple(testsets.TUNE_SEEDS[1:2]
 #: Step-index bins for the decode by time within a trial: [lo, hi).
 T_BINS = (0, 1, 5, 20, 50, 100, P.STORE_CAP + 1)
 #: Columns of the target matrix.
-TARGETS = {"allo": (0, 2), "ego": (2, 4), "goal": (4, 6)}
+TARGETS = {"allo": (0, 2), "ego": (2, 4), "goal": (4, 6), "pos": (6, 8)}
+#: Targets scored by distance in cells; the others by angle.
+CELL_TARGETS = ("goal", "pos")
+#: Speed below which a step counts as stuck (cells per step).
+STUCK_SPEED = 0.05
 OUT_SUBDIR = "goal_decode"
 SUMMARY = "summary.json"
 TABLE_MD = "summary.md"
@@ -198,6 +217,10 @@ class DecodeAdapter(abc.ABC):
     feature ranges of the state; the last is the block the action reads.
     ``zero_state`` is the network's state after one pass from its initial
     state on each input row, or None when the model has no such control.
+    ``readouts`` are linear readouts of the allocentric goal vector that the
+    model carries: name -> {"block": a name of ``state_blocks`` or "state",
+    "weight": (2, width), "bias": (2,), "scale": cells per output unit,
+    "what": text}.
     """
     name = "adapter"
 
@@ -215,6 +238,9 @@ class DecodeAdapter(abc.ABC):
 
     def zero_state(self, obs: np.ndarray) -> np.ndarray | None:
         return None
+
+    def readouts(self) -> dict:
+        return {}
 
 
 class InContextDecodeAdapter(DecodeAdapter):
@@ -297,6 +323,24 @@ class InContextDecodeAdapter(DecodeAdapter):
         self.counts = {"forward_passes": int(out["forward_passes"]),
                        "env_steps": int(out["env_steps"])}
         return out["results"]
+
+    def readouts(self) -> dict:
+        """The aided arm's ``goal_disp_head``: linear on the top layer's
+        output (``head_mlp_layers`` 0), fit in training to the collector's
+        goal_disp / 10 (``updates/sup.py``) and in decode pretraining to the
+        synthetic goal vector / 10."""
+        agent = self.model.agent
+        head = getattr(agent, "goal_disp_head", None)
+        if head is None:
+            return {}
+        if getattr(agent, "head_mlp", None) is not None:
+            raise DecodeError("goal_disp_head reads head_mlp's output, not the GRU state")
+        return {"goal_disp_head": {
+            "block": f"layer{self.layers - 1}",
+            "weight": head.weight.detach().double().cpu().numpy(),
+            "bias": head.bias.detach().double().cpu().numpy(), "scale": 10.0,
+            "what": "the aided arm's decode head (an output the action never reads), "
+                    "times 10"}}
 
     def zero_state(self, obs: np.ndarray) -> np.ndarray:
         from .ictx_probe import zero_state_states
@@ -582,7 +626,7 @@ def step_labels(tt: dict, steps: dict) -> dict:
     v = goal - steps["pos"]
     dist = np.linalg.norm(v, axis=1)
     valid = (~steps["at_goal"].astype(bool)) & (dist > tt["goal_radius"][tid])
-    Y = np.concatenate([v, ego(v, steps["heading"]), goal], 1)
+    Y = np.concatenate([v, ego(v, steps["heading"]), goal, steps["pos"]], 1)
     return {"tid": tid, "fold": tt["fold"][tid], "goal": goal, "v": v, "Y": Y,
             "dist": dist, "valid": valid,
             "revisit": valid & tt["revisit"][tid],
@@ -624,7 +668,8 @@ def crossfit(X: np.ndarray, Y: np.ndarray, fold: np.ndarray, fit_mask: np.ndarra
 def reference(Y: np.ndarray, pos: np.ndarray, heading: np.ndarray, fold: np.ndarray,
               fit_mask: np.ndarray, score_mask: np.ndarray) -> np.ndarray:
     """The position-only reference: the fit fold's mean goal minus the true
-    position, rotated by the true heading for the egocentric columns."""
+    position, rotated by the true heading for the egocentric columns; the fit
+    fold's mean goal and mean position for the cell targets."""
     out = np.full(Y.shape, np.nan)
     for f in (0, 1):
         fit = fit_mask & (fold == f)
@@ -632,28 +677,51 @@ def reference(Y: np.ndarray, pos: np.ndarray, heading: np.ndarray, fold: np.ndar
         if not fit.any() or not len(sc):
             continue
         gbar = Y[fit, 4:6].mean(0)
+        pbar = Y[fit, 6:8].mean(0)
         v = gbar[None, :] - pos[sc]
-        out[sc] = np.concatenate([v, ego(v, heading[sc]), np.repeat(gbar[None], len(sc), 0)],
-                                 1)
+        out[sc] = np.concatenate([v, ego(v, heading[sc]), np.repeat(gbar[None], len(sc), 0),
+                                  np.repeat(pbar[None], len(sc), 0)], 1)
     return out
 
 
 def decode_metrics(pred: np.ndarray, Y: np.ndarray, mask: np.ndarray) -> dict:
     """R^2 of each target, the angle error of the vector targets (mean and
-    median, degrees) and the goal cell's median error (cells), over ``mask``."""
-    m = mask & np.all(np.isfinite(pred), axis=1)
-    out = {"n": int(m.sum())}
-    if out["n"] < 2:
-        return out
+    median, degrees) and the median error of the cell targets (cells), over
+    the steps of ``mask`` where the target's prediction is finite (a fixed
+    readout predicts only the vectors)."""
+    out = {"n": int((mask & np.all(np.isfinite(pred[:, 0:2]), axis=1)).sum())}
     for name, (a, b) in TARGETS.items():
+        m = mask & np.all(np.isfinite(pred[:, a:b]), axis=1)
+        if m.sum() < 2:
+            continue
         out[f"r2_{name}"] = r2(pred[m, a:b], Y[m, a:b])
-        if name == "goal":
-            out["goal_err_cells_median"] = _nanmedian(
+        if name in CELL_TARGETS:
+            out[f"{name}_err_cells_median"] = _nanmedian(
                 np.linalg.norm(pred[m, a:b] - Y[m, a:b], axis=1))
         else:
             ang = angles(pred[m, a:b], Y[m, a:b])
             out[f"ang_{name}_mean"] = _nanmean(ang)
             out[f"ang_{name}_median"] = _nanmedian(ang)
+    return out
+
+
+def apply_readout(r: dict, X: np.ndarray, blocks: dict, heading: np.ndarray) -> np.ndarray:
+    """A fixed readout's predictions on every step: the allocentric vector,
+    its egocentric rotation, NaN for the cell targets."""
+    lo, hi = blocks[r["block"]]
+    W = np.asarray(r["weight"], dtype=np.float64)
+    b = np.asarray(r["bias"], dtype=np.float64)
+    if W.shape != (2, hi - lo) or b.shape != (2,):
+        raise DecodeError(f"readout weight {W.shape} and bias {b.shape} do not fit block "
+                          f"{r['block']} of width {hi - lo}")
+    v = np.empty((len(X), 2))
+    step = _chunk(hi - lo)
+    for a in range(0, len(X), step):
+        v[a:a + step] = (np.asarray(X[a:a + step, lo:hi], dtype=np.float64) @ W.T + b) \
+            * float(r["scale"])
+    out = np.full((len(X), max(e for _, e in TARGETS.values())), np.nan)
+    out[:, 0:2] = v
+    out[:, 2:4] = ego(v, heading)
     return out
 
 
@@ -680,10 +748,16 @@ def _best_other(vhat: np.ndarray, pos: np.ndarray, goals: np.ndarray) -> tuple[f
     return best, arg
 
 
-def trial_rows(tt: dict, lab: dict, steps: dict, preds: dict, fold_goals: dict) -> dict:
+CONTROLS = ("ref", "input", "zero_state", "top")
+
+
+def trial_rows(tt: dict, lab: dict, steps: dict, preds: dict, fold_goals: dict,
+               controls: tuple = CONTROLS) -> dict:
     """Per revisit trial with a valid kept step: the median angles that
-    classify it. ``preds`` holds the cross-fitted allocentric predictions
-    (and the egocentric ones for ``state``) under names."""
+    classify it. ``preds`` holds the cross-fitted predictions under names
+    (the state's, and each of ``controls``); for each control, its decode
+    error (the column named after it) and the mean direction's angle to its
+    decode (``follow_mean_{name}``)."""
     sel = np.flatnonzero(lab["revisit"])
     tid = lab["tid"][sel]
     order = np.argsort(tid, kind="stable")
@@ -691,9 +765,9 @@ def trial_rows(tt: dict, lab: dict, steps: dict, preds: dict, fold_goals: dict) 
     cuts = np.flatnonzero(np.diff(tid)) + 1
     groups = np.split(sel, cuts)
     fields = ("tid", "reached", "rtype", "fold", "n_steps", "n_found_before", "dec", "dec_ego",
-              "follow", "follow_ego", "align", "follow_mean", "align_mean", "other_best",
-              "own_other_sep", "foil_best", "other_best_ego", "foil_best_ego", "ref", "input",
-              "zero_state", "top")
+              "follow", "follow_ego", "follow_mean_ego", "align", "follow_mean", "align_mean",
+              "other_best", "own_other_sep", "foil_best", "other_best_ego", "foil_best_ego",
+              *controls, *(f"follow_mean_{c}" for c in controls))
     out = {k: [] for k in fields}
     a_act, a_mean = steps["action"], steps["mean_dir"]
     for g in groups:
@@ -721,6 +795,7 @@ def trial_rows(tt: dict, lab: dict, steps: dict, preds: dict, fold_goals: dict) 
         out["dec_ego"].append(_nanmedian(angles(ehat, lab["Y"][g, 2:4])))
         out["follow"].append(_nanmedian(angles(a_act[g], vhat)))
         out["follow_ego"].append(_nanmedian(angles(a_act[g], ehat_allo)))
+        out["follow_mean_ego"].append(_nanmedian(angles(a_mean[g], ehat_allo)))
         out["align"].append(_nanmedian(angles(a_act[g], v)))
         out["follow_mean"].append(_nanmedian(angles(a_mean[g], vhat)))
         out["align_mean"].append(_nanmedian(angles(a_mean[g], v)))
@@ -728,10 +803,12 @@ def trial_rows(tt: dict, lab: dict, steps: dict, preds: dict, fold_goals: dict) 
         out["own_other_sep"].append(_nanmedian(angles(v, others[oj][None, :] - pos))
                                     if oj >= 0 else float("nan"))
         out["foil_best"].append(fb)
-        for name in ("ref", "input", "zero_state", "top"):
+        for name in controls:
             p = preds.get(name)
             out[name].append(_nanmedian(angles(p[g, 0:2], v)) if p is not None
                              else float("nan"))
+            out[f"follow_mean_{name}"].append(_nanmedian(angles(a_mean[g], p[g, 0:2]))
+                                              if p is not None else float("nan"))
     return {k: np.array(v) for k, v in out.items()}
 
 
@@ -740,13 +817,13 @@ CATEGORIES = ("swap", "decodes_follows", "decodes_not_follows", "not_decodes_fol
 
 
 def classify(tr: dict, sel: np.ndarray, thr: float, *, dec: str = "dec",
-             follow: str = "follow", swaps: bool = True, other: str = "other_best",
+             follow: str = "follow_mean", swaps: bool = False, other: str = "other_best",
              foil: str = "foil_best") -> dict:
     """Counts of the categories over the trials ``sel`` at threshold ``thr``
-    (degrees): swap first (when ``swaps``), then the 2 x 2 of decodes x
-    follows. NaN medians count as not passing. ``other`` and ``foil`` name
-    the columns of the decode's best angle to another found goal and to a
-    foil goal."""
+    (degrees): the 2 x 2 of decodes x follows, after carving out swaps first
+    when ``swaps``. NaN medians count as not passing. ``other`` and ``foil``
+    name the columns of the decode's best angle to another found goal and to
+    a foil goal."""
     d = np.nan_to_num(tr[dec][sel], nan=np.inf) <= thr
     f = np.nan_to_num(tr[follow][sel], nan=np.inf) <= thr
     ob = np.nan_to_num(tr[other][sel], nan=np.inf)
@@ -767,12 +844,32 @@ def classify(tr: dict, sel: np.ndarray, thr: float, *, dec: str = "dec",
     return out
 
 
-def control_pass_rates(tr: dict, sel: np.ndarray, thr: float) -> dict:
+def swap_overlay(tr: dict, sel: np.ndarray, thr: float, *, dec: str = "dec",
+                 other: str = "other_best", foil: str = "foil_best") -> dict:
+    """Swap-consistent trials among ``sel`` (the decode's median angle to
+    another found goal at most ``thr`` and below its error to its own goal),
+    with the count that foil goals reach, over all of ``sel`` and over the
+    trials that do not decode."""
+    d = np.nan_to_num(tr[dec][sel], nan=np.inf)
+    ob = np.nan_to_num(tr[other][sel], nan=np.inf)
+    fb = np.nan_to_num(tr[foil][sel], nan=np.inf)
+    sw = (ob <= thr) & (ob < d)
+    fw = (fb <= thr) & (fb < d)
+    nd = d > thr
+    return {"n": int(len(d)), "n_with_other_found_goals": int((tr["n_found_before"][sel]
+                                                                > 0).sum()),
+            "swap": int(sw.sum()), "swap_foil_chance": int(fw.sum()),
+            "n_not_decodes": int(nd.sum()), "swap_among_not_decodes": int((sw & nd).sum()),
+            "foil_among_not_decodes": int((fw & nd).sum())}
+
+
+def control_pass_rates(tr: dict, sel: np.ndarray, thr: float,
+                       controls: tuple = CONTROLS) -> dict:
     """The share of trials ``sel`` whose median decode error is at most
     ``thr`` for the state and for each control (the rate a goal-blind
     decoder passes the 'decodes' rule)."""
     out = {}
-    for name in ("dec", "dec_ego", "top", "input", "zero_state", "ref"):
+    for name in ("dec", "dec_ego", *controls):
         v = tr[name][sel]
         out["state" if name == "dec" else "state_ego" if name == "dec_ego" else name] = (
             float(np.mean(np.nan_to_num(v, nan=np.inf) <= thr)) if len(v) else float("nan"))
@@ -830,8 +927,24 @@ def fold_overlap(sets: list, folds: tuple, size: int | None = None) -> dict:
                                                              len(by_fold[1])]}
 
 
+def movement(steps: dict, lab: dict) -> np.ndarray:
+    """Per kept step, the speed since the trial's previous kept step (cells
+    per step), NaN on a trial's first kept step."""
+    order = np.lexsort((steps["t"], lab["tid"]))
+    speed = np.full(len(order), np.nan)
+    if len(order) < 2:
+        return speed
+    a, b = order[:-1], order[1:]
+    dt = steps["t"][b] - steps["t"][a]
+    ok = (lab["tid"][b] == lab["tid"][a]) & (dt > 0)
+    d = np.linalg.norm(steps["pos"][b] - steps["pos"][a], axis=1)
+    speed[b[ok]] = d[ok] / dt[ok]
+    return speed
+
+
 def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: dict,
-            zero: np.ndarray | None = None, device="cpu") -> tuple[dict, dict]:
+            zero: np.ndarray | None = None, readouts: dict | None = None,
+            device="cpu") -> tuple[dict, dict]:
     """Every readout from the played lifetimes. Returns the summary and the
     per-trial table (``trials.npz``)."""
     tt = trial_table(plans, results, folds)
@@ -869,12 +982,18 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
     ref_rv = reference(Y, steps["pos"], steps["heading"], fold, rv, rv)
     ref_pf = reference(Y, steps["pos"], steps["heading"], fold, pf, pf)
     preds["ref"] = ref_rv
+    ro_names = []
+    for rname, r in (readouts or {}).items():
+        key = f"readout_{rname}"
+        preds[key] = apply_readout(r, X, state_blocks, steps["heading"])
+        ro_names.append(key)
+    controls = (*CONTROLS, *ro_names)
 
     def dm(p, mask):
         return decode_metrics(p, Y, mask) if p is not None else None
 
     decode = {"revisit": {}, "revisit_failed": {}, "revisit_succeeded": {}}
-    for name in ["state", *names, "input", "zero_state", "ref"]:
+    for name in ["state", *names, "input", "zero_state", *ro_names, "ref"]:
         p = preds.get(name)
         key = "position_reference" if name == "ref" else name
         decode["revisit"][key] = dm(p, rv)
@@ -884,16 +1003,19 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
         f"x{s:g}": dm(cf.get(("state", s)), rv) for s in LAMBDA_SENSITIVITY}
     decode["prefind"] = {"state_fit_on_prefind": dm(pre, pf),
                          "state_fit_on_revisits": dm(preds["state"], pf),
-                         "position_reference": dm(ref_pf, pf)}
+                         "position_reference": dm(ref_pf, pf),
+                         **{name: dm(preds[name], pf) for name in ro_names}}
     decode["revisit_by_type"] = {
         typ: {"state": dm(preds["state"], rv & (lab["rtype"] == code)),
-              "position_reference": dm(ref_rv, rv & (lab["rtype"] == code))}
+              "position_reference": dm(ref_rv, rv & (lab["rtype"] == code)),
+              **{name: dm(preds[name], rv & (lab["rtype"] == code)) for name in ro_names}}
         for typ, code in (("follow_up", 0), ("return", 1))}
     by_t = []
     for lo, hi in zip(T_BINS[:-1], T_BINS[1:]):
         m = rv & (steps["t"] >= lo) & (steps["t"] < hi)
         by_t.append({"t": [int(lo), int(hi)], "state": dm(preds["state"], m),
-                     "position_reference": dm(ref_rv, m)})
+                     "position_reference": dm(ref_rv, m),
+                     **{name: dm(preds[name], m) for name in ro_names}})
     decode["revisit_by_step"] = by_t
 
     # behaviour per revisit step, pooled
@@ -911,12 +1033,23 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
                 angles(steps["action"][m], vhat[m])))),
             "align_cos_mean": _nanmean(np.cos(np.radians(
                 angles(steps["action"][m], lab["v"][m])))),
+            "follow_mean_dir_cos_mean": _nanmean(np.cos(np.radians(
+                angles(steps["mean_dir"][m], vhat[m])))),
+            "align_mean_dir_cos_mean": _nanmean(np.cos(np.radians(
+                angles(steps["mean_dir"][m], lab["v"][m])))),
             "decode_cos_mean": _nanmean(np.cos(np.radians(angles(vhat[m], lab["v"][m]))))}
+    speed = movement(steps, lab)
+    moves = {}
+    for tag, m in (("revisit_failed", fail), ("revisit_succeeded", succ), ("prefind", pf)):
+        sp = speed[m & np.isfinite(speed)]
+        moves[tag] = {"n": int(len(sp)), "speed_median": _nanmedian(sp),
+                      "speed_mean": _nanmean(sp),
+                      "stuck_share": float(np.mean(sp < STUCK_SPEED)) if len(sp) else None}
 
     fold_goals = {f: np.unique(np.stack([tt["goal_x"][tt["fold"] == f],
                                          tt["goal_y"][tt["fold"] == f]], 1), axis=0)
                   for f in (0, 1)}
-    tr = trial_rows(tt, lab, steps, preds, fold_goals)
+    tr = trial_rows(tt, lab, steps, preds, fold_goals, controls)
     failed = ~tr["reached"] if len(tr["tid"]) else np.zeros(0, bool)
     classes = {}
     for thr in THRESHOLDS_DEG:
@@ -924,16 +1057,29 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
         fsel, ssel = np.flatnonzero(failed), np.flatnonzero(~failed)
         classes[k] = {
             "failed": classify(tr, fsel, thr),
-            "failed_mean_direction": classify(tr, fsel, thr, follow="follow_mean"),
+            "failed_controls": {name: classify(tr, fsel, thr, dec=name,
+                                               follow=f"follow_mean_{name}")
+                                for name in controls},
+            "swap_overlay": swap_overlay(tr, fsel, thr),
+            "swap_overlay_egocentric": swap_overlay(tr, fsel, thr, dec="dec_ego",
+                                                    other="other_best_ego",
+                                                    foil="foil_best_ego"),
+            "failed_sampled_action": classify(tr, fsel, thr, follow="follow"),
             "failed_egocentric_decode": classify(tr, fsel, thr, dec="dec_ego",
-                                                 follow="follow_ego", other="other_best_ego",
-                                                 foil="foil_best_ego"),
-            "failed_no_swap_carveout": classify(tr, fsel, thr, swaps=False),
-            "succeeded": classify(tr, ssel, thr, swaps=False),
-            "decodes_pass_rate_failed": control_pass_rates(tr, fsel, thr),
-            "decodes_pass_rate_succeeded": control_pass_rates(tr, ssel, thr),
-            "by_type": {typ: classify(tr, np.flatnonzero(failed & (tr["rtype"] == code)), thr)
-                        for typ, code in (("follow_up", 0), ("return", 1))},
+                                                 follow="follow_mean_ego"),
+            "failed_swap_first": classify(tr, fsel, thr, swaps=True),
+            "succeeded": classify(tr, ssel, thr),
+            "succeeded_controls": {name: classify(tr, ssel, thr, dec=name,
+                                                  follow=f"follow_mean_{name}")
+                                   for name in controls},
+            "decodes_pass_rate_failed": control_pass_rates(tr, fsel, thr, controls),
+            "decodes_pass_rate_succeeded": control_pass_rates(tr, ssel, thr, controls),
+            "by_type": {typ: {"failed": classify(tr, sel, thr),
+                              "swap_overlay": swap_overlay(tr, sel, thr),
+                              "decodes_pass_rate": control_pass_rates(tr, sel, thr, controls)}
+                        for typ, sel in (
+                            ("follow_up", np.flatnonzero(failed & (tr["rtype"] == 0))),
+                            ("return", np.flatnonzero(failed & (tr["rtype"] == 1))))},
         }
     trial_summary = {}
     for tag, m in (("failed", failed), ("succeeded", ~failed)):
@@ -941,7 +1087,8 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
             "n": int(m.sum()),
             **{f"{k}_median_of_trial_medians": _nanmedian(tr[k][m])
                for k in ("dec", "dec_ego", "follow", "align", "follow_mean", "align_mean",
-                         "ref", "input", "zero_state", "top", "other_best", "foil_best")}}
+                         "other_best", "foil_best", *controls,
+                         *(f"follow_mean_{c}" for c in controls))}}
     summary = {
         "n_steps_kept": int(len(X)), "n_valid": int(lab["valid"].sum()),
         "n_revisit_steps": int(rv.sum()), "n_prefind_steps": int(pf.sum()),
@@ -950,8 +1097,11 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
                                      "zero_state": None if zero is None
                                      else int(zero.shape[1])},
         "blocks": {k: list(v) for k, v in blocks.items()}, "top_block": top,
+        "readouts": {name: {k: v for k, v in r.items() if k not in ("weight", "bias")}
+                     for name, r in (readouts or {}).items()},
+        "controls": list(controls),
         "behaviour": behaviour(tt), "decode": decode, "step_behaviour": step_beh,
-        "trial_medians": trial_summary, "classification": classes,
+        "movement": moves, "trial_medians": trial_summary, "classification": classes,
     }
     table = {k: v for k, v in tt.items() if k not in ("others", "base")}
     table.update({f"rev_{k}": v for k, v in tr.items()})
@@ -999,11 +1149,19 @@ def markdown(s: dict) -> str:
               f"{_f(b['first_trial_in_arena']['success'])}, follow-ups "
               f"{_f(b['follow_ups']['success'])} (n {b['follow_ups']['n']}), returns "
               f"{_f(b['returns']['success'])} (n {b['returns']['n']}).", ""]
+    r = s["result"]
+    ro = list(r.get("readouts") or {})
+    if ro:
+        lines += ["Fixed readouts (applied as trained, no fit): "
+                  + "; ".join(f"readout_{k}: {v.get('what')}" for k, v in r["readouts"].items())
+                  + ".", ""]
     lines += ["## Decode on revisit steps (scored on the other fold's arenas)", "",
               "| decoder | n | R2 allo | angle allo (median) | R2 ego | angle ego (median) "
-              "| R2 goal cell |", "|---|---|---|---|---|---|---|"]
-    d = s["result"]["decode"]
+              "| R2 goal cell | R2 position |", "|---|---|---|---|---|---|---|---|"]
+    d = r["decode"]
     rows = [(k, d["revisit"].get(k)) for k in d["revisit"] if k != "state_lambda_sensitivity"]
+    rows += [(f"state, lambda {k}", v)
+             for k, v in d["revisit"].get("state_lambda_sensitivity", {}).items()]
     rows.append(("prefind (fit and scored on pre-find steps)",
                  d["prefind"]["state_fit_on_prefind"]))
     rows.append(("position reference on pre-find steps",
@@ -1013,27 +1171,42 @@ def markdown(s: dict) -> str:
             continue
         lines.append(f"| {name} | {m['n']} | {_f(m.get('r2_allo'))} | "
                      f"{_f(m.get('ang_allo_median'), 1)} | {_f(m.get('r2_ego'))} | "
-                     f"{_f(m.get('ang_ego_median'), 1)} | {_f(m.get('r2_goal'))} |")
-    lines += ["", "## Behaviour on revisit steps (median angles, degrees)", "",
-              "| steps | n | decode error | action vs decoded | action vs true | mean "
-              "direction vs decoded | mean direction vs true |", "|---|---|---|---|---|---|---|"]
-    tm = s["result"]["trial_medians"]
+                     f"{_f(m.get('ang_ego_median'), 1)} | {_f(m.get('r2_goal'))} | "
+                     f"{_f(m.get('r2_pos'))} |")
+    lines += ["", "## Behaviour on revisit trials (median of trial medians, degrees)", "",
+              "| trials | n | decode error | mean direction vs decoded | mean direction vs "
+              "true | action vs decoded | action vs true |", "|---|---|---|---|---|---|---|"]
+    tm = r["trial_medians"]
     for tag in ("failed", "succeeded"):
         m = tm[tag]
-        lines.append(f"| {tag} revisit trials (median of trial medians) | {m['n']} | "
+        lines.append(f"| {tag} | {m['n']} | "
                      f"{_f(m['dec_median_of_trial_medians'], 1)} | "
-                     f"{_f(m['follow_median_of_trial_medians'], 1)} | "
-                     f"{_f(m['align_median_of_trial_medians'], 1)} | "
                      f"{_f(m['follow_mean_median_of_trial_medians'], 1)} | "
-                     f"{_f(m['align_mean_median_of_trial_medians'], 1)} |")
+                     f"{_f(m['align_mean_median_of_trial_medians'], 1)} | "
+                     f"{_f(m['follow_median_of_trial_medians'], 1)} | "
+                     f"{_f(m['align_median_of_trial_medians'], 1)} |")
+    mv = r.get("movement") or {}
+    if mv:
+        lines += ["", "Speed (cells per step, median; share of steps below "
+                  f"{STUCK_SPEED:g}): " + "; ".join(
+                      f"{k} {_f(v.get('speed_median'))} ({_f(v.get('stuck_share'))})"
+                      for k, v in mv.items()) + "."]
+    cl = r["classification"][f"{HEADLINE_DEG:g}"]
     lines += ["", f"## Failed revisit trials at {HEADLINE_DEG:g} degrees", "",
-              "| category | count |", "|---|---|"]
-    cl = s["result"]["classification"][f"{HEADLINE_DEG:g}"]
-    f = cl["failed"]
-    for k in CATEGORIES:
-        lines.append(f"| {k} | {f[k]} |")
-    lines.append(f"| total | {f['n']} |")
-    lines.append(f"| swap by chance (foil goals) | {f.get('swap_foil_chance')} |")
+              "Decodes: the median decode error is at most the threshold. Follows: the "
+              "median angle between the policy's mean direction and that decode is. Each "
+              "control row puts its decode in place of the state's.", "",
+              "| decode from | decodes, follows | decodes, not follows | not decodes, follows "
+              "| not decodes, not follows | n |", "|---|---|---|---|---|---|"]
+    for name, f in [("state", cl["failed"]), *cl.get("failed_controls", {}).items()]:
+        lines.append(f"| {'position_reference' if name == 'ref' else name} | "
+                     f"{f['decodes_follows']} | {f['decodes_not_follows']} | "
+                     f"{f['not_decodes_follows']} | {f['not_decodes_not_follows']} | {f['n']} |")
+    so = cl["swap_overlay"]
+    lines += ["", f"Swap-consistent failed trials: {so['swap']} of {so['n']} "
+              f"({so['n_with_other_found_goals']} with another found goal); foil goals reach "
+              f"{so['swap_foil_chance']}. Among the {so['n_not_decodes']} that do not decode: "
+              f"{so['swap_among_not_decodes']}, foil {so['foil_among_not_decodes']}."]
     pr = cl["decodes_pass_rate_failed"]
     lines += ["", "Share of failed revisit trials passing the 'decodes' rule: "
               + ", ".join(f"{k} {_f(v)}" for k, v in pr.items()) + ".", ""]
@@ -1144,7 +1317,8 @@ def run(training: str, label: str, sets_kind: str, *, n_lifetimes: int = DEFAULT
     zero = adapter.zero_state(steps["obs"])
     t2 = time.time()
     summary, table = analyse(plans, results, steps, folds=folds,
-                             blocks=adapter.state_blocks(), zero=zero, device=device)
+                             blocks=adapter.state_blocks(), zero=zero,
+                             readouts=adapter.readouts(), device=device)
     analyse_s = time.time() - t2
     gpu = None
     if model.device.type == "cuda":
