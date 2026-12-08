@@ -1616,3 +1616,309 @@ def test_the_ppo_grid_registers_the_selection_select_ppo_config_reads():
     assert IW.select_ppo_config(scores, grid) == ("c05", "fallback")
     with pytest.raises(P.ProtocolError, match="does not hold"):
         IW.select_ppo_config({**scores, "c99": _sc(0.9, 0.9)}, grid)
+
+
+# ---------------------------------------------------------------------------
+# Std-only advantages (PPOConfig.adv_center off): grid v2's c13
+# ---------------------------------------------------------------------------
+
+# The sha256 of iw_ppo_grid_v1.json, which the 208 PPO tuning runs and panel
+# B's 64 PPO runs record: the file must never change.
+V1_SHA256 = "4ca14b144dbb541908eb8d96f599ab0f7cbf0277ab41482c00bf2698ebde5f66"
+V2_REL = "analysis/paper_memory/grids/iw_ppo_grid_v2.json"
+
+
+def _old_normalize_advantages(advantages, alive, real_steps_only=False):
+    """updates/ppo.normalize_advantages before PPOConfig.adv_center (B16's
+    code, verbatim)."""
+    if real_steps_only and alive is not None:
+        keep = alive > 0
+        real = advantages[keep]
+        mean = real.mean()
+        std = real.std().clamp_min(1e-8)
+        return torch.where(keep, (advantages - mean) / std,
+                           torch.zeros_like(advantages))
+    mean = advantages.mean()
+    std = advantages.std().clamp_min(1e-8)
+    return (advantages - mean) / std
+
+
+def test_std_only_advantages_keep_the_mean_and_divide_by_the_sd():
+    """center=False divides by the sd alone: the result is a / sd, its mean
+    a's mean / sd and its sd 1. On a 2-step episode the default gives -0.707
+    and +0.707 whatever the returns, so an episode that beat the critic and
+    one that fell short look the same; std-only keeps the sign of their
+    mean. The default is the old function, bit for bit, with and without
+    an alive mask."""
+    from hopfield_nav.updates.ppo import normalize_advantages as norm
+
+    a = torch.tensor([[0.3, 1.7, -0.4, 2.2, 0.9]])
+    got = norm(a, None, center=False)
+    assert torch.equal(got, a / a.std())
+    assert math.isclose(float(got.mean()), float(a.mean() / a.std()), rel_tol=1e-6)
+    assert math.isclose(float(got.std()), 1.0, rel_tol=1e-6)
+    alive = torch.tensor([[1.0, 1.0, 1.0, 0.0, 0.0]])
+    keep = alive > 0
+    got = norm(a, alive, real_steps_only=True, center=False)
+    assert torch.equal(got[keep], a[keep] / a[keep].std()) and torch.all(got[~keep] == 0)
+    # without the real-step rule the sd runs over the whole pool, as by default
+    assert torch.equal(norm(a, alive, center=False), a / a.std())
+    for mask, real in ((None, False), (alive, False), (alive, True), (torch.ones_like(a), True)):
+        old = _old_normalize_advantages(a, mask, real)
+        assert torch.equal(norm(a, mask, real_steps_only=real), old)
+        assert torch.equal(norm(a, mask, real_steps_only=real, center=True), old)
+    # two 2-step episodes, one better than the critic expected, one worse
+    up, down = torch.tensor([[1.0, 3.0]]), torch.tensor([[-3.0, -1.0]])
+    half = torch.tensor([[-1.0, 1.0]]) / math.sqrt(2.0)
+    for x in (up, down):
+        assert torch.allclose(norm(x, None), half)
+        sd = float(x[0, 1] - x[0, 0]) / math.sqrt(2.0)
+        assert torch.equal(norm(x, None, center=False), x / x.std())
+        assert torch.allclose(norm(x, None, center=False), x / sd)
+    assert torch.equal(norm(up, None), norm(down, None))
+    assert float(norm(up, None, center=False).mean()) > 0 > float(
+        norm(down, None, center=False).mean())
+
+
+def _captured_episode(model, spec):
+    """One store-allowed episode's rollout, as the learner would get it."""
+    ad = adapter_for(model, spec)
+    seen = []
+    ad.learner.learn = lambda b, k: seen.append(b) or False
+    arena = arenas_for(model.cfg, 1)[0]
+    ad.begin_block(0, arena)
+    play_store(ad, arena)
+    return ad, seen[0]
+
+
+def _one_update(ad, batch, ppo_cfg):
+    from hopfield_nav.updates.ppo import ppo_update
+
+    policy = copy.deepcopy(ad.learner.policy)
+    opt = torch.optim.Adam([p for p in policy.parameters() if p.requires_grad],
+                           lr=ppo_cfg.lr)
+    torch.manual_seed(0)
+    policy.train()
+    stats = ppo_update(policy, [batch], ppo_cfg, opt)
+    return stats, weights(policy)
+
+
+def test_ppo_update_passes_adv_center_and_its_default_is_the_old_update(model, monkeypatch):
+    """ppo_update hands PPOConfig.adv_center to normalize_advantages. With
+    the default (True) the update is the old one bit for bit: the same
+    weights and losses as with B16's normalisation patched in. With
+    adv_center off the weights move elsewhere."""
+    from hopfield_nav.updates import ppo as ppo_mod
+
+    spec = spec_for("ppo-naive", args=["--grid-config", "c00"])
+    ad, batch = _captured_episode(model, spec)
+    cfg = ad.learner.ppo_cfg
+    assert cfg.adv_center is True and "adv_center" not in spec["ppo"]
+    calls = []
+    real = ppo_mod.normalize_advantages
+    monkeypatch.setattr(ppo_mod, "normalize_advantages",
+                        lambda *a, **k: calls.append(k.get("center")) or real(*a, **k))
+    s_new, w_new = _one_update(ad, batch, cfg)
+    s_off, w_off = _one_update(ad, batch, dataclasses.replace(cfg, adv_center=False))
+    assert calls == [True, False]
+    monkeypatch.setattr(ppo_mod, "normalize_advantages",
+                        lambda a, alive, real_steps_only=False, **k:
+                        _old_normalize_advantages(a, alive, real_steps_only))
+    s_old, w_old = _one_update(ad, batch, cfg)
+    assert changed(w_old, w_new) == []
+    assert s_old.keys() == s_new.keys()
+    for k in s_old:                                  # NaN equals NaN here
+        assert s_old[k] == s_new[k] or (s_old[k] != s_old[k] and s_new[k] != s_new[k]), k
+    assert changed(w_new, w_off)
+
+
+def test_grid_v2_is_v1_and_c13_and_v1_is_unchanged():
+    """v2 extends v1 by one axis, adv_center: c00 to c12 are v1's at the same
+    index and id, with adv_center at its center (true), and c13 is c00 with
+    adv_center false. v1's file is the one the existing runs record; its
+    held knobs and selection carry over."""
+    v1 = IW.load_ppo_grid()
+    v2 = IW.load_ppo_grid(IW.PPO_GRID_V2_PATH)
+    assert store.file_sha256(IW.PPO_GRID_PATH) == V1_SHA256
+    assert v2["name"] == "iw_ppo_grid_v2" and v2["version"] == 2
+    assert v2["extends"]["sha256"] == V1_SHA256
+    assert IW._grid_file(v2["extends"]["file"]) == IW.PPO_GRID_PATH
+    assert IW._grid_file(V2_REL) == IW.PPO_GRID_V2_PATH
+    assert len(v2["configs"]) == 14
+    for c1, c2 in zip(v1["configs"], v2["configs"]):
+        assert c2 == {**c1, "values": {**c1["values"], "adv_center": True}}
+    c13 = v2["configs"][13]
+    assert c13 == {"id": "c13", "axis": "adv_center",
+                   "values": {**v1["configs"][0]["values"], "adv_center": False}}
+    assert v2["held"] == v1["held"] and v2["axes"][:-1] == v1["axes"]
+    for k in ("usable_p", "fallback_margin", "fallback"):
+        assert v2["selection"][k] == v1["selection"][k]
+
+
+def test_a_grid_that_breaks_its_extension_is_refused(tmp_path):
+    """A base whose bytes changed, and an extension that moves a base axis,
+    a held knob or a selection number, are refused on load."""
+    base = tmp_path / "base.json"
+    base.write_bytes(IW.PPO_GRID_PATH.read_bytes())
+    v2 = json.loads(IW.PPO_GRID_V2_PATH.read_text())
+    v2["extends"]["file"] = str(base)
+
+    def load(g, b=None):
+        if b is not None:
+            base.write_text(json.dumps(b))
+        f = tmp_path / "v2.json"
+        f.write_text(json.dumps(g))
+        return IW.load_ppo_grid(f)
+
+    assert len(load(v2)["configs"]) == 14
+    b = json.loads(IW.PPO_GRID_PATH.read_text())
+    with pytest.raises(P.ProtocolError, match="no longer has the sha256"):
+        load(v2, b)                                  # re-serialised: other bytes
+    base.write_bytes(IW.PPO_GRID_PATH.read_bytes())
+    g = copy.deepcopy(v2)
+    g["held"]["target_kl"]["value"] = 0.2
+    with pytest.raises(P.ProtocolError, match="held knobs"):
+        load(g)
+    g = copy.deepcopy(v2)
+    g["selection"]["fallback_margin"] = 0.05
+    with pytest.raises(P.ProtocolError, match="fallback_margin"):
+        load(g)
+    from analysis.paper_memory.ppo_grid import ofat
+
+    g = copy.deepcopy(v2)
+    g["axes"][0]["levels"] = [3e-5, 1e-4, 1e-3]
+    g["configs"] = ofat(g["axes"])
+    with pytest.raises(P.ProtocolError, match="first 7 axes"):
+        load(g)
+
+
+@pytest.mark.parametrize("token", ["ppo-naive", "ppo-ewc"])
+def test_c13_specs_switch_off_adv_center_and_v2s_other_configs_are_v1s_learners(
+        token, model):
+    """A --g13 run names v2 by --grid (a path from the repository root) and
+    plans adv_center False, with c00's knobs; its learner's PPOConfig holds
+    it. Under v2, c00 to c12 give v1's spec but for the grid record, and no
+    spec of theirs records adv_center, so configs planned before the field
+    plan the same. Without --grid, --g13 is past v1's end."""
+    cfg = dataclasses.asdict(small_cfg())
+    v1 = IW.load_ppo_grid()
+    for seed in (9001, 9002):
+        for sched in ("10x100", "10x200"):
+            rid = _ppo_tuning_id(token, "13", seed=seed, sched=sched)
+            s = IW.learner_spec(rid, cfg, protocol_seed=seed, n_arenas=10,
+                                parent_name=("pre",), driver_args=["--grid", V2_REL])
+            assert s["ppo"]["adv_center"] is False and s["grid_point"] == 13
+            assert s["grid"] == {"name": "iw_ppo_grid_v2", "version": 2, "file": V2_REL,
+                                 "sha256": store.file_sha256(IW.PPO_GRID_V2_PATH),
+                                 "config_id": "c13"}
+            c00 = IW.learner_spec(rid.replace("--g13", "--g00"), cfg, protocol_seed=seed,
+                                  n_arenas=10, parent_name=("pre",))
+            assert {k: v for k, v in s["ppo"].items() if k != "adv_center"} == c00["ppo"]
+            assert {k: v for k, v in s.items() if k not in ("ppo", "grid", "grid_point")} \
+                == {k: v for k, v in c00.items() if k not in ("ppo", "grid", "grid_point")}
+    assert IW.PPOLearner(model.agent, s, torch.device("cpu")).ppo_cfg.adv_center is False
+    for i, c in enumerate(v1["configs"]):
+        rid = _ppo_tuning_id(token, f"{i:02d}")
+        s1 = IW.learner_spec(rid, cfg, protocol_seed=9001, n_arenas=10, parent_name=("pre",))
+        s2 = IW.learner_spec(rid, cfg, protocol_seed=9001, n_arenas=10, parent_name=("pre",),
+                             driver_args=["--grid", V2_REL])
+        assert "adv_center" not in s1["ppo"] and "adv_center" not in s2["ppo"]
+        assert s2["grid"]["config_id"] == c["id"] == s1["grid"]["config_id"]
+        assert {**s2, "grid": None} == {**s1, "grid": None}
+    final = IW.learner_spec(f"smoke--T2-iw-{token}-pre-noxi-s42@final--3x2--p0", cfg,
+                            protocol_seed=0, n_arenas=3, parent_name=("pre",),
+                            driver_args=["--grid", V2_REL, "--grid-config", "c13"])
+    assert final["grid_point"] == 13 and final["ppo"]["adv_center"] is False
+    with pytest.raises(P.ProtocolError, match="holds 13"):
+        IW.learner_spec(_ppo_tuning_id(token, "13"), cfg, protocol_seed=9001, n_arenas=10,
+                        parent_name=("pre",))
+
+
+def test_selection_reads_v2_and_takes_c13_beside_v1s_configurations():
+    """select_ppo_config's default grid is v2: without a c13 score it
+    selects what v1 selects (same center and numbers), and c13 competes on
+    the same rule, at step 2 and in the fallback."""
+    v1 = IW.load_ppo_grid()
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        scores = {c["id"]: _sc(float(rng.uniform(0.0, 0.4)), float(rng.uniform(0.2, 0.8)))
+                  for c in v1["configs"]}
+        assert IW.select_ppo_config(scores) == IW.select_ppo_config(scores, v1)
+    scores = {c["id"]: _sc(0.30, 0.5) for c in v1["configs"]}
+    assert IW.select_ppo_config(scores) == ("c00", "fallback")
+    assert IW.select_ppo_config({**scores, "c13": _sc(0.31, 0.5)}) == ("c00", "fallback")
+    assert IW.select_ppo_config({**scores, "c13": _sc(0.31, 0.6)}) == ("c13", "fallback")
+    assert IW.select_ppo_config({**scores, "c13": _sc(0.55, 0.1)}) == ("c13", "step2")
+    with pytest.raises(P.ProtocolError, match="does not hold"):
+        IW.select_ppo_config({**scores, "c13": _sc(0.31, 0.6)}, v1)
+
+
+def test_the_stdadv_tranche_is_c13s_16_tuning_runs():
+    """T2-iw-tune-stdadv: both PPO methods, both arms, 100 and 200 per arena,
+    10 arenas, the tuning seeds 9001 and 9002, from the native pretrainings
+    at final, as the PPO runs of T2-iw-tune-first and -rest; each id ends
+    --g13 and names v2. None is an id those tranches hold."""
+    from analysis.paper_memory import launcher
+
+    d = Path(launcher.__file__).resolve().parent / "tranches"
+    t, _ = launcher.load_tranche(d / "T2-iw-tune-stdadv.yaml")
+    assert not launcher.tranche_hold(t, d / "T2-iw-tune-stdadv.yaml")
+    specs = launcher.expand(t)
+    assert len(specs) == len({s.run_id for s in specs}) == 16
+    got = set()
+    for s in specs:
+        rid = store.parse_run_id(s.run_id)
+        assert rid.grid == "13" and rid.kind == "protocol" and rid.n_arenas == 10
+        assert s.driver_args == ("--grid", V2_REL)
+        assert s.pretraining == f"T2-iw-pre-{rid.arm}-s42@final"
+        got.add((s.method, rid.arm, rid.schedule, rid.protocol_seed))
+    assert got == {(m, a, n, p) for m in ("ppo-naive", "ppo-ewc") for a in ("noxi", "xi")
+                   for n in (100, 200) for p in (9001, 9002)}
+    old = set()
+    for name in ("T2-iw-tune-first", "T2-iw-tune-rest"):
+        old |= {s.run_id for s in launcher.expand(launcher.load_tranche(d / f"{name}.yaml")[0])}
+    ppo_old = {r for r in old if "-ppo-" in r}
+    assert len(ppo_old) == 208
+    assert not old & {s.run_id for s in specs}
+    # the same runs as the PPO tuning runs but for the grid point
+    assert {s.run_id.replace("--g13", "--g00") for s in specs} <= ppo_old
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_a_c13_tuning_run_plans_and_a_c13_smoke_run_completes(monkeypatch):
+    """Through plan_fields, as the launcher calls it: a paper tuning id of
+    c13 plans grid v2, adv_center False and passes the contract (plan_run),
+    and a v1 tuning id plans no adv_center. A smoke run of c13 through
+    iw_run completes, its updates normalising with center=False."""
+    from hopfield_nav.updates import ppo as ppo_mod
+
+    _registered_fake_set()
+    ckpt = parent_checkpoint(PAPER)
+    mint_fake_testset(42, "tune", 9001, 10)
+    contract.register_testsets(42)
+    tune = "T2-iw-ppo-naive-pre-noxi-s42@final--10x100--p9001--g13"
+    f = IW.plan_fields(tune, pretraining=pretraining(PAPER), checkpoint=ckpt, stream=42,
+                       protocol_seed=9001, n_arenas=10, episodes=100,
+                       driver_args=["--grid", V2_REL])
+    lc = f["config"]["learner_config"]
+    assert f["contract_kind"] == "iw-protocol" and f["config"]["grid_point"] == 13
+    assert lc["ppo"]["adv_center"] is False and lc["grid"]["file"] == V2_REL
+    store.plan_run(tune, "protocol", f)
+    f00 = IW.plan_fields(tune.replace("--g13", "--g00"), pretraining=pretraining(PAPER),
+                         checkpoint=ckpt, stream=42, protocol_seed=9001, n_arenas=10,
+                         episodes=100)
+    assert "adv_center" not in f00["config"]["learner_config"]["ppo"]
+    assert f00["config"]["learner_config"]["grid"]["name"] == "iw_ppo_grid_v1"
+    rid = "smoke--T2-iw-ppo-naive-pre-noxi-s42@final--3x2--p0"
+    args = dict(pretraining=pretraining(PAPER), stream=42, protocol_seed=0, n_arenas=3,
+                episodes=2, driver_args=["--grid", V2_REL, "--grid-config", "c13",
+                                         "--device", "cpu"])
+    calls, real = [], ppo_mod.normalize_advantages
+    monkeypatch.setattr(ppo_mod, "normalize_advantages",
+                        lambda *a, **k: calls.append(k.get("center")) or real(*a, **k))
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    m = IW.iw_run(rid, model=small_model(raw_config=parent_config(PAPER), checkpoint=ckpt),
+                  **args)
+    assert m["status"] == "complete"
+    assert m["config"]["learner_config"]["ppo"]["adv_center"] is False
+    assert calls and set(calls) == {False}

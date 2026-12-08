@@ -1,0 +1,53 @@
+# T2's PPO tuning (runbook §4.2 runs step 3), configuration c13 of
+# grids/iw_ppo_grid_v2.json: c00's values with the advantages divided by
+# the episode's sd and not shifted by its mean (PPOConfig.adv_center off).
+# v2 holds v1's 13 configurations (c00 to c12, which ran in T2-iw-tune-first
+# and T2-iw-tune-rest under iw_ppo_grid_v1.json) and c13, added on 12-08
+# after they ran: B11's builder was refused the edit to shared code that c13
+# needs until Jack approved it at R3 (runbook §0.4, the 12-07 row). Both PPO
+# methods, both arms, 100 and 200 per arena, 10 arenas, on the tuning sets
+# of stream 42 (protocol seeds 9001 and 9002), from each arm's native
+# pretraining at its final checkpoint, as the other PPO tuning runs: 16 runs,
+# ids ending --g13. Each run names v2 with --grid. The selection
+# (inweights_adapter.select_ppo_config, v2 by default) then takes c13's
+# scores with c00 to c12's.
+tranche: T2-iw-tune-stdadv
+profile: worker
+note: T2 PPO tuning, c13 (std-only advantages, grid v2)
+runs:
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    driver_args: ["--grid", "analysis/paper_memory/grids/iw_ppo_grid_v2.json"]
+    grid_points:
+      "13": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    driver_args: ["--grid", "analysis/paper_memory/grids/iw_ppo_grid_v2.json"]
+    grid_points:
+      "13": []
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    driver_args: ["--grid", "analysis/paper_memory/grids/iw_ppo_grid_v2.json"]
+    grid_points:
+      "13": []
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
+    driver_args: ["--grid", "analysis/paper_memory/grids/iw_ppo_grid_v2.json"]
+    grid_points:
+      "13": []
