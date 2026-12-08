@@ -1723,6 +1723,71 @@ the T2-start result:
     leaves open whether the outer step can do better than T2's weights in
     a longer run; 40 updates are 2.3M env steps of a 160M budget.
 
+**B21: goal-vector decoder for failed revisits (12-08).** Branch
+`pm-B21-goaldecode-r1` (23d1934 to 4b50054), landed as 0320d24 to ddf2999.
+
+    python -m analysis.paper_memory.goal_decode --training <id> --label <final|128M> \
+        --sets <tune|test> [--device cpu] [--lifetimes 16] [--stride 4] [--overwrite]
+
+- Inputs and outputs. It reads store checkpoints only, through
+  `P.resolve_parent` with a sha check, and writes only
+  `diagnostics/goal_decode/{training}@{label}/{sets}/` (`summary.json`,
+  `summary.md`, `trials.npz`). `check_out_dir` refuses any other store path.
+- Lifetimes. It plays its own k10pass lifetimes (10 arenas, episodes 2000 + l)
+  through `ictx_probe.play_rows`, using a new `on_forward` hook that runs after
+  the actions are drawn and changes nothing the player returns (a test checks
+  this). The arena order is seeded by `pm.goal_decode.order.v1`.
+- Folds. Arenas are disjoint between folds: tuning 9001 | 9002, test 0-3 | 4-7
+  (120 arenas per fold). The tuning folds hold only 10 arenas each, too few
+  for an arena-general decoder, so numbers come from the test sets.
+- Decoders. The whole state and each layer; input alone; the zero-state
+  network; pre-find states; a position-only reference (the fit fold's mean
+  goal minus the true position, the vector's chance line); `succfit` and
+  `succfit_top` (ridges fit on succeeded revisits only); fixed readouts
+  (`DecodeAdapter.readouts`, e.g. the aided arm's `goal_disp_head`).
+- Targets. The allocentric and egocentric goal vectors, the goal cell, and the
+  agent's own position.
+- Rules. Ridge with lambda = number of features on standardised features,
+  feature scales floored at 0.1 of the median (saturated GRU units blew up on
+  held-out arenas without it). "Follows" uses the policy's mean direction, not
+  the sampled action. Each failed revisit goes into decodes x follows at
+  median angle <= 45 degrees (grid 30/60), every control through the same
+  split, and swaps are counted beside it against foil goals from the other
+  fold.
+- Cost. About 20 min on 16 CPUs and 16 to 18 GB for a 512-wide checkpoint on
+  the test sets. The 2048-wide pilot needs 8 lifetimes at stride 8 to fit in
+  32 GB.
+- Adding in-weights or meta agents. Write a `DecodeAdapter` whose `play` runs
+  store-allowed episodes in lifetime order with the learner's updates at
+  episode ends (as `InWeightsAdapter` and meta's `RowsAgent` inner loop do),
+  reporting each kept step's state, input, action, mean direction, position,
+  heading and at_goal; `state_blocks` are the trunk's layers; `zero_state` is
+  the same input through the lifetime's starting weights. The analysis needs
+  no change.
+- Tests. `tests/test_b21_goal_decode.py` (17 tests); with test_b14_probe,
+  test_b14_incontext and test_b14_store, 142 passed and 1 GPU-only test
+  skipped (job 32267896).
+
+**B21: results on the test sets (jobs 32261839, 32261850, 32261857).** On
+failed revisits, no arena-general linear readout of the main arm's state holds
+the goal, from the first step of the trial on. The state's vector decode never
+beats the position-only reference (R2 noxi 0.16 against 0.45, xi -0.28 against
+0.53, pilot -0.40 against 0.50), goal-cell R2 is at or below input alone, and
+the share of failed revisits that pass "decodes" sits at the goal-blind
+controls' level. "Stored but not used" gets no support: decodes-but-not-follows
+counts match input alone (noxi 3238 against 3492, xi 2513 against 2114, pilot
+985 against 938). Swaps match foil chance in every checkpoint. The aided arm
+shows what a stored goal looks like here: its head and `succfit_top` read the
+vector at the first step of succeeded revisits (24 and 23.5 degrees) and the
+mean direction follows them. Its failed revisits, mostly returns, lack the
+vector from the first step (68 degrees), while the policy still follows the
+readout (2919 of 6388 in not-decodes and follows). It keeps the goal into the
+next trial in the same arena and loses it once other arenas come between
+(returns succeed 0.385 after one arena in between, 0.25 after three or more).
+Caveats: the decoder is linear and arena-general, so a code specific to each
+arena would not show; `succfit_top` and the head partly track the intended
+move (noxi 27 degrees on pre-find steps).
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
