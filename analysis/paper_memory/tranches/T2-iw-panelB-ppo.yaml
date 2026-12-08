@@ -1,0 +1,40 @@
+# Panel B's PPO runs (runbook §4.2 step 4): the in-weights agent with PPO as
+# its test-time learner, naive and EWC, without and with xi, 100 and 200 per
+# arena, protocol seeds 0 to 7 (64 runs). No configuration of iw_ppo_grid_v1
+# reaches current-arena success 0.5 (best P about 0.12), so each cell uses the
+# registered fallback, read with the suite code's current-arena success (the
+# last arena after the last block), as for the cloning cells. Jack's decisions
+# at R3 (12-08): that reading, and PPO enters panel B. Picks: ppo-naive noxi
+# c10, ppo-naive xi c05, ppo-ewc noxi c00, ppo-ewc xi c00.
+tranche: T2-iw-panelB-ppo
+profile: worker
+note: T2 panel B, PPO naive and EWC at the fallback configurations
+runs:
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c10"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c05"]
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c00"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: ppo-ewc
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c00"]
