@@ -4,9 +4,10 @@ Synthetic models through the ``DecodeAdapter`` interface: a state that holds
 the goal vector decodes it, a state without it sits at the position-only
 reference, the input that names the arena cannot carry the goal across
 arena-disjoint folds, a state holding another arena's goal is called a swap,
-and the 2 x 2 follows the actions. Then the in-context adapter on the small
-model of ``test_b14_incontext``: its recorded steps are the probe player's,
-and the hook changes nothing the player returns.
+the 2 x 2 follows the actions, and a fixed readout is applied without a fit.
+Then the in-context adapter on the small model of ``test_b14_incontext``: its
+recorded steps are the probe player's, the hook changes nothing the player
+returns, and the aided arm's decode head is read from the top layer.
 """
 from __future__ import annotations
 
@@ -50,7 +51,7 @@ class FakeAdapter(GD.DecodeAdapter):
     name = "fake"
 
     def __init__(self, store="goal", follows=False, reach_p=0.3, D=24, cap=40, seed=0,
-                 n_global=24):
+                 n_global=24, readout=False):
         self.store, self.follows, self.reach_p, self.D, self.cap = (store, follows, reach_p,
                                                                      D, cap)
         r = np.random.default_rng(1000 + seed)
@@ -59,12 +60,22 @@ class FakeAdapter(GD.DecodeAdapter):
         self.Wz = r.normal(size=(n_global + 2, D))
         self.n_global = n_global
         self.seed = seed
+        self.readout = readout
 
     def describe(self):
         return {"name": self.name, "store": self.store}
 
     def state_blocks(self):
         return {"layer0": (0, self.D // 2), "layer1": (self.D // 2, self.D)}
+
+    def readouts(self):
+        """A readout of the stored vector, as a model trained to report it
+        would carry (the pseudo-inverse of the state's two codes)."""
+        if not self.readout:
+            return {}
+        M = np.linalg.pinv(np.vstack([self.Wv, self.Wp]))         # (D, 4)
+        return {"fake": {"block": "state", "weight": M[:, :2].T, "bias": np.zeros(2),
+                         "scale": 1.0, "what": "the stored vector"}}
 
     def play(self, plans, *, stride, on_steps):
         rng = np.random.default_rng(self.seed)
@@ -146,13 +157,14 @@ def _run(adapter, *, lifetimes=4, n_arenas=4, stride=2, seed=0):
     results, steps = GD.collect(adapter, plans, stride=stride)
     summary, table = GD.analyse(plans, results, steps, folds=FOLDS,
                                 blocks=adapter.state_blocks(),
-                                zero=adapter.zero_state(steps["obs"]), device="cpu")
+                                zero=adapter.zero_state(steps["obs"]),
+                                readouts=adapter.readouts(), device="cpu")
     return summary, table, plans, steps
 
 
 @pytest.fixture(scope="module")
 def goal_run():
-    return _run(FakeAdapter("goal"))
+    return _run(FakeAdapter("goal", readout=True))
 
 
 @pytest.fixture(scope="module")
@@ -221,9 +233,11 @@ def test_a_state_that_holds_the_goal_vector_decodes_it(goal_run):
     assert d["state"]["r2_allo"] > 0.95
     assert d["state"]["ang_allo_median"] < 5
     assert d["state"]["r2_goal"] > 0.9
+    assert d["state"]["r2_pos"] > 0.9
     ref = d["position_reference"]
     assert ref["r2_allo"] < d["state"]["r2_allo"] - 0.2
     assert d["state"]["ang_allo_median"] < ref["ang_allo_median"] - 15
+    assert abs(ref["r2_pos"]) < 0.1                         # the mean position
     # failed revisits decode, and with random actions they do not follow
     c = s["classification"]["45"]["failed"]
     assert c["n"] > 50
@@ -231,6 +245,23 @@ def test_a_state_that_holds_the_goal_vector_decodes_it(goal_run):
     pr = s["classification"]["45"]["decodes_pass_rate_failed"]
     assert pr["state"] > 0.95
     assert pr["input"] < 0.6 and pr["ref"] < 0.6
+    # the controls' 2 x 2: a goal-blind decode rarely passes
+    fc = s["classification"]["45"]["failed_controls"]
+    assert fc["input"]["n"] == c["n"]
+    assert fc["input"]["decodes_follows"] + fc["input"]["decodes_not_follows"] < 0.6 * c["n"]
+
+
+def test_a_fixed_readout_is_applied_without_a_fit(goal_run):
+    s = goal_run[0]
+    d = s["decode"]["revisit"]["readout_fake"]
+    assert d["n"] == s["n_revisit_steps"]
+    assert d["r2_allo"] > 0.95 and d["ang_allo_median"] < 5
+    assert "r2_goal" not in d                               # a readout predicts the vector
+    assert s["readouts"]["fake"]["block"] == "state" and "weight" not in s["readouts"]["fake"]
+    fc = s["classification"]["45"]["failed_controls"]["readout_fake"]
+    assert fc["decodes_not_follows"] > 0.9 * fc["n"]
+    pr = s["classification"]["45"]["decodes_pass_rate_failed"]
+    assert pr["readout_fake"] > 0.95
 
 
 def test_a_state_without_the_goal_sits_at_the_position_reference(none_run):
@@ -240,8 +271,12 @@ def test_a_state_without_the_goal_sits_at_the_position_reference(none_run):
     assert abs(d["state"]["r2_allo"] - ref["r2_allo"]) < 0.1
     assert abs(d["state"]["ang_allo_median"] - ref["ang_allo_median"]) < 8
     assert d["state"]["r2_goal"] < 0.1                      # chance for the goal cell is 0
+    assert d["state"]["r2_pos"] > 0.9                       # it still knows where it is
     pr = s["classification"]["45"]["decodes_pass_rate_failed"]
     assert abs(pr["state"] - pr["ref"]) < 0.15
+    mv = s["movement"]["revisit_failed"]
+    assert mv["n"] > 100 and 0.5 < mv["speed_median"] < 2.0  # the walk's N(0, 1) steps
+    assert mv["stuck_share"] < 0.1
 
 
 def test_the_input_that_names_the_arena_cannot_carry_the_goal_across_folds(goal_run):
@@ -274,12 +309,17 @@ def test_prefind_states_do_not_decode_the_goal(goal_run):
 
 def test_a_state_holding_another_arenas_goal_is_a_swap():
     s = _run(FakeAdapter("swap", reach_p=0.8), lifetimes=8)[0]
-    c = s["classification"]["45"]["failed"]
+    c = s["classification"]["45"]["swap_overlay"]
     assert c["n_with_other_found_goals"] > 50, c
     assert c["swap"] > 0.5 * c["n_with_other_found_goals"], c
     assert c["swap"] > 1.5 * c["swap_foil_chance"], c
-    g = _run(FakeAdapter("goal", reach_p=0.8), lifetimes=8)[0]["classification"]["45"]["failed"]
-    assert g["swap"] < 0.1 * g["n"], g
+    assert c["swap_among_not_decodes"] > 0.9 * c["n_not_decodes"], c
+    assert c["swap_among_not_decodes"] > c["foil_among_not_decodes"], c
+    first = s["classification"]["45"]["failed_swap_first"]
+    assert first["swap"] == c["swap"]
+    assert sum(first[k] for k in GD.CATEGORIES) == first["n"]
+    g = _run(FakeAdapter("goal", reach_p=0.8), lifetimes=8)[0]["classification"]["45"]
+    assert g["swap_overlay"]["swap"] < 0.1 * g["swap_overlay"]["n"], g["swap_overlay"]
 
 
 def test_actions_that_follow_the_stored_vector_are_counted_as_following():
@@ -411,4 +451,32 @@ def test_analyse_runs_on_the_incontext_adapter():
                                            "schedule": 2, "stride": 1, "checkpoint": "c"},
                                 "result": s}))
     assert "Goal decode" in md and "position_reference" in md
-    assert set(table) >= {"row", "trial", "reached", "revisit", "rev_dec", "rev_follow"}
+    assert set(table) >= {"row", "trial", "reached", "revisit", "rev_dec", "rev_follow",
+                          "rev_follow_mean_input"}
+    assert ad.readouts() == {}                               # the main arm has no head
+
+
+def test_the_aided_arms_decode_head_is_read_from_the_top_layer():
+    model = small_model("xi-aided", "ictx-aided-train", 0)
+    agent = model.agent
+    ad = GD.InContextDecodeAdapter(model)
+    ro = ad.readouts()["goal_disp_head"]
+    L, H = ad.layers, ad.hidden
+    assert ro["block"] == f"layer{L - 1}" and ro["scale"] == 10.0
+    # the head reads the features, which are the top layer's new state
+    x = torch.randn(3, 1, agent.rnn.input_size)
+    with torch.no_grad():
+        _, _, _, h, feats = agent(x, None, return_features=True)
+        want = agent.goal_disp_head(feats[:, 0]).double().numpy() * 10
+    assert torch.allclose(feats[:, 0], h[-1], atol=1e-6)
+    state = h.permute(1, 0, 2).reshape(3, -1).double().numpy()
+    got = GD.apply_readout(ro, state, ad.state_blocks(), np.zeros(3))
+    assert np.allclose(got[:, 0:2], want, atol=1e-5)
+    assert np.isnan(got[:, 4:]).all()
+    # and the analysis carries it on the adapter's own lifetimes
+    sets, plans = _ictx_plans(model, n_arenas=3, lifetimes=3, schedule=3, cap=40)
+    results, steps = GD.collect(ad, plans, stride=1)
+    s, _ = GD.analyse(plans, results, steps, folds=((0,), (2,)), blocks=ad.state_blocks(),
+                      readouts=ad.readouts())
+    assert "readout_goal_disp_head" in s["decode"]["revisit"]
+    assert "readout_goal_disp_head" in s["classification"]["45"]["failed_controls"]
