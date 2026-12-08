@@ -258,6 +258,13 @@ def test_a_state_that_holds_the_goal_vector_decodes_it(goal_run):
     fc = s["classification"]["45"]["failed_controls"]
     assert fc["input"]["n"] == c["n"]
     assert fc["input"]["decodes_follows"] + fc["input"]["decodes_not_follows"] < 0.6 * c["n"]
+    # fit on succeeded revisits only, the same code decodes the failed ones
+    sf = s["decode"]["revisit_failed"]["succfit"]
+    assert sf["r2_allo"] > 0.9 and sf["ang_allo_median"] < 10
+    assert fc["succfit"]["decodes_not_follows"] > 0.9 * c["n"]
+    # random actions track no decode, before the find or after
+    mdv = s["step_behaviour"]["prefind"]["mean_dir_vs_decode_median"]
+    assert 70 < mdv["state"] < 110 and 70 < mdv["succfit"] < 110
 
 
 def test_a_fixed_readout_is_applied_without_a_fit(goal_run):
@@ -283,6 +290,7 @@ def test_a_state_without_the_goal_sits_at_the_position_reference(none_run):
     assert d["state"]["r2_pos"] > 0.9                       # it still knows where it is
     pr = s["classification"]["45"]["decodes_pass_rate_failed"]
     assert abs(pr["state"] - pr["ref"]) < 0.15
+    assert s["decode"]["revisit_failed"]["succfit"]["r2_goal"] < 0.1
     mv = s["movement"]["revisit_failed"]
     assert mv["n"] > 100 and 0.5 < mv["speed_median"] < 2.0  # the walk's N(0, 1) steps
     assert mv["stuck_share"] < 0.1

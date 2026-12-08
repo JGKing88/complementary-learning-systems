@@ -60,11 +60,17 @@ head reads), and the controls through the same pipeline: ``input`` (the
 policy's input at that step alone), ``zero_state`` (the network's state
 after one pass from the zero state on that input, when the adapter has one),
 ``prefind`` (the state decoder fit and scored on pre-find steps), and the
-position-only reference. A model may also carry a fixed linear readout of the
-vector, trained with the model (``DecodeAdapter.readouts``; the aided arm's
-``goal_disp_head``). It is applied as it is, with no fit and so no split,
-and shows what a readout trained on many arenas gets from the same recorded
-states.
+position-only reference. ``succfit`` (and ``succfit_top``, the top block)
+is the state decoder fit on succeeded revisits only, scored on the other
+fold's steps: the code the state holds when the agent does return, looked
+for on the failed revisits. A model may also carry a fixed linear readout of
+the vector, trained with the model (``DecodeAdapter.readouts``; the aided
+arm's ``goal_disp_head``). It is applied as it is, with no fit and so no
+split, and shows what a readout trained on many arenas gets from the same
+recorded states. A decode fit where the agent moves to the goal can be no
+more than the intended move; the angle between the mean direction and each
+decode on pre-find steps (where the goal is unknown) shows that: a decode
+that is only the intended move tracks the mean direction there too.
 
 **Behaviour.** Per revisit step: the angle between the policy's mean
 direction and the decoded vector (``follow_mean``), and between the mean
@@ -1001,18 +1007,26 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
     ref_rv = reference(Y, steps["pos"], steps["heading"], fold, rv, rv)
     ref_pf = reference(Y, steps["pos"], steps["heading"], fold, pf, pf)
     preds["ref"] = ref_rv
+    # fit on succeeded revisits only: the code the state holds when the
+    # agent does return, scored on the other fold's failed ones
+    cs = crossfit(X, Y, fold, succ, rv | pf, {"succfit": (0, D), "succfit_top": blocks[top]},
+                  device=device)
+    n_fit["state_succeeded"] = cs.pop("_n_fit")
+    preds["succfit"] = cs[("succfit", LAMBDA_PER_FEATURE)]
+    preds["succfit_top"] = cs[("succfit_top", LAMBDA_PER_FEATURE)]
     ro_names = []
     for rname, r in (readouts or {}).items():
         key = f"readout_{rname}"
         preds[key] = apply_readout(r, X, state_blocks, steps["heading"])
         ro_names.append(key)
-    controls = (*CONTROLS, *ro_names)
+    alt = ("succfit", "succfit_top", *ro_names)
+    controls = (*CONTROLS, *alt)
 
     def dm(p, mask):
         return decode_metrics(p, Y, mask) if p is not None else None
 
     decode = {"revisit": {}, "revisit_failed": {}, "revisit_succeeded": {}}
-    for name in ["state", *names, "input", "zero_state", *ro_names, "ref"]:
+    for name in ["state", *names, "input", "zero_state", *alt, "ref"]:
         p = preds.get(name)
         key = "position_reference" if name == "ref" else name
         decode["revisit"][key] = dm(p, rv)
@@ -1023,18 +1037,18 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
     decode["prefind"] = {"state_fit_on_prefind": dm(pre, pf),
                          "state_fit_on_revisits": dm(preds["state"], pf),
                          "position_reference": dm(ref_pf, pf),
-                         **{name: dm(preds[name], pf) for name in ro_names}}
+                         **{name: dm(preds[name], pf) for name in alt}}
     decode["revisit_by_type"] = {
         typ: {"state": dm(preds["state"], rv & (lab["rtype"] == code)),
               "position_reference": dm(ref_rv, rv & (lab["rtype"] == code)),
-              **{name: dm(preds[name], rv & (lab["rtype"] == code)) for name in ro_names}}
+              **{name: dm(preds[name], rv & (lab["rtype"] == code)) for name in alt}}
         for typ, code in (("follow_up", 0), ("return", 1))}
     by_t = []
     for lo, hi in zip(T_BINS[:-1], T_BINS[1:]):
         m = rv & (steps["t"] >= lo) & (steps["t"] < hi)
         by_t.append({"t": [int(lo), int(hi)], "state": dm(preds["state"], m),
                      "position_reference": dm(ref_rv, m),
-                     **{name: dm(preds[name], m) for name in ro_names}})
+                     **{name: dm(preds[name], m) for name in alt}})
     decode["revisit_by_step"] = by_t
 
     # behaviour per revisit step, pooled
@@ -1057,6 +1071,16 @@ def analyse(plans: list, results: list, steps: dict, *, folds: tuple, blocks: di
             "align_mean_dir_cos_mean": _nanmean(np.cos(np.radians(
                 angles(steps["mean_dir"][m], lab["v"][m])))),
             "decode_cos_mean": _nanmean(np.cos(np.radians(angles(vhat[m], lab["v"][m]))))}
+    # How closely the mean direction tracks each decode where the goal is
+    # not known yet: a decode that is only the intended move tracks it here
+    # as well as on revisits.
+    md = steps["mean_dir"]
+    for tag, m in (("prefind", pf), ("revisit_failed", fail), ("revisit_succeeded", succ)):
+        step_beh.setdefault(tag, {"n": int(m.sum())})
+        step_beh[tag]["align_mean_dir_median"] = _nanmedian(angles(md[m], lab["v"][m]))
+        step_beh[tag]["mean_dir_vs_decode_median"] = {
+            name: _nanmedian(angles(md[m], preds[name][m, 0:2]))
+            for name in ("state", "top", *alt) if preds.get(name) is not None}
     speed = movement(steps, lab)
     moves = {}
     for tag, m in (("revisit_failed", fail), ("revisit_succeeded", succ), ("prefind", pf)):
@@ -1192,6 +1216,26 @@ def markdown(s: dict) -> str:
                      f"{_f(m.get('ang_allo_median'), 1)} | {_f(m.get('r2_ego'))} | "
                      f"{_f(m.get('ang_ego_median'), 1)} | {_f(m.get('r2_goal'))} | "
                      f"{_f(m.get('r2_pos'))} |")
+    lines += ["", "## Failed against succeeded revisit steps, and pre-find steps", "",
+              "Median angle error of the allocentric vector, then R2 of the goal cell; and "
+              "the median angle between the policy's mean direction and the decode.", "",
+              "| decoder | failed: angle | failed: R2 goal | succeeded: angle | succeeded: R2 "
+              "goal | mean dir vs decode: failed | succeeded | pre-find |",
+              "|---|---|---|---|---|---|---|---|"]
+    sb = r["step_behaviour"]
+    for name in ("state", r["top_block"], "succfit", "succfit_top",
+                 *(f"readout_{k}" for k in ro), "position_reference"):
+        mf, ms = d["revisit_failed"].get(name), d["revisit_succeeded"].get(name)
+        if not mf or not ms:
+            continue
+        key = "top" if name == r["top_block"] else name
+
+        def mdv(tag, key=key):
+            return (sb.get(tag, {}).get("mean_dir_vs_decode_median") or {}).get(key)
+        lines.append(f"| {name} | {_f(mf.get('ang_allo_median'), 1)} | {_f(mf.get('r2_goal'))} "
+                     f"| {_f(ms.get('ang_allo_median'), 1)} | {_f(ms.get('r2_goal'))} | "
+                     f"{_f(mdv('revisit_failed'), 1)} | {_f(mdv('revisit_succeeded'), 1)} | "
+                     f"{_f(mdv('prefind'), 1)} |")
     lines += ["", "## Behaviour on revisit trials (median of trial medians, degrees)", "",
               "| trials | n | decode error | mean direction vs decoded | mean direction vs "
               "true | action vs decoded | action vs true |", "|---|---|---|---|---|---|---|"]
