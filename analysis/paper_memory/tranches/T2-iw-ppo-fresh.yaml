@@ -1,0 +1,43 @@
+# PPO as the in-weights agent's test-time learner from a fresh start (Jack,
+# 12-08). With xi, ER cloning reaches P 1.000 from the transplanted Agent-HaSH
+# controller and 0.98 to 1.00 from the 1M checkpoint, but 0.73 from the 160M
+# checkpoint, and PPO from the 160M checkpoint learns almost nothing (best P
+# 0.10 to 0.17 over 13 configurations). These runs separate labels against
+# reward from the plasticity that long pretraining removes: plain PPO from the
+# same two fresh starts, both arms, 10 arenas at the default 100 per arena,
+# protocol seeds 0 to 7 (32 runs). Each arm uses panel B's ppo-naive
+# configuration (noxi c10, xi c05), so only the start differs from panel B.
+# If c13 (std-only advantages) wins ppo-naive's selection, its runs from these
+# starts are added.
+tranche: T2-iw-ppo-fresh
+profile: worker
+note: T2 PPO (naive) from the Agent-HaSH controller transplant and the 1M checkpoint
+runs:
+  - pretraining: T2-iw-ahc-noxi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c10"]
+  - pretraining: T2-iw-ahc-xi-s42@final
+    model: iw
+    method: ppo-naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c05"]
+  - pretraining: T2-iw-pre-noxi-s42@1M
+    model: iw
+    method: ppo-naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c10"]
+  - pretraining: T2-iw-pre-xi-s42@1M
+    model: iw
+    method: ppo-naive
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "c05"]
