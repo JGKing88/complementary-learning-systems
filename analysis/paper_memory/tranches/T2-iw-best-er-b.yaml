@@ -1,0 +1,44 @@
+# T2's best in-weights agent (runbook §4.2 step 6), the part that follows the
+# default schedule. Plan §2.6's rule gives default schedule 100 (ER's P at 100,
+# 0.768, against 0.9 x 0.844 = 0.760 at 200, a thin margin), so each run uses
+# ER's configuration selected at 100 per arena for its arm: noxi
+# B_er_buf200_rb4 (grid point 16), xi B_er_bufinf_rb4 (grid point 14).
+#   - ER from its native pretraining, 10 arenas at 10 and 50 per arena, both
+#     arms, protocol seeds 0 to 7 (32 runs).
+#   - ER started from Agent-HaSH's controller (the transplants T2-iw-ahc-noxi-s42
+#     and T2-iw-ahc-xi-s42, B12), 10 arenas at the default schedule, both arms,
+#     protocol seeds 0 to 7 (16 runs).
+# Launched ahead of review R3 on the plan's fixed rule, as T2-iw-best-er-a was;
+# redone if R3 changes the agent or the default schedule.
+tranche: T2-iw-best-er-b
+profile: worker
+note: T2 best in-weights agent (ER), 10 and 50 per arena and the Agent-HaSH controller start, ahead of R3
+runs:
+  - pretraining: T2-iw-pre-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_buf200_rb4"]
+  - pretraining: T2-iw-pre-xi-s42@final
+    model: iw
+    method: er
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_bufinf_rb4"]
+  - pretraining: T2-iw-ahc-noxi-s42@final
+    model: iw
+    method: er
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_buf200_rb4"]
+  - pretraining: T2-iw-ahc-xi-s42@final
+    model: iw
+    method: er
+    schedules: [100]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+    driver_args: ["--grid-config", "B_er_bufinf_rb4"]
