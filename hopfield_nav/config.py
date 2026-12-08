@@ -858,6 +858,16 @@ class TrainConfig:
     # alpha) beside the starting weights. Off in the first runs; B11's
     # learner cannot test such a start.
     meta_per_weight_lr: bool = False
+    # A penalty on recurrent weight growth in the meta-training's outer
+    # objective (B17 round 5): coef * relu(sigma - meta_whh_sigma_max)^2,
+    # where sigma is the largest singular value of the recurrent matrix.
+    # meta_whh_end_coef takes sigma at each row's adapted weights at the
+    # lifetime's end (a row set aside: its last finite weights), and its
+    # first-order gradient steps the start; meta_whh_start_coef takes sigma
+    # at the starting weights. 0.0 = off, every run so far.
+    meta_whh_end_coef: float = 0.0
+    meta_whh_start_coef: float = 0.0
+    meta_whh_sigma_max: float = 0.0
 
 
 @dataclass
