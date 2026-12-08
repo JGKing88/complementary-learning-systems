@@ -201,14 +201,23 @@ def test_the_primal_ridge_is_the_probes_dual_ridge():
     fit, sc = np.arange(200), np.arange(200, 300)
     Xtr, Xte = PR.standardise(X[fit], X[sc])
     want = PR.ridge_predict(Xtr, [Y[fit]], Xte, 12.0)[0]
-    dec = GD.solve(GD.gram(X, Y, fit), lam_scale=1.0)
+    dec = GD.solve(GD.gram(X, Y, fit, sd_floor=0.0), lam_scale=1.0)
     got = GD.predict(dec, X, sc)
     assert np.allclose(got, want, atol=1e-8)
     # a block of features: the same as fitting on those columns alone
-    dec2 = GD.solve(GD.gram(X, Y, fit), 4, 9, lam_scale=1.0)
+    dec2 = GD.solve(GD.gram(X, Y, fit, sd_floor=0.0), 4, 9, lam_scale=1.0)
     Xtr2, Xte2 = PR.standardise(X[fit, 4:9], X[sc, 4:9])
     assert np.allclose(GD.predict(dec2, X, sc), PR.ridge_predict(Xtr2, [Y[fit]], Xte2,
                                                                 5.0)[0], atol=1e-8)
+    # the scale floor: no feature above it moves, a nearly constant one is
+    # raised to it, and the constant one keeps scale 1
+    X[:, 5] = X[:, 5] * 1e-4
+    g0, g1 = GD.gram(X, Y, fit, sd_floor=0.0), GD.gram(X, Y, fit)
+    sd0, sd1 = g0["sd"].numpy(), g1["sd"].numpy()
+    floor = GD.SD_FLOOR_FRAC * np.median(sd0[np.arange(12) != 3])
+    assert g1["n_floored"] == 1 and np.isclose(sd1[5], floor) and sd1[3] == 1.0
+    keep = (np.arange(12) != 5)
+    assert np.allclose(sd1[keep], sd0[keep])
 
 
 def test_geometry():
