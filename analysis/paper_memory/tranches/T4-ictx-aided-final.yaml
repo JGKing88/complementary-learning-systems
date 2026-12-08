@@ -1,0 +1,18 @@
+# The in-context agent's aided arm on the protocol (runbook §4.4 runs step 5):
+# 10 arenas at 100 and 200 per arena, protocol seeds 0 to 7, for each of the
+# two aided trainings (T4-ictx-gru512-xi-aided-s42 and -s43, width 512, with
+# xi, the auxiliary goal-vector loss), at the final checkpoint (32 runs). At
+# test the decode head is computed but never read (runbook §0.4 12-04).
+# Launched by the orchestrator's script once both trainings are complete.
+tranche: T4-ictx-aided-final
+profile: worker
+note: T4 in-context aided arm, protocol runs at final, 10 arenas at 100 and 200
+runs:
+  - pretraining: T4-ictx-gru512-xi-aided-s42@final
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s43@final
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "0-7"
