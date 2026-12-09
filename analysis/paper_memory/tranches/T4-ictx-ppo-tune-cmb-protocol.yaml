@@ -1,0 +1,14 @@
+# T4's PPO arm, tuning stage 2 protocol runs: each combined-configuration
+# training of T4-ictx-ppo-tune-cmb at its 16M checkpoint on stream 44's tuning
+# sets (protocol seeds 9001 and 9002), 10 arenas at 100 and 200 per arena: four
+# runs per training (ppo_grid.tuning_protocol_ids), as in T4-ictx-ppo-tune-protocol.
+# pm plan refuses the whole tranche while any listed checkpoint is missing, so
+# each arm's entry is added once its cmb training is complete.
+tranche: T4-ictx-ppo-tune-cmb-protocol
+profile: worker
+note: T4 PPO arm tuning stage 2 protocol runs, 16M, tuning sets 9001-9002, 10 arenas at 100 and 200
+runs:
+  - pretraining: T4-ictx-gru512-ppo-cmb-noxi-s44@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
