@@ -2,8 +2,8 @@
 # tuning training of T4-ictx-ppo-tune at its 16M checkpoint on stream 44's
 # tuning sets (protocol seeds 9001 and 9002), 10 arenas at 100 and 200 per
 # arena: four runs per training (ppo_grid.tuning_protocol_ids), 88 in all.
-# Planned again as each training completes (a run whose checkpoint is not yet
-# written is refused at planning and planned on a later pass).
+# pm plan refuses the whole tranche while any listed checkpoint is missing, so
+# each arm's entries are added once all 11 of its trainings are complete.
 tranche: T4-ictx-ppo-tune-protocol
 profile: worker
 note: T4 PPO arm tuning protocol runs, 16M, tuning sets 9001-9002, 10 arenas at 100 and 200
@@ -49,50 +49,6 @@ runs:
     n_arenas: 10
     protocol_seeds: "9001-9002"
   - pretraining: T4-ictx-gru512-ppo-c10-noxi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c00-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c01-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c02-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c03-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c04-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c05-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c06-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c07-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c08-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c09-xi-s44@16M
-    schedules: [100, 200]
-    n_arenas: 10
-    protocol_seeds: "9001-9002"
-  - pretraining: T4-ictx-gru512-ppo-c10-xi-s44@16M
     schedules: [100, 200]
     n_arenas: 10
     protocol_seeds: "9001-9002"
