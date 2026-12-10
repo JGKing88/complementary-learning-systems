@@ -51,7 +51,7 @@ temporary directory so no test touches the real store.
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
 | `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
 | `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
-| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`) |
+| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`); `pm results-sync --status` prints `latest_status()`, a `SyncStatus` (the latest sync's outcome, ok, pushed, finished, error, record, and the last push's time), for B8's watchdog |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -4807,11 +4807,12 @@ rows 13 and 14 again.
 paragraph). It copies the store's small files into the tree of the branch
 `paper-memory-results` at `results/paper_memory/<the same relative path>`,
 commits when that tree changed, and pushes the branch. Round 1 was branch
-`pm-B20` (2cc46b6); round 2 is `pm-B20-r2`, rebased onto
-`worktree-pm-wave1` at 9e6307c, after the review. Nobody has run it against
-the real store except as a dry run, the origin has no `paper-memory-results`
-branch, and the nightly chain has not been submitted: Jack makes the first
-push and starts the chain after review.
+`pm-B20` (2cc46b6); round 2 was `pm-B20-r2`, after the review; round 3 is
+`pm-B20-r3`, all three rounds rebased onto `worktree-pm-wave1` at 892933a
+(the round 3 section below lists what it changed). Nobody has run it
+against the real store except as a dry run, the origin has no
+`paper-memory-results` branch, and the nightly chain has not been
+submitted: Jack makes the first push and starts the chain after review.
 
 - `scripts/pm results-sync` copies, commits and pushes. `--no-push` commits
   in the results repository and contacts no remote. `--dry-run` runs every
@@ -4820,13 +4821,20 @@ push and starts the chain after review.
   nothing (no record either, even when it refuses).
 - The copy set, relative to the store's root: `runs/<id>/manifest.json`,
   `runs/<id>/summary.json`, `index/runs.csv`, every file under `grids/` and
-  `contract/` (`contract/retired/` included), and
-  `testsets/s<stream>/sha256.json`. On 12-04 the real store's set was 21
-  files, 213,317 bytes, 10 runs, tree 41899b57 (the dry run in job
-  31707331, under an audit hook that raised at any write or child
-  process). The store has no `grids/` yet. `capacity/` stays out (738 JSON
+  `contract/` (`contract/retired/` included),
+  `testsets/s<stream>/sha256.json`, since round 3
+  `diagnostics/goal_decode/<label>/<split>/summary.json` and `summary.md`
+  (the goal decoder's results, not its `trials.npz`), and
+  `probes/<probe>/<axis>/<run>/run.json`, `lifetime_ppo.jsonl` and
+  `arena_hashes.jsonl` (not `world.json`, `log` or checkpoints). On 12-04
+  the real store's set was 21 files, 213,317 bytes, 10 runs, tree 41899b57
+  (the dry run in job 31707331, under an audit hook that raised at any
+  write or child process). On 12-10 a scratch copy of it gave 5,194 files,
+  56,855,868 bytes, 2,595 runs, tree 72d36b43 (job 32467379, round 3
+  below). The store has no `grids/` yet. `capacity/` stays out (738 JSON
   files, 8.2 MB, the largest 21 KB, on 12-05); whether to copy it is Jack's
-  call at R2 (a proposed §0.4 row).
+  call at R2 (a proposed §0.4 row). `queue/`, `status/`, `streams/`,
+  `xi_tables/` and `stand_in/` stay out too.
 - A symlink anywhere the copy set reaches (a top-level directory such as
   grids/ or runs/, a run directory, a listed file, anything under grids/ or
   contract/) stops the sync and names it, and so do a listed name that is
@@ -4845,8 +4853,13 @@ push and starts the chain after review.
   `/orcd/pool/003/jackking/cls_runs/paper_memory_results.git` and a scratch
   store under PM_ROOT gets its own. Its config records the store it copies
   (`pmresultssync.store`), and the sync refuses a repository made for
-  another store, one that is not bare, one with sha256 object names, and
-  one inside a git checkout. `_create` makes it under
+  another store, one that is not bare, one with sha256 object names, one
+  inside a git checkout, and (round 3) one whose own config has any key
+  other than the five a fresh one holds (`FRESH_CONFIG_KEYS`:
+  core.repositoryformatversion, core.filemode, core.bare,
+  core.logallrefupdates, pmresultssync.store), read with `git config
+  --local --no-includes --list -z`, before it writes anything and naming
+  the key. `_create` makes it under
   `.<name>.<host>.<pid>.init` (mkdir, `git init --bare --template=`, the
   config) and renames it into place. A failure removes that directory; a
   kill leaves it, and every later sync lists it in its record and on stderr
@@ -4857,7 +4870,9 @@ push and starts the chain after review.
   /etc/gitconfig, ~/.gitconfig nor `$XDG_CONFIG_HOME/git/config` applies:
   no `insteadOf` or `pushInsteadOf` rewrite, hook path, init template,
   object format or signing rule), with `-c core.hooksPath=/dev/null` (no
-  hook runs, from the repository's hooks/ or any configured path), and
+  hook of the results repository runs, from its hooks/ or any configured
+  path; the receive-side hooks of a local bare remote do run, because git
+  does not pass `-c` options to the receiving side), and
   without the caller's `GIT_*` variables except `GIT_SSH`,
   `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT` and `GIT_ASKPASS` (so neither the
   caller's checkout nor `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
@@ -4888,7 +4903,11 @@ push and starts the chain after review.
   refs/heads/paper-memory-results:refs/heads/paper-memory-results`, never
   forced. No function takes a ref name; `_checked_refspec` refuses main or
   master, any refspec other than that one, and a REF the refspec does not
-  push, before the sync writes anything. A rejected push is not tried again,
+  push, before the sync writes anything. Since round 3 the push runs with
+  `-c protocol.allow=never` and `-c protocol.file.allow=always` for a local
+  path, `-c protocol.ssh.allow=always` instead for the origin
+  (`push_protocols`), so no rewrite can move a push to another transport.
+  A rejected push is not tried again,
   leaves the local commit, writes a record with `pushed` false and exits 1;
   the next sync tries again and nothing ever forces. Every sync pushes the
   branch tip, so one killed between its commit and its push is finished by
@@ -4906,10 +4925,18 @@ push and starts the chain after review.
 - Each sync but a dry run writes one record,
   `status/results_sync/sync_<UTC>_<pid>.json`, by atomic rename: time,
   outcome, commit, parent, tree, files, bytes, runs, the index's sha256,
-  pushed, git's answer and the leftovers. A refused or failed sync gets one
-  too, with the error. A record that cannot be written is never left half
-  written, and the sync then fails saying so. Nothing else in the store is
-  written.
+  pushed, git's answer, the leftovers and (round 3) `finished`, the UTC
+  time it was written. A refused or failed sync gets one too, with the
+  error, and so does a duplicate link (outcome `duplicate`). A record that
+  cannot be written is never left half written, and the sync then fails
+  saying so. Nothing else in the store is written.
+- `pm results-sync --status` (round 3) prints `latest_status()`: the latest
+  sync's outcome, whether it was ok and pushed, when it finished, its
+  error and record path, and when a sync last pushed. It exits 0 when the
+  latest sync was ok and 1 otherwise, also with no record. `SyncStatus`
+  documents the fields; B8's watchdog will alert on them, so they keep
+  their names and meanings. Duplicate links' records are skipped. Nothing
+  stops the chain on a failure; the alert is the signal.
 - Speed (job 31707331): a synthetic store of 2,600 runs (5,211 files,
   47.7 MB) took 46.9 s for its first sync into a new repository, one object
   per `hash-object` call; after one summary changed, 1.7 s; with no change,
@@ -4920,13 +4947,20 @@ push and starts the chain after review.
 chain; each job submits the next and then syncs.
 - A link is a job named `pm-results-sync` on mit_normal: 1 CPU, 2 GB,
   `--time=00:10:00`, `--no-requeue`, log
-  `cls_runs/logs/pm_results_sync_<job>.out`, `--begin` at the next 06:00 UTC
-  (01:00 EST, 02:00 EDT), given in local time as sbatch reads it. It runs
-  `env -u PM_ROOT -u CLS_RUNS -u PM_RESULTS_REMOTE scripts/pm results-sync
-  --chain` from a code snapshot (`scripts/snapshot_code.sh`, which records
-  GIT_COMMIT), through the launcher's `job_script`, which exports neither
-  variable. So a link copies the real store to the origin whatever the
-  submitting shell had.
+  `/orcd/pool/003/jackking/cls_runs/logs/pm_results_sync_<job>.out`
+  (`CHAIN_LOG`, from `cls_paths.DEFAULT_RUNS_ROOT`, so the first link and
+  every later one log to the same directory whatever the starter's
+  CLS_RUNS), `--begin` at the next 06:00 UTC (01:00 EST, 02:00 EDT), given
+  in local time as sbatch reads it. It runs `env -u <name> ... scripts/pm
+  results-sync --chain` from a code snapshot (`scripts/snapshot_code.sh`,
+  which records GIT_COMMIT), through the launcher's `job_script`, which
+  exports no store variable, with its `module load cuda/...` line removed
+  (`chain_script`; the link runs on a CPU node and the pm CLI imports
+  without it; launcher.py is unchanged). The names are PM_ROOT, CLS_RUNS,
+  PM_RESULTS_REMOTE and every variable of the submitting process whose
+  name starts with GIT_, SSH_ or PM_ (`chain_command`). So a link copies the
+  real store to the origin whatever the submitting shell had, and its
+  successor's sbatch sees none of those variables either.
 - `--chain` submits the successor from the same snapshot
   (`launcher.REPO_ROOT`, the snapshot the job runs from, as in the
   watchdog's chain) before it syncs, so a failed sync does not end the chain
@@ -4934,18 +4968,31 @@ chain; each job submits the next and then syncs.
   status 1, and a failed submission prints `NO SUCCESSOR`. Only a job named
   `pm-results-sync` submits one: `--chain` run by hand, or inside an
   interactive job, only syncs.
-- No link is submitted while another `pm-results-sync` job of this user
-  is pending (`squeue -u $USER`, the name matched exactly, so
-  `pm-results-sync-old` does not count). The first link is also refused
-  while one is running, and when squeue does not answer. A successor whose
-  squeue check gets no answer in 3 tries, 20 s apart, is submitted anyway:
-  a lost link ends the chain, while a duplicate chain ends at its next link,
-  which finds the other chain's successor pending.
-- `--start` makes a snapshot (`pm-results-sync-<stamp>`) unless
-  `--snapshot DIR` names one. `--start --dry-run` makes none, prints the
-  sbatch line and the job script, and submits nothing.
+- The queue rules (`_check_queue`, round 3), over this user's jobs named
+  exactly `pm-results-sync` (`squeue -u $USER`; `pm-results-sync-old` does
+  not count):
+  - a link that finds another one started (CONFIGURING or RUNNING) with a
+    lower job id is a duplicate: it submits nothing, does not sync, writes a
+    record with outcome `duplicate` and exits 0;
+  - a link that finds another one pending submits nothing, prints that the
+    pending job continues the chain, syncs, and exits 0 if the sync did;
+  - `--start` is refused while any such job is live, and when squeue does
+    not answer;
+  - a link whose squeue gets no answer in 3 tries, 20 s apart, submits its
+    successor and syncs anyway: a lost link ends the chain, while two
+    chains meet at the next night's links, where the rules leave at most
+    one.
+- `--start` checks the queue first, then makes a snapshot
+  (`pm-results-sync-<stamp>`) unless `--snapshot DIR` names one, so a
+  refused start leaves no snapshot. `--start --dry-run` makes none, prints
+  the sbatch line and the job script, and submits nothing.
   `scancel --name=pm-results-sync -u $USER` stops the chain: it cancels the
   running link and its pending successor.
+- A chain runs from one snapshot for as long as it lives: each link
+  submits its successor from the snapshot it runs in. A fix to
+  results_sync.py therefore reaches the nightly copy only by stopping the
+  chain (`scancel --name=pm-results-sync -u $USER`) and starting a new one
+  with `scripts/pm results-sync --start` from the fixed checkout.
 - A link whose 10 minutes overlap the maintenance window (12-15 00:00 to
   21:00) stays pending until the window ends and then runs; its successor
   begins at the next 06:00 UTC. A link that waits past the next 06:00 UTC
@@ -5031,11 +5078,44 @@ directory (any other fails the test). The acceptance list, test by test:
   `test_a_link_submits_its_successor_before_it_syncs` (the fake sbatch has
   been called once when the sync starts),
   `test_a_failed_sync_still_leaves_a_successor`,
-  `test_a_failed_submission_does_not_stop_the_sync`, the four cases of
-  `test_a_pending_link_blocks_another`,
+  `test_a_failed_submission_does_not_stop_the_sync`, the nine cases of
+  `test_the_queue_decides_what_a_start_and_a_link_do` (round 3: pending,
+  running, completing, lower and higher ids, another name),
   `test_squeue_down_refuses_the_start_but_not_a_successor`,
   `test_chain_outside_the_chains_job_submits_nothing`,
-  `test_chain_options_that_do_not_go_together`.
+  `test_chain_options_that_do_not_go_together` (with `--status`);
+- round 3, the repository's own config: the three cases of
+  `test_a_rewrite_in_the_repositorys_own_config_is_refused_before_any_write`
+  (the reviewer's `pushInsteadOf` to another bare repository, an
+  `include.path` holding that rewrite, and an ssh rewrite from a scratch
+  store; each case first shows that plain git follows the setting, then
+  that the sync refuses naming the key and writes nothing), the eight of
+  `test_any_key_a_fresh_repository_lacks_is_refused_by_name`
+  (core.sshCommand, core.hooksPath, core.fsmonitor, remote.origin.url, an
+  includeIf, an insteadOf, http.proxy and another pmresultssync key),
+  `test_a_fresh_repository_holds_exactly_the_allowed_keys`;
+- round 3, the push transports: `test_the_push_to_a_path_uses_only_the_local_transport`
+  (the key check widened to let an ssh `pushInsteadOf` of the path
+  through: git refuses the ssh transport, a fake ssh never runs, the remote
+  is unchanged),
+  `test_the_push_to_the_origin_allows_only_ssh`;
+- round 3, the chain: `test_two_links_running_together_leave_one_successor_and_one_sync`,
+  `test_a_refused_start_makes_no_snapshot`,
+  `test_every_link_logs_to_the_real_logs_directory`,
+  `test_a_link_runs_with_none_of_the_starters_git_ssh_or_pm_variables`
+  (variables set in the starter's environment; the link's exec line run
+  with a recorder `scripts/pm` that writes its environment, then the
+  successor submitted from that environment, whose fake sbatch records
+  its own);
+- round 3, the status reader: `test_the_status_shape_is_stable` (the field
+  names, order and types), `test_status_reads_the_latest_sync_and_the_last_push`
+  (a pushed sync, then a rejected push, a duplicate record that is skipped,
+  an unreadable record, a temp file that is ignored, and the CLI's exit
+  codes);
+- round 3, the copy set: `test_copies_exactly_the_listed_set` with the
+  goal decoder's and the probes' files, `test_the_listed_names_are_the_writers_own`
+  (the listed names against `goal_decode.OUT_SUBDIR`, `SUMMARY`, `TABLE_MD`,
+  `lifetime_ppo.RECORD_NAME`, and the depth of the grid's `lr_probe` dir).
 
 **Mutants.** `smoke/pm_build/B20/tools/mutants_r2.py` reverts one guard at
 a time in a scratch copy of a snapshot and runs the B20 tests: round 1's 28
