@@ -461,7 +461,8 @@ def results_sync_problem(st: Any, now: float) -> tuple[str, str] | None:
     and, while the copy is that old or has never pushed, the UTC day, so
     a new failure is reported when it appears and an old copy once a day.
     Only SyncStatus's documented fields are read, and ``reason`` when
-    B20 round 4's SyncStatus has it."""
+    B20 round 4's SyncStatus has it (its ``ok`` is False for an old copy,
+    and its reason says so)."""
     if st is None:
         return None
     pushed = st.last_pushed
@@ -470,12 +471,13 @@ def results_sync_problem(st: Any, now: float) -> tuple[str, str] | None:
     if st.ok and not old:
         return None
     why = []
+    reason = getattr(st, "reason", None)
     if not st.ok:
-        why.append(getattr(st, "reason", None) or (
+        why.append(reason or (
             "no sync has written a record" if st.record is None else
             f"the latest sync ({st.record}) ended {st.outcome}"
             + (f": {st.error}" if st.error else "")))
-    if old:
+    if old and (st.ok or not reason):     # round 4's reason names an old push itself
         why.append(f"the last push went through at {pushed.isoformat()}, {age / 3600:.0f} h "
                    f"ago (RESULTS_SYNC_MAX_AGE_S is {RESULTS_SYNC_MAX_AGE_S / 3600:g} h)")
     day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") \

@@ -3868,6 +3868,10 @@ def test_results_sync_problems_and_their_keys():
                              "in the 31 h since the chain was started")
     started = types.SimpleNamespace(**dict(vars(r4), ok=True, reason=None))
     assert p(started, now) is None
+    stale = types.SimpleNamespace(**dict(vars(r4), last_pushed=old, reason="no push went "
+                                         "through for 31 h"))
+    assert p(stale, now) == (f"none|None|{day}", "the nightly results copy is not in order: "
+                             "no push went through for 31 h")
 
 
 def test_a_results_copy_not_in_order_is_an_alert_once_per_key(tmp_path, wslurm, monkeypatch):

@@ -5601,10 +5601,17 @@ reached a person. The coordinator restarted the chain as job 32518091 from
    other import error is raised). `results_sync_problem` reads only
    SyncStatus's documented fields: a copy is not in order when `ok` is
    False or the last push went through more than RESULTS_SYNC_MAX_AGE_S
-   (30 h) ago. It uses round 4's `reason` when SyncStatus has one. Each
-   problem is an `alert` once per latest record, and once a day while the
-   copy is that old or has never pushed. The tests stub the module and
-   the status. B20 round 4's work in progress (85bbec7, not pushed) also
+   (30 h) ago. It uses round 4's `reason` when SyncStatus has one, and
+   adds no age text of its own then, since round 4's `ok` covers the age
+   and its reason names it. Each problem is an `alert` once per latest
+   record, and once a day while the copy is that old or has never pushed.
+   The tests stub the module and the status. A check against the real
+   module: in a copy of the round 7 snapshot with origin/pm-B20-r4's
+   results_sync.py, paths.py and cli.py laid over it, and a temporary
+   store, the hook read round 4's SyncStatus. With no record it reported
+   "no sync record in ...; no sync has pushed" (once a day; round 4's own
+   `alert()` reports nothing until the chain is started). With a push 31 h
+   old it reported round 4's reason, and with one 2 h old nothing. B20 round 4's work in progress (85bbec7, not pushed) also
    adds a `_results_sync` to watchdog.py, which calls a new
    `results_sync.alert()`. The two edits sit at the same places, so a
    merge conflicts instead of running both.
