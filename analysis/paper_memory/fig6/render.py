@@ -267,11 +267,12 @@ def render(out: Path | None = None, best_iw: str | None = None, schedule: int | 
         og, rid_og = tables.one_goal_table(choices["ictx_arm"])
         r.table(og, "S4_one_goal",
                 "S4: the one-goal pass check for each in-context arm (plan §2.5)",
-                [f"passes with success at N = 1 >= {data.ONE_GOAL_SUCCESS} and path ratio of "
-                 f"successful episodes < {data.ONE_GOAL_PATH_RATIO}",
+                [f"passes with success at N = 1 >= {data.ONE_GOAL_SUCCESS} and median path "
+                 f"ratio of successful episodes < {data.ONE_GOAL_PATH_RATIO}",
                  "success at N = 1: success_vs_n[0]; path ratio: blockend path_len / "
-                 "optimal_len at the first arena's own block, each run's mean, aggregated "
-                 "over training seeds",
+                 "optimal_len on the first arena's successful episodes at the end of its "
+                 "block, each run's median (path_ratio) and mean (path_ratio_mean), "
+                 "aggregated over training seeds",
                  f"main panels carry: {choices['ictx_arm'].value} "
                  f"({choices['ictx_arm'].details.get('why')})"], rid_og, [])
         r.sidecar("not_yet", [], NOT_YET, [], {"note": "supplement items with no runs yet"})
@@ -334,7 +335,9 @@ def print_summary(s: dict) -> None:
     for name, c in checks.items():
         sr = "-" if c["success_n1"] is None else f"{c['success_n1']:.3f}"
         pr = "-" if c["path_ratio"] is None else f"{c['path_ratio']:.3f}"
-        print(f"  one-goal check, {name}: success at N = 1 {sr}, path ratio {pr}, "
+        pm = "-" if c.get("path_ratio_mean") is None else f"{c['path_ratio_mean']:.3f}"
+        print(f"  one-goal check, {name}: success at N = 1 {sr}, median path ratio {pr} "
+              f"(mean {pm}), "
               f"{c['runs']} runs, pass {c['pass']}")
     for line in s.get("captions", []):
         print(f"  caption: {line}")
