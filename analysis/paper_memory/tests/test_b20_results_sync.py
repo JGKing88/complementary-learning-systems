@@ -904,7 +904,8 @@ def test_dry_run_writes_nothing_anywhere(store_tree, repo, remote, tmp_path, cap
     for run in watch["runs"]:
         assert run[:3] == ["git", "-c", "core.hooksPath=/dev/null"], run
         assert run[3].startswith("--git-dir="), run
-        assert run[4] == "rev-parse" or run[4:6] == ["config", "--get"], run
+        assert run[4] == "rev-parse" or run[4:6] == ["config", "--get"] or \
+            run[4:] == ["config", "--local", "--no-includes", "--list", "-z"], run
     out = capsys.readouterr().out
     assert f"tree    {res.tree}" in out and "nothing was written" in out
     for rel in EXPECTED:
@@ -1657,15 +1658,17 @@ def test_a_refused_start_makes_no_snapshot(slurm, snap, monkeypatch, capsys):
     assert f"\ncd {snap}\n" in sb["script"]
 
 
-def test_every_link_logs_to_the_real_logs_directory(slurm, snap, monkeypatch):
+def test_every_link_logs_to_the_real_logs_directory(slurm, snap, monkeypatch, tmp_path):
+    """The first link too, although the starter's CLS_RUNS is scratch. A
+    later link runs with CLS_RUNS unset, so the real logs directory is where
+    cls_paths.logs_dir() points for it."""
     want = f"--output={cls_paths.DEFAULT_RUNS_ROOT}/logs/pm_results_sync_%j.out"
     assert Path(os.environ["CLS_RUNS"]) != cls_paths.DEFAULT_RUNS_ROOT, "the starter's is scratch"
     assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0
     (sb,) = slurm.calls("sbatch")
     assert want in sb["args"]
-    # A later link runs with CLS_RUNS unset: its successor's log goes there too.
-    monkeypatch.delenv("CLS_RUNS")
-    assert f"--output={cls_paths.logs_dir() / 'pm_results_sync_%j.out'}" == want
+    monkeypatch.setenv("CLS_RUNS", str(tmp_path / "another_runs_root"))
+    assert want in rs.chain_args(rs.next_begin())
 
 
 def test_a_link_runs_with_none_of_the_starters_git_ssh_or_pm_variables(slurm, snap, store_tree,
@@ -1722,18 +1725,22 @@ def test_the_status_shape_is_stable():
 
 
 def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_root, tmp_path,
-                                                        capsys):
+                                                        capsys, monkeypatch):
     assert rs.latest_status() == rs.SyncStatus(None, None, False, False, None, None, None)
     assert cli.main(["results-sync", "--status"]) == 1
     out = capsys.readouterr().out
     assert "latest sync  none" in out and "last pushed  never" in out
     first = rs.sync(push=True, remote=str(remote))
+    rec = json.loads(Path(first.record).read_text())
+    finished = datetime.fromisoformat(rec["finished"])
+    assert abs((datetime.now(timezone.utc) - finished).total_seconds()) < 600
+    # Move the first record's finish time back, so no later record shares it.
+    rec["finished"] = "2026-01-01T06:00:00+00:00"
+    Path(first.record).write_text(json.dumps(rec))
     s = rs.latest_status()
     assert (s.record, s.outcome, s.ok, s.pushed, s.error) == (first.record, "committed", True,
                                                               True, None)
-    assert s.finished is not None and s.finished.utcoffset().total_seconds() == 0
-    assert s.last_pushed == s.finished
-    assert s.finished.isoformat() == json.loads(Path(first.record).read_text())["finished"]
+    assert s.finished == datetime(2026, 1, 1, 6, tzinfo=timezone.utc) == s.last_pushed
     assert cli.main(["results-sync", "--status"]) == 0
     assert "committed, ok; pushed yes" in capsys.readouterr().out
     # A refused sync: the latest is not ok; the last push is still the first.
@@ -1746,8 +1753,16 @@ def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_r
     assert cli.main(["results-sync", "--status"]) == 1
     out = capsys.readouterr().out
     assert "refused, NOT OK" in out and "error        grids/evil.json is a symlink" in out
-    # A --no-push sync is ok and pushes nothing.
+    # A sync whose push did not go through is not ok.
     (store_tree / "grids" / "evil.json").unlink()
+    real_push = rs._push
+    monkeypatch.setattr(rs, "_push", lambda repo, url: (False, "rejected: the test's"))
+    rs.sync(push=True, remote=str(remote))
+    monkeypatch.setattr(rs, "_push", real_push)
+    sr = rs.latest_status()
+    assert (sr.outcome, sr.ok, sr.pushed, sr.last_pushed) == ("unchanged", False, False,
+                                                              s.finished)
+    # A --no-push sync is ok and pushes nothing.
     rs.sync(push=False)
     s3 = rs.latest_status()
     assert (s3.outcome, s3.ok, s3.pushed, s3.last_pushed) == ("unchanged", True, False,
