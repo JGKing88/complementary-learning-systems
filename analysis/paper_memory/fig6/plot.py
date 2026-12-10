@@ -312,12 +312,14 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
         fig = plt.figure(figsize=(3.3, 2.1))
         gs = fig.add_gridspec(1, 2, width_ratios=[2.2, 1.0], wspace=0.35)
         ax = fig.add_subplot(gs[0, 0])
-        draw_e(ax, p, fig.add_subplot(gs[0, 1]))
+        side = fig.add_subplot(gs[0, 1])
+        draw_e(ax, p, side)
     else:
         fig, ax = plt.subplots(figsize=(2.4, 2.1))
         DRAW[kind](ax, p)
+        side = ax
     if kind != "B" and legend_rows is not None and not legend_rows.empty:
-        ax.legend(handles=main_legend_handles(legend_rows), loc="upper left",
+        side.legend(handles=main_legend_handles(legend_rows), loc="upper left",
                   bbox_to_anchor=(1.02, 1.0), borderaxespad=0, handlelength=2.2,
                   labelspacing=0.3)
     return save(fig, stem)

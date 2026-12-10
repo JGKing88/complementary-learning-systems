@@ -2161,6 +2161,86 @@ answers item 7 with the penalty, and the recipe above is item 12.
     32M; the flat loss is a reason to doubt that it will. The u200
     numbers, and round 6's check under the after-find mask, follow.
 
+**B22: Figure 6 and the part 1 supplement (12-09).** Branch `pm-B22-fig6`
+(3908ae1 to the tip), on `worktree-pm-wave1` at 892933a.
+
+    python -m analysis.paper_memory.fig6 [--out DIR] [--best-iw METHOD] [--schedule 100|200] \
+        [--meta-method METHOD] [--ictx-width W] [--stale-fallback DIR] [--no-supplement]
+
+- Inputs and outputs. It reads the store only through `results`: `table()`,
+  `runs(kind="training")` for env steps, `summary()`, and `manifest()`, which
+  B22 added (one run's manifest, with `summary()`'s superseded check). It
+  writes only under `--out`, by default `paths.figures_dir()/fig6_<UTC
+  stamp>`, and refuses a directory that exists and is not empty.
+- A stale index. The render exits 3 on `StaleIndex`. With `--stale-fallback
+  DIR` it builds a scratch view under DIR: symlinks to every entry of the real
+  root except `index/`, `PM_ROOT` pointed there, and `store.write_index()`
+  writing only the scratch index. Every sidecar records both index hashes and
+  the loader's reason. The loader checks only runs the index lists; a run
+  the index never saw is not a stale index.
+- Registry (`fig6/registry.py`). `classify(training id)` gives family
+  (agenthash, iw, meta, ictx), variant, arm, pretraining and GRU width, and
+  from them the color, line style, fill and marker. Agent-HaSH is ink black,
+  the in-context agent palette slot 2, the meta-learned agent slot 3, each
+  in-weights method its own hue (ER slot 1). View only is solid and filled,
+  xi dashed and open, the wave-2 grid arm dotted and half filled. Squares mark
+  methods given the arena's identity, triangles PPO. It returns None for
+  `-dpre` runs, for unknown models and for the pretrainings themselves.
+- Aggregation (plan §2.6). Each training seed is the mean of its protocol
+  seeds; the error bar is the s.e. over training seeds (std with ddof 1 over
+  sqrt n, NaN for one seed). In-weights agents have one pretraining, so their
+  s.e. runs over protocol seeds. P10 and ACC10 from a 30-arena run read its
+  first 10 blocks; at N = K they are checked against `summary.json`.
+- Rules, each computed from the index, overridable, and written to every
+  sidecar with its details. Best in-weights agent (plan §1): the best mean of
+  ACC at 10 arenas over the 100 and 200 schedules, 10-arena runs at final,
+  behaviour cloning, native pretraining, no xi; XdG, XdG + SI and multi-head
+  excluded (they are given the arena's identity); a method missing a
+  schedule is left out and listed; ties go alphabetically. Default schedule
+  (§2.6): 100 if that agent's P at 100 is at least 0.9 times its P at 200,
+  else 200. Meta-learned test in the main panels: the better of plain steps
+  and the best in-weights method by the same measure. In-context width: the
+  one GRU width among the main arm's test-set runs (two widths raise).
+- Panels. B: P against ACC at 10 arenas for every model and arm, y = x, error
+  bars on both axes, a ring on the best in-weights agent; points at 100 and
+  200 come from the first 10 blocks of 30-arena runs when those exist, else
+  from 10-arena runs, and each row records its source. C: ACC at 10 arenas
+  against episodes per arena. D: `success_vs_n` of the 30-arena runs, a line
+  at N = 10. E: the forgetting curve, the mean of a[j + d][j] over j, with
+  the in-context agent's two one-variable tests as bars in a narrow axes
+  beside it (long stays at N = 10 from 30x{S}; 30 arenas from 30xk10pass) and
+  a dotted line at the training condition (30xk10pass at N = 10). F: ACC at
+  10 arenas against the parent training's env steps (`NM` is N million, `uN`
+  is update N of Agent-HaSH's 1,000, `final` the training's recorded steps;
+  an iw or meta test's parent is `T2-iw-pre-<arm>-s42`), with lines at
+  Agent-HaSH's steps and 10 times them.
+- Missing. Each panel lists every model, cell and checkpoint it expected and
+  did not draw, as "no complete, validated, scored test-set runs" or
+  "incomplete: <seed gaps>" against `registry.EXPECTED_SEEDS`. The list is
+  printed and written to each sidecar and to `render.json`.
+- Supplement. The other schedule's panels (`figS_s<S>_*`); B at 30 arenas
+  (`figS_B30_s<S>`); S4 (the in-context arms at every cell and checkpoint,
+  and the pilot as tuning-set rows in `S4_ictx_pilot`); S5 matrices (each
+  model and arm's per-arena success after each block, from `summary.json`'s
+  `a`, which `pm score` computed from blockend); S5 selection (each in-weights
+  method's learner, configuration id, grid point, grid name and sha256, lr
+  and given-arena-id flag per cell, from the manifests, with `agree` False if
+  a cell's runs differ). Every table is CSV and markdown, and every panel has
+  a CSV beside its PDF.
+- Figures. PDF and PNG per panel and assembled, core Helvetica only
+  (`pdf.use14corefonts`, mathtext off, log tick labels formatted by hand), so
+  Illustrator opens them without substitutes.
+- Tests. `tests/test_b22_fig6.py` (16 tests) on a synthetic store built
+  through the store's own writes, `score.score` and `pm index`: 16 passed, and
+  test_score with test_store (not slow) 288 passed (job 32468208).
+  `hopfield_nav/tests/test_layering.py` gives 29 passed and 4 failed both on
+  the branch and on the base 892933a, with the same violations, none in
+  `analysis/paper_memory`.
+- Draft (job 32468416). The real index was stale on 12-09 (8 T4 PPO tuning
+  trainings complete since it was written), so the draft read a scratch view
+  under `/orcd/scratch/orcd/003/jackking/b22/views/`; the store's index was
+  not touched.
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
