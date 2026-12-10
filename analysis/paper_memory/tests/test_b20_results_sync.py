@@ -2114,8 +2114,9 @@ def test_two_links_that_start_together_leave_one_successor(slurm, snap, store_tr
     _as_link(monkeypatch, remote, job="200")
     assert cli.main(["results-sync", "--chain"]) == 0
     assert rs.DUPLICATE_RECHECK_S == 60.0 and waited == [60.0]
-    assert len(slurm.calls("squeue")) == 2
     assert len(slurm.calls("sbatch")) == (0 if lower_submits else 1)
+    # Two reads of the queue, plus launcher.sbatch's own before it submits.
+    assert len(slurm.calls("squeue")) == 2 + len(slurm.calls("sbatch"))
     assert tip(remote) is None
     (rec,) = records(pm_root)
     assert rec["outcome"] == "duplicate"
