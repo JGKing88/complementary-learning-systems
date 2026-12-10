@@ -431,6 +431,79 @@ def test_unknown_level_is_rejected(field, env_cfg, domains):
         gen.make_val_set(split, 2, {"place": "novel"}, seed=1)
 
 
+def _dense_same_split(field, env_cfg, domains):
+    """A split whose training used a placement every 2 cells: place=same
+    without spacing then draws overlapping envs (B24)."""
+    import dataclasses
+    split = gen.generate_split(field, env_cfg, domains, 4, 2, seed=8, margin=6)
+    boxes = {((x, y), SIZE) for x in range(0, field.Npos, 2) for y in range(0, field.Npos, 2)}
+    return dataclasses.replace(split, used={**split.used, "place": boxes})
+
+
+SAME_LEVELS = {"place": "same", "wall": "held_out", "goal": "held_out"}
+
+
+def test_place_same_without_spacing_is_the_draw_it_always_was(field, env_cfg, domains):
+    """B24: space_same is off by default and leaves the unspaced draw as it
+    was: rng.choice over the sorted training placements."""
+    split = _dense_same_split(field, env_cfg, domains)
+    for seed in range(5):
+        rng = dom.trait_rng(seed, "place", 0, role="val")
+        used = sorted(split.used_offsets())
+        want = [used[i] for i in rng.choice(len(used), 6, replace=False)]
+        assert [v.offset for v in gen.make_val_set(split, 6, SAME_LEVELS, seed)] == want
+        assert gen.make_val_set(split, 6, SAME_LEVELS, seed) == \
+            gen.make_val_set(split, 6, SAME_LEVELS, seed, space_same=False)
+
+
+def test_place_same_with_spacing_keeps_every_pair_a_margin_apart(field, env_cfg, domains):
+    split = _dense_same_split(field, env_cfg, domains)
+    used = split.used_offsets()
+    close_unspaced = 0
+    for seed in range(20):
+        vs = gen.make_val_set(split, 4, SAME_LEVELS, seed, space_same=True)
+        assert {v.offset for v in vs} <= used
+        gaps = [gen.toroidal_gap(a.offset, a.size, b.offset, b.size, split.period)
+                for i, a in enumerate(vs) for b in vs[i + 1:]]
+        assert min(gaps) >= split.margin
+        # Walls and goals are the unspaced draw's: their generators are apart.
+        plain = gen.make_val_set(split, 4, SAME_LEVELS, seed)
+        assert [(v.wall_seed, v.goal) for v in vs] == [(v.wall_seed, v.goal) for v in plain]
+        close_unspaced += min(gen.toroidal_gap(a.offset, a.size, b.offset, b.size,
+                                               split.period)
+                              for i, a in enumerate(plain) for b in plain[i + 1:]) < split.margin
+    assert close_unspaced > 0      # the option matters on this split
+    # Deterministic, and held_out and ood ignore it.
+    assert gen.make_val_set(split, 4, SAME_LEVELS, 3, space_same=True) == \
+        gen.make_val_set(split, 4, SAME_LEVELS, 3, space_same=True)
+    held = {"place": "held_out", "wall": "held_out", "goal": "held_out"}
+    plain_split = gen.generate_split(field, env_cfg, domains, 4, 2, seed=8, margin=6)
+    assert gen.make_val_set(plain_split, 2, held, 3, space_same=True) == \
+        gen.make_val_set(plain_split, 2, held, 3)
+
+
+def test_place_same_with_spacing_is_a_greedy_walk_in_a_drawn_order(field, env_cfg, domains):
+    split = _dense_same_split(field, env_cfg, domains)
+    used = sorted(split.used_offsets())
+    rng = dom.trait_rng(5, "place", 0, role="val")
+    taken = []
+    for i in rng.permutation(len(used)):
+        if all(gen.toroidal_gap(used[i], SIZE, t, SIZE, split.period) >= split.margin
+               for t in taken):
+            taken.append(used[i])
+        if len(taken) == 4:
+            break
+    got = gen.make_val_set(split, 4, SAME_LEVELS, 5, space_same=True)
+    assert [v.offset for v in got] == taken
+
+
+def test_place_same_with_spacing_says_when_too_few_fit(field, env_cfg, domains):
+    split = _dense_same_split(field, env_cfg, domains)
+    # 6-cell envs 6 apart on a 60-cell torus: at most 5 per axis.
+    with pytest.raises(ValueError, match="6 cells apart.*26 were asked for"):
+        gen.make_val_set(split, 26, SAME_LEVELS, 1, space_same=True)
+
+
 # ---------------------------------------------------------------------------
 # Diagnostics
 # ---------------------------------------------------------------------------

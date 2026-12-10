@@ -1905,7 +1905,7 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         adapter=describe_model(train_config, parent.path, spec), batched=not opts.unbatched,
         checkpoint_sha256=parent.sha256,
         train_kind=(parent.manifest.get("contract") or {}).get("kind"),
-        pretraining=parent.pretraining)
+        pretraining=parent.pretraining, testset_kind=store.set_kind_of(rid))
     paper = rid.kind not in store.NONPAPER_KINDS
     fields = P.protocol_fields(
         cfg, contract_kind=f"{family}-protocol" if paper else None, model=family,
@@ -2001,7 +2001,7 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
     opts = _driver_opts(driver_args)
     if model is None:
         model = InWeightsModel.load(parent.path, device=opts.device)
-    kind = testsets.kind_of(protocol_seed)
+    kind = P.config_set_kind(cfg)
     if cfg["arm"] == "xi" and xi is None:
         from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)

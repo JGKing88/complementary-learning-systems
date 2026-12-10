@@ -33,6 +33,14 @@ stream as well, the sets of different streams are independent.
   may coincide with test arenas: the held-out half and the 80 reserved cells
   are all there is.
 
+- Trained-region test sets (B24, plan §5 S5): ``test_same_p{p}_n30.json``
+  for protocol seeds 0 to 7. Each arena sits at a placement the stream's
+  lines trained on, every pair at least the margin apart
+  (``make_val_set(..., space_same=True)``), with the wall and goal of arena
+  ``j`` of ``test_p{p}_n30.json``. A held-out run and a trained-region run of
+  the same protocol seed therefore differ only in where on the scaffold each
+  arena sits. A protocol run reads one only under a run id ending ``--same``.
+
 Arenas are ``ArenaSpec`` records, the stream's own format, so every model builds
 them the same way (``spec.env_config(env_cfg)``, then ``build_envs``).
 
@@ -60,6 +68,7 @@ wave 1.
 
     scripts/pm testset mint --stream 42 --protocol-seeds 0-7 --n 30
     scripts/pm testset mint --stream 42 --tuning
+    scripts/pm testset mint --stream 42 --same      # after the test sets
     scripts/pm testset verify --stream 42
     scripts/pm testset show --stream 42 --protocol-seed 3
 """
@@ -70,6 +79,7 @@ import hashlib
 import json
 import operator
 import os
+import re
 import sys
 import time
 from functools import lru_cache
@@ -88,7 +98,12 @@ from . import paths
 
 FORMAT_VERSION = 1
 SPLIT = "place=ood,wall=held_out,goal=held_out"
-KIND_N = {"test": 30, "tune": 10}
+# Trained-region test sets (B24, plan §5 S5): training's own placements,
+# spaced at the margin, with the walls and goals of the held-out test set of
+# the same protocol seed (SAME_KIND).
+SAME_KIND = "test_same"
+SAME_SPLIT = "place=same,wall=held_out,goal=held_out"
+KIND_N = {"test": 30, "tune": 10, SAME_KIND: 30}
 TEST_SEEDS = tuple(range(8))
 TUNE_SEEDS = (9001, 9002)
 TUNE_SEED_MIN = 9001          # D9: tuning protocol seeds are 9001 and up
@@ -104,6 +119,14 @@ VAL_SEED_RULE = ("int.from_bytes(hashlib.blake2b(key, digest_size=4).digest(), "
                  "'big') with key the UTF-8 string 'pm.testset.val_seed.v1|"
                  "<stream>|<kind>|<protocol_seed>', kind 'test' or 'tune', "
                  "integers in decimal")
+SAME_VAL_SEED_RULE = (VAL_SEED_RULE + "; a test_same set draws at its paired test "
+                      "set's val seed, kind 'test'")
+SAME_PLACE_RULE = ("make_val_set(split, n, place=same,wall=held_out,goal=held_out, "
+                   "seed, space_same=True) on the run's split with its used "
+                   "placements cut to those of the stream's lines (the initial "
+                   "draw, never trained on, left out): training's placements in "
+                   "an order drawn by the place generator, each taken if it is at "
+                   "least the margin from every one taken before it")
 
 
 class TestsetError(RuntimeError):
@@ -119,14 +142,21 @@ def kind_of(protocol_seed: int) -> str:
     return "tune" if int(protocol_seed) >= TUNE_SEED_MIN else "test"
 
 
+def paired_kind(kind: str) -> str:
+    """The kind whose protocol seeds and val seed a set kind shares: a
+    trained-region set (``test_same``) shares its test set's, every other kind
+    its own."""
+    return "test" if kind == SAME_KIND else kind
+
+
 def _check_kind(kind: str, protocol_seed: int) -> None:
     if kind not in KIND_N:
-        raise ValueError(f"kind is 'test' or 'tune', got {kind!r}")
-    if kind_of(protocol_seed) != kind:
+        raise ValueError(f"kind is one of {sorted(KIND_N)}, got {kind!r}")
+    if kind_of(protocol_seed) != paired_kind(kind):
         raise ValueError(
             f"protocol seed {protocol_seed} names a {kind_of(protocol_seed)} set, "
             f"not a {kind} set: tuning seeds are {TUNE_SEED_MIN} and up (D9), "
-            "test seeds are below it")
+            "test seeds (held-out and trained-region) are below it")
     if int(protocol_seed) < 0:
         raise ValueError(f"protocol seeds are >= 0, got {protocol_seed}")
 
@@ -135,10 +165,14 @@ def val_seed(stream: int, kind: str, protocol_seed: int) -> int:
     """The ``make_val_set`` seed of one set (``VAL_SEED_RULE``).
 
     Keyed on the stream and the kind as well as the protocol seed, so the sets
-    of two streams, or a test and a tuning set, never share a wall draw.
+    of two streams, or a test and a tuning set, never share a wall draw. A
+    trained-region set (``test_same``) draws at its paired test set's seed
+    (``SAME_VAL_SEED_RULE``), so its walls and goals are that set's, arena by
+    arena, and only the placements differ.
     """
     _check_kind(kind, protocol_seed)
-    key = "|".join([VAL_SEED_TAG, str(int(stream)), kind, str(int(protocol_seed))])
+    key = "|".join([VAL_SEED_TAG, str(int(stream)), paired_kind(kind),
+                    str(int(protocol_seed))])
     return int.from_bytes(hashlib.blake2b(key.encode("utf-8"),
                                           digest_size=4).digest(), "big")
 
@@ -146,6 +180,20 @@ def val_seed(stream: int, kind: str, protocol_seed: int) -> int:
 def file_name(kind: str, protocol_seed: int) -> str:
     _check_kind(kind, protocol_seed)
     return f"{kind}_p{int(protocol_seed)}_n{KIND_N[kind]}.json"
+
+
+# test_same first, so "test" does not match the start of "test_same".
+_FILE_RE = re.compile(r"^(?P<kind>test_same|test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
+
+
+def parse_file_name(name: str) -> tuple[str, int, int]:
+    """(kind, protocol seed, n) of a set file name; ValueError for any other
+    name. ``test_same_p3_n30.json`` is a trained-region set, not a test set."""
+    m = _FILE_RE.match(str(name))
+    if m is None:
+        raise ValueError(f"{name!r} is not a test_p<p>_n<n>.json, "
+                         "test_same_p<p>_n<n>.json or tune_p<p>_n<n>.json name")
+    return m["kind"], int(m["seed"]), int(m["n"])
 
 
 def testset_path(stream: int, protocol_seed: int, kind: str = "test") -> Path:
@@ -224,6 +272,17 @@ class StreamRecord:
     region: dom.PlaceDomain
     margin: int
     period: int
+    # The stream's lines only (the arenas training ran on), for the
+    # trained-region sets: ((x, y), size, number of lines' arenas there),
+    # sorted, and every arena of the lines and the initial draw as
+    # (wall seed, (x, y), size, goal).
+    line_place_counts: tuple = ()
+    arena_keys: frozenset = frozenset()
+
+    @property
+    def line_boxes(self) -> tuple:
+        """Sorted (offset, size) of every placement the stream's lines use."""
+        return tuple((o, s) for o, s, _ in self.line_place_counts)
 
 
 def stream_arenas_digest(s, initial) -> str:
@@ -268,7 +327,12 @@ def _stream_record_cached(seed: int, path: str, sha: str) -> StreamRecord:
     walls = set(s.used("wall")) | {a.wall_seed for a in initial}
     boxes = set(s.used("place")) | {(a.offset, a.size) for a in initial}
     goals = set(s.used("goal")) | {a.goal for a in initial}
-    every = [a for u in range(1, len(s) + 1) for a in s.update(u)] + initial
+    lines = [a for u in range(1, len(s) + 1) for a in s.update(u)]
+    every = lines + initial
+    counts: dict = {}
+    for a in lines:
+        box = ((int(a.offset[0]), int(a.offset[1])), int(a.size))
+        counts[box] = counts.get(box, 0) + 1
     sizes = {a.size for a in every}
     res = {a.wall_resolution for a in every}
     amp = {a.distal_amp for a in every}
@@ -288,7 +352,11 @@ def _stream_record_cached(seed: int, path: str, sha: str) -> StreamRecord:
                                  for c in meta["goal_cells_val"]),
         size=sizes.pop(), wall_resolution=res.pop(), distal_amp=amp.pop(),
         region=dom.parse_place(gen["place_region"]),
-        margin=int(gen["place_margin"]), period=int(np.prod(lambdas)))
+        margin=int(gen["place_margin"]), period=int(np.prod(lambdas)),
+        line_place_counts=tuple(sorted((o, sz, c) for (o, sz), c in counts.items())),
+        arena_keys=frozenset((int(a.wall_seed), (int(a.offset[0]), int(a.offset[1])),
+                              int(a.size), (int(a.goal[0]), int(a.goal[1])))
+                             for a in every))
     if (rec.size != int(gen["env.size"])
             or rec.wall_resolution != int(gen["env.wall_resolution"])
             or rec.distal_amp != float(gen["env.distal_amp"])):
@@ -608,6 +676,8 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
         raise ValueError(f"{kind} sets have {KIND_N[kind]} arenas (runbook "
                          f"§3.2), got n={n}; a {min(KIND_N.values())}-arena run "
                          "reads the first arenas of its set")
+    if kind == SAME_KIND:
+        return _mint_same(stream, protocol_seed, n, world_json=world_json)
     rec = stream_record(stream)
     split, info = run_split(stream, world_json)
     excluded = _test_set_walls(stream) if kind == "tune" else None
@@ -629,10 +699,25 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
             clash = tw & {a.wall_seed for a in arenas}
             if clash:
                 bad.append(f"wall seeds {sorted(clash)} are in {path.name}")
+    if kind == "tune":
+        # Trained-region sets carry their test sets' walls, so the exclusion
+        # above covers them; checked, not assumed.
+        for path in sorted(paths.testsets_dir(stream).glob(f"{SAME_KIND}_p*_n*.json")):
+            sw = {int(a["wall_seed"]) for a in _read_checked(stream, path)["arenas"]}
+            clash = sw & {a.wall_seed for a in arenas}
+            if clash:
+                bad.append(f"wall seeds {sorted(clash)} are in {path.name}")
     if bad:
         raise TestsetError(f"stream {stream} {kind} p{protocol_seed}: the draw "
                            "fails acceptance:\n    " + "\n    ".join(bad))
+    return _write_set(stream, protocol_seed, kind, record, rec, info, seed,
+                      VAL_SEED_RULE)
 
+
+def _write_set(stream: int, protocol_seed: int, kind: str, record: dict,
+               rec: StreamRecord, info: dict, seed: int, rule: str) -> dict:
+    """Write a checked set's file, its hash and its provenance, as ``mint``
+    describes; a different file under the name is refused."""
     path = testset_path(stream, protocol_seed, kind)
     data = _dumps(record)
     sha = _sha256_bytes(data)
@@ -660,11 +745,265 @@ def mint(stream: int, protocol_seed: int, n: int, kind: str, *,
             "sha256": sha, "git": git_sha(),
             "minted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "world_json": info["world_json"], "stream_file": rec.path,
-            "val_seed": seed, "val_seed_rule": VAL_SEED_RULE,
+            "val_seed": seed, "val_seed_rule": rule,
             "argv": sys.argv,
         }
         _write_atomic(path.parent / PROVENANCE_FILE, _dumps(prov))
     return {"path": path, "sha256": sha, "status": status, "record": record}
+
+
+# ---------------------------------------------------------------------------
+# Trained-region test sets (B24, plan §5 S5)
+# ---------------------------------------------------------------------------
+#
+# ``mint(stream, p, 30, "test_same")`` writes ``test_same_p{p}_n30.json``:
+# 30 arenas at placements the stream's lines trained on, every pair at least
+# the margin (80 cells on the real runs) apart, as in the held-out sets. The
+# walls and goals are those of the held-out set ``test_p{p}_n30.json``, arena
+# by arena: the draw runs at that set's val seed with the same wall
+# exclusions, and ``make_val_set`` draws walls, places and goals from separate
+# generators, so only the place draw changes. Start cells and action noise
+# are keyed on (stream, protocol seed, arena index, ...), so they match too.
+# A model that reads no scaffold position sees the same episodes on both
+# sets; the comparison isolates what the placement does.
+#
+# Acceptance (``_same_problems``): every footprint inside the training region
+# at one of the stream's lines' placements; every pair at least the margin
+# apart; walls new to the stream, its validation arenas and the tuning sets;
+# goals reserved cells the stream never used; no arena equal to a stream
+# arena; walls and goals equal the paired set's. ``measure_same`` reports how
+# familiar each placement is (``report`` in the file).
+
+SAME_CATEGORIES = ("region", "walls", "goals", "spacing", "paired", "format")
+_COVERAGE: dict = {}
+
+
+def _draw_same(split, rec: StreamRecord, seed: int, n: int,
+               extra_walls=()) -> list[ArenaSpec]:
+    """``make_val_set`` at ``SAME_SPLIT`` with ``space_same`` on the run's
+    split, its used placements cut to the stream's lines' (the initial draw,
+    which no update trained on, left out) and ``extra_walls`` excluded as in
+    ``_draw``. The wall and goal draws equal ``_draw``'s at the same seed and
+    exclusions."""
+    used = dict(split.used)
+    used["place"] = set(rec.line_boxes)
+    used["wall"] = set(used["wall"]) | {int(s) for s in extra_walls}
+    split = dataclasses.replace(split, used=used)
+    specs = make_val_set(split, int(n), parse_levels(SAME_SPLIT), int(seed),
+                         space_same=True)
+    return [ArenaSpec(int(s.wall_seed), int(s.size),
+                      (int(s.offset[0]), int(s.offset[1])),
+                      (int(s.goal[0]), int(s.goal[1])),
+                      rec.wall_resolution, rec.distal_amp) for s in specs]
+
+
+def _line_coverage(rec: StreamRecord) -> np.ndarray:
+    """(period, period) count of the stream's lines' arenas covering each
+    scaffold cell, once per stream file."""
+    key = (rec.path, rec.file_sha256)
+    if key not in _COVERAGE:
+        cov = np.zeros((rec.period, rec.period), dtype=np.int32)
+        for (x, y), size, c in rec.line_place_counts:
+            xs = np.arange(x, x + size) % rec.period
+            ys = np.arange(y, y + size) % rec.period
+            cov[np.ix_(xs, ys)] += int(c)
+        _COVERAGE.clear()
+        _COVERAGE[key] = cov
+    return _COVERAGE[key]
+
+
+def measure_same(arenas, rec: StreamRecord, env_cfg=None) -> dict:
+    """How a trained-region set sits against the stream: where it is, how
+    familiar each placement is, and how new its walls and goals are.
+
+    Per arena: ``line_uses``, the number of the lines' arenas at exactly its
+    placement; ``line_arenas_overlapping``, the number of the lines' arenas
+    whose footprint shares a cell with it (its own placement's included);
+    ``frac_cells_trained``, the fraction of its cells some line's arena
+    covered; ``mean_line_arenas_per_cell``, how many of the lines' arenas
+    covered each of its cells, on average.
+    """
+    offs = [a.offset for a in arenas]
+    size = rec.size
+    counts = {(o, s): c for o, s, c in rec.line_place_counts}
+    line_boxes = list(rec.line_boxes)
+    weights = np.array([c for _, _, c in rec.line_place_counts], dtype=np.int64)
+    over = _gaps_to_boxes(offs, size, line_boxes, rec.period) < 0
+    cov = _line_coverage(rec)
+    within = _gaps_to_boxes(offs, size, [(o, size) for o in offs], rec.period)
+    np.fill_diagonal(within, np.iinfo(np.int64).max)
+    per = []
+    for i, a in enumerate(arenas):
+        xs = np.arange(a.offset[0], a.offset[0] + a.size) % rec.period
+        ys = np.arange(a.offset[1], a.offset[1] + a.size) % rec.period
+        cells = cov[np.ix_(xs, ys)]
+        per.append({
+            "line_uses": int(counts.get((a.offset, a.size), 0)),
+            "line_arenas_overlapping": int(weights[over[i]].sum()),
+            "frac_cells_trained": round(float((cells > 0).mean()), 6),
+            "mean_line_arenas_per_cell": round(float(cells.mean()), 6),
+        })
+    initial_only = set(rec.boxes) - set(line_boxes)
+    out = {
+        "n_envs": len(arenas),
+        "margin": rec.margin,
+        "n_outside_region": sum(not rec.region.contains(a.offset, a.size, rec.period)
+                                for a in arenas),
+        "n_at_line_placements": sum(c["line_uses"] > 0 for c in per),
+        "n_at_initial_only_placements": sum((a.offset, a.size) in initial_only
+                                            for a in arenas),
+        "n_line_placements": len(line_boxes),
+        "n_initial_only_placements": len(initial_only),
+        "min_place_gap_within_set": (int(within.min()) if len(offs) > 1 else None),
+        "min_line_uses": min(c["line_uses"] for c in per),
+        "max_line_uses": max(c["line_uses"] for c in per),
+        "min_line_arenas_overlapping": min(c["line_arenas_overlapping"] for c in per),
+        "min_frac_cells_trained": min(c["frac_cells_trained"] for c in per),
+        "n_exact_stream_arenas": sum(
+            (a.wall_seed, a.offset, a.size, a.goal) in rec.arena_keys for a in arenas),
+        "n_wall_seeds_shared": len({a.wall_seed for a in arenas} & rec.walls),
+        "n_goal_cells_shared": len({a.goal for a in arenas} & rec.goals),
+        "n_goals_not_reserved": sum(a.goal not in rec.reserved_goals
+                                    for a in arenas),
+        "per_arena": per,
+    }
+    if env_cfg is not None:
+        h, live = _min_wall_hamming(rec, [a.wall_seed for a in arenas], env_cfg)
+        out["min_wall_hamming_vs_train"] = h
+        out["live_wall_bits"] = live
+    return out
+
+
+def _tune_set_walls(stream: int) -> set:
+    """Every wall seed of the stream's minted tuning sets."""
+    return {int(a["wall_seed"])
+            for path in sorted(paths.testsets_dir(stream).glob("tune_p*_n*.json"))
+            for a in _read_checked(stream, path)["arenas"]}
+
+
+def _record_same(stream, protocol_seed, arenas, rec, info, paired_sha, report):
+    return {
+        "format_version": FORMAT_VERSION,
+        "kind": SAME_KIND,
+        "stream": int(stream),
+        "protocol_seed": int(protocol_seed),
+        "n": len(arenas),
+        "split": SAME_SPLIT,
+        "place_rule": SAME_PLACE_RULE,
+        "val_seed": val_seed(stream, SAME_KIND, protocol_seed),
+        "val_seed_rule": SAME_VAL_SEED_RULE,
+        "paired_with": {"file": file_name("test", protocol_seed),
+                        "sha256": paired_sha},
+        "arenas": [a.to_json() for a in arenas],
+        "excluded_walls": {"base_val": sorted(rec.base_val_walls), "test_sets": None},
+        "source": {
+            "stream_file": os.path.basename(rec.path),
+            "stream_arenas_digest": rec.arenas_digest,
+            "source_run": rec.meta.get("source_run"),
+            "world_spec_hash": info["world_spec_hash"],
+            "world_ticks": info["world_ticks"],
+        },
+        "geometry": {
+            "place_region": rec.meta["generator"]["place_region"],
+            "margin": rec.margin, "period": rec.period, "Npos": info["Npos"],
+        },
+        "report": report,
+    }
+
+
+def _same_problems(record: dict, rec: StreamRecord, paired: dict | None,
+                   paired_sha: str | None, tune_walls=frozenset(),
+                   m: dict | None = None) -> dict:
+    """Every acceptance property a trained-region set fails, as
+    {category: [messages]} over ``SAME_CATEGORIES``. ``paired`` is the
+    held-out set's record and ``paired_sha`` its listed sha256 (None: not
+    minted)."""
+    arenas = [ArenaSpec.from_json(d) for d in record["arenas"]]
+    bad = {c: [] for c in SAME_CATEGORIES}
+    lines = set(rec.line_boxes)
+    for i, a in enumerate(arenas):
+        if (a.size, a.wall_resolution, a.distal_amp) != (
+                rec.size, rec.wall_resolution, rec.distal_amp):
+            bad["format"].append(f"arena {i}: size, wall resolution or "
+                                 "panorama differs from the stream's")
+        if not rec.region.contains(a.offset, a.size, rec.period):
+            bad["region"].append(f"arena {i} at {a.offset} is not inside the "
+                                 f"training region {rec.region!r}")
+        if (a.offset, a.size) not in lines:
+            bad["region"].append(f"arena {i} at {a.offset} is not a placement the "
+                                 "stream's lines trained on")
+        if (a.wall_seed, a.offset, a.size, a.goal) in rec.arena_keys:
+            bad["region"].append(f"arena {i} equals an arena of the stream")
+        if a.wall_seed in rec.walls:
+            bad["walls"].append(f"arena {i}: wall seed {a.wall_seed} is in the stream")
+        if a.wall_seed in rec.base_val_walls:
+            bad["walls"].append(f"arena {i}: wall seed {a.wall_seed} is one of "
+                                "the run's validation arenas'")
+        if a.wall_seed in tune_walls:
+            bad["walls"].append(f"arena {i}: wall seed {a.wall_seed} is in a "
+                                "tuning set")
+        if a.goal not in rec.reserved_goals:
+            bad["goals"].append(f"arena {i}: goal {a.goal} is not a reserved cell")
+        if a.goal in rec.goals:
+            bad["goals"].append(f"arena {i}: goal {a.goal} is a cell the stream used")
+    if len({a.wall_seed for a in arenas}) != len(arenas):
+        bad["walls"].append("wall seeds repeat within the set")
+    m = m or measure_same(arenas, rec)
+    if m["min_place_gap_within_set"] is not None and \
+            m["min_place_gap_within_set"] < rec.margin:
+        bad["spacing"].append(f"two arenas are {m['min_place_gap_within_set']} "
+                              f"cells apart, below {rec.margin}")
+    if m.get("min_wall_hamming_vs_train") == 0:
+        bad["walls"].append("a wall code equals a stream wall code bit for bit")
+    want = {"file": file_name("test", record["protocol_seed"]), "sha256": paired_sha}
+    if paired is None:
+        bad["paired"].append(f"the paired held-out set {want['file']} is not minted")
+    else:
+        if record.get("paired_with") != want:
+            bad["paired"].append(f"paired_with {record.get('paired_with')} is not "
+                                 f"{want}")
+        theirs = [ArenaSpec.from_json(d) for d in paired["arenas"]]
+        if len(theirs) != len(arenas):
+            bad["paired"].append(f"{len(arenas)} arenas, the paired set has "
+                                 f"{len(theirs)}")
+        for i, (a, b) in enumerate(zip(arenas, theirs)):
+            if (a.wall_seed, a.goal, a.size, a.wall_resolution, a.distal_amp) != (
+                    b.wall_seed, b.goal, b.size, b.wall_resolution, b.distal_amp):
+                bad["paired"].append(f"arena {i}: wall seed or goal differs from "
+                                     f"the paired set's ({a.wall_seed}, {a.goal} "
+                                     f"against {b.wall_seed}, {b.goal})")
+    geo = record.get("geometry", {})
+    if (geo.get("margin"), geo.get("period"), geo.get("place_region")) != (
+            rec.margin, rec.period, rec.meta["generator"]["place_region"]):
+        bad["format"].append(f"geometry {geo} differs from the stream's")
+    if (record.get("split"), record.get("place_rule")) != (SAME_SPLIT, SAME_PLACE_RULE):
+        bad["format"].append("split or place rule differs from this code's")
+    return bad
+
+
+def _mint_same(stream: int, protocol_seed: int, n: int, *, world_json=None) -> dict:
+    """``mint`` for a trained-region set: needs the paired held-out set."""
+    rec = stream_record(stream)
+    split, info = run_split(stream, world_json)
+    paired_name = file_name("test", protocol_seed)
+    if not testset_path(stream, protocol_seed, "test").exists():
+        raise TestsetError(f"the trained-region set of stream {stream} p{protocol_seed} "
+                           f"takes the walls and goals of {paired_name}, which is not "
+                           "minted; mint the test sets first")
+    paired = read(stream, protocol_seed, "test")
+    paired_sha = sha256_list(stream)[paired_name]
+    seed = val_seed(stream, SAME_KIND, protocol_seed)
+    arenas = _draw_same(split, rec, seed, n, _extra_walls(rec))
+    report = measure_same(arenas, rec, _run_env_config(rec))
+    record = _record_same(stream, protocol_seed, arenas, rec, info, paired_sha, report)
+    problems = _same_problems(record, rec, paired, paired_sha,
+                              _tune_set_walls(stream), report)
+    bad = [b for c in SAME_CATEGORIES for b in problems[c]]
+    if bad:
+        raise TestsetError(f"stream {stream} {SAME_KIND} p{protocol_seed}: the draw "
+                           "fails acceptance:\n    " + "\n    ".join(bad))
+    return _write_set(stream, protocol_seed, SAME_KIND, record, rec, info, seed,
+                      SAME_VAL_SEED_RULE)
 
 
 # ---------------------------------------------------------------------------
@@ -866,6 +1205,22 @@ def verify(stream: int, *, remint: bool = True,
         f"{len(files)} set files; missing {missing}" if missing
         else f"test p{TEST_SEEDS[0]}-p{TEST_SEEDS[-1]} n30 and tune "
              f"p{TUNE_SEEDS[0]}-p{TUNE_SEEDS[-1]} n10 present")
+    unparsed = []
+    for f in files:
+        try:
+            parse_file_name(f)
+        except ValueError:
+            unparsed.append(f)
+    if unparsed:
+        add("names", False, f"files that are no set's name: {unparsed}")
+        files = [f for f in files if f not in unparsed]
+    same_files = [f for f in files if parse_file_name(f)[0] == SAME_KIND]
+    if same_files:
+        want_same = [file_name(SAME_KIND, p) for p in TEST_SEEDS]
+        missing = [f for f in want_same if f not in same_files]
+        add("complete (trained-region)", not missing,
+            f"missing {missing}" if missing else
+            f"test_same p{TEST_SEEDS[0]}-p{TEST_SEEDS[-1]} n30 present")
     unlisted = [f for f in files if f not in shas]
     orphans = [f for f in shas if f not in files]
     wrong = [f for f in files if f in shas and _sha256_file(d / f) != shas[f]]
@@ -878,7 +1233,7 @@ def verify(stream: int, *, remint: bool = True,
     rec = stream_record(stream)
     records = {}
     for f in files:
-        kind, p = f.split("_")[0], int(f.split("_p")[1].split("_")[0])
+        kind, p, _ = parse_file_name(f)
         records[f] = read(stream, p, kind)
     test_walls = {int(a["wall_seed"]) for f, r in records.items()
                   if r["kind"] == "test" for a in r["arenas"]}
@@ -903,7 +1258,13 @@ def verify(stream: int, *, remint: bool = True,
             add("remint", False, str(exc))
 
     test_files = {g for g, x in records.items() if x["kind"] == "test"}
+    tune_walls = {int(a["wall_seed"]) for f, r in records.items()
+                  if r["kind"] == "tune" for a in r["arenas"]}
     for f, r in records.items():
+        if r["kind"] == SAME_KIND:
+            rows += _verify_same(stream, f, r, rec, records, shas, tune_walls,
+                                 env_cfg, split, start_draws)
+            continue
         arenas = [ArenaSpec.from_json(x) for x in r["arenas"]]
         m = measure(arenas, rec, env_cfg)
         tune = r["kind"] == "tune"
@@ -982,6 +1343,78 @@ def verify(stream: int, *, remint: bool = True,
     return rows
 
 
+def _illegal_starts(stream, protocol_seed, arenas, start_draws) -> tuple[int, int]:
+    """(start cells outside the arena or within the goal radius, draws),
+    checked against the radius directly, not through legal_start_cells."""
+    bad_starts = n_draws = 0
+    r2 = GOAL_RADIUS * GOAL_RADIUS
+    for j, a in enumerate(arenas):
+        for k in range(start_draws // len(arenas) + 1):
+            x, y = start_cell(stream, protocol_seed, PHASES[k % 3], k, j, k, where=a)
+            n_draws += 1
+            if not (0 <= x < a.size and 0 <= y < a.size) or \
+                    (x - a.goal[0]) ** 2 + (y - a.goal[1]) ** 2 <= r2:
+                bad_starts += 1
+    return bad_starts, n_draws
+
+
+def _verify_same(stream, f, r, rec, records, shas, tune_walls, env_cfg, split,
+                 start_draws) -> list[tuple[str, bool, str]]:
+    """``verify``'s rows for one trained-region set."""
+    rows = []
+    arenas = [ArenaSpec.from_json(x) for x in r["arenas"]]
+    p = int(r["protocol_seed"])
+    paired_name = file_name("test", p)
+    paired = records.get(paired_name)
+    m = measure_same(arenas, rec, env_cfg)
+    bad = _same_problems(r, rec, paired, shas.get(paired_name) if paired else None,
+                         tune_walls, m)
+    if sorted(r["excluded_walls"]["base_val"]) != sorted(rec.base_val_walls):
+        bad["walls"].append("excluded other validation-arena walls than the run's")
+    want_seed = val_seed(stream, SAME_KIND, p)
+    if (r.get("val_seed"), r.get("val_seed_rule")) != (want_seed, SAME_VAL_SEED_RULE):
+        bad["format"].append(f"val seed {r.get('val_seed')} is not the paired test "
+                             f"set's {want_seed} under the current rule")
+
+    def add(name, text, cat):
+        rows.append((f"{f}: {name}", not bad[cat],
+                     text + "".join(f"; {b}" for b in bad[cat][:5])))
+
+    add("training region",
+        f"{m['n_outside_region']} of {len(arenas)} outside the training region, "
+        f"{m['n_at_line_placements']} at placements the lines trained on "
+        f"(each used by {m['min_line_uses']}-{m['max_line_uses']} lines' arenas), "
+        f"{m['n_exact_stream_arenas']} equal to a stream arena, min fraction of "
+        f"cells trained {m['min_frac_cells_trained']}", "region")
+    add("walls new",
+        f"{m['n_wall_seeds_shared']} of {len(arenas)} wall seeds in the stream"
+        + (f", min Hamming to a stream wall {m['min_wall_hamming_vs_train']}"
+           f"/{m['live_wall_bits']} bits" if env_cfg is not None else "")
+        + f", {len({a.wall_seed for a in arenas} & tune_walls)} in tuning sets",
+        "walls")
+    add("goals reserved",
+        f"{m['n_goals_not_reserved']} of {len(arenas)} goals outside the "
+        f"{len(rec.reserved_goals)} reserved cells, {m['n_goal_cells_shared']} on "
+        "cells the stream used", "goals")
+    add("spacing", f"min gap within the set {m['min_place_gap_within_set']} "
+        f"(margin {rec.margin})", "spacing")
+    add("paired", f"walls and goals equal {paired_name}'s, arena by arena",
+        "paired")
+    if bad["format"]:
+        rows.append((f"{f}: format", False, "; ".join(bad["format"])))
+    if split is not None:
+        again = _draw_same(split, rec, want_seed, r["n"], _extra_walls(rec))
+        same = [a.to_json() for a in again] == r["arenas"]
+        rows.append((f"{f}: remint", same,
+                     "make_val_set(space_same=True) on the run's world.json gives the "
+                     "same arenas" if same else "make_val_set now gives different arenas"))
+    bad_starts, n_draws = _illegal_starts(stream, p, arenas, start_draws)
+    rows.append((f"{f}: start cells legal", bad_starts == 0,
+                 f"{bad_starts} of {n_draws} start cells outside the arena or within "
+                 f"the goal radius {GOAL_RADIUS}"))
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # CLI: pm testset ...
 # ---------------------------------------------------------------------------
@@ -1004,13 +1437,24 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def _cmd_mint(args) -> int:
-    kind = "tune" if args.tuning else "test"
+    if args.tuning and args.same:
+        raise SystemExit("--tuning and --same name two kinds of set; give one")
+    kind = "tune" if args.tuning else (SAME_KIND if args.same else "test")
     seeds = (parse_seeds(args.protocol_seeds) if args.protocol_seeds
              else list(TUNE_SEEDS if args.tuning else TEST_SEEDS))
     n = args.n if args.n is not None else KIND_N[kind]
     for p in seeds:
         res = mint(args.stream, p, n, kind, world_json=args.world_json)
         r = res["record"]["report"]
+        if kind == SAME_KIND:
+            print(f"{res['status']:9s} {res['path']}  sha256 {res['sha256'][:12]}  "
+                  f"{r['n_envs'] - r['n_outside_region']}/{r['n_envs']} in the "
+                  f"training region at lines' placements ({r['n_at_line_placements']}), "
+                  f"within set >= {r['min_place_gap_within_set']}, cells trained >= "
+                  f"{r['min_frac_cells_trained']}, exact stream arenas "
+                  f"{r['n_exact_stream_arenas']}, wall Hamming >= "
+                  f"{r['min_wall_hamming_vs_train']}/{r['live_wall_bits']}")
+            continue
         print(f"{res['status']:9s} {res['path']}  sha256 {res['sha256'][:12]}  "
               f"gap to training half >= {r['min_place_gap_vs_region']}, to stream "
               f"arenas >= {r['min_place_gap_vs_train']}, within set >= "
@@ -1029,7 +1473,8 @@ def _cmd_verify(args) -> int:
 
 
 def _cmd_show(args) -> int:
-    kind = "tune" if args.tuning else kind_of(args.protocol_seed)
+    kind = ("tune" if args.tuning else
+            SAME_KIND if args.same else kind_of(args.protocol_seed))
     r = read(args.stream, args.protocol_seed, kind)
     name = file_name(kind, args.protocol_seed)
     print(f"{testset_path(args.stream, args.protocol_seed, kind)}  sha256 "
@@ -1057,6 +1502,9 @@ def register(subparsers) -> None:
                    help="arenas per set (30 for test sets, 10 for tuning sets)")
     m.add_argument("--tuning", action="store_true",
                    help="mint tuning sets (D9) instead of test sets")
+    m.add_argument("--same", action="store_true",
+                   help="mint trained-region test sets (test_same, plan §5 S5), "
+                        "paired with the test sets of the same protocol seeds")
     m.add_argument("--world-json", default=None,
                    help="the run's world.json (default: the stream sidecar's "
                         "source_run_dir)")
@@ -1070,14 +1518,16 @@ def register(subparsers) -> None:
     s.add_argument("--stream", type=int, required=True)
     s.add_argument("--protocol-seed", type=int, required=True)
     s.add_argument("--tuning", action="store_true")
+    s.add_argument("--same", action="store_true", help="the trained-region set")
     s.add_argument("--n", type=int, default=None, help="print the first n arenas")
     s.set_defaults(func=_cmd_show)
 
 
-__all__ = ["FORMAT_VERSION", "GOAL_RADIUS", "KIND_N", "PHASES", "SPLIT",
-           "TEST_SEEDS", "VAL_SEED_RULE",
+__all__ = ["FORMAT_VERSION", "GOAL_RADIUS", "KIND_N", "PHASES", "SAME_KIND",
+           "SAME_SPLIT", "SPLIT", "TEST_SEEDS", "VAL_SEED_RULE",
            "TUNE_SEEDS", "TestsetError", "file_name", "kind_of",
-           "legal_start_cells", "load", "measure", "mint", "read", "register",
+           "legal_start_cells", "load", "measure", "measure_same", "mint",
+           "paired_kind", "parse_file_name", "read", "register",
            "run_split", "set_sha256", "sha256_list", "start_cell", "start_draw",
            "stream_arenas_digest", "stream_record", "testset_path", "val_seed",
            "verify"]

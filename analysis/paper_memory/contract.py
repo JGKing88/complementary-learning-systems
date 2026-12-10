@@ -101,6 +101,12 @@ and adds entries to both; it never changes or drops an entry. ``pm contract
 check`` requires the two copies to be equal and every listed file to hash to
 its entry, so a set minted after the code snapshot was taken, or edited after
 it was registered, stops every run that names it.
+
+Trained-region sets (B24, plan §5 S5) register the same way, as kind
+``test_same`` (``test_same_p<seed>_n30.json``). They are test sets
+(``FINAL_SET_KINDS``): v1's test rules for protocol seeds and arena count
+apply, and only a final run reads one. contract_v1.json is unchanged, so
+its sha256 is too; the code reads the new kind with v1's test values.
 """
 from __future__ import annotations
 
@@ -126,7 +132,22 @@ CONTRACT_NAME = "contract_v1.json"
 HASH_NAME = "contract_v1.sha256"
 
 ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
-_FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
+# Set kinds. ``test_same`` (B24) is a trained-region test set (plan §5 S5):
+# arenas at training's own placements, 80 cells apart, with the walls and
+# goals of the held-out test set of the same protocol seed. It is a test set
+# (FINAL_SET_KINDS): only a run registered as final reads it, and it follows
+# the test sets' protocol seeds and arena count. A protocol run reads it only
+# under a run id that ends in its suffix (RUN_ID_SET_SUFFIXES, ``--same``),
+# so no trained-region run shares an id with a held-out one.
+SET_KINDS = ("test", "tune", "test_same")
+FINAL_SET_KINDS = ("test", "test_same")
+RUN_ID_SET_SUFFIXES = {"same": "test_same"}
+# contract_v1.json's test_data.tune_protocol_seed_min (D9), for code that
+# names a protocol seed's set without reading the file; a test pins the two
+# equal.
+TUNE_SEED_MIN = 9001
+# test_same first, so "test" does not match the start of "test_same".
+_FILE_RE = re.compile(r"^(?P<kind>test_same|test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 
 class ContractError(Exception):
@@ -287,8 +308,8 @@ def _entry_problems(e: Mapping, td: Mapping) -> list[str]:
     name = e.get("file", "?")
     m = _FILE_RE.match(str(name))
     if m is None:
-        return [f"registry entry {name!r}: not a test_p<seed>_n<n>.json or "
-                "tune_p<seed>_n<n>.json name"]
+        return [f"registry entry {name!r}: not a test_p<seed>_n<n>.json, "
+                "test_same_p<seed>_n<n>.json or tune_p<seed>_n<n>.json name"]
     problems = []
     if (m["kind"], int(m["seed"]), int(m["n"])) != (
             e.get("kind"), e.get("protocol_seed"), e.get("n")):
@@ -296,7 +317,8 @@ def _entry_problems(e: Mapping, td: Mapping) -> list[str]:
                         f"{e.get('kind')}/{e.get('protocol_seed')}/{e.get('n')} "
                         "disagree with the file name")
     seed, n = int(m["seed"]), int(m["n"])
-    if m["kind"] == "test":
+    # A trained-region set follows the test sets' seeds and arena count.
+    if m["kind"] in FINAL_SET_KINDS:
         if seed not in td["test_protocol_seeds"]:
             problems.append(f"registry entry {name}: test protocol seed {seed} is "
                             f"not one of {td['test_protocol_seeds']}")
@@ -376,8 +398,8 @@ def _set_file_problems(e: Mapping) -> list[str]:
 def register_testsets(stream: int, files: list[Path] | None = None) -> list[dict]:
     """Add a stream's minted test and tuning sets to both registry copies.
 
-    ``files`` defaults to every test_p*_n*.json and tune_p*_n*.json in
-    ``paths.testsets_dir(stream)``. An entry already registered must hash the
+    ``files`` defaults to every test_p*_n*.json, test_same_p*_n*.json and
+    tune_p*_n*.json in ``paths.testsets_dir(stream)``. An entry already registered must hash the
     same; nothing is changed or removed. Returns the new entries. Run it from a
     git worktree and commit the registry beside contract_v1.json.
     """
@@ -896,7 +918,7 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
         if stream is _MISSING or isinstance(stream, bool) or stream != entry["stream"]:
             out.append(Mismatch("test_data", "stream", entry["stream"], stream))
         final = cfg.get("final", _MISSING)
-        want_final = entry["kind"] == "test"
+        want_final = entry["kind"] in FINAL_SET_KINDS
         if final is _MISSING or not _same(want_final, final):
             out.append(Mismatch("test_data", "final", want_final, final))
         if n_ok and n > entry["n"]:
@@ -928,7 +950,8 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
         out += _training_mismatches(c, tk, arm, tc, kept)
         tspec = c["kinds"][tk]
         if tspec.get("tuning") and entry is not None and (
-                entry["kind"] == "test" or not _same(False, cfg.get("final", _MISSING))):
+                entry["kind"] in FINAL_SET_KINDS
+                or not _same(False, cfg.get("final", _MISSING))):
             out.append(Mismatch("protocol", "testset_hash", "a tuning set", sha, note=(
                 f"train_kind {tk} is a tuning run, so its protocol runs read a tuning "
                 f"set with final False, not the {entry['kind']} set {entry['file']} "
