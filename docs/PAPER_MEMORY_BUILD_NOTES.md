@@ -1790,9 +1790,8 @@ arena would not show; `succfit_top` and the head partly track the intended
 move (noxi 27 degrees on pre-find steps).
 
 **B25: test-time label modes; after_find is the main rule (12-09, 12-10).**
-Branch `pm-B25-labels-r2`: B25 rebased onto `origin/worktree-pm-wave1` at
-492461c (the first round, `pm-B25-labels`, sits on 892933a and is not to be
-landed). Plan §2.3 and §7 decision 3, which Jack changed on 12-10 (runbook
+Branch `pm-B25-labels-r3`, on `origin/worktree-pm-wave1` at 492461c (to be rebased past 1b52658).
+Plan §2.3 and §7 decision 3, which Jack changed on 12-10 (runbook
 §0.4): the in-weights agents' cloning learner trains on the oracle's labels
 only after the agent's own first arrival at the goal in each arena, and the
 meta-learned agents' inner loop uses the same rule. The cloning learner
@@ -1859,8 +1858,10 @@ token, and the config records it as `learner_config.label_mode`:
   for an update that did not learn. For these modes `store_stored` equals
   `store_labelled > 0`. The store treats it as an optional per_update
   array (`Field.optional`): `record_dims` requires it when the manifest's
-  `learner_config` has `label_mode` and refuses it otherwise, and the
-  validator refuses a count outside `[0, store_steps]`. The adapter passes
+  `learner_config` has `label_mode` and refuses it otherwise. The
+  validator requires each count to be 0 or `store_steps` (an episode keeps
+  every move, each taken from outside the goal radius, or none) and
+  `store_stored` to equal `store_labelled > 0`. The adapter passes
   it through `Adapter.per_update_fields` and `store_values()`, which
   `run_protocol` reads after each store-allowed episode; `run_k10pass`
   refuses such an adapter. Learner lines gain `labelled`, and `found`
@@ -1943,9 +1944,19 @@ token, and the config records it as `learner_config.label_mode`:
   - 32473471: `test_b25_label_modes.py` on c69f4b6 (rebased, after_find
     through the shared function): 69 passed, 0 skipped, the golden test
     included.
-  - On c69f4b6, still queued at handback: the fast suite (32474895), the
-    Agent-HaSH goldens, test_continue and the slow adapter and meta tests
-    on an A100 (32474896), and the smoke again (32474897).
+  - On c69f4b6 (round 2): the fast suite (32474895) 1674 tests, 0
+    failures, 8 skipped; the Agent-HaSH goldens and test_continue (61) and
+    the slow adapter, meta, protocol and B25 tests (29) on an A100
+    (32474896), 0 failures; the smoke again (32474897), the same numbers
+    as below.
+  - Round 3 (the round 2 review's gaps). New tests compare after_find's
+    buffered labels with the oracle's label on each step's own
+    observation (the find episode and later episodes that did not reach
+    the goal), cover evaluation one episode at a time (`--unbatched`),
+    and check the learner state and the method's random generators over
+    masked episodes in a later arena for ER, ER reservoir, DER++ and CLEAR.
+    Job 32564783 (node3807, a node-local /tmp copy of 60e7751) runs the B25
+    tests and five mutants (M06, M11, M15 and two of the validator).
   - Smoke (job 32472396, A100, first round's code): ER with ξ (grid point
     14, B_er_bufinf_rb4) on tuning set p9001, 10 arenas x 20, from a copy
     of T2-iw-pre-xi-s42's navigate_final.pt in a scratch store, all three
