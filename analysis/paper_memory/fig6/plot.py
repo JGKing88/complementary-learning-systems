@@ -172,14 +172,24 @@ def _lines(ax, rows: pd.DataFrame, x: str, y: str = "success", ms: float = 3.0) 
 
 
 def main_legend_handles(rows: pd.DataFrame) -> list:
-    """One handle per model and arm of the main panels, in a fixed order."""
-    out, seen = [], set()
+    """One handle per model and arm of the main panels, in a fixed order.
+    The oracle-label mode, shared by the in-weights rows, is one note line
+    at the end rather than part of each entry (the after-find mode, once it
+    has runs, stays in its entries' names)."""
+    out, seen, modes = [], set(), set()
     for r in rows.to_dict("records"):
         if r["key"] in seen:
             continue
         seen.add(r["key"])
+        label = r["label"]
+        mode = r.get("labels") or ""
+        if mode == LABEL_TEXT[FIRST_EPISODE] and label.endswith(f", {mode}"):
+            label = label[:-len(f", {mode}")]
+            modes.add(mode)
         out.append(Line2D([], [], color=r["color"], ls=_linestyle(r["arm"]), lw=1.0,
-                          label=r["label"], **_marker_kw(r, 3.0)))
+                          label=label, **_marker_kw(r, 3.0)))
+    if modes:
+        out.append(Line2D([], [], ls="none", label="in-weights: labels from the first episode"))
     return out
 
 
@@ -221,7 +231,7 @@ def draw_d(ax, p: Panel) -> None:
 
 
 def tick_handle() -> Line2D:
-    return Line2D([], [], color=INK, label="tick: training N (or the curriculum's, if lower)",
+    return Line2D([], [], color=INK, label="tick: training N (the curriculum's, if lower)",
                   **TICK_KW)
 
 
@@ -353,8 +363,8 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
 def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> list[Path]:
     """Panels A to F on a 2 x 3 grid with the main models' legend below."""
     apply_style()
-    fig = plt.figure(figsize=(7.2, 5.6))
-    gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.42], hspace=0.62, wspace=0.55)
+    fig = plt.figure(figsize=(7.2, 6.0))
+    gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.62], hspace=0.62, wspace=0.55)
     ge = gs[1, 1].subgridspec(1, 2, width_ratios=[2.2, 1.0], wspace=0.45)
     axes = {"A": fig.add_subplot(gs[0, 0]), "B": fig.add_subplot(gs[0, 1]),
             "C": fig.add_subplot(gs[0, 2]), "D": fig.add_subplot(gs[1, 0]),
@@ -375,7 +385,7 @@ def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> l
     lax = fig.add_subplot(gl[0, 0])
     lax.set_axis_off()
     if main:
-        lax.legend(handles=main, loc="upper left", ncol=2, handlelength=2.2,
+        lax.legend(handles=main, loc="upper left", ncol=1, handlelength=2.2,
                    columnspacing=1.0, labelspacing=0.3, title="Panels C to F",
                    title_fontsize=FONT_PT - 1, borderaxespad=0)
     bax = fig.add_subplot(gl[0, 1])
