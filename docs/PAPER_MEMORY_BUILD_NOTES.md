@@ -2154,7 +2154,7 @@ its hold and §0.4 are unchanged.
 
 Proposed §0.4 row:
 
-| 12-10 | **Proposed for Jack's T3 decision (B17 round 5).** T3's meta-trainings, without and with ξ, add a penalty on recurrent weight growth to the outer objective: 10 relu(sigma - 1.25)^2, with sigma the largest singular value of the start's W_hh, plus the same on each row's adapted W_hh at the lifetime's end (the mean over all 16 rows, a row set aside counted at its last finite weights). Both are first order and added to the W_hh gradient before the clip (`--meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25`). The outer Adam stays at 3e-4 and the inner learner stays R_none, with the after-find labels (12-10) | without it a fresh start diverges at either outer lr: at 2 arenas the run fails at u22 (3e-4) or u64 (1e-4), and at 10 arenas lr 1e-4 loses 211 of 320 rows in 20 updates; with it, 2 rows set aside in 65 updates at 2 arenas, and at 10 arenas none over u131 to u174 of a 200-update run, though its outer loss was flat at about 1.78 from u21; with the end penalty alone the start's sigma reached 1.92 by u26 at 10 arenas; both clips already bind, and they do not bound Adam's step. Measured with labels on every new-arena trial; B17 round 6 checks it under the after-find mask | none for running work; three flags in the held tranche |
+| 12-10 | **Proposed for Jack's T3 decision (B17 round 5).** T3's meta-trainings, without and with ξ, add a penalty on recurrent weight growth to the outer objective: 10 relu(sigma - 1.25)^2, with sigma the largest singular value of the start's W_hh, plus the same on each row's adapted W_hh at the lifetime's end (the mean over all 16 rows, a row set aside counted at its last finite weights). Both are first order and added to the W_hh gradient before the clip (`--meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25`). The outer Adam stays at 3e-4 and the inner learner stays R_none, with the after-find labels (12-10) | without it a fresh start diverges at either outer lr: at 2 arenas the run fails at u22 (3e-4) or u64 (1e-4), and at 10 arenas lr 1e-4 loses 211 of 320 rows in 20 updates; with it, 2 rows set aside in 65 updates at 2 arenas, and at 10 arenas none over u131 to u200 of a 200-update run, though its outer loss was flat at 1.77 to 1.83 from u21; with the end penalty alone the start's sigma reached 1.92 by u26 at 10 arenas; both clips already bind, and they do not bound Adam's step. Measured with labels on every new-arena trial; B17 round 6 checks it under the after-find mask | none for running work; three flags in the held tranche |
 
 **B17 round 5: for Jack.** Items 1 to 11 above still stand. Round 5
 answers item 7 with the penalty, and the recipe above is item 12.
@@ -2166,6 +2166,101 @@ answers item 7 with the penalty, and the recipe above is item 12.
     32M; the flat loss is a reason to doubt that it will. Round 6 added
     the u200 numbers above and checks the recipe under the after-find
     mask.
+
+**B17 round 6** (branch `pm-B17-r6`, cut from `worktree-pm-wave1`
+1b52658: de485d1, a local merge of B25's `pm-B25-labels-r2` 79d031d as
+bbe6f53, then 5e43e0b). Round 6 fixes what the round 5 review found and
+puts B25's after-find mask into the inner loop.
+
+The review's items.
+
+- S1. In an update whose rows were all set aside, `_step_start` gave every
+  adapted weight other than W_hh a zero gradient. torch's Adam steps a
+  parameter with a zero gradient on its stored momentum, so those weights
+  still moved. Now they get no gradient (None), Adam skips them, and only
+  W_hh steps, on the penalty's gradient. The test that covers it now runs
+  torch's Adam after a normal update, so the moments are not zero, and
+  checks that the other weights and their moments do not change. It used
+  plain SGD before, which hid the momentum step. The round 5 notes above
+  are corrected.
+- P10, the mutant that survived: adding the penalty's gradient after the
+  outer clip. A new test sets the clip at a tenth of the full gradient's
+  norm and checks that the logged norm includes the penalty and that every
+  tensor's step is the clipped sum.
+- N2. A fork of a penalised meta-training with `--meta_inner_config ""`
+  inherited the parent's penalty flags and was refused for flags the user
+  never typed. train_navigate now resets `META_ONLY_FIELDS` (the penalty's
+  three, `meta_per_weight_lr` and `meta_label_mode`) to their defaults on
+  such a fork unless the command line names them, as it does for the
+  `--sup_*` fields. A slow test forks the e2e test's penalised run.
+- N3. `problems()` refuses `meta_whh_sigma_max` other than 0 with both
+  coefficients 0.
+- N1. `read()`'s docstring says it keeps a record past the run's final
+  update.
+- The long run's u200 numbers are in round 5's table above.
+
+The after-find mask. `--meta_label_mode after_find` (TrainConfig
+`meta_label_mode`, default `oracle`, registered in
+`store.ADDED_CONFIG_FIELDS` and pinned in test_store.py, so every config
+planned before hashes as before) applies plan §7 decision 3 as changed on
+12-10 to the inner loop. `run_lifetime` keeps `found[j]`, per row, beside
+`fired[j]`. On each new-arena trial it computes `reached` (the row's
+`goal_reached` on an alive step) and calls
+`label_modes.after_find_mask(mask, reached, found[j])`; the inner step
+reads the kept mask, and `found[j]` becomes `found_after`. A row whose
+mask is zeroed has no labelled step and takes no step, so its Adam step
+count does not move. Pass trials take no step and are not masked.
+
+The outer loss keeps the oracle's labels. Three reasons. The 12-10 row
+names only the inner loop. The outer step meta-trains the start across
+arenas, the role T2's pretraining plays for the in-weights agents, and
+that pretraining trains on every label. And under the mask a row that
+finds no goal gives the inner loop nothing, so masking the outer loss
+too would leave such a row with no signal at all, while from a fresh
+start most rows find few goals. If Jack wants the outer loss masked too,
+it is one change in `outer_gradient` (read the kept masks there).
+
+Records keep the inner masks (`inner_masks`), and gate G1's replay and
+`row_batches` read them (`inner_trials`), so G1 still compares the inner
+loop with B11's learner on the batches it stepped on. Under after_find the
+first and last inner losses are at each row's first and last active
+slots, over the rows that stepped; a row's first active slot is its first
+find's trial, still at the start, so the first inner loss is still the
+start's loss on a new arena. Each update logs `arenas_found_surv`, the
+mean share of a lifetime's arenas whose goal a row found in a new-arena
+trial (rows set aside left out). train_navigate refuses
+`--meta_label_mode` without `--meta_inner_config`, and a naive meta test
+must name its parent's mode: `meta-naive-af` for an after_find parent,
+`meta-naive` for an oracle one (`driver_args_for`, from B25's
+`contract.split_label_mode`).
+
+**B17 round 6: tests.** `tests/test_b17_meta.py` gains the S1 and P10
+tests above, an N3 case, a slow fork test (N2), and a section on the
+after_find labels: `_reached`; the oracle default, where the inner masks
+equal the oracle's; a 2-arena lifetime with scripted arrivals, where each
+row steps only from its own first arrival in each arena, the outer loss
+reads the oracle's masks, G1's replay of the kept masks matches B11's
+learner, and the first and last inner losses and `arenas_found_surv` are
+as described; the flag, its refusal and the hash; a naive meta test's
+mode against its parent's, all four pairs; and a slow e2e after_find
+training. Jobs from the `scripts/snapshot_code.sh` snapshot
+`pm-build-B17r6-5e43e0b`, with PM_ROOT and CLS_RUNS on scratch: the fast
+suite (job 32519825), B17's slow tests (job 32519827), and the goldens
+and test_continue on an A100 node (job 32519837). They were queued when
+round 6 handed back; their logs are in
+`/orcd/scratch/orcd/003/jackking/b17r5/logs/`.
+
+**B17 round 6: the recipe under the mask.** both10t125 at 10 arenas with
+`--meta_label_mode after_find`, 30 updates from a fresh start, seed 42,
+one run on an A100 (job 32519816, snapshot `pm-build-B17r6-5e43e0b`,
+list `b17r5/jobs/af10.txt`, records in
+`b17r5/runs/w6/af10_lr3e-4_both10t125/meta.jsonl`). It was queued when
+round 6 handed back. `b17r5/tools/compare.py
+runs/w1/a10_lr3e-4_both10t125/meta.jsonl
+runs/w6/af10_lr3e-4_both10t125/meta.jsonl 30` gives, update by update
+and over u1-10, u11-20 and u21-30, rows set aside, the start's sigma,
+the end sigma (mean and largest), the outer loss, the first inner loss,
+inner steps and arenas found, against round 5's run.
 
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
