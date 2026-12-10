@@ -134,8 +134,8 @@ lists the ``pm-`` names it left alone, and why.
    file quota, falls below 50,000 and again below 10,000. A pass whose
    writes the file system refuses for room (EDQUOT, ENOSPC) alerts on
    stderr and in events.log, files that exist already, and the job's
-   successor then logs under SCRATCH_LOGS, so Slurm can open its log on a
-   full pool. A successor that finds no room for its lock waits for room
+   successor then logs on scratch or home, whichever takes a new file, so
+   Slurm can open its log on a full pool. A successor that finds no room for its lock waits for room
    until its own successor is due, then hands on. B20's nightly results
    copy (``results_sync.latest_status()``, through the hook
    ``results_sync_status``) is an alert when it is not in order or its
@@ -162,6 +162,7 @@ import re
 import signal
 import socket
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -311,9 +312,12 @@ POOL_HEADROOM_ALERTS = (50_000, 10_000)
 # A write refused with one of these errnos found no room: EDQUOT (a quota,
 # such as the pool's file limit) or ENOSPC (a full device). A pass that hits
 # one alerts without a new file (``alert``), and the watchdog's successor then
-# logs under SCRATCH_LOGS, a file system with its own quota.
+# logs in the first of SCRATCH_LOGS and HOME_LOGS that takes a new file
+# (``successor_log_dir``). Each file system has its own quota, and scratch's
+# was full too on 2026-12-10 at 14:56 UTC.
 NO_ROOM_ERRNOS = (errno.EDQUOT, errno.ENOSPC)
 SCRATCH_LOGS = Path("/orcd/scratch/orcd/003/jackking/cls_runs/logs")
+HOME_LOGS = Path.home() / "pm_watchdog_logs"
 # B20's nightly copy of the store's small files (pm results-sync): a pass
 # reports it when ``results_sync.latest_status()`` says it is not in order,
 # or when its last push went through more than RESULTS_SYNC_MAX_AGE_S ago.
@@ -2342,8 +2346,8 @@ class Watchdog:
         where = sorted({str(e.filename) for e in self.no_room if e.filename})
         return alert(f"a watchdog pass hit {no_room_text(first)}",
                      "this alert went to the job's log (stderr) and events.log only; a "
-                     "watchdog job that saw it gives its successor a log under "
-                     f"{SCRATCH_LOGS}, and a person frees files on the pool",
+                     f"watchdog job that saw it gives its successor a log in {SCRATCH_LOGS} "
+                     f"or {HOME_LOGS}, and a person frees files on the pool",
                      dry_run=self.dry_run, refused=where[:20])
 
     def _rates(self) -> dict[str, float]:
@@ -2798,15 +2802,39 @@ def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
     return job
 
 
+def has_room(d: Path) -> bool:
+    """Whether a new file can be made in ``d`` now (``d`` made if missing):
+    a probe file created with O_EXCL, then removed."""
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".pm_watchdog_probe.", dir=d)
+    except OSError:
+        return False
+    os.close(fd)
+    with contextlib.suppress(OSError):
+        os.unlink(probe)
+    return True
+
+
 def successor_log_dir(no_room_seen: bool, headroom: int | None) -> Path | None:
-    """Where the watchdog's successor logs: SCRATCH_LOGS when a pass of
-    this job hit a write refused for room, or the pool's last headroom
-    reading is under the lowest floor of POOL_HEADROOM_ALERTS; else None
-    (the logs directory of CLS_RUNS). Slurm opens the log as the job
-    starts, and a job whose log it cannot create FAILS at once (job
-    32512245 on 2026-12-10)."""
+    """Where the watchdog's successor logs. None (the logs directory of
+    CLS_RUNS) unless a pass of this job hit a write refused for room or the
+    pool's last headroom reading is under the lowest floor of
+    POOL_HEADROOM_ALERTS; then the first of SCRATCH_LOGS and HOME_LOGS that
+    takes a new file now (``has_room``). When neither does, an ``alert``,
+    and None. Slurm opens the log as the job starts, and a job whose log it
+    cannot create FAILS at once (job 32512245 on 2026-12-10)."""
     low = headroom is not None and headroom < min(POOL_HEADROOM_ALERTS)
-    return SCRATCH_LOGS if no_room_seen or low else None
+    if not (no_room_seen or low):
+        return None
+    for d in (SCRATCH_LOGS, HOME_LOGS):
+        if has_room(d):
+            return d
+    alert(f"no file system has room for the watchdog successor's log: neither {SCRATCH_LOGS} "
+          f"nor {HOME_LOGS} takes a new file", "the successor logs in CLS_RUNS's logs "
+          "directory and FAILS at its start if the pool is still full; a person frees files "
+          "and submits a watchdog (scripts/pm watchdog --submit)")
+    return None
 
 
 def run_pass(w: Watchdog) -> Watchdog:
@@ -2849,10 +2877,10 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
 
     A full pool (B8 round 7) does not end the chain. A pass that hits a
     write refused for room alerts (``run_pass``), and the successor's log
-    goes where ``successor_log_dir`` says, under SCRATCH_LOGS after such a
+    goes where ``successor_log_dir`` says: scratch or home after such a
     pass. A lock the pool has no room for is tried until SUCCESSOR_MARGIN_S
-    before the job's limit; then the job submits its successor, logging
-    under SCRATCH_LOGS, and exits with no pass. A successor that cannot be
+    before the job's limit; then the job submits its successor, logging on
+    scratch or home, and exits with no pass. A successor that cannot be
     submitted is an ``alert``."""
     stop: list[int] = []
 
@@ -2882,11 +2910,12 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     except LockNoRoom as exc:
         # No pass ran. The pool had no room for the lock file, so no watchdog
         # holds it: the chain goes on through a successor that tries again.
-        job = successor(SCRATCH_LOGS) if chains else None
+        log_dir = successor_log_dir(True, None) if chains else None
+        job = successor(log_dir) if chains else None
         alert(f"the watchdog's job gave up on its lock: {exc}", "it exits with no pass; " + (
-            f"its successor, job {job}, logs under {SCRATCH_LOGS} and tries again" if job else
-            "a person submits a watchdog (scripts/pm watchdog --submit) once the pool has "
-            "room"))
+            f"its successor, job {job}, logs in {log_dir or launcher.cls_paths.logs_dir()} and "
+            "tries again" if job else "a person submits a watchdog (scripts/pm watchdog "
+            "--submit) once the pool has room"))
         raise
     except launcher.LaunchError as exc:
         # This job ends with no pass and no successor: the chain stops here.
