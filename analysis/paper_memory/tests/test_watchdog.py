@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import getpass
 import json
 import os
@@ -21,7 +22,9 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+import types
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -194,6 +197,68 @@ def wslurm(monkeypatch):
     monkeypatch.delenv("SLURM_JOB_END_TIME", raising=False)
     fake.snapshots = []
     return fake
+
+
+# Read at import, before the autouse fixture below replaces them for a test.
+_POOL_FILES_USED = watchdog.pool_files_used
+_RESULTS_SYNC_STATUS = watchdog.results_sync_status
+
+
+@pytest.fixture(autouse=True)
+def _pool_with_room(monkeypatch, tmp_path):
+    """Every pass reads the store's file system (statvfs) and B20's results
+    copy. A test sees a pool with all its files free and no results_sync
+    module unless it says otherwise, so the real pool's count never alerts
+    in a test, and the successor's scratch log directory lies in tmp_path."""
+    monkeypatch.setattr(watchdog, "pool_files_used", lambda path: 0)
+    monkeypatch.setattr(watchdog, "results_sync_status", lambda: None)
+    monkeypatch.setattr(watchdog, "SCRATCH_LOGS", tmp_path / "scratch" / "logs")
+
+
+_FULL: dict = {"roots": None, "added": False}
+_FULL_BUSY = threading.local()
+
+
+def _full_hook(event: str, args: tuple) -> None:
+    """An audit hook: while ``_FULL["roots"]`` is set, a new file or
+    directory under one of them fails with EDQUOT as it is opened or made;
+    a file or directory that exists already is written as usual."""
+    roots = _FULL["roots"]
+    if roots is None or getattr(_FULL_BUSY, "on", False) or event not in ("open", "os.mkdir"):
+        return
+    _FULL_BUSY.on = True
+    try:
+        path = args[0]
+        if event == "open" and not (isinstance(args[2], int) and args[2] & os.O_CREAT):
+            return
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            return
+        p = os.path.realpath(os.fsdecode(path))
+        if os.path.lexists(p) or not any(p == r or p.startswith(r + os.sep) for r in roots):
+            return
+    finally:
+        _FULL_BUSY.on = False
+    raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), os.fsdecode(path))
+
+
+@pytest.fixture
+def full_pool():
+    """``fill()`` puts the pool at its file quota, as on 2026-12-10: from
+    then on a new file or directory under PM_ROOT or CLS_RUNS fails with
+    EDQUOT, and a write to one that exists goes through. ``fill(False)``
+    frees it; the fixture frees it at teardown, whatever the test did."""
+    if not _FULL["added"]:
+        sys.addaudithook(_full_hook)
+        _FULL["added"] = True
+
+    def fill(on: bool = True) -> None:
+        _FULL["roots"] = ([os.path.realpath(paths.root()),
+                           os.path.realpath(cls_paths.RUNS_ROOT)] if on else None)
+
+    try:
+        yield fill
+    finally:
+        _FULL["roots"] = None
 
 
 def _wd(**kw) -> watchdog.Watchdog:
@@ -1301,6 +1366,19 @@ def test_never_started_reads_the_last_submit_whatever_follows_it(tmp_path, wslur
                                  live_link=False)
     assert d.action == "person" and "never started" in d.why
     launcher.chain_event(RID, "link_start", job="5001", link=1, batch=batch)
+    assert not watchdog.never_started(RID, "5001")
+    assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
+                                    live_link=False).action == "resubmit"
+
+
+def test_a_trainer_start_alone_starts_the_link(tmp_path, wslurm):
+    """B7 round 19 item 8, as never_started's docstrings say: a link whose
+    link_start line was torn but whose trainer_start is in the chain has
+    started, so its node failure is judged as a started link's."""
+    _chain(tmp_path)
+    launcher.chain_event(RID, "trainer_start", job="5001", link=1, mode="fresh",
+                         resume_at_start=launcher.resume_identity(RID))
+    wslurm.finish("5001", "NODE_FAIL")
     assert not watchdog.never_started(RID, "5001")
     assert watchdog.decide_link_end(RID, "5001", state="NODE_FAIL", cancelled=None,
                                     live_link=False).action == "resubmit"
@@ -3412,6 +3490,381 @@ def test_a_dry_run_submit_makes_no_snapshot(tmp_path, wslurm, monkeypatch, capsy
     # Without --dry-run the snapshot comes first.
     assert watchdog.main(["watchdog", "--submit"]) == 1
     assert len(made) == 1 and not wslurm.sbatches()
+
+
+# ---------------------------------------------------------------------------
+# A full pool, the pool's file count and the results copy (B8 round 7)
+# ---------------------------------------------------------------------------
+
+_SCRATCH_LOGS = watchdog.SCRATCH_LOGS          # read at import, before the fixture
+
+
+def _store_files() -> set[str]:
+    """Every file and directory under PM_ROOT and CLS_RUNS."""
+    out: set[str] = set()
+    for root in (paths.root(), cls_paths.RUNS_ROOT):
+        for dirpath, dirs, files in os.walk(root):
+            out.update(os.path.join(dirpath, n) for n in dirs + files)
+    return out
+
+
+def _events_exist() -> None:
+    """status/events.log exists, as in the real store: one earlier event."""
+    _wd().event("note", reason="an earlier event", action="none")
+
+
+def _watchdog_job(wslurm, monkeypatch, job: str, end_in_s: float) -> None:
+    """This process is the watchdog's job ``job``, whose limit ends in
+    ``end_in_s`` seconds."""
+    wslurm.add(job, "pm-watchdog", "RUNNING", start=time.time() - 3600)
+    monkeypatch.setenv("SLURM_JOB_ID", job)
+    monkeypatch.setenv("SLURM_JOB_NAME", "pm-watchdog")
+    end = time.time() + end_in_s
+    monkeypatch.setattr(launcher, "job_end_time", lambda job=None: end)
+
+
+def test_a_pass_on_a_full_pool_alerts_with_no_new_file(tmp_path, wslurm, full_pool, capsys):
+    """2026-12-10: the pool at its file quota refuses the temporary files of
+    the state and status.json with EDQUOT. The pass alerts on stderr and in
+    events.log, which exists, names the quota, makes no new file and leaves
+    status.json and the state as the last pass wrote them. A stalled link
+    is not cancelled while its cancel cannot be recorded first. With no
+    events.log the alert goes to stderr only. Once the pool has room, the
+    next pass cancels the link, and `pm status` shows the alerts written
+    after its status.json."""
+    batch = _chain(tmp_path)
+    _pass()
+    _start_link(wslurm, "5001", batch, started_ago=watchdog.HEARTBEAT_STALE_S + 600)
+    _events_exist()
+    status = watchdog.status_path(watchdog.STATUS_JSON).read_bytes()
+    state = watchdog.status_path(watchdog.STATE_JSON).read_bytes()
+    before = _store_files()
+    capsys.readouterr()
+    full_pool()
+    w = watchdog.run_pass(_wd())
+    full_pool(False)
+    assert len(w.no_room) == 2 and {e.errno for e in w.no_room} == {errno.EDQUOT}
+    assert _store_files() == before
+    assert watchdog.status_path(watchdog.STATUS_JSON).read_bytes() == status
+    assert watchdog.status_path(watchdog.STATE_JSON).read_bytes() == state
+    assert not [a for a in wslurm.actions() if a[0] == "scancel"]
+    (al,) = _events("alert")
+    assert al["reason"].startswith("a watchdog pass hit EDQUOT (Disk quota exceeded) writing ")
+    assert ".watchdog_state.json." in al["reason"]
+    assert "the pool's per-user file limit, POOL_FILE_LIMIT, is 1,100,000 files" in al["reason"]
+    assert str(watchdog.SCRATCH_LOGS) in al["action"] and len(al["refused"]) == 2
+    assert capsys.readouterr().err.count("pm watchdog ALERT: a watchdog pass hit EDQUOT") == 1
+    # No events.log: stderr only, and still no new file.
+    os.remove(watchdog.status_path(watchdog.EVENTS_LOG))
+    before = _store_files()
+    full_pool()
+    w = watchdog.run_pass(_wd())
+    full_pool(False)
+    assert w.no_room and _store_files() == before
+    assert "pm watchdog ALERT: a watchdog pass hit EDQUOT" in capsys.readouterr().err
+    # Room again: the stalled link is cancelled.
+    _events_exist()
+    _pass()
+    assert ["scancel", "5001"] in wslurm.actions()
+    # pm status lists alerts written after its status.json.
+    p = watchdog.status_path(watchdog.STATUS_JSON)
+    st = json.loads(p.read_text())
+    store.atomic_write_json(p, dict(st, updated="2026-12-10T08:00:00+00:00"))
+    full_pool()
+    watchdog.run_pass(_wd())
+    full_pool(False)
+    capsys.readouterr()
+    assert watchdog.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "ALERTS AFTER THIS STATUS (1, from " in out and "a watchdog pass hit EDQUOT" in out
+
+
+def test_after_a_pass_on_a_full_pool_the_successor_logs_on_scratch(tmp_path, wslurm,
+                                                                   monkeypatch, full_pool):
+    """Job 32512245 FAILED at once: Slurm could not open its log on the full
+    pool, and the chain died. A job whose pass hit the quota gives its
+    successor a log under SCRATCH_LOGS (made if missing) with the pool
+    still full; a job whose passes had room keeps CLS_RUNS's logs."""
+    _chain(tmp_path)
+    _events_exist()
+    _watchdog_job(wslurm, monkeypatch, "777", 60.0)
+    assert watchdog.run_loop(every_s=0.0, out=_quiet) == 0
+    args, _script = wslurm.sbatches()[-1]
+    assert f"--output={cls_paths.logs_dir() / 'pm_%j.out'}" in args
+    assert not watchdog.SCRATCH_LOGS.exists()
+    wslurm.finish(str(wslurm.next))
+    real_pass = watchdog.run_pass
+
+    def pass_on_a_full_pool(w):
+        full_pool()                      # after the lock; full from here to the end
+        return real_pass(w)
+
+    monkeypatch.setattr(watchdog, "run_pass", pass_on_a_full_pool)
+    lines: list[str] = []
+    assert watchdog.run_loop(every_s=0.0, out=lines.append) == 0
+    args, _script = wslurm.sbatches()[-1]
+    assert f"--output={watchdog.SCRATCH_LOGS / 'pm_%j.out'}" in args
+    assert "--dependency=afterany:777" in args and watchdog.SCRATCH_LOGS.is_dir()
+    assert any(f"log {watchdog.SCRATCH_LOGS}/pm_{wslurm.next}.out" in ln for ln in lines)
+    assert len(_events("alert")) == 1
+
+
+def test_the_successor_logs_on_scratch_after_a_refused_write_or_under_10k_files():
+    """successor_log_dir: SCRATCH_LOGS after a write refused for room, or
+    with the last reading under the lowest alert floor; else CLS_RUNS's
+    logs. SCRATCH_LOGS is on the scratch file system, not the pool."""
+    s = watchdog.SCRATCH_LOGS
+    assert watchdog.successor_log_dir(False, None) is None
+    assert watchdog.successor_log_dir(False, 10_000) is None
+    assert watchdog.successor_log_dir(False, 9_999) == s
+    assert watchdog.successor_log_dir(True, 500_000) == s
+    assert str(_SCRATCH_LOGS).startswith("/orcd/scratch/")
+    assert not str(_SCRATCH_LOGS).startswith(str(cls_paths.DEFAULT_RUNS_ROOT))
+
+
+def test_a_job_with_no_room_for_its_lock_waits_then_hands_on(tmp_path, wslurm, monkeypatch,
+                                                             full_pool, capsys):
+    """A successor that starts on a full pool cannot create the lock file
+    its predecessor removed. It alerts once, tries every LOCK_RETRY_S until
+    SUCCESSOR_MARGIN_S before its limit, then submits its own successor,
+    logging under SCRATCH_LOGS, alerts that it gave up and exits with no
+    pass (LockNoRoom). When the pool frees during the wait, it takes the
+    lock and runs its passes."""
+    _chain(tmp_path)
+    _events_exist()
+    monkeypatch.setattr(watchdog, "LOCK_RETRY_S", 0.2)
+    _watchdog_job(wslurm, monkeypatch, "888", watchdog.SUCCESSOR_MARGIN_S + 1.0)
+    real_take = watchdog.take_watchdog_lock
+    tries: list[int] = []
+
+    def take():
+        tries.append(1)
+        return real_take()
+
+    monkeypatch.setattr(watchdog, "take_watchdog_lock", take)
+    full_pool()
+    capsys.readouterr()
+    with pytest.raises(watchdog.LockNoRoom, match="EDQUOT"):
+        watchdog.run_loop(every_s=0.0, out=_quiet)
+    assert len(tries) >= 3
+    args, _script = wslurm.sbatches()[-1]
+    job = str(wslurm.next)
+    assert f"--output={watchdog.SCRATCH_LOGS / 'pm_%j.out'}" in args
+    assert "--dependency=afterany:888" in args
+    first, gave_up = _events("alert")
+    assert "could not take its lock: cannot create" in first["reason"]
+    assert "EDQUOT" in first["reason"] and "gave up on its lock" in gave_up["reason"]
+    assert f"its successor, job {job}, logs under {watchdog.SCRATCH_LOGS}" in gave_up["action"]
+    assert not watchdog.status_path(watchdog.LOCK).exists()
+    assert not watchdog.status_path(watchdog.STATUS_JSON).exists()        # no pass ran
+    assert capsys.readouterr().err.count("pm watchdog ALERT") == 2
+    # The pool frees during the wait: the lock, then the pass.
+    wslurm.finish(job)
+    tries.clear()
+
+    def take_then_room():
+        tries.append(1)
+        if len(tries) == 3:
+            full_pool(False)
+        return real_take()
+
+    monkeypatch.setattr(watchdog, "take_watchdog_lock", take_then_room)
+    _watchdog_job(wslurm, monkeypatch, "889", watchdog.SUCCESSOR_MARGIN_S + 60.0)
+    assert watchdog.run_loop(every_s=0.0, max_cycles=1, out=_quiet) == 0
+    assert len(tries) == 3 and watchdog.status_path(watchdog.STATUS_JSON).exists()
+    assert len(_events("alert")) == 3 and not watchdog.status_path(watchdog.LOCK).exists()
+
+
+def test_a_successor_that_cannot_be_submitted_is_an_alert(tmp_path, wslurm, monkeypatch):
+    _chain(tmp_path)
+    _events_exist()
+    _watchdog_job(wslurm, monkeypatch, "777", 60.0)
+
+    def refuse(**kw):
+        raise launcher.LaunchError("sbatch refused: no partition")
+
+    monkeypatch.setattr(watchdog, "submit_watchdog", refuse)
+    lines: list[str] = []
+    assert watchdog.run_loop(every_s=0.0, out=lines.append) == 0
+    (al,) = _events("alert")
+    assert al["reason"] == ("the watchdog's job could not submit its successor: sbatch "
+                            "refused: no partition")
+    assert "the chain ends with this job" in al["action"]
+    assert any("NO SUCCESSOR" in ln for ln in lines)
+
+
+def test_the_pool_file_count_alerts_below_50k_and_again_below_10k(tmp_path, wslurm,
+                                                                  monkeypatch, capsys):
+    """Each pass reads the used file count of the store's file system into
+    status.json and alerts once when the headroom under POOL_FILE_LIMIT
+    falls below 50,000, once more below 10,000, and again once it was back
+    over a floor. A reading past both floors at once alerts once, naming
+    10,000, and counts as past both. Exactly 50,000 left is not below.
+    No reading, no alert."""
+    _chain(tmp_path)
+    limit = watchdog.POOL_FILE_LIMIT
+    readings = iter([limit - 50_000, limit - 49_000, limit - 45_000, limit - 9_000,
+                     limit - 8_000, limit - 30_000, limit - 9_500, limit - 60_000,
+                     limit - 5_000, limit - 30_000, None])
+    asked: list = []
+    monkeypatch.setattr(watchdog, "pool_files_used",
+                        lambda path: asked.append(path) or next(readings))
+    floors = []
+    for _ in range(9):
+        n = len(_events("alert"))
+        _pass()
+        floors.append([re.search(r"less than ([\d,]+) left", a["reason"]).group(1)
+                       for a in _events("alert")[n:]])
+    assert floors == [[], ["50,000"], [], ["10,000"], [], [], ["10,000"], [], ["10,000"]]
+    assert set(asked) == {watchdog.store_root()}
+    al = _events("alert")[-1]
+    assert al["reason"] == (f"the store's file system ({watchdog.store_root()}) has 1,095,000 "
+                            "files in use (df -i), 5,000 under the pool's per-user limit of "
+                            "1,100,000 (POOL_FILE_LIMIT): less than 10,000 left")
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["pool_files"] == {"path": watchdog.store_root(), "used": limit - 5_000,
+                                "limit": limit, "headroom": 5_000,
+                                "alerts_below": [50_000, 10_000]}
+    assert st["needs_person"][-1] == al and st["recent_person_reports"][-1] == al
+    capsys.readouterr()
+    assert watchdog.main(["status"]) == 0
+    assert "pool files: 1,095,000 in use, 5,000 under the limit of 1,100,000  LOW" in \
+        capsys.readouterr().out
+    for _ in range(2):
+        _pass()
+    st = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert st["pool_files"]["used"] is None and len(_events("alert")) == 4
+
+
+def test_no_room_reads_causes_and_append_existing_makes_no_file(tmp_path):
+    """no_room finds EDQUOT or ENOSPC in an exception or the ones it came
+    from; append_existing writes only to a file that exists."""
+    q = OSError(errno.EDQUOT, "Disk quota exceeded", "/pool/x")
+    try:
+        try:
+            raise q
+        except OSError as exc:
+            raise launcher.LaunchError("submit failed") from exc
+    except launcher.LaunchError as exc:
+        assert watchdog.no_room(exc) is q
+    assert watchdog.no_room(OSError(errno.ENOSPC, "No space left on device")).errno == \
+        errno.ENOSPC
+    assert watchdog.no_room(OSError(errno.EIO, "I/O")) is None and watchdog.no_room(None) is None
+    p = tmp_path / "events.log"
+    assert not watchdog.append_existing(p, "a\n") and not p.exists()
+    p.write_text("")
+    assert watchdog.append_existing(p, "a\n") and watchdog.append_existing(p, "b\n")
+    assert p.read_text() == "a\nb\n"
+
+
+def test_pool_files_used_reads_what_df_i_reads(tmp_path, monkeypatch):
+    """IUsed of df -i: statvfs's file count less its free files; None when
+    statvfs fails or the file system reports no file count."""
+    df = subprocess.run(["df", "-iP", str(tmp_path)], capture_output=True, text=True,
+                        check=True).stdout.splitlines()[1].split()
+    used = _POOL_FILES_USED(tmp_path)
+    assert isinstance(used, int) and abs(used - int(df[2])) <= max(1000, int(df[2]) // 100)
+    fake = types.SimpleNamespace(f_files=953_383_919, f_ffree=952_283_828)
+    monkeypatch.setattr(watchdog.os, "statvfs", lambda p: fake)
+    assert _POOL_FILES_USED("/x") == 1_100_091
+    fake.f_files = 0
+    assert _POOL_FILES_USED("/x") is None
+
+    def stale(p):
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    monkeypatch.setattr(watchdog.os, "statvfs", stale)
+    assert _POOL_FILES_USED("/x") is None
+
+
+@dataclass(frozen=True)
+class _Sync:
+    """B20 round 3's SyncStatus: the fields its docstring keeps for B8."""
+    record: str | None
+    outcome: str | None
+    ok: bool
+    pushed: bool
+    finished: datetime | None
+    error: str | None
+    last_pushed: datetime | None
+
+
+_REC = "/store/status/results_sync/sync_20261210T060102.000000Z_9.json"
+
+
+def _hours_ago(now: float, h: float) -> datetime:
+    return datetime.fromtimestamp(now, timezone.utc) - timedelta(hours=h)
+
+
+def test_the_results_sync_hook_reads_b20s_module_when_it_is_there(monkeypatch):
+    """results_sync_status: None while the tree has no results_sync module
+    (B20 has not landed), else that module's latest_status()."""
+    name = "analysis.paper_memory.results_sync"
+    monkeypatch.setitem(sys.modules, name, None)
+    assert _RESULTS_SYNC_STATUS() is None
+    st = _Sync(None, None, False, False, None, None, None)
+    stub = types.ModuleType(name)
+    stub.latest_status = lambda: st
+    monkeypatch.setitem(sys.modules, name, stub)
+    assert _RESULTS_SYNC_STATUS() is st
+
+    def broken(n):                       # the module is there, a module it needs is not
+        raise ModuleNotFoundError("No module named 'gitlib'", name="gitlib")
+
+    monkeypatch.setattr(watchdog.importlib, "import_module", broken)
+    with pytest.raises(ModuleNotFoundError, match="gitlib"):
+        _RESULTS_SYNC_STATUS()
+
+
+def test_results_sync_problems_and_their_keys():
+    """A sync not ok is reported once per record; a last push over 30 h
+    old, or none at all, once a day. B20 round 4's SyncStatus gives its own
+    reason, which the report uses."""
+    now = time.time()
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+    p = watchdog.results_sync_problem
+    assert p(None, now) is None
+    ago = _hours_ago(now, 2)
+    assert p(_Sync(_REC, "committed", True, True, ago, None, ago), now) is None
+    assert p(_Sync(_REC, "push refused", False, False, ago, "rejected", _hours_ago(now, 25)),
+             now) == ("sync_20261210T060102.000000Z_9.json|push refused|",
+                      f"the nightly results copy is not in order: the latest sync ({_REC}) "
+                      "ended push refused: rejected")
+    old = _hours_ago(now, 31)
+    key, why = p(_Sync(_REC, "unchanged", True, True, old, None, old), now)
+    assert key == f"sync_20261210T060102.000000Z_9.json|unchanged|{day}"
+    assert why == (f"the nightly results copy is not in order: the last push went through at "
+                   f"{old.isoformat()}, 31 h ago (RESULTS_SYNC_MAX_AGE_S is 30 h)")
+    assert p(_Sync(None, None, False, False, None, None, None), now) == (
+        f"none|None|{day}", "the nightly results copy is not in order: no sync has written "
+        "a record")
+    r4 = types.SimpleNamespace(record=None, outcome=None, ok=False, pushed=False, finished=None,
+                               error=None, last_pushed=None, reason="no push went through in "
+                               "the 31 h since the chain was started")
+    assert p(r4, now)[1] == ("the nightly results copy is not in order: no push went through "
+                             "in the 31 h since the chain was started")
+    started = types.SimpleNamespace(**dict(vars(r4), ok=True, reason=None))
+    assert p(started, now) is None
+
+
+def test_a_results_copy_not_in_order_is_an_alert_once_per_key(tmp_path, wslurm, monkeypatch):
+    _chain(tmp_path)
+    now = time.time()
+    ago = _hours_ago(now, 2)
+    sync = {"st": _Sync(_REC, "committed", True, True, ago, None, ago)}
+    monkeypatch.setattr(watchdog, "results_sync_status", lambda: sync["st"])
+    _pass()
+    assert not _events("alert")
+    sync["st"] = _Sync(_REC.replace("_9", "_10"), "git failed", False, False, ago,
+                       "fatal: bad object", ago)
+    for _ in range(2):
+        _pass()
+    (al,) = _events("alert")
+    assert al["reason"].endswith("ended git failed: fatal: bad object")
+    assert "scripts/pm results-sync --status" in al["action"]
+    sync["st"] = _Sync(_REC.replace("_9", "_11"), "failed", False, False, ago, "OSError", ago)
+    _pass()
+    assert len(_events("alert")) == 2
 
 
 def test_hostlists_and_failure_text():
