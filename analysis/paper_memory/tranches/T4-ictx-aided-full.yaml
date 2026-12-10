@@ -1,0 +1,39 @@
+# The in-context agent's aided arm at the main arm's other final cells (plan
+# §5 S4 "the aided arm in full"; plan §2.5's pre-registered rule puts the aided
+# arm in the in-context agent's place in Figure 6 if the main arm fails the
+# one-goal check, and the main arm's success at N = 1 is 0.11 to 0.19 against
+# the 0.9 the check needs). For each of the two aided trainings
+# (T4-ictx-gru512-xi-aided-s42 and -s43, width 512, with xi) at the final
+# checkpoint, protocol seeds 0 to 7, the same cells as T4-ictx-main-final:
+#   - 30 arenas at 100 and 200 per arena (32 runs);
+#   - 10 arenas at 10 and 50 per arena (32 runs);
+#   - the training structure out to 30 arenas, schedule k10pass (16 runs).
+# The 10-arena runs at 100 and 200 are in T4-ictx-aided-final.
+tranche: T4-ictx-aided-full
+profile: worker
+note: T4 in-context aided arm, the main arm's other final cells (30 arenas, 10 and 50 per arena, k10pass)
+runs:
+  - pretraining: T4-ictx-gru512-xi-aided-s42@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s42@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s42@final
+    schedules: [k10pass]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s43@final
+    schedules: [100, 200]
+    n_arenas: 30
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s43@final
+    schedules: [10, 50]
+    n_arenas: 10
+    protocol_seeds: "0-7"
+  - pretraining: T4-ictx-gru512-xi-aided-s43@final
+    schedules: [k10pass]
+    n_arenas: 30
+    protocol_seeds: "0-7"
