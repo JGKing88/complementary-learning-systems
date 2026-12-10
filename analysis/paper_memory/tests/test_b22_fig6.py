@@ -33,6 +33,7 @@ pytestmark = pytest.mark.usefixtures("repo_contract")
 E = 20
 AH_STEPS = 16_384_000            # not the plan's 16M, so steps come from the index
 FAIL_PATH, PASS_PATH, MISS_PATH = 4.0, 2.5, 50.0      # optimal length is 2.0
+SKEW_PATH = 40.0     # one success per passing run: its mean ratio > 1.5, its median 1.25
 
 # training id -> (env_steps, lifetime-gate arenas in its log, oldest first)
 TRAININGS = {
@@ -193,6 +194,8 @@ def _blockend(a: np.ndarray, path: float) -> dict[str, np.ndarray]:
             rec["steps"][k, j] = np.where(r, 10, 100)
             rec["optimal_len"][k, j] = 2.0
             rec["path_len"][k, j] = np.where(r, path, MISS_PATH)
+            if path == PASS_PATH and r[0]:
+                rec["path_len"][k, j, 0] = SKEW_PATH       # one long success
             rec["start_cell"][k, j] = [[1, 2]] * E
     rec["arena_ids"][:] = np.arange(K) + 100
     return rec
@@ -625,7 +628,10 @@ def test_one_goal_check_puts_the_aided_arm_in_the_main_panels(view):
     assert noxi["path_ratio"] == pytest.approx(FAIL_PATH / 2.0) and noxi["pass"] is False
     aided = ch["aided, xi-aided"]
     assert aided["success_n1"] == 0.9 and aided["pass"] is True
-    assert aided["path_ratio"] == pytest.approx(PASS_PATH / 2.0, abs=1e-12)
+    assert aided["path_ratio"] == pytest.approx(PASS_PATH / 2.0, abs=1e-12)  # the median
+    n_hit = round(0.9 * E)                       # 18 successes at the first arena
+    mean = ((n_hit - 1) * PASS_PATH + SKEW_PATH) / n_hit / 2.0
+    assert aided["path_ratio_mean"] == pytest.approx(mean, abs=1e-12) and mean > 1.5
     assert aided["source"].startswith("final 30-arena runs")
     assert (c.value, c.computed, c.overridden) == ("aided", "aided", False)
     assert data.ictx_arm(view, 512, "main").value == "main"

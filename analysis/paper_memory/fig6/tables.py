@@ -279,6 +279,8 @@ def one_goal_table(choice: Choice) -> tuple[pd.DataFrame, list[str]]:
                      "source": c["source"], "success_n1": c["success_n1"],
                      "success_n1_se": c["success_n1_se"], "path_ratio": c["path_ratio"],
                      "path_ratio_se": c["path_ratio_se"],
+                     "path_ratio_mean": c["path_ratio_mean"],
+                     "path_ratio_mean_se": c["path_ratio_mean_se"],
                      "path_ratio_median_pooled": c["path_ratio_median_pooled"],
                      "runs_with_success": c["runs_with_success"], "pass": c["pass"],
                      "per_schedule": "; ".join(
