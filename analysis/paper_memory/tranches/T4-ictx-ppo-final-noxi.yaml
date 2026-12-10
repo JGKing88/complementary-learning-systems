@@ -1,0 +1,69 @@
+# T4 PPO arm final trainings (runbook §4.4 step 4): each arm's selected
+# configuration from ppo_grid.tuning_plan over the store's scores, width 512,
+# seeds 42 and 43, to the cap, under ictx-ppo-train. Generated from
+# ppo_grid.runs(stage='final'); launcher flags removed; each run passed
+# ppo_grid.check_run.
+tranche: T4-ictx-ppo-final-noxi
+profile: train-ictx
+note: T4 PPO arm finals, noxi c06, seeds 42 and 43, to the cap
+runs:
+  - training: T4-ictx-gru512-ppo-noxi-s42
+    contract_kind: ictx-ppo-train
+    note: PPO final c06 noxi lr_center 0.0001 lr=0.0001 ent_coef=0.005 n_minibatches=16 epsilon=0.1 init_log_kappa=1.85
+    args: >-
+      --encoder_checkpoint
+      /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode
+      continuous --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty
+      0.05 --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --log_kappa_max 2.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining
+      --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20
+      --no-persistence_realized --env_generator --place_region rect:0,0,858,1716 --wall_seeds
+      0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1
+      --refresh_goal 1 --arena_stream
+      /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_42.jsonl.gz --memory_backend
+      none --no-input_hopfield_signal --no-input_goal_in_memory --input_sensory
+      --input_prev_reward --input_prev_action --input_prev_displacement --hidden_size 512
+      --num_rnn_layers 3 --rnn_cell gru --batch_envs 8 --steps_per_rollout 200 --num_worlds 1
+      --envs_per_world 20 --env_repeats 1 --schedule lifetime:20000,envs=10,k=10
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200
+      --lifetime_gate_start 2 --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M
+      --stop_at_last_step_target --ckpt_every 0 --gamma 0.99 --gae_lambda 0.95 --target_kl 0.1
+      --ppo_epochs 10 --ppo_clip_coef 0.15 --vf_coef 0.5 --adv_norm_real_steps
+      --epsilon_anneal_updates 50 --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0 --no-eval_deterministic --seed 42
+      --print_every 1 --no-input_encoded_state --lr 0.0001 --move_ent_coef 0.005 --n_minibatches
+      16 --epsilon_explore 0.1 --init_log_kappa 1.85
+  - training: T4-ictx-gru512-ppo-noxi-s43
+    contract_kind: ictx-ppo-train
+    note: PPO final c06 noxi lr_center 0.0001 lr=0.0001 ent_coef=0.005 n_minibatches=16 epsilon=0.1 init_log_kappa=1.85
+    args: >-
+      --encoder_checkpoint
+      /orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/E4_r7.5_t0.64_n1024/encoder_final.pt
+      --encoder_gain 100 --fwhm_ratio 0.25 --lambdas 11 12 13 --Np 400 --static-vectorhash
+      --size 20 --observation_size 60 --distal_amp 1.0 --wall_resolution 4 --movement_mode
+      continuous --hopfield_mode continuous --goal_reward 2.0 --goal_radius 1.0 --time_penalty
+      0.05 --no-continuous_normalize --max_action_norm 1.0 --min_action_norm 0.5
+      --no-reset_state_on_teleport --init_log_std -1.8 --no-freeze_log_std --no-action_squash
+      --state_dependent_std --action_polar --log_kappa_max 2.5 --init_speed_mu 0.5
+      --init_speed_nu 3.0 --novelty_reward 0.3 --no-novelty_anneal --novelty_scale_remaining
+      --novelty_scale_cap 10 --revisit_penalty 0 --wall_penalty 0.1 --persistence_bonus 0.20
+      --no-persistence_realized --env_generator --place_region rect:0,0,858,1716 --wall_seeds
+      0,10000000 --place_margin 80 --goal_val_frac 0.2 --refresh_place 1 --refresh_wall 1
+      --refresh_goal 1 --arena_stream
+      /orcd/pool/003/jackking/cls_runs/paper_memory/streams/stream_43.jsonl.gz --memory_backend
+      none --no-input_hopfield_signal --no-input_goal_in_memory --input_sensory
+      --input_prev_reward --input_prev_action --input_prev_displacement --hidden_size 512
+      --num_rnn_layers 3 --rnn_cell gru --batch_envs 8 --steps_per_rollout 200 --num_worlds 1
+      --envs_per_world 20 --env_repeats 1 --schedule lifetime:20000,envs=10,k=10
+      --lifetime_order stream --lifetime_gate 0.9 --lifetime_gate_window 200
+      --lifetime_gate_start 2 --ckpt_step_targets 1M 2M 4M 8M 16M 32M 64M 128M 160M
+      --stop_at_last_step_target --ckpt_every 0 --gamma 0.99 --gae_lambda 0.95 --target_kl 0.1
+      --ppo_epochs 10 --ppo_clip_coef 0.15 --vf_coef 0.5 --adv_norm_real_steps
+      --epsilon_anneal_updates 50 --eval_every 25 --eval_scope navexpl --eval_max_steps 200
+      --num_val_envs 6 --n_val_trials 16 --val_distractors 0 --no-eval_deterministic --seed 43
+      --print_every 1 --no-input_encoded_state --lr 0.0001 --move_ent_coef 0.005 --n_minibatches
+      16 --epsilon_explore 0.1 --init_log_kappa 1.85
