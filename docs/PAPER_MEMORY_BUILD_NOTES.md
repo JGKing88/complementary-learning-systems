@@ -6409,6 +6409,132 @@ excluded), from snapshots, with PM_ROOT and CLS_RUNS on scratch:
   32471450 printed the layering test's full output: none of its hits names
   a file under `analysis/paper_memory/`.
 
+**Round 4 (`pm-B20-r4`, 12-10).** The delta review of round 3 found one
+must-fix: nothing could see a dead chain. The bullets above describe the
+result; this lists the choices.
+- The reviewer reproduced four cases that `--status` called ok (exit 0):
+  links 100 and 200 both pending, 100 deferring to 200 and 200 exiting as
+  a duplicate (no successor; records committed, duplicate); a link whose
+  submission failed (NO SUCCESSOR) and whose sync committed; a push 10
+  days old; a first link that never starts (no record at all). Each is now
+  not ok. The first no longer happens: a duplicate submits the successor
+  when no link is pending. The second is not ok at once (the record's
+  successor). The third is not ok 30 h after the last push. The fourth is
+  not ok 30 h after `--start`, whose record starts the clock.
+- The watchdog edit is small: one guarded call in `Watchdog.cycle()` and a
+  10-line `Watchdog._results_sync`, with the import inside the method, so
+  watchdog.py imports nothing new at module scope. The decision is in
+  `results_sync.alert()`. Before the chain is started the store has no
+  record and the watchdog says nothing; once it is started, an alert
+  comes once per problem, and once a day while the copy is stale.
+- The cheaper hole-1 fix is enough, with one addition. For two links
+  pending the same night, each of the four orders they can start in leaves
+  one successor (the orders test). Two chains' links begin at the same
+  06:00 UTC, though, so they often start in one scheduling cycle and both
+  read the queue before either submits. The lower-id link then submits,
+  and a duplicate that submitted at once would submit a second successor,
+  and two chains would start together again every night. So a duplicate
+  that finds no link pending reads the queue again 60 s later
+  (`DUPLICATE_RECHECK_S`, test
+  `test_two_links_that_start_together_leave_one_successor`): it submits
+  only if still no link is pending. The cost is 60 s of a 1-CPU job on a
+  night with two chains. One hole remains, as in round 3: if the higher-id
+  link starts first, the lower-id one starts while it runs and is not a
+  duplicate, and both sync. `update-ref` lets one move the branch; the
+  other finds the tree unchanged or fails, and a failed record, if it is
+  the latest, makes `--status` not ok until the next night's push. That
+  needs two chains, which needs a link submitted while squeue did not
+  answer, or by hand. No claim file.
+- `--start` writes a record (outcome `started`) into the store of the shell
+  it runs in. Started with PM_ROOT set to a scratch store, the real store
+  gets no start record, and a first link that never starts shows only on
+  scratch; the notes say to start with PM_ROOT unset.
+- The pool hit its file quota (about 1.1M files) at 08:14 UTC on 12-10. A
+  first sync of the real store writes one file per object (8,026 on
+  12-10); after the pack the repository holds 8 files (one pack, 5.4 MB,
+  job 32521339). Records add one file per link a night.
+- `SBATCH_` joins the dropped prefixes, and every link's sbatch, the
+  first included, runs with the process's `SBATCH_*` variables taken out
+  and put back after: sbatch reads them as options (`SBATCH_EXPORT=NONE`
+  would change what the job inherits).
+- `test_the_link_drops_the_store_variables_whatever_the_submitter_had`
+  pins `chain_command({})` to the three CHAIN_UNSET names, which catches
+  the reviewer's N13.
+
+**Round 4 mutants.** `smoke/pm_build/B20/tools/mutants_r4.py`, on node-local
+copies of the snapshot `cls_runs/code/pm-build-B20-09c6a4d`: 114 mutants, 114
+caught, 0 survived.
+- `rev` (job 32521337): the reviewer's round 3 set, 50 of 50 caught. R05
+  and M07 are the same mutation on round 4's text; N13 (the link keeps
+  PM_ROOT), which survived round 3 as equivalent, is caught by the
+  `chain_command({})` test.
+- `x` (job 32521183): this builder's round 3 set, 33 of 33 caught, with
+  X12 to X14, X16, X17 and X21 to X23 re-anchored. X35 (a duplicate
+  submits a successor) is round 4's behaviour now and is left out.
+- `y` (job 32521338): round 4's behaviours, 31 of 31 caught: staleness
+  (never stale, a 300 h limit, the start record not starting the clock,
+  no start record, the start record's successor not ok, the start record
+  counted as a sync, no-record as a problem after a start), the successor
+  (a lost one counted as in order, a duplicate's not read, a link's not
+  recorded, a link with none exiting 0), the duplicate (never submits,
+  submits while a link is pending, submits with the queue check, no
+  second read, a second read at once, no wait), `alert()` (silent before
+  any sync record, a stale copy reported once, a key that ignores the
+  record), the watchdog (Y14 and Y15 mutate watchdog.py: the pass does not
+  run the check; it reports at every pass), the pack (none, unreachable
+  objects left loose, a failed pack stopping the sync), the quota (git's
+  and the OSError's not named, a failed sync whose record fails escaping
+  as a bare OSError), and SBATCH_ (kept by the link, seen by sbatch, not
+  put back).
+
+**Round 4 jobs**, on pi_fiete or ou_bcs_low (account mit_general,
+node5900-c1 excluded), from snapshots, with PM_ROOT and CLS_RUNS on scratch
+until scratch refused writes, then in node-local tmp:
+- 32519828 (85bbec7): the B20 and watchdog files; one failure, the pack
+  test: `git repack -a -d` leaves an unreachable loose object loose.
+  7dab3d9 adds `--keep-unreachable`.
+- 32520072 (7dab3d9): the B20 and watchdog files, 317 passed, 1 skipped,
+  1 xfailed.
+- 32520810 (120f80f, the duplicate's second read added): 318 passed and
+  1 failed, the new start-together test, which counted two squeue calls;
+  `launcher.sbatch` reads the queue once more before it submits. 09c6a4d
+  counts it.
+- 32520360 (7dab3d9), a `--no-push` sync of a scratch copy of the store:
+  scratch was over its quota (12-10, from other work), so rsync copied
+  part of the store and both syncs failed on their first write. The error
+  read "pm results-sync: failed: OSError: [Errno 122] Disk quota exceeded:
+  '.../.paper_memory_results.git.node3807.2227563.init': the file system is
+  full or over its quota (the pool caps bytes and files); free space or
+  files there, then run pm results-sync again; its record could not be
+  written either: OSError: [Errno 122] Disk quota exceeded:
+  '.../paper_memory/status': the file system is full or over its quota
+  ...", and `--status` printed "status NOT OK: no sync record in ...; no
+  sync has pushed" with exit 1. The mutant jobs 32520811 to 32520813 and
+  32521182 and 32521184, and the sync 32521187, failed for the same reason
+  (scratch let a directory be made, then refused its files); the suite
+  32520815 was cancelled. The `jobs/*_r4.sbatch` scripts now work in
+  node-local tmp and remove it at exit.
+- 32521181 (09c6a4d): the B20 and watchdog files, 319 passed, 1 skipped,
+  1 xfailed.
+- 32521339 (09c6a4d): a `--no-push` sync of a copy of the real store in
+  node-local tmp (rsync with `tools/store_copy.filter`, the store only
+  read): 5,319 files, 2,676 runs. The first sync committed in 29.0 s and
+  packed 8,026 loose objects, which left the repository at 8 files
+  (5.4 MB): config, HEAD, two reflogs, the branch ref, and the pack's
+  .pack, .idx and .rev. The second found no change in 3.2 s. `--status`
+  printed "status NOT OK: no sync has pushed" and exited 1, as it should
+  for a store that never pushed. The job's exit trap could not remove the
+  copy, because rsync kept the store's read-only directory modes; job
+  32521502 removed it on node3807, and the trap now runs `chmod -R u+w`
+  first.
+- 32521185 (09c6a4d, the last code commit; the commits after it change
+  only these notes, which no test reads): the paper_memory CPU suite
+  (`-m "not slow"`) 1,786 passed, 7 skipped, 89 deselected, 1 xfailed,
+  exit 0, in 24 min; the B20 file 176 passed; the layering test 29 passed
+  and 4 failed, the four that fail on main. Job 32523218 printed the
+  layering test's full output: none of its hits names a file under
+  `analysis/paper_memory/`.
+
 ## Where code runs
 
 - Your shell commands run in the orchestrator's Slurm job (node3905, 2 CPUs,
