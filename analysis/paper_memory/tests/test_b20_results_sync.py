@@ -1257,9 +1257,13 @@ class FakeSlurm:
 
 @pytest.fixture
 def slurm(tmp_path, monkeypatch) -> FakeSlurm:
+    """The fake sbatch and squeue; a duplicate link's wait before its
+    second read of the queue is logged in ``pauses``, not slept."""
     fake = FakeSlurm(tmp_path)
     monkeypatch.setenv("PATH", fake.path)
     monkeypatch.setattr(launcher, "slurm_run", fake.run)
+    fake.pauses = []
+    monkeypatch.setattr(rs, "_pause", fake.pauses.append)
     return fake
 
 
@@ -1886,6 +1890,10 @@ def test_two_chains_leave_exactly_one_successor_in_every_order(slurm, snap, stor
     _as_link(monkeypatch, remote, job=j2)
     assert cli.main(["results-sync", "--chain"]) == 0
     assert len(slurm.calls("sbatch")) == 1
+    # Only the review's order has a duplicate that finds no link pending:
+    # it reads the queue a second time before it submits.
+    assert slurm.pauses == ([rs.DUPLICATE_RECHECK_S] if order == "lower first, higher while "
+                            "it runs" else [])
     assert tip(remote) is not None
     s = rs.latest_status()
     assert s.ok and s.successor == "submitted job 4242", s
@@ -2082,3 +2090,36 @@ def test_a_full_quota_is_named(store_tree, repo, pm_root, monkeypatch, tmp_path)
         rs.sync(push=False)
     assert "its record could not be written either" in str(e.value)
     assert str(e.value).count(rs.QUOTA_NOTE) == 2 and len(records(pm_root)) == n
+
+
+@pytest.mark.parametrize("lower_submits", [True, False])
+def test_two_links_that_start_together_leave_one_successor(slurm, snap, store_tree, remote,
+                                                           pm_root, monkeypatch, lower_submits):
+    """Links 100 and 200 of two chains begin in one scheduling cycle, and
+    200 reads the queue before 100 has submitted anything. 200 is the
+    duplicate and finds no link pending, so it reads the queue again
+    DUPLICATE_RECHECK_S (60 s) later. If 100's successor is pending by then,
+    200 submits nothing; if not (100 deferred or its submission failed),
+    200 submits it."""
+    both = _queue(("100", "RUNNING"), ("200", "RUNNING"))
+    slurm.queue.write_text(both)
+    waited = []
+
+    def pause(seconds):
+        waited.append(seconds)
+        if lower_submits:
+            slurm.queue.write_text(both + _queue(("4242", "PENDING")))
+
+    monkeypatch.setattr(rs, "_pause", pause)
+    _as_link(monkeypatch, remote, job="200")
+    assert cli.main(["results-sync", "--chain"]) == 0
+    assert rs.DUPLICATE_RECHECK_S == 60.0 and waited == [60.0]
+    assert len(slurm.calls("squeue")) == 2
+    assert len(slurm.calls("sbatch")) == (0 if lower_submits else 1)
+    assert tip(remote) is None
+    (rec,) = records(pm_root)
+    assert rec["outcome"] == "duplicate"
+    assert rec["successor"] == ({"ok": True, "job": "4242",
+                                 "text": "pending job 4242 continues the chain"}
+                                if lower_submits else
+                                {"ok": True, "job": "4242", "text": "submitted job 4242"})
