@@ -1844,6 +1844,257 @@ and checks that no `[navigate_u0]` line appears.
     success, or is it set aside and reported? T2's in-weights tests run
     the same learner and have the same gap.
 
+**B17 round 5** (branch `pm-B17-r5`: round 4's three commits rebased onto
+`worktree-pm-wave1` 2485656 with no conflicts, now 01bbbac, dcbf22d and
+fe31a9a, then bf3e4fe). Jack's levers for T3 without ξ were a penalty on
+recurrent weight growth, a lower outer lr and gradient clipping, outer
+levers first, with the inner learner kept equal to T2's (G1). Round 5
+adds the penalty behind three flags, default off, and measures it against
+the outer lr from a fresh start at 2 and 10 arenas. The inner learner is
+unchanged. The tranche, its hold and §0.4 are unchanged: the recipe below
+goes to Jack.
+
+Why the start diverges. R_none's Adam moves each weight by about its lr,
+1.25e-4, per step, whatever the gradient's size. For a near-rank-one
+gradient those moves add up to about 1.25e-4 x 1024 = 0.128 of W_hh's
+largest singular value per step. A fresh start has sigma 1.145. In the
+sweep below, the updates that set a row aside had a largest end sigma
+(a row set aside counted at its last finite weights) of 1.73 to 2.24,
+median 1.93, over 93 updates; in the other 521 updates its median was
+1.48. Around sigma 2 the ReLU state overflows within a 200-step trial. A
+row set aside gives the outer step no cloning gradient, so nothing in the
+outer objective pushed the start away from growth.
+
+Why clipping cannot bound either step. The outer clip at 1.0 already
+binds on most updates (raw norms up to 16 to 37; above 1.0 on 59 of 88
+updates of `a2_lr3e-4_end1` and 79 of 87 of `a2_lr3e-4_end10`), and the
+inner clip, the row's gradient at 1.0, binds on nearly every step (the
+surviving rows' mean inner norm is 4 to 124). Adam divides each weight's
+step by that weight's running gradient RMS, so a clip changes a step only
+through this gradient's size relative to recent ones. A tighter clip makes
+every gradient the same size, which Adam does not see, and the step per
+weight stays about lr. The inner clip is also part of R_none, so changing
+it changes the learner G1 compares.
+
+The penalty is `c * relu(sigma - sigma_max)^2`, with sigma the largest
+singular value of W_hh (`rnn.weight_hh_l0`), whose gradient is
+`2 c (sigma - sigma_max) u v^T` for the top singular vectors u, v. It can
+sit in two places:
+
+- at the start: `--meta_whh_start_coef`, on the meta-trained W_hh itself;
+- at each row's adapted weights at the lifetime's end:
+  `--meta_whh_end_coef`. At first order its gradient at the adapted
+  weights is applied to the start, as the outer cloning gradient is. The
+  update's end gradient is the mean over every row run, the rows set
+  aside included.
+
+Both share `--meta_whh_sigma_max`. The penalty's gradient is added to the
+mean cloning gradient on W_hh before the outer clip and the trainer's
+Adam. One SVD per lifetime of 8 rows costs 0.64 s on an A100 (job
+32240794), under 0.5% of an update.
+
+Diverged rows. At first order a row set aside has no cloning gradient,
+but it has weights: the end penalty reads it at its last finite W_hh (the
+weights it held when its state overflowed, or the weights before an inner
+step that was not finite). That is the only signal such a row can give,
+and it points along the direction that grew. If every row of an update is
+set aside, the outer step is the penalty's alone, and such an update still
+counts toward the 3-update stop: a run whose penalty steps bring no row
+back still fails.
+
+**B17 round 5: code.**
+
+- `hopfield_nav/config.py`: `meta_whh_end_coef`, `meta_whh_start_coef`
+  and `meta_whh_sigma_max`, all 0.0, registered in
+  `store.ADDED_CONFIG_FIELDS` at 0.0 and pinned in test_store.py's
+  `REGISTERED_ADDED_FIELDS` in the same commit, as B11's `ppo.adv_center`
+  was; a planned training's config hashes as before.
+- `hopfield_nav/train_navigate.py`: the three flags, and a refusal of a
+  nonzero one without `--meta_inner_config`.
+- `analysis/paper_memory/meta.py`: `top_singular` and `whh_penalty`; the
+  end penalty in `run_lifetime` (a row set aside in a trial keeps its last
+  finite W_hh in `RowsAgent.whh_last`; a row whose inner step is not
+  finite gets its weights from before that step back before it is set
+  aside); the penalty's gradient in `_step_start`; `problems()` refuses a
+  negative or non-finite value and the penalty with per-weight lrs. Every
+  update now logs the start's sigma, the mean and largest sigma at the
+  lifetime's end over all rows, and the penalty (`whh_sigma_start`,
+  `whh_sigma_end_mean`, `whh_sigma_end_max`, `whh_penalty` in meta.jsonl
+  and on the log line), with the penalty off too.
+
+**B17 round 5: tests.** `tests/test_b17_meta.py` gains a section on the
+penalty: the squared hinge and its gradient; off by default, with the
+update unchanged and sigma logged; the end and the start penalty's steps;
+a row set aside in a trial counted at its last finite weights; a row whose
+inner step is not finite counted at its weights before that step; every
+row set aside, where the step is the penalty's alone (and no step when
+sigma_max is above every sigma); the flags, their refusals and the hash.
+The slow e2e test trains with both penalties, checks the records, and
+continues bit for bit from a resume point. From a `scripts/snapshot_code.sh`
+snapshot of bf3e4fe, with PM_ROOT and CLS_RUNS on scratch: the fast suite
+1583 passed, 7 skipped, 1 xfailed (job 32324247); B17's slow tests 8
+passed (job 32324251); the goldens 33 and test_continue 28 passed on an
+A100 node (job 32242037); test_layering has its 4 known failures, none in
+train_navigate or paper_memory (job 32242089).
+
+**B17 round 5: the sweep.** Fresh starts, seed 42, T3's flags
+(`meta_jobs g2-args` for `T3-meta-pre-noxi-s42`, or `-xi-` for the ξ run)
+with `--lifetime_gate_start` 2 or 10, run outside the store from a
+git-archive snapshot of bf3e4fe, so their run.json name no commit. The
+records are in `/orcd/scratch/orcd/003/jackking/b17r5/runs/w1/<run>/meta.jsonl`
+(the ξ run in `runs/w2`). Run names give the outer lr and the penalty:
+`end<c>` is an end coefficient c, `start10` a start coefficient 10, both
+with sigma_max 1.5; `both10t125` is both coefficients at 10 with sigma_max
+1.25. The 2-arena runs ran 4 to an A100 (jobs 32241964 and 32241966, 100
+updates scheduled) and stopped at the jobs' 4 h limit; the 2-arena gate
+never opened, so their lifetimes stayed at 2 arenas, and they were not
+extended. The 10-arena runs ran 4 to an A100 (job 32241968). "Last 10" is
+each run's last 10 updates; losses are means over surviving rows.
+
+| run | updates | rows set aside (of 16 per update) | outer loss, u1-10 -> last 10 | first inner loss, u1-10 -> last 10 | sigma start, u1 -> last 10 (max) | sigma end, mean of last 10 / max of run |
+|---|---|---|---|---|---|---|
+| a2_lr3e-4_off | 22 | 55 in 6 updates, first u14; failed at u22 | 3.23 -> 1.91 | 7.65 -> 2.29 | 1.145 -> 1.590 (1.777) | 1.735 / 1.931 |
+| a2_lr1e-4_off | 64 | 99 in 19 updates, first u18; failed at u64 | 3.80 -> 2.03 | 8.93 -> 2.04 | 1.145 -> 1.719 (1.778) | 1.783 / 1.913 |
+| a2_lr3e-4_end1 | 88 | 4 in 3, first u11 | 3.23 -> 1.77 | 7.65 -> 3.02 | 1.145 -> 1.620 (1.648) | 1.529 / 1.819 |
+| a2_lr3e-4_end10 | 87 | 1 in 1, u13 | 3.23 -> 1.70 | 7.65 -> 3.36 | 1.145 -> 1.490 (1.561) | 1.383 / 1.817 |
+| a2_lr3e-4_end100 | 66 | 2 in 2, first u11 | 3.23 -> 1.81 | 7.65 -> 3.61 | 1.145 -> 1.410 (1.659) | 1.298 / 1.851 |
+| a2_lr1e-4_end10 | 63 | 2 in 2, first u18 | 3.80 -> 2.01 | 8.93 -> 5.70 | 1.145 -> 1.144 (1.146) | 1.239 / 1.811 |
+| a2_lr3e-4_start10 | 67 | 2 in 2, first u14 | 3.23 -> 1.82 | 7.65 -> 4.75 | 1.145 -> 1.455 (1.542) | 1.462 / 1.883 |
+| a2_lr3e-4_both10t125 | 65 | 2 in 2, first u13 | 3.18 -> 1.70 | 7.70 -> 3.30 | 1.145 -> 1.142 (1.314) | 1.173 / 1.775 |
+| x2_lr3e-4_both10t125 (ξ) | 60 | 0 | 1.77 -> 0.92 | 7.42 -> 4.70 | 1.148 -> 1.185 (1.253) | 1.210 / 1.543 |
+| a10_lr1e-4_off | 20 | 211 in 20, first u1 | 1.91 -> 1.92 | 9.52 -> 8.87 | 1.145 -> 1.146 (1.146) | 1.878 / 2.238 |
+| a10_lr1e-4_end10 | 20 | 70 in 13, first u1 | 2.00 -> 2.15 | 4.81 -> 5.73 | 1.145 -> 1.143 (1.145) | 1.392 / 2.058 |
+| a10_lr3e-4_end10 | 26 | 23 in 11, first u1 | 2.13 -> 1.93 | 6.49 -> 7.49 | 1.145 -> 1.716 (1.918) | 1.549 / 2.200 |
+| a10_lr3e-4_both10t125 (running) | 174 of 200 | 67 in 41, first u1; none in u131 to u174 | 2.17 -> 1.77 | 6.46 -> 5.02 | 1.145 -> 1.514 (1.693) | 1.806 / 2.410 |
+
+At 2 arenas without the penalty, both outer lrs diverge. At 3e-4 rows
+were set aside from u14, and the run failed at u22 after 3 updates with
+every row set aside. At 1e-4 they were set aside from u18, 58 of them in
+u61 to u64, and the run failed at u64 the same way. The lower lr delayed
+the divergence; it did not prevent it. Every penalised run set aside at
+most 4 rows in 63 to 88 updates, and its outer loss fell from 3.2 to 1.7
+to 1.8 (from 3.8 to 2.0 at lr 1e-4). With the end penalty alone the
+start's sigma drifted up to 1.4 to 1.6; with the start penalty in
+`both10t125` it stayed at 1.14. The ξ run, with `both10t125`'s penalty,
+set aside no row in 60 updates (job 32324287, 55 min on one A100); this
+round has no ξ run without the penalty.
+
+At 10 arenas the inner loop diverges from the fresh start itself: 3 of 16
+rows on u1, before any outer step, at every setting. Without the penalty
+at lr 1e-4, 5 to 16 rows of every update from u3 were set aside (211 of
+320 in u1 to u20), and the outer loss did not fall.
+
+The choice at u20 followed the coordinator's rule: rows set aside first,
+then the outer loss over u11 to u20, and the simpler end-only penalty if
+two runs were within noise. lr 1e-4 with end10 set aside 70 rows, lr 3e-4
+with end10 23 and with both10t125 25 (7 and 5 in u11 to u20). Over u11
+to u20, end10's outer loss had mean 2.10 (se 0.04) and slope -0.001 per
+update; both10t125 had 2.02 (se 0.05) and -0.019. The two lr 3e-4 runs
+were within noise on both counts, so the rule picked end10. But end10's
+start sigma kept rising, while both10t125's held:
+
+| update | 1 | 5 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 21 | 22 | 23 | 24 | 25 | 26 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| end10 sigma start | 1.15 | 1.14 | 1.19 | 1.27 | 1.34 | 1.43 | 1.51 | 1.58 | 1.67 | 1.70 | 1.73 | 1.76 | 1.80 | 1.85 | 1.92 |
+| both10t125 sigma start | 1.15 | 1.14 | 1.22 | 1.30 | 1.29 | 1.25 | 1.23 | 1.25 | 1.33 | 1.34 | 1.34 | 1.32 | 1.30 | 1.29 | 1.30 |
+
+The end penalty pushes along the adapted weights' top singular direction,
+not the start's, so it does not hold the start's sigma down. Each
+lifetime's first trial runs at the start, before any inner step. A start
+whose sigma keeps rising reaches the band where rows diverged (1.73 to
+2.24 above) and risks overflowing every row's first trial, which is how
+the fresh start failed at 2 arenas before round 5. Sigma alone does not
+decide it: in the long run below, rows survived lifetimes that ended at
+sigma up to 2.41. Both runs went on to u26 under a test agreed in advance:
+if end10's start sigma passed about 1.85, or it set aside more rows than
+both10t125, both10t125 goes on. At u26 end10's start sigma was 1.92 and
+still rising (it passed 1.85 at u25). It had set aside no row in u21 to
+u26, against 2 for both10t125, and the two outer losses were alike (u21
+to u26 means 1.85 and 1.81). So both10t125 went on to 200 updates.
+end10 stopped at u26 (its resume point at u25 is kept); lr 1e-4 off and
+lr 1e-4 end10 stopped at u20. Whether end10 would have diverged was not
+measured.
+
+**B17 round 5: the long run.** both10t125 at 10 arenas went on from its
+u60 resume point with `--schedule lifetime:200,envs=10,k=10,sup=1,beta=0`,
+one run per A100, in chained jobs 32377405, 32377411 and 32377413 (360 s
+per update), from a `scripts/snapshot_code.sh` snapshot of the same
+commit. At this commit it stands at u174 (70.3M env steps); job 32377413
+takes it to u200 at about 02:00 EST on 12-10, and the u200 numbers follow
+in a later commit.
+
+| updates | rows set aside | outer loss (survivors) | first inner loss | sigma start, range | largest sigma end |
+|---|---|---|---|---|---|
+| u1-20 | 25 | 2.09 | 6.97 | 1.14-1.33 | 2.13 |
+| u21-60 | 17 | 1.77 | 6.38 | 1.17-1.58 | 2.20 |
+| u61-100 | 20 | 1.77 | 5.88 | 1.29-1.49 | 2.05 |
+| u101-140 | 5 | 1.77 | 5.32 | 1.20-1.63 | 2.21 |
+| u141-174 | 0 | 1.79 | 4.91 | 1.41-1.69 | 2.41 |
+
+The run is stable: no update lost every row, and none of u131 to u174
+set a row aside. It stopped learning by u21: the outer loss over the
+surviving rows was 1.77 to 1.79 in every window from u21 on. The start's
+own loss on each lifetime's first new-arena trial (the first inner loss)
+kept falling, from 6.97 to 4.91, which matters for first-episode success
+(item 10). The start's sigma does not settle at 1.25. The coefficient 10
+is soft, and sigma swings between 1.2 and 1.7 over 20 to 30 updates as
+the cloning gradient and the penalty trade off through Adam's momentum.
+
+Round 5's GPU time on A100s: 8.0 h for the 2-arena sweep, 12.9 h for the
+10-arena sweep, 0.9 h for the ξ run, and about 14 h for the continuation
+(11.5 h in its first two links), about 36 h in all.
+
+**B17 round 5: the recipe for Jack.** These are proposals. The tranche,
+its hold and §0.4 are unchanged.
+
+1. T3, without and with ξ: both penalties, `--meta_whh_end_coef 10
+   --meta_whh_start_coef 10 --meta_whh_sigma_max 1.25`. The outer Adam
+   stays at 3e-4, as in the tranche, and the inner learner stays R_none.
+2. The start penalty is needed at 10 arenas. With the end penalty alone
+   the start's sigma rose by 0.03 to 0.07 per update from u7, to 1.92 at
+   u26, into the band where rows diverge. At 2 arenas the end penalty
+   alone held for 87 updates, but T3's curriculum is meant to reach 10.
+3. A lower outer lr is not a substitute. Without the penalty, lr 1e-4
+   still failed at 2 arenas (at u64) and lost 211 of 320 rows in 20
+   updates at 10 arenas. With the end penalty at 10 arenas, lr 1e-4 set
+   aside 3 times as many rows as 3e-4 did.
+4. Gradient clipping is not a lever here, for the reason above: both
+   clips already bind, and Adam's step does not depend on the gradient's
+   scale.
+5. What the recipe does not fix. At 10 arenas the fresh start loses 3 of
+   16 rows on u1 at every setting: the inner loop grows W_hh by itself
+   over up to 90 plain steps. In the long run rows set aside fell to none
+   over u131 to u174, so the set-aside rule (round 1, waiting on Jack) is
+   still needed early in a run. Keeping every row from u1 would need an
+   inner change, such as a smaller inner lr or a cap on the inner step's
+   effect on W_hh, which G1 rules out here. And the recipe makes the
+   meta-training stable, not productive: at 10 arenas its outer loss was
+   flat from u21 (about 8M env steps) to u174.
+6. T3's inner loop uses the after-find labels. Jack's 12-10 decision
+   (runbook §0.4, commit 492461c on `worktree-pm-wave1`; plan §7 decision
+   3) has the in-weights agents, and the meta-learned agents' inner loop,
+   train on the oracle's labels only after the agent's own first arrival
+   at the goal in each arena; before that the loss is masked. Round 5
+   measured stability under the rule before 12-10, with a label on every
+   new-arena trial. The mask leaves fewer labelled trials, so fewer inner
+   steps per lifetime and less growth for each lifetime, but it also
+   changes what the outer step learns. B17 round 6 puts B25's mask into
+   `meta.py`'s inner loop and checks this recipe again with it on.
+
+Proposed §0.4 row:
+
+| 12-10 | **Proposed for Jack's T3 decision (B17 round 5).** T3's meta-trainings, without and with ξ, add a penalty on recurrent weight growth to the outer objective: 10 relu(sigma - 1.25)^2, with sigma the largest singular value of the start's W_hh, plus the same on each row's adapted W_hh at the lifetime's end (the mean over all 16 rows, a row set aside counted at its last finite weights). Both are first order and added to the W_hh gradient before the clip (`--meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25`). The outer Adam stays at 3e-4 and the inner learner stays R_none, with the after-find labels (12-10) | without it a fresh start diverges at either outer lr: at 2 arenas the run fails at u22 (3e-4) or u64 (1e-4), and at 10 arenas lr 1e-4 loses 211 of 320 rows in 20 updates; with it, 2 rows set aside in 65 updates at 2 arenas, and at 10 arenas none over u131 to u174 of a 200-update run, though its outer loss was flat at about 1.78 from u21; with the end penalty alone the start's sigma reached 1.92 by u26 at 10 arenas; both clips already bind, and they do not bound Adam's step. Measured with labels on every new-arena trial; B17 round 6 checks it under the after-find mask | none for running work; three flags in the held tranche |
+
+**B17 round 5: for Jack.** Items 1 to 11 above still stand. Round 5
+answers item 7 with the penalty, and the recipe above is item 12.
+
+12. The recipe for T3's stability, items 1 to 6 above, and the proposed
+    row. The recipe makes T3 stable at 10 arenas from a fresh start, but
+    the outer loss stopped falling by u21 (about 8M env steps). Whether a
+    meta-trained start beats T2's pretraining is G3's question, read at
+    32M; the flat loss is a reason to doubt that it will. The u200
+    numbers, and round 6's check under the after-find mask, follow.
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
