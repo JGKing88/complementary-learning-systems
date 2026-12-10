@@ -6243,6 +6243,132 @@ check).
    `submit_watchdog` and `run_loop`: the successor first, the pending
    check, the snapshot, PM_ROOT unset.
 6. That the store sees only the records (`test_only_the_record_is_written_in_the_store`).
+7. Round 3: `ResultsRepo._check` and `config_keys` (the key allow-list runs
+   before any write), `push_protocols` and `_push`, `_check_queue` and
+   `run_chain` (the duplicate and pending cases), `chain_command`,
+   `chain_script`, `latest_status` and `SyncStatus`, and `collect()`'s two
+   new directories.
+
+**Round 3 (`pm-B20-r3`, 12-09 and 12-10).** The review's blocker, three
+items and five nits, on all three rounds rebased onto 892933a. The bullets
+above describe the result; this lists the choices and what is left.
+- The blocker. `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_GLOBAL` leave the
+  results repository's own config, and the reviewer's probes showed that a
+  `pushInsteadOf` or an `include.path` there sent the push to another bare
+  repository, and that an ssh rewrite sent a scratch store's push to ssh.
+  `_check` now refuses any key a fresh repository lacks, and the push names
+  the one transport it may use. Each is enough alone against the three
+  probes: the key check stops them before any write, and with the key
+  check widened, git refuses the rewritten transport.
+- The env drop is `env -u` in the job script, not sbatch `--export`. With
+  `--export=NONE` or a list, sbatch builds the job's environment from the
+  user's login environment as if `--get-user-env` were given, which no test
+  can run without a real job; `env -u` takes the names from the
+  submitting process, and the test runs the job script's exec line. The
+  push needs none of the dropped names: the login shell these builds run
+  from has no `GIT_SSH*` or `SSH_AUTH_SOCK`, ~/.ssh holds default-named keys and no config, and job
+  31717852 reached the origin from a batch job that way.
+- The cuda line is dropped in `results_sync.chain_script`, so launcher.py
+  is unchanged. The B20 tests and the suite run with no module loaded and
+  import the CLI.
+- The copy set reads the store's two newer directories. The goal decoder
+  (B21) writes `diagnostics/goal_decode/<label>/<split>/` with
+  `summary.json`, `summary.md` and `trials.npz`; the sync copies the two
+  summaries (aggregate numbers and the test set's hashes) and leaves out the
+  per-trial arrays. The PPO grid's probes write `probes/<probe>/<axis>/<run>/`;
+  the sync copies `run.json`, `lifetime_ppo.jsonl` (which
+  `ppo_grid.probe_center` reads to set the lr axis) and
+  `arena_hashes.jsonl`, and leaves out `world.json` (the world spec, mode
+  600), `log`, checkpoints and `resume/`. A non-directory on the way down
+  is left out and listed; a symlink stops the sync, as everywhere else.
+  The names come from the writers' constants, which a test compares.
+- The chain's queue rules are the coordinator's. A link that finds the
+  other link pending exits 0 now: the pending job continues the chain, so
+  a failure status would be a false alert. Two holes remain, both only when
+  two chains exist, which needs a link submitted while squeue did not
+  answer, or a link submitted by hand:
+  - The chain can end. If the lower-id link starts while the other is
+    still pending, it submits nothing; the other then starts while the
+    first runs, finds a lower-id link running, and exits as a duplicate.
+    Neither submitted. `--status`'s last push stops advancing, which is
+    what the watchdog alerts on.
+  - Both links can sync. If the higher-id link starts first, the lower-id
+    one starts while it runs and is not a duplicate. `update-ref`'s
+    compare-and-swap lets one move the branch; the other fails or finds the
+    tree unchanged, and its record says which.
+  A claim file per night (`O_EXCL` under `status/results_sync/`, named by
+  the date of the 06:00 UTC slot) would close both: the link that makes
+  it submits and syncs, every other link that night is a duplicate. It is
+  not built; it is a proposed follow-up.
+- `latest_status()` reads only the records' names and JSON; records
+  written before round 3 have no `finished`, but none exists outside
+  tests.
+- The cap of 256 MiB on the set: on 12-10 the set was 56.9 MB for 2,595
+  runs, about 21 KB a run, and `index/runs.csv` 1.8 MB, about 0.7 KB a run.
+  The set cap and the file cap of 8 MiB on `runs.csv` are both reached near
+  12,000 runs, and then every sync stops by name.
+
+**Round 3 mutants.** `smoke/pm_build/B20/tools/mutants_r3.py` on a scratch
+copy of the snapshot `cls_runs/code/pm-build-B20-7defe43`: the reviewer's
+43 round 2 mutants (four re-anchored on round 3's text: R15, R18, N09,
+N10), job 32467321, 42 caught; and 34 for round 3 (X01 to X35, no X03),
+job 32467322, 34 caught. The survivor, N13 (PM_ROOT dropped from
+`CHAIN_UNSET`), is equivalent under round 3: PM_ROOT starts with `PM_`, so
+the prefix rule drops it whenever the submitter has it, and `-u` of an
+unset name does nothing. The X mutants and the tests that catch them: the
+key check off, or only url.* keys refused (the rewrite test);
+`protocol.allow=never` dropped, ssh allowed for a path, the options not
+passed to git (the path-transport test); the local transport allowed for
+the origin (the origin test); the tie-break off or reversed, COMPLETING
+counted as started, CONFIGURING not counted, a duplicate that syncs,
+writes no record or submits a successor, a pending link counted as a
+failure (the queue test's cases); the env drop off, or without SSH_ or
+PM_ (the start test's exact script, the env test); the snapshot before
+the queue check; the cuda line kept; the first link's log under the
+starter's CLS_RUNS; the status reader counting duplicates, taking the
+last push from any record, `ok` ignoring the push, `--status` always 0,
+no `finished`, an unreadable record raising (the status test); the
+decoder or the probes not copied, the probes walked one level short, a
+non-directory skipped without a word, `.jsonl` not a text suffix,
+`world.json` copied, `trials.npz` listed (the copy-set test); a symlinked
+directory on the way down skipped (the symlink test). Each output file is
+`smoke/pm_build/B20/mutants_r3_<job>.out`.
+
+**Round 3 jobs**, on pi_fiete or ou_bcs_low (account mit_general, node5900-c1
+excluded), from snapshots, with PM_ROOT and CLS_RUNS on scratch:
+- 32466934 (snapshot 3a6fb32): the B20 file, 2 failures, both in tests:
+  the dry-run test did not allow the config listing, and the log-path test
+  unset CLS_RUNS, which conftest still points at tmp. Fixed in 7defe43.
+- 32467200 (7defe43): the B20 file, 160 passed.
+- 32467321 and 32467322: the mutants above.
+- 32467415 (7defe43): the reviewer's round 1 and round 2 probe files,
+  unchanged, in a scratch copy. Round 1: the same five probes fail as at
+  round 2 (each asserted a bug that round 2 fixed). Round 2: the four
+  repository-config probes now raise `SyncError` naming the key (at round
+  2 they pushed to the other repository, or to ssh); two links running
+  together give one sbatch call (two at round 2); the successor logs to
+  the real logs directory; every other probe prints what it printed at
+  round 2, including the remote-side post-receive hook running and the
+  allow-list taking `//path`, `co/../remote.git` and the results
+  repository itself (each resolves to an existing bare repository).
+- 32467379 (7defe43): a dry run of a scratch copy of the real store
+  (`smoke/pm_build/B20/jobs/dryrun_r3.sbatch`: rsync with
+  `tools/store_copy.filter`, which copies what the sync reads or lists, the
+  real store only read). 5,194 files, 56,855,868 bytes, 2,595 runs, tree
+  72d36b43: runs/*/manifest.json 2,595 files (39.4 MB), runs/*/summary.json
+  2,506 (14.6 MB), index/runs.csv 1.8 MB, contract/ 7 files, three
+  testsets sha256.json, diagnostics/goal_decode 10 files (five decodes,
+  479 KB), probes/ictx_ppo_grid_v1 72 files (24 runs, `lr/` and
+  `lr.retired_l40s_job32227457/`, 455 KB). Nothing left out, nothing
+  refused, the largest file `index/runs.csv`. `--status` on that store:
+  no record, exit 1.
+- 32467805 (468f816): the paper_memory CPU suite (`-m "not slow"`) 1,747
+  passed, 7 skipped, 88 deselected, 1 xfailed, exit 0, in 21 min; the B20
+  file 160 passed; `hopfield_nav/tests/test_layering.py` 29 passed and 4
+  failed, the four that fail on main, but `test_no_hardcoded_output_dirs`
+  also named `results_sync.py:208`, round 3's `CHAIN_LOG` built from the
+  literal "logs". 526f68a takes the name from `cls_paths.logs_dir()`; the
+  value is the same.
 
 ## Where code runs
 
