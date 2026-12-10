@@ -6,7 +6,7 @@
     scripts/pm results-sync --start [--dry-run] [--snapshot DIR]
                                          # start the nightly chain (once, by hand)
     scripts/pm results-sync --chain      # what each job of the chain runs
-    scripts/pm results-sync --status     # the latest sync record; exit 1 unless it is ok
+    scripts/pm results-sync --status     # the records read; exit 1 unless all is ok
 
 The pool is not under git. This command copies the store's small files into
 the tree of the branch ``paper-memory-results`` at
@@ -105,10 +105,19 @@ outcome, commit, tree, file count, run count, the index's sha256, whether
 the push went through, and the temporary directories that killed syncs left
 beside the repository (``leftovers``, reported, never removed). A refused or
 failed sync gets a record too, with the error, and so does a duplicate link
-of the chain (outcome "duplicate"). Nothing else in the store is written.
+of the chain (outcome "duplicate"). A link's record also says what it did
+about its successor. Nothing else in the store is written. After each sync
+the results repository's loose objects go into its one pack, so it stays a
+few files: the pool caps files as well as bytes. A write that the file
+system refuses for its quota (EDQUOT, ENOSPC) fails with an error that says
+so.
+
 ``latest_status()`` reads the records (``SyncStatus``: the latest sync's
-outcome, whether it is ok and pushed, its finish time and error, and when a
-push last went through), and ``--status`` prints it.
+outcome, whether it pushed, its finish time and error, when a push last
+went through, whether that is over STALE_AFTER_S ago, the newest link's
+successor, and whether all of it is in order), and ``--status`` prints it,
+exiting 1 unless all is in order. ``alert()`` is the watchdog's check of
+the same at every pass.
 
 **The nightly chain.** ``--start`` submits a 1-CPU job named
 ``pm-results-sync`` on mit_normal, with a 10 minute limit, that begins at the
@@ -116,12 +125,14 @@ next 06:00 UTC and runs ``scripts/pm results-sync --chain`` from a code
 snapshot (``scripts/snapshot_code.sh``, made after the queue check), so it
 copies the real store to the origin. ``env -u`` in the job's command drops
 ``PM_ROOT``, ``CLS_RUNS``, ``PM_RESULTS_REMOTE`` and every ``GIT_*``,
-``SSH_*`` and ``PM_*`` variable the submitter had, and every link logs to
-``CHAIN_LOG``. The job first submits its successor from the same snapshot,
+``SSH_*``, ``PM_*`` and ``SBATCH_*`` variable the submitter had (sbatch
+itself runs without ``SBATCH_*``, which it reads as options), and every link
+logs to ``CHAIN_LOG``. The job first submits its successor from the same snapshot,
 beginning at the next 06:00 UTC, and then syncs, so a failed night does not
 end the chain. No link is submitted while another ``pm-results-sync`` job of
-this user is pending, and a link that finds one started with a lower job id
-neither submits nor syncs (outcome "duplicate"). ``scancel
+this user is pending. A link that finds one started with a lower job id does
+not sync (outcome "duplicate") and submits the successor only if no link is
+pending. ``scancel
 --name=pm-results-sync -u $USER`` stops the chain.
 """
 from __future__ import annotations
@@ -211,13 +222,22 @@ CHAIN_LOG = cls_paths.DEFAULT_RUNS_ROOT / cls_paths.logs_dir().name / "pm_result
 CHAIN_UNSET = ("PM_ROOT", "CLS_RUNS", REMOTE_ENV)
 # Also unset in the chain's job: every variable of the submitting process
 # with one of these prefixes (chain_command).
-CHAIN_DROP_PREFIXES = ("GIT_", "SSH_", "PM_")
+CHAIN_DROP_PREFIXES = ("GIT_", "SSH_", "PM_", "SBATCH_")
 # A link in one of these states has started, so a link with a higher job id
 # that sees it is a duplicate (_check_queue).
 CHAIN_STARTED_STATES = frozenset({"CONFIGURING", "RUNNING"})
 # A successor's squeue check is tried this many times, CHAIN_SQUEUE_WAIT_S apart.
 CHAIN_SQUEUE_TRIES = 3
 CHAIN_SQUEUE_WAIT_S = 20.0
+# --status, and the watchdog's check (alert), call the copy stale when no push
+# went through for this long: one nightly slot plus margin.
+STALE_AFTER_S = 30 * 3600.0
+# A write that fails with one of these errnos, or a git call whose stderr says
+# one of these, hit a full file system or its quota (bytes or files).
+QUOTA_ERRNOS = frozenset({errno.EDQUOT, errno.ENOSPC})
+QUOTA_TEXTS = ("Disk quota exceeded", "No space left on device")
+QUOTA_NOTE = ("the file system is full or over its quota (the pool caps bytes and files); "
+              "free space or files there, then run pm results-sync again")
 
 
 class SyncError(Exception):
@@ -243,14 +263,43 @@ class GitError(SyncError):
 
 class DuplicateLink(SyncError):
     """A link of the chain found another link running with a lower job id.
-    That link is tonight's: this one neither submits a successor nor syncs,
-    and records this outcome."""
+    That link is tonight's: this one does not sync, and records this
+    outcome. ``pending`` lists the links pending meanwhile; when there are
+    none, this link submits the successor before it exits (run_chain)."""
     outcome = "duplicate"
+
+    def __init__(self, message: str, pending: list[str] | None = None):
+        super().__init__(message)
+        self.pending = list(pending or [])
+
+
+# The outcome of the record ``--start`` writes when it has submitted the
+# first link: not a sync, but the time the staleness clock starts from until
+# a push goes through.
+STARTED = "started"
 
 
 class ChainPending(launcher.LaunchError):
     """Another link of the chain is pending, so nothing is submitted. For a
-    link this is not a failure: the pending link continues the chain."""
+    link this is not a failure: the pending link continues the chain.
+    ``jobs`` lists the pending links."""
+
+    def __init__(self, message: str, jobs: list[str] | None = None):
+        super().__init__(message)
+        self.jobs = list(jobs or [])
+
+
+def _quota(text: str) -> str:
+    """``text``, with QUOTA_NOTE added when it shows a full file system or
+    quota."""
+    return f"{text}: {QUOTA_NOTE}" if any(q in text for q in QUOTA_TEXTS) else text
+
+
+def _os_error(exc: OSError) -> str:
+    """An OSError for a message, naming the quota when it is EDQUOT or
+    ENOSPC."""
+    text = f"{type(exc).__name__}: {exc}"
+    return f"{text}: {QUOTA_NOTE}" if exc.errno in QUOTA_ERRNOS else text
 
 
 # ---------------------------------------------------------------------------
@@ -624,7 +673,7 @@ def _git(git_dir: Path, args, *, input: bytes | None = None, check: bool = True,
         raise GitError(f"git {shown} took longer than {timeout} s") from exc
     if check and r.returncode:
         err = r.stderr.decode(errors="replace").strip()[-800:]
-        raise GitError(f"git {shown} failed ({r.returncode}): {err}")
+        raise GitError(_quota(f"git {shown} failed ({r.returncode}): {err}"))
     return r
 
 
@@ -800,8 +849,25 @@ class ResultsRepo:
                     f"Check that no pm results-sync runs (squeue --name={CHAIN_NAME} -u $USER, "
                     "and ps on the node that ran one), then remove the file by hand; the sync "
                     "never removes it")
-            raise GitError(f"the branch moved during the sync (expected {old or 'no branch'}): "
-                           f"{r.stderr.decode(errors='replace').strip()}")
+            raise GitError(_quota(f"the branch moved during the sync (expected "
+                                  f"{old or 'no branch'}): "
+                                  f"{r.stderr.decode(errors='replace').strip()}"))
+
+    def loose_objects(self) -> int:
+        """How many objects the repository holds outside its pack."""
+        return int(_out(self.git("count-objects")).split()[0])
+
+    def pack(self) -> str:
+        """Put every loose object into one pack (``git repack -a -d``, which
+        also removes the loose files), so the repository stays a few files
+        whatever its history: the pool caps files as well as bytes. Says
+        what it did."""
+        n = self.loose_objects()
+        if not n:
+            return "nothing loose"
+        self.git("repack", "-a", "-d", "-q", "-n", "--no-write-bitmap-index",
+                 timeout=PUSH_TIMEOUT_S)
+        return f"packed {n} loose objects"
 
     def lock_file(self) -> Path:
         """The file git holds while it moves the branch."""
@@ -923,6 +989,8 @@ class Result:
     pushed: bool = False
     push: str = ""
     leftovers: list = field(default_factory=list)
+    packed: str = ""
+    successor: dict | None = None
     record: str | None = None
 
     @property
@@ -961,31 +1029,54 @@ def _write_record(res: Result, error: SyncError | None = None) -> Path:
     return path
 
 
+def _record_failure(res: Result, err: SyncError) -> None:
+    """Write the record of a sync that stopped with ``err``. When that write
+    fails too (a full quota, say), raises ``err``'s kind naming both."""
+    try:
+        res.record = str(_write_record(res, err))
+    except OSError as w:
+        raise type(err)(f"{err}; its record could not be written either: "
+                        f"{_os_error(w)}") from err
+
+
 _RECORD_NAME = re.compile(r"^sync_\d{8}T\d{6}\.\d{6}Z_\d+\.json$")
 
 
 @dataclass(frozen=True)
 class SyncStatus:
-    """What ``latest_status`` returns. B8's watchdog reads these fields, so
-    their names and meanings stay as they are.
+    """What ``latest_status`` returns. ``alert``, the watchdog's check, and
+    ``--status`` read it; the names and meanings stay as they are. Round 4
+    added ``stale``, ``successor`` and ``reason`` and widened ``ok``.
 
     - ``record``: the path of the latest sync record; None when no sync has
       written one.
     - ``outcome``: that record's outcome (committed, unchanged, refused, push
       refused, git failed, failed), "unreadable" when the file is not a JSON
       object, None with no record.
-    - ``ok``: the outcome is committed or unchanged and the push went
-      through, or the sync was ``--no-push`` (``Result.ok``). False with no
-      record and for an unreadable one.
-    - ``pushed``: whether that sync's push went through.
-    - ``finished``: when that sync wrote its record, an aware UTC time; None
-      with no record or an unreadable one.
-    - ``error``: that sync's error message; None when it had none.
+    - ``ok``: all is in order. The latest sync committed or found nothing
+      to commit and its push went through (or it was ``--no-push``), a push
+      went through within STALE_AFTER_S, and the newest link of the chain
+      submitted its successor or found one pending. False with no record.
+    - ``pushed``: whether the latest sync's push went through.
+    - ``finished``: when the latest sync wrote its record, an aware UTC
+      time; None with no record or an unreadable one.
+    - ``error``: the latest sync's error message; None when it had none.
     - ``last_pushed``: when the latest record whose push went through was
       written (aware, UTC); None when no sync has pushed.
+    - ``stale``: no push went through within STALE_AFTER_S, counted from
+      the newest ``--start`` instead when that is later (True when neither
+      happened).
+    - ``successor``: what the newest link did about its successor
+      ("submitted job N", "pending job N continues the chain" or
+      "NO SUCCESSOR: <error>"), from the newest record that has one,
+      duplicate links' included; None when no link has written one.
+    - ``reason``: why ``ok`` is False, every cause joined by "; "; None
+      when ``ok``.
 
-    Records of duplicate links (outcome "duplicate") are not syncs and are
-    skipped: the latest record is the latest sync's."""
+    Records of duplicate links (outcome "duplicate") and of ``--start``
+    (outcome "started") are not syncs: the latest record is the latest
+    sync's, though their successors count. With only a start record, no
+    sync record is no problem until the start is STALE_AFTER_S old."""
     record: str | None
     outcome: str | None
     ok: bool
@@ -993,6 +1084,9 @@ class SyncStatus:
     finished: datetime | None
     error: str | None
     last_pushed: datetime | None
+    stale: bool = True
+    successor: str | None = None
+    reason: str | None = None
 
 
 def _finished(rec: dict) -> datetime | None:
@@ -1002,17 +1096,22 @@ def _finished(rec: dict) -> datetime | None:
         return None
 
 
-def latest_status(records_dir: Path | None = None) -> SyncStatus:
-    """The latest sync record in ``records_dir`` (the store's,
-    ``paths.results_sync_dir()``, by default) and the time of the last sync
-    whose push went through; see SyncStatus. Reads only; never raises for a
-    missing directory or a record that does not parse."""
+def latest_status(records_dir: Path | None = None, *,
+                  now: datetime | None = None) -> SyncStatus:
+    """The sync records in ``records_dir`` (the store's,
+    ``paths.results_sync_dir()``, by default) read as of ``now`` (the current
+    time if None); see SyncStatus. Reads only; never raises for a missing
+    directory or a record that does not parse."""
+    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
     d = Path(records_dir) if records_dir is not None else paths.results_sync_dir()
     try:
         names = sorted((n for n in os.listdir(d) if _RECORD_NAME.match(n)), reverse=True)
     except FileNotFoundError:
         names = []
-    latest: SyncStatus | None = None
+    latest: tuple[str, dict | None, str | None] | None = None
+    push: dict | None = None
+    succ: dict | None = None
+    start: dict | None = None
     for name in names:
         path = d / name
         try:
@@ -1021,25 +1120,81 @@ def latest_status(records_dir: Path | None = None) -> SyncStatus:
                 raise ValueError(f"not a JSON object but {type(rec).__name__}")
         except (OSError, ValueError) as exc:
             if latest is None:
-                latest = SyncStatus(str(path), "unreadable", False, False, None,
-                                    f"{type(exc).__name__}: {exc}", None)
+                latest = (str(path), None, f"{type(exc).__name__}: {exc}")
             continue
-        if rec.get("outcome") == DuplicateLink.outcome:
-            continue
-        pushed = rec.get("pushed") is True
-        if latest is None:
-            ok = rec.get("outcome") in ("committed", "unchanged") and \
-                (pushed or rec.get("push_wanted") is False)
-            latest = SyncStatus(str(path), rec.get("outcome"), ok, pushed, _finished(rec),
-                                rec.get("error"), None)
-        if pushed:
-            return replace(latest, last_pushed=_finished(rec))
-    return latest or SyncStatus(None, None, False, False, None, None, None)
+        if succ is None and isinstance(rec.get("successor"), dict):
+            succ = rec["successor"]
+        if start is None and rec.get("outcome") == STARTED:
+            start = rec
+        if latest is None and rec.get("outcome") not in (DuplicateLink.outcome, STARTED):
+            latest = (str(path), rec, None)
+        if push is None and rec.get("pushed") is True:
+            push = rec
+        if latest is not None and push is not None and succ is not None:
+            break
+    problems: list[str] = []
+    record = outcome = finished = error = None
+    pushed = False
+    if latest is None and start is None:
+        problems.append(f"no sync record in {d}")
+    elif latest is None:
+        pass                              # started; the first link has not synced yet
+    elif latest[1] is None:
+        record, outcome, error = latest[0], "unreadable", latest[2]
+        problems.append(f"the latest record {record} is unreadable ({error})")
+    else:
+        rec = latest[1]
+        record, outcome, error = latest[0], rec.get("outcome"), rec.get("error")
+        pushed, finished = rec.get("pushed") is True, _finished(rec)
+        if not (outcome in ("committed", "unchanged") and
+                (pushed or rec.get("push_wanted") is False)):
+            problems.append(f"the latest sync was {outcome}: "
+                            f"{error or 'its push did not go through: ' + str(rec.get('push'))}"
+                            f" ({record})")
+    last_pushed = None if push is None else _finished(push)
+    started = None if start is None else _finished(start)
+    since = max((x for x in (last_pushed, started) if x is not None), default=None)
+    stale = since is None or (now - since).total_seconds() > STALE_AFTER_S
+    if stale:
+        hours = None if since is None else f"{(now - since).total_seconds() / 3600:.0f} h"
+        limit = f"the limit is {STALE_AFTER_S / 3600:.0f} h"
+        if since is None:
+            problems.append("no sync has pushed")
+        elif since == last_pushed:
+            problems.append(f"no push went through for {hours} (the last at "
+                            f"{last_pushed.isoformat()}; {limit})")
+        else:
+            problems.append(f"no push went through in the {hours} since the chain was started "
+                            f"at {started.isoformat()} ({limit})")
+    successor = None if succ is None else str(succ.get("text"))
+    if succ is not None and succ.get("ok") is not True:
+        problems.append(f"the chain has no successor: {successor}")
+    return SyncStatus(record, outcome, not problems, pushed, finished, error, last_pushed,
+                      stale, successor, "; ".join(problems) or None)
+
+
+def alert(now: datetime | None = None) -> tuple[str, str] | None:
+    """The watchdog's check of the nightly copy, called at every pass: None
+    when ``latest_status`` is ok, or when the store has no sync record and
+    no record of a start or a link (the chain was never started: nothing to
+    watch); else a key and the reason. The watchdog reports each key once,
+    and the key changes with the latest record, the successor and, while
+    the copy is stale, the UTC day: a new problem is reported when it
+    appears, and a stale copy once a day."""
+    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    s = latest_status(now=now)
+    if s.ok or (s.record is None and s.successor is None):
+        return None
+    succ = hashlib.sha1((s.successor or "").encode()).hexdigest()[:8]
+    day = f"{now:%Y-%m-%d}" if s.stale else ""
+    key = f"{Path(s.record).name if s.record else 'none'}|{succ}|{day}"
+    return key, f"the nightly results copy is not in order: {s.reason}"
 
 
 def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
          remote: str | None = None, max_file: int = MAX_FILE_BYTES,
-         max_total: int = MAX_TOTAL_BYTES, out=None) -> Result:
+         max_total: int = MAX_TOTAL_BYTES, out=None,
+         successor: dict | None = None) -> Result:
     """Copy the store's small files to the branch, commit if the tree changed,
     and push unless ``push`` is False. ``dry_run`` runs every check a sync
     runs, prints the files and the tree to ``out`` and writes nothing.
@@ -1047,10 +1202,15 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
     ``paths.results_repo_dir()`` and ``remote_url()``. Raises SyncError, after
     writing a record unless ``dry_run``; a push that did not go through
     returns with ``pushed`` False. ``leftovers`` lists the temporary
-    directories that killed syncs left beside the repository."""
+    directories that killed syncs left beside the repository. After the
+    commit (or none), the repository's loose objects go into its one pack;
+    a pack that fails is recorded in ``packed`` and the push goes on.
+    ``successor`` is what a link of the chain did about its successor
+    (run_chain), kept in the record."""
     root = paths.root()
     repo_path = Path(os.path.abspath(repo if repo is not None else paths.results_repo_dir()))
-    res = Result(time=store.now_iso(), store=str(root), repo=str(repo_path), push_wanted=push)
+    res = Result(time=store.now_iso(), store=str(root), repo=str(repo_path), push_wanted=push,
+                 successor=successor)
     try:
         copy = collect(max_file=max_file, max_total=max_total)
         tree, trees = build_tree(copy.items)
@@ -1076,24 +1236,29 @@ def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
             commit = r.commit(tree, parent, _message(copy, tree))
             r.update_ref(commit, parent)
             res.outcome, res.commit, res.parent, res.new_commit = "committed", commit, parent, True
+        try:
+            res.packed = r.pack()
+        except GitError as exc:
+            res.packed = f"not packed: {exc}"
         if url is None:
             res.push = "not pushed (--no-push)"
         else:
             res.pushed, res.push = _push(r, url)
     except SyncError as exc:
         if not dry_run:
-            res.record = str(_write_record(res, exc))
+            _record_failure(res, exc)
         raise
     except OSError as exc:                 # an unreadable file, git missing, a full disk
-        err = SyncError(f"{type(exc).__name__}: {exc}")
+        err = SyncError(_os_error(exc))
         if not dry_run:
-            res.record = str(_write_record(res, err))
+            _record_failure(res, err)
         raise err from exc
     try:
         res.record = str(_write_record(res))
     except OSError as exc:
         raise SyncError(f"the sync finished ({res.outcome}, commit {res.commit}, pushed "
-                        f"{res.pushed}) but its record could not be written: {exc}") from exc
+                        f"{res.pushed}) but its record could not be written: "
+                        f"{_os_error(exc)}") from exc
     return res
 
 
@@ -1125,10 +1290,10 @@ def _print_plan(res: Result, copy: CopySet, repo_exists: bool, same: bool, out) 
 # pm results-sync
 # ---------------------------------------------------------------------------
 
-def _sync_and_report(*, push: bool, dry_run: bool) -> int:
+def _sync_and_report(*, push: bool, dry_run: bool, successor: dict | None = None) -> int:
     """One sync, reported on stdout and stderr; the exit status."""
     try:
-        res = sync(push=push, dry_run=dry_run)
+        res = sync(push=push, dry_run=dry_run, successor=successor)
     except SyncError as exc:
         print(f"pm results-sync: {exc.outcome}: {exc}", file=sys.stderr)
         return 1
@@ -1152,20 +1317,24 @@ def _sync_and_report(*, push: bool, dry_run: bool) -> int:
 
 
 def print_status(out=print) -> int:
-    """``--status``: print ``latest_status()``. Exit status 0 when the latest
-    sync is ok, 1 when it is not or no sync has written a record."""
+    """``--status``: print ``latest_status()``. Exit status 0 when it is ok,
+    1 when it is not: the latest sync failed or did not push, no push went
+    through for STALE_AFTER_S, the chain lost its successor, or no sync has
+    written a record."""
     s = latest_status()
     out(f"pm results-sync --status: store {paths.root()}")
     if s.record is None:
         out(f"latest sync  none: no sync record in {paths.results_sync_dir()}")
     else:
         when = s.finished.isoformat() if s.finished else "unknown"
-        out(f"latest sync  {s.outcome}, {'ok' if s.ok else 'NOT OK'}; pushed "
-            f"{'yes' if s.pushed else 'no'}; finished {when}")
+        out(f"latest sync  {s.outcome}; pushed {'yes' if s.pushed else 'no'}; finished {when}")
         out(f"record       {s.record}")
         if s.error:
             out(f"error        {s.error}")
-    out(f"last pushed  {s.last_pushed.isoformat() if s.last_pushed else 'never'}")
+    out(f"last pushed  {s.last_pushed.isoformat() if s.last_pushed else 'never'}"
+        f"{' (stale)' if s.stale else ''}")
+    out(f"successor    {s.successor or 'none recorded: no link of the chain has synced'}")
+    out(f"status       {'ok' if s.ok else 'NOT OK: ' + str(s.reason)}")
     return 0 if s.ok else 1
 
 
@@ -1197,7 +1366,7 @@ def chain_command(env: Mapping[str, str] | None = None) -> list[str]:
     """What a link runs from its snapshot: ``env -u NAME ... scripts/pm
     results-sync --chain``. The names are CHAIN_UNSET and every variable of
     ``env`` (default os.environ, the environment of the process that calls
-    sbatch) whose name starts with GIT_, SSH_ or PM_. sbatch hands the job
+    sbatch) whose name starts with GIT_, SSH_, PM_ or SBATCH_. sbatch hands the job
     that whole environment (it is called without --export), so the names
     cover every such variable the submitter had, and none of them reaches
     scripts/pm (which reads PM_PYTHON), the link's pm process, or the
@@ -1235,7 +1404,9 @@ def _check_queue(after: str | None, *, out=print, sleep=time.sleep) -> None:
     ``--start``. Only jobs of this user named exactly CHAIN_NAME count.
 
     - A link that finds another such job started (CHAIN_STARTED_STATES) with
-      a lower job id raises DuplicateLink: that link is tonight's.
+      a lower job id raises DuplicateLink, with the pending ones: that link
+      is tonight's, and this one submits the successor only if none is
+      pending (run_chain).
     - Another such job pending raises ChainPending.
     - ``--start`` is also refused while such a job is live, and when squeue
       does not answer (launcher.LaunchError).
@@ -1251,16 +1422,17 @@ def _check_queue(after: str | None, *, out=print, sleep=time.sleep) -> None:
             "(two chains meet again at the next night's links)")
         return
     others = [(j, s) for j, n, s in jobs if n == CHAIN_NAME and j != after]
+    pending = [j for j, s in others if s == "PENDING"]
     if after is not None and launcher.is_job_id(after):
         lower = sorted((j for j, s in others if s in CHAIN_STARTED_STATES
                         and launcher.is_job_id(j) and int(j) < int(after)), key=int)
         if lower:
             raise DuplicateLink(f"the {CHAIN_NAME} job {lower[0]} started before this one and "
                                 f"has a lower job id, so it is tonight's link; job {after} "
-                                "neither submits a successor nor syncs")
-    pending = [j for j, s in others if s == "PENDING"]
+                                "does not sync", pending=pending)
     if pending:
-        raise ChainPending(f"a {CHAIN_NAME} job {pending} is pending; nothing submitted")
+        raise ChainPending(f"a {CHAIN_NAME} job {pending} is pending; nothing submitted",
+                           jobs=pending)
     live = [j for j, s in others if s in launcher.LIVE_STATES]
     if after is None and live:
         raise launcher.LaunchError(f"a {CHAIN_NAME} job {live} is live and submits the "
@@ -1268,7 +1440,8 @@ def _check_queue(after: str | None, *, out=print, sleep=time.sleep) -> None:
 
 
 def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bool = False,
-                 now: datetime | None = None, out=print, sleep=time.sleep) -> str | None:
+                 now: datetime | None = None, out=print, sleep=time.sleep,
+                 queue: bool = True) -> str | None:
     """Submit a link of the nightly chain from the snapshot ``code_dir`` (it
     must record its commit, GIT_COMMIT): a job named CHAIN_NAME on
     CHAIN_PARTITION with 1 CPU and a CHAIN_TIME limit, beginning at
@@ -1277,7 +1450,8 @@ def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bo
     a person submits (``--start``). Returns the job id; None for a dry run,
     which prints the sbatch line and the job script and submits nothing.
     ``_check_queue`` runs first and raises, submitting nothing, when no link
-    may be submitted."""
+    may be submitted; ``queue`` False skips it, for a duplicate link that
+    already read the queue."""
     if code_dir is None:
         if not dry_run:
             raise launcher.LaunchError("no code snapshot given; the chain runs only from one")
@@ -1288,7 +1462,8 @@ def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bo
     if not code.get("snapshot") or not code.get("sha"):
         raise launcher.LaunchError(f"{code_dir} is not a code snapshot "
                                    "(scripts/snapshot_code.sh); the chain runs only from one")
-    _check_queue(after, out=out, sleep=sleep)
+    if queue:
+        _check_queue(after, out=out, sleep=sleep)
     begin = next_begin(now)
     args = chain_args(begin)
     script = chain_script(code)
@@ -1296,7 +1471,8 @@ def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bo
         out("sbatch " + " ".join(args))
         out("  # job script:\n" + "\n".join("  # " + ln for ln in script.splitlines()))
         return None
-    job = launcher.sbatch(args, script)
+    with _without_sbatch_env():
+        job = launcher.sbatch(args, script)
     out(f"submitted  {CHAIN_NAME} job {job} from {code['snapshot']} ({code['sha'][:12]}), "
         f"beginning {begin:%Y-%m-%d %H:%M} local time ({CHAIN_HOUR_UTC:02d}:00 UTC)")
     return job
@@ -1306,62 +1482,113 @@ def start_chain(*, snapshot: str | None, dry_run: bool, out=print) -> int:
     """``--start``: the chain's first link, submitted by a person once. It
     makes a code snapshot unless ``snapshot`` names one, and only after the
     queue check passed, so a refused start leaves no snapshot behind; a dry
-    run makes none and submits nothing."""
+    run makes none and submits nothing. A submitted start writes a record
+    (outcome STARTED) in this process's store, the real one unless PM_ROOT
+    says otherwise: the status reader counts staleness from it until the
+    first push."""
     code_dir = Path(snapshot) if snapshot else None
     try:
         if code_dir is None and not dry_run:
             _check_queue(None, out=out)
             code = launcher.snapshot(f"{CHAIN_NAME}-{datetime.now():%Y%m%d-%H%M%S}")
             code_dir = Path(code["snapshot"])
-        submit_chain(code_dir=code_dir, dry_run=dry_run, out=out)
+        job = submit_chain(code_dir=code_dir, dry_run=dry_run, out=out)
     except launcher.LaunchError as exc:
         print(f"pm results-sync --start: {exc}", file=sys.stderr)
         return 1
+    if job is None:
+        return 0                           # a dry run
+    res = Result(time=store.now_iso(), store=str(paths.root()),
+                 repo=str(paths.results_repo_dir()), outcome=STARTED,
+                 successor={"ok": True, "job": job, "text": f"submitted job {job} (--start)"})
+    try:
+        out(f"record: {_write_record(res)}")
+    except OSError as err:
+        print(f"pm results-sync --start: job {job} is submitted, but the start's record could "
+              f"not be written: {_os_error(err)}", file=sys.stderr)
+        return 1
     return 0
 
 
-def _record_duplicate(exc: DuplicateLink, out) -> int:
+@contextlib.contextmanager
+def _without_sbatch_env():
+    """sbatch reads SBATCH_* variables as options, so none reaches the
+    sbatch of a link: they are out of this process's environment while it
+    runs, and back after. The job script's ``env -u`` (chain_command) names
+    them too."""
+    saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("SBATCH_")}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def _record_duplicate(exc: DuplicateLink, out, successor: dict | None = None) -> int:
     """A duplicate link's record (outcome "duplicate", the reason as its
-    error); the link's exit status."""
+    error, and what it did about the successor); 0 when it was written."""
     res = Result(time=store.now_iso(), store=str(paths.root()),
-                 repo=str(paths.results_repo_dir()), outcome=exc.outcome)
+                 repo=str(paths.results_repo_dir()), outcome=exc.outcome, successor=successor)
     try:
         out(f"record: {_write_record(res, exc)}")
     except OSError as err:
-        out(f"pm results-sync: the duplicate link's record could not be written: {err}")
+        out(f"pm results-sync: the duplicate link's record could not be written: "
+            f"{_os_error(err)}")
         return 1
     return 0
+
+
+def _successor(job: str, out) -> tuple[dict, DuplicateLink | None]:
+    """Link ``job`` submits its successor: what happened, for its record
+    (``ok``, ``job``, ``text``), and the DuplicateLink when this link is a
+    duplicate. A duplicate submits the successor when no link is pending:
+    the lower-id link may have deferred to this one, which was pending when
+    it looked, and then nothing else would."""
+    dup = None
+    try:
+        try:
+            new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
+        except DuplicateLink as exc:
+            dup = exc
+            out(f"pm results-sync: duplicate link: {exc}")
+            if exc.pending:
+                raise ChainPending(f"a {CHAIN_NAME} job {exc.pending} is pending; nothing "
+                                   "submitted", jobs=exc.pending) from None
+            new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out, queue=False)
+        return {"ok": True, "job": new, "text": f"submitted job {new}"}, dup
+    except ChainPending as exc:
+        out(f"pm results-sync: no successor from job {job}: {exc}; that job continues "
+            "the chain")
+        return {"ok": True, "job": exc.jobs[0] if exc.jobs else None,
+                "text": f"pending job {', '.join(exc.jobs)} continues the chain"}, dup
+    except Exception as exc:              # noqa: BLE001 -- reported; the sync still runs
+        out(f"pm results-sync: NO SUCCESSOR; the chain ends with job {job} unless a person "
+            f"starts it again (scripts/pm results-sync --start): {type(exc).__name__}: {exc}")
+        return {"ok": False, "job": None,
+                "text": f"NO SUCCESSOR: {type(exc).__name__}: {exc}"[:2000]}, dup
 
 
 def run_chain(out=print) -> int:
     """``--chain``, a link's command: submit the successor, then sync. Only a
     job named CHAIN_NAME submits a successor; ``--chain`` run by hand, or
     inside an interactive job, only syncs. A link that finds a started link
-    with a lower job id neither submits nor syncs and records outcome
-    "duplicate" (exit 0). A link that finds another link pending submits
-    nothing and syncs: the pending link continues the chain. Any other
-    failed submission does not stop the sync; either failing makes the exit
-    status 1."""
+    with a lower job id does not sync, submits the successor unless a link
+    is pending, and records outcome "duplicate". A link that finds another
+    link pending submits nothing and syncs: the pending link continues the
+    chain. A failed submission does not stop the sync; it, or a failed
+    sync, makes the exit status 1. The record says what the link did about
+    its successor."""
     rc = 0
+    succ = None
     job, name = os.environ.get("SLURM_JOB_ID"), os.environ.get("SLURM_JOB_NAME")
     if job and name == CHAIN_NAME:
-        try:
-            submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
-        except DuplicateLink as exc:
-            out(f"pm results-sync: duplicate link: {exc}")
-            return _record_duplicate(exc, out)
-        except ChainPending as exc:
-            out(f"pm results-sync: no successor from job {job}: {exc}; that job continues "
-                "the chain")
-        except Exception as exc:          # noqa: BLE001 -- reported; the sync still runs
-            out(f"pm results-sync: NO SUCCESSOR; the chain ends with job {job} unless a person "
-                f"starts it again (scripts/pm results-sync --start): "
-                f"{type(exc).__name__}: {exc}")
-            rc = 1
+        succ, dup = _successor(job, out)
+        rc = 0 if succ["ok"] else 1
+        if dup is not None:
+            return max(rc, _record_duplicate(dup, out, succ))
     else:
         out(f"pm results-sync --chain: not a job named {CHAIN_NAME} (SLURM_JOB_NAME "
             f"{name!r}), so no successor; one sync")
-    return max(rc, _sync_and_report(push=True, dry_run=False))
+    return max(rc, _sync_and_report(push=True, dry_run=False, successor=succ))
 
 
 # ---------------------------------------------------------------------------

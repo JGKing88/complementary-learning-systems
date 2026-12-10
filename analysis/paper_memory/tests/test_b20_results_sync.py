@@ -12,6 +12,7 @@ directory, which is also first on PATH, and fails the test for any other.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import getpass
 import hashlib
 import inspect
@@ -24,7 +25,7 @@ import signal
 import stat
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -1284,14 +1285,15 @@ def _as_link(monkeypatch, remote: Path, job: str = "777", name: str = rs.CHAIN_N
 
 def _check_link_command(line: str) -> list[str]:
     """``line`` is a link's exec line: ``exec env -u NAME ... scripts/pm
-    results-sync --chain``, NAME over CHAIN_UNSET and every GIT_*, SSH_* and
-    PM_* variable of this process. Returns the names."""
+    results-sync --chain``, NAME over CHAIN_UNSET and every GIT_*, SSH_*,
+    PM_* and SBATCH_* variable of this process. Returns the names."""
     argv = shlex.split(line)
     assert argv[:2] == ["exec", "env"] and argv[-3:] == ["scripts/pm", "results-sync", "--chain"]
     flags, names = argv[2:-3:2], argv[3:-3:2]
     assert set(flags) == {"-u"} and len(flags) == len(names)
     assert set(rs.CHAIN_UNSET) <= set(names)
-    assert {k for k in os.environ if k.startswith(("GIT_", "SSH_", "PM_"))} <= set(names)
+    assert {k for k in os.environ if k.startswith(("GIT_", "SSH_", "PM_", "SBATCH_"))} <= \
+        set(names)
     return names
 
 
@@ -1406,34 +1408,43 @@ def test_a_failed_submission_does_not_stop_the_sync(slurm, snap, store_tree, rem
     ("562|pm-results-sync|COMPLETING\n", False, "submits"),
     ("999|pm-results-sync|RUNNING\n", False, "submits"),
     ("999|pm-results-sync|RUNNING\n555|pm-results-sync|PENDING\n", False, "pending"),
-    ("560|pm-results-sync|RUNNING\n1000|pm-results-sync|PENDING\n", False, "duplicate"),
+    ("560|pm-results-sync|RUNNING\n1000|pm-results-sync|PENDING\n", False,
+     "duplicate, pending"),
 ])
 def test_the_queue_decides_what_a_start_and_a_link_do(slurm, snap, store_tree, remote, pm_root,
                                                       monkeypatch, capsys, queue, start_ok, link):
     """Only jobs named exactly pm-results-sync count. The start is refused
-    while one is live. Link 777 is a duplicate when one started with a lower
-    id (it neither submits nor syncs); otherwise it submits unless one is
-    pending, and syncs."""
+    while one is live, and records the link it submits. Link 777 is a
+    duplicate when one started with a lower id: it does not sync, and
+    submits the successor unless one is pending. Otherwise it submits unless
+    one is pending, and syncs. Its record says what it did."""
     slurm.queue.write_text(queue)
     assert (cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0) == start_ok
     assert len(slurm.calls("sbatch")) == int(start_ok)
+    assert [r["outcome"] for r in records(pm_root)] == ["started"] * int(start_ok)
     capsys.readouterr()
     slurm.log.unlink(missing_ok=True)
     slurm.queue.write_text(queue + "777|pm-results-sync|RUNNING\n")
     _as_link(monkeypatch, remote)
     assert cli.main(["results-sync", "--chain"]) == 0
     out = capsys.readouterr().out
-    assert len(slurm.calls("sbatch")) == int(link == "submits")
+    submits = link in ("submits", "duplicate")
+    assert len(slurm.calls("sbatch")) == int(submits)
     assert "NO SUCCESSOR" not in out
-    assert ("continues the chain" in out) == (link == "pending")
-    recs = records(pm_root)
-    if link == "duplicate":
+    assert ("continues the chain" in out) == (not submits)
+    (rec,) = [r for r in records(pm_root) if r["outcome"] != "started"]
+    pending = "1000" if link == "duplicate, pending" else "555"
+    assert rec["successor"] == ({"ok": True, "job": "4242", "text": "submitted job 4242"}
+                                if submits else
+                                {"ok": True, "job": pending,
+                                 "text": f"pending job {pending} continues the chain"})
+    if link.startswith("duplicate"):
         assert tip(remote) is None and not paths.results_repo_dir().exists(), "no sync"
-        assert [r["outcome"] for r in recs] == ["duplicate"]
-        assert "lower job id" in recs[0]["error"] and "duplicate link" in out
+        assert rec["outcome"] == "duplicate"
+        assert "lower job id" in rec["error"] and "duplicate link" in out
     else:
         assert tip(remote) is not None, "the link syncs"
-        assert [r["outcome"] for r in recs] == ["committed"]
+        assert rec["outcome"] == "committed"
     assert slurm.calls("squeue")
     for c in slurm.calls("squeue"):
         assert c["args"][c["args"].index("-u") + 1] == getpass.getuser()
@@ -1627,11 +1638,14 @@ def test_two_links_running_together_leave_one_successor_and_one_sync(slurm, snap
                                                                      remote, pm_root,
                                                                      monkeypatch):
     """The review's probe: both links see the other running and none
-    pending. The higher id is the duplicate."""
+    pending. The higher id is the duplicate: it does not sync, and submits
+    the successor, which the lower one then finds pending."""
     slurm.queue.write_text("777|pm-results-sync|RUNNING\n888|pm-results-sync|RUNNING\n")
     _as_link(monkeypatch, remote, job="888")
     assert cli.main(["results-sync", "--chain"]) == 0
-    assert slurm.calls("sbatch") == [] and tip(remote) is None
+    assert len(slurm.calls("sbatch")) == 1 and tip(remote) is None
+    slurm.queue.write_text("777|pm-results-sync|RUNNING\n888|pm-results-sync|RUNNING\n"
+                           "4242|pm-results-sync|PENDING\n")
     _as_link(monkeypatch, remote, job="777")
     assert cli.main(["results-sync", "--chain"]) == 0
     assert len(slurm.calls("sbatch")) == 1 and tip(remote) is not None
@@ -1677,13 +1691,19 @@ def test_a_link_runs_with_none_of_the_starters_git_ssh_or_pm_variables(slurm, sn
     starter = {"GIT_SSH_COMMAND": "ssh -o ProxyCommand=false", "GIT_SSH": "/nonexistent/ssh",
                "GIT_ASKPASS": "/nonexistent/askpass", "SSH_ASKPASS": "/nonexistent/askpass",
                "SSH_AUTH_SOCK": str(tmp_path / "agent.sock"), "PM_PYTHON": "/nonexistent/python",
-               "PM_SOMETHING_NEW": "1", "GIT_TRACE": "1"}
+               "PM_SOMETHING_NEW": "1", "GIT_TRACE": "1",
+               "SBATCH_ACCOUNT": "someone_else", "SBATCH_EXPORT": "NONE"}
     for k, v in starter.items():
         monkeypatch.setenv(k, v)
     assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0
     (sb,) = slurm.calls("sbatch")
     job_env = sb["env"]                  # sbatch without --export: the job gets all of it
-    assert all(job_env.get(k) == v for k, v in starter.items())
+    sbatch_vars = {k for k in starter if k.startswith("SBATCH_")}
+    assert all(job_env.get(k) == v for k, v in starter.items() if k not in sbatch_vars)
+    # sbatch reads SBATCH_* as options, so its own run had none; they are back after.
+    assert not sbatch_vars & set(job_env)
+    assert all(os.environ[k] == starter[k] for k in sbatch_vars)
+    job_env.update({k: starter[k] for k in sbatch_vars})   # as if Slurm passed them on
     # The link: the job script's last line, run from the snapshot in the
     # environment sbatch hands the job, with a recorder as scripts/pm.
     seen = tmp_path / "link_env.json"
@@ -1694,7 +1714,8 @@ def test_a_link_runs_with_none_of_the_starters_git_ssh_or_pm_variables(slurm, sn
     subprocess.run(["bash", "-c", last], cwd=snap, env=job_env, check=True, timeout=60)
     got = json.loads(seen.read_text())
     assert got["argv"] == ["results-sync", "--chain"]
-    kept = {k for k in got["env"] if k.startswith(("GIT_", "SSH_", "PM_")) or k == "CLS_RUNS"}
+    kept = {k for k in got["env"]
+            if k.startswith(("GIT_", "SSH_", "PM_", "SBATCH_")) or k == "CLS_RUNS"}
     assert kept == set(), kept
     # The successor: submitted by the link's pm process, in that environment.
     # PM_ROOT, CLS_RUNS and the remote point at scratch again, as in every
@@ -1721,28 +1742,37 @@ def test_a_link_runs_with_none_of_the_starters_git_ssh_or_pm_variables(slurm, sn
 def test_the_status_shape_is_stable():
     """B8's watchdog reads these fields."""
     assert [f.name for f in dataclasses.fields(rs.SyncStatus)] == [
-        "record", "outcome", "ok", "pushed", "finished", "error", "last_pushed"]
+        "record", "outcome", "ok", "pushed", "finished", "error", "last_pushed", "stale",
+        "successor", "reason"]
 
 
 def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_root, tmp_path,
                                                         capsys, monkeypatch):
-    assert rs.latest_status() == rs.SyncStatus(None, None, False, False, None, None, None)
+    none = rs.latest_status()
+    assert (none.record, none.outcome, none.ok, none.pushed, none.finished, none.error,
+            none.last_pushed, none.stale, none.successor) == (None, None, False, False, None,
+                                                              None, None, True, None)
+    assert none.reason == f"no sync record in {paths.results_sync_dir()}; no sync has pushed"
     assert cli.main(["results-sync", "--status"]) == 1
     out = capsys.readouterr().out
-    assert "latest sync  none" in out and "last pushed  never" in out
+    assert "latest sync  none" in out and "last pushed  never (stale)" in out
+    assert "status       NOT OK: no sync record" in out
     first = rs.sync(push=True, remote=str(remote))
     rec = json.loads(Path(first.record).read_text())
     finished = datetime.fromisoformat(rec["finished"])
     assert abs((datetime.now(timezone.utc) - finished).total_seconds()) < 600
-    # Move the first record's finish time back, so no later record shares it.
-    rec["finished"] = "2026-01-01T06:00:00+00:00"
+    # Move the first record's finish time two hours back, so no later record
+    # shares it.
+    back = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0)
+    rec["finished"] = back.isoformat()
     Path(first.record).write_text(json.dumps(rec))
     s = rs.latest_status()
-    assert (s.record, s.outcome, s.ok, s.pushed, s.error) == (first.record, "committed", True,
-                                                              True, None)
-    assert s.finished == datetime(2026, 1, 1, 6, tzinfo=timezone.utc) == s.last_pushed
+    assert (s.record, s.outcome, s.ok, s.pushed, s.error, s.stale, s.reason) == (
+        first.record, "committed", True, True, None, False, None)
+    assert s.finished == back == s.last_pushed
     assert cli.main(["results-sync", "--status"]) == 0
-    assert "committed, ok; pushed yes" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "committed; pushed yes" in out and "status       ok" in out
     # A refused sync: the latest is not ok; the last push is still the first.
     os.symlink(tmp_path / "x.json", store_tree / "grids" / "evil.json")
     with pytest.raises(rs.Refused):
@@ -1750,9 +1780,12 @@ def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_r
     s2 = rs.latest_status()
     assert (s2.outcome, s2.ok, s2.pushed) == ("refused", False, False) and "symlink" in s2.error
     assert s2.record != first.record and s2.last_pushed == s.finished
+    assert s2.reason.startswith("the latest sync was refused: grids/evil.json is a symlink")
     assert cli.main(["results-sync", "--status"]) == 1
     out = capsys.readouterr().out
-    assert "refused, NOT OK" in out and "error        grids/evil.json is a symlink" in out
+    assert "latest sync  refused; pushed no" in out
+    assert "error        grids/evil.json is a symlink" in out
+    assert "status       NOT OK: the latest sync was refused" in out
     # A sync whose push did not go through is not ok.
     (store_tree / "grids" / "evil.json").unlink()
     real_push = rs._push
@@ -1762,6 +1795,7 @@ def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_r
     sr = rs.latest_status()
     assert (sr.outcome, sr.ok, sr.pushed, sr.last_pushed) == ("unchanged", False, False,
                                                               s.finished)
+    assert "its push did not go through: rejected: the test's" in sr.reason
     # A --no-push sync is ok and pushes nothing.
     rs.sync(push=False)
     s3 = rs.latest_status()
@@ -1780,3 +1814,271 @@ def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_r
     bad.unlink()
     write(paths.results_sync_dir() / ".sync_x.json.k2j3.tmp", "{}")
     assert rs.latest_status() == s3
+
+
+# ---------------------------------------------------------------------------
+# Round 4: a dead chain shows, the successor in the record, the watchdog's
+# check, packing, the quota
+# ---------------------------------------------------------------------------
+
+def _set_finished(path, when: datetime) -> None:
+    rec = json.loads(Path(path).read_text())
+    rec["finished"] = when.isoformat()
+    Path(path).write_text(json.dumps(rec))
+
+
+def _queue(*entries: tuple[str, str]) -> str:
+    return "".join(f"{j}|{rs.CHAIN_NAME}|{s}\n" for j, s in entries)
+
+
+def test_a_push_older_than_the_limit_is_not_ok(store_tree, remote, pm_root, capsys):
+    """30 h after the last push the copy is stale: not ok and exit 1,
+    although the latest sync committed and pushed."""
+    assert rs.STALE_AFTER_S == 30 * 3600
+    res = rs.sync(push=True, remote=str(remote))
+    t0 = datetime(2026, 12, 1, 6, tzinfo=timezone.utc)
+    _set_finished(res.record, t0)
+    limit = timedelta(seconds=rs.STALE_AFTER_S)
+    fresh = rs.latest_status(now=t0 + limit)
+    assert fresh.ok and not fresh.stale and fresh.reason is None
+    old = rs.latest_status(now=t0 + limit + timedelta(seconds=1))
+    assert (old.ok, old.stale, old.outcome, old.pushed) == (False, True, "committed", True)
+    assert old.reason.startswith("no push went through for 30 h (the last at 2026-12-01T06:00")
+    # A push ten days old, through the CLI.
+    _set_finished(res.record, datetime.now(timezone.utc) - timedelta(days=10))
+    assert cli.main(["results-sync", "--status"]) == 1
+    out = capsys.readouterr().out
+    assert "(stale)" in out and "status       NOT OK: no push went through for 240 h" in out
+
+
+ORDERS = {
+    # The first link and the queue it sees, then the second and its queue;
+    # the second also sees the successor (4242) pending if the first
+    # submitted one. Links 100 and 200 come from two chains.
+    "lower first, higher while it runs": (
+        ("100", _queue(("100", "RUNNING"), ("200", "PENDING"))),
+        ("200", _queue(("100", "RUNNING"), ("200", "RUNNING")))),
+    "lower first, higher after it ends": (
+        ("100", _queue(("100", "RUNNING"), ("200", "PENDING"))),
+        ("200", _queue(("200", "RUNNING")))),
+    "higher first, lower while it runs": (
+        ("200", _queue(("100", "PENDING"), ("200", "RUNNING"))),
+        ("100", _queue(("100", "RUNNING"), ("200", "RUNNING")))),
+    "higher first, lower after it ends": (
+        ("200", _queue(("100", "PENDING"), ("200", "RUNNING"))),
+        ("100", _queue(("100", "RUNNING")))),
+}
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+def test_two_chains_leave_exactly_one_successor_in_every_order(slurm, snap, store_tree, remote,
+                                                               pm_root, monkeypatch, order):
+    """Two links pending for one night. In each order they start in, one
+    successor is submitted and the status is ok and names it. The first
+    order is the review's dead chain: 100 defers to the pending 200, which
+    then starts as a duplicate; it submits the successor now."""
+    (j1, q1), (j2, q2) = ORDERS[order]
+    slurm.queue.write_text(q1)
+    _as_link(monkeypatch, remote, job=j1)
+    assert cli.main(["results-sync", "--chain"]) == 0
+    first = len(slurm.calls("sbatch"))
+    slurm.queue.write_text(q2 + (_queue(("4242", "PENDING")) if first else ""))
+    _as_link(monkeypatch, remote, job=j2)
+    assert cli.main(["results-sync", "--chain"]) == 0
+    assert len(slurm.calls("sbatch")) == 1
+    assert tip(remote) is not None
+    s = rs.latest_status()
+    assert s.ok and s.successor == "submitted job 4242", s
+    outcomes = [r["outcome"] for r in records(pm_root)]
+    assert outcomes == (["committed", "duplicate"] if order.endswith("while it runs") and
+                        order.startswith("lower") else ["committed", "unchanged"])
+
+
+@pytest.mark.parametrize("case", ["submitted", "pending", "no successor"])
+def test_a_link_records_what_it_did_about_its_successor(slurm, snap, store_tree, remote,
+                                                        pm_root, monkeypatch, capsys, case):
+    """The link's record keeps the successor's job, the pending link that
+    continues the chain, or the NO SUCCESSOR error; --status prints it, and
+    a lost successor is not ok at once, although the sync committed."""
+    want = {"submitted": "submitted job 4242",
+            "pending": "pending job 555 continues the chain",
+            "no successor": "NO SUCCESSOR: LaunchError: "}[case]
+    queue = _queue(("555", "PENDING")) if case == "pending" else ""
+    if case == "no successor":
+        write(Path(f"{slurm.fail}.sbatch"), "")
+    slurm.queue.write_text(queue + _queue(("777", "RUNNING")))
+    _as_link(monkeypatch, remote)
+    ok = case != "no successor"
+    assert cli.main(["results-sync", "--chain"]) == (0 if ok else 1)
+    (rec,) = records(pm_root)
+    assert rec["outcome"] == "committed" and rec["successor"]["ok"] is ok
+    assert rec["successor"]["text"].startswith(want)
+    assert rec["successor"]["job"] == {"submitted": "4242", "pending": "555"}.get(case)
+    s = rs.latest_status()
+    assert s.ok is ok and s.successor.startswith(want) and s.pushed and not s.stale
+    capsys.readouterr()
+    assert cli.main(["results-sync", "--status"]) == (0 if ok else 1)
+    out = capsys.readouterr().out
+    assert f"successor    {want}" in out
+    if not ok:
+        assert s.reason.startswith("the chain has no successor: NO SUCCESSOR")
+
+
+def test_the_link_drops_the_store_variables_whatever_the_submitter_had():
+    """With nothing set, the link still unsets PM_ROOT, CLS_RUNS and
+    PM_RESULTS_REMOTE (the review's N13); SBATCH_* go too."""
+    tail = ["scripts/pm", "results-sync", "--chain"]
+    assert rs.chain_command({}) == ["env", "-u", "CLS_RUNS", "-u", "PM_RESULTS_REMOTE", "-u",
+                                    "PM_ROOT", *tail]
+    assert rs.chain_command({"SBATCH_QOS": "x", "SLURM_JOB_ID": "1"}) == [
+        "env", "-u", "CLS_RUNS", "-u", "PM_RESULTS_REMOTE", "-u", "PM_ROOT", "-u", "SBATCH_QOS",
+        *tail]
+
+
+def test_start_records_the_first_link_and_starts_the_clock(slurm, snap, pm_root, capsys):
+    """--start writes a record of the link it submitted. Until the first
+    push the staleness clock runs from it, so a first link that never starts
+    shows after STALE_AFTER_S, with no sync record at all."""
+    assert rs.alert() is None, "a chain never started: nothing to watch"
+    assert cli.main(["results-sync", "--start", "--dry-run", "--snapshot", str(snap)]) == 0
+    assert records(pm_root) == [], "a dry run writes no record"
+    assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0
+    (rec,) = records(pm_root)
+    assert rec["outcome"] == "started"
+    assert rec["successor"] == {"ok": True, "job": "4242", "text": "submitted job 4242 (--start)"}
+    s = rs.latest_status()
+    assert (s.ok, s.record, s.stale, s.successor, s.reason) == (
+        True, None, False, "submitted job 4242 (--start)", None)
+    assert rs.alert() is None
+    capsys.readouterr()
+    assert cli.main(["results-sync", "--status"]) == 0
+    assert "latest sync  none" in capsys.readouterr().out
+    late = datetime.fromisoformat(rec["finished"]) + timedelta(seconds=rs.STALE_AFTER_S + 60)
+    s = rs.latest_status(now=late)
+    assert not s.ok and "no push went through in the 30 h since the chain was started" in s.reason
+    key, reason = rs.alert(now=late)
+    assert "since the chain was started" in reason
+
+
+def test_alert_reports_a_new_problem_and_a_stale_copy_once_a_day(store_tree, remote, pm_root,
+                                                                  tmp_path):
+    res = rs.sync(push=True, remote=str(remote))
+    t0 = datetime(2026, 12, 1, 6, tzinfo=timezone.utc)
+    _set_finished(res.record, t0)
+    assert rs.alert(now=t0 + timedelta(hours=1)) is None
+    k1, r1 = rs.alert(now=t0 + timedelta(hours=31))           # 12-02 13:00 UTC
+    k2, _ = rs.alert(now=t0 + timedelta(hours=40))            # 12-02 22:00 UTC
+    k3, _ = rs.alert(now=t0 + timedelta(hours=50))            # 12-03 08:00 UTC
+    assert k1 == k2 != k3
+    assert r1.startswith("the nightly results copy is not in order: no push went through for 31 h")
+    os.symlink(tmp_path / "x.json", store_tree / "grids" / "evil.json")
+    with pytest.raises(rs.Refused):
+        rs.sync(push=True, remote=str(remote))
+    k4, r4 = rs.alert(now=t0 + timedelta(hours=50))
+    assert k4 != k3 and "the latest sync was refused" in r4
+
+
+def test_the_watchdog_reports_a_copy_not_in_order_once(slurm, store_tree, remote, pm_root,
+                                                       monkeypatch):
+    """Every watchdog pass runs results_sync.alert(): one person event per
+    alert key, in events.log and in status.json's recent reports; none while
+    the copy is in order or was never started."""
+    from analysis.paper_memory import watchdog
+    for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_JOB_END_TIME"):
+        monkeypatch.delenv(k, raising=False)
+
+    def a_pass() -> None:
+        watchdog.Watchdog(out=lambda *a: None, sleep=lambda s: None).cycle()
+
+    def person() -> list[dict]:
+        p = watchdog.status_path(watchdog.EVENTS_LOG)
+        ev = [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+        return [e for e in ev if e["event"] == "person"]
+
+    a_pass()
+    assert person() == [], "never started: nothing to watch"
+    res = rs.sync(push=True, remote=str(remote))
+    a_pass()
+    assert person() == []
+    _set_finished(res.record, datetime.now(timezone.utc) - timedelta(days=10))
+    a_pass()
+    a_pass()
+    (ev,) = person()
+    assert "nightly results copy is not in order: no push went through for 240 h" in ev["reason"]
+    assert "pm results-sync --status" in ev["action"]
+    doc = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
+    assert any("nightly results copy" in e["reason"] for e in doc["recent_person_reports"])
+
+
+def test_the_repository_stays_a_few_files(store_tree, repo, remote, monkeypatch):
+    """After each sync the loose objects are in one pack: the pool caps
+    files, and a first sync of the real store writes over 5,000 objects."""
+    def files() -> list[str]:
+        return sorted(str(p.relative_to(repo)) for p in repo.rglob("*") if p.is_file())
+
+    def loose() -> list[str]:
+        return [f for f in files() if re.match(r"objects/[0-9a-f]{2}/", f)]
+
+    def packs() -> list[str]:
+        return [f for f in files() if f.startswith("objects/pack/") and f.endswith(".pack")]
+
+    first = rs.sync(push=True, remote=str(remote))
+    assert re.fullmatch(r"packed \d+ loose objects", first.packed)
+    assert json.loads(Path(first.record).read_text())["packed"] == first.packed
+    assert loose() == [] and len(packs()) == 1 and len(files()) <= 12, files()
+    write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.6}))
+    second = rs.sync(push=True, remote=str(remote))
+    assert second.new_commit and loose() == [] and len(packs()) == 1
+    # A loose object left behind (by a pack that failed) goes in at the next
+    # sync, which has nothing to commit.
+    git(f"--git-dir={repo}", "hash-object", "-w", "--stdin", input=b"left loose\n")
+    assert len(loose()) == 1
+    third = rs.sync(push=False)
+    assert (third.outcome, third.packed) == ("unchanged", "packed 1 loose objects")
+    assert loose() == [] and rs.sync(push=False).packed == "nothing loose"
+    # A pack that fails does not stop the push; the record says so.
+    write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.7}))
+
+    def no_pack(self):
+        raise rs.GitError("the test's pack failed")
+
+    monkeypatch.setattr(rs.ResultsRepo, "pack", no_pack)
+    fourth = rs.sync(push=True, remote=str(remote))
+    assert fourth.pushed and fourth.packed == "not packed: the test's pack failed"
+    assert tip(remote) == fourth.commit
+
+
+def test_a_full_quota_is_named(store_tree, repo, pm_root, monkeypatch, tmp_path):
+    """The pool caps files. A write refused for the quota, by Python or by
+    git, fails with an error that says so, and so does a failed sync whose
+    record cannot be written either."""
+    real_write = rs.store.atomic_write_json
+
+    def full(*a, **k):
+        raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+    monkeypatch.setattr(rs.store, "atomic_write_json", full)
+    with pytest.raises(rs.SyncError) as e:
+        rs.sync(push=False)
+    assert "its record could not be written: OSError" in str(e.value)
+    assert str(e.value).endswith(rs.QUOTA_NOTE)
+    monkeypatch.setattr(rs.store, "atomic_write_json", real_write)
+    real_git = shutil.which("git")
+    fake = write(tmp_path / "quota_bin" / "git",
+                 '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = hash-object ]; then\n'
+                 '    echo "error: unable to create temporary file: Disk quota exceeded" >&2\n'
+                 f'    exit 128\n  fi\ndone\nexec {real_git} "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    write(store_tree / "runs" / RUN_P / "summary.json", json.dumps({"P": 0.6}))
+    with pytest.raises(rs.GitError) as e:
+        rs.sync(push=False)
+    assert "Disk quota exceeded" in str(e.value) and str(e.value).endswith(rs.QUOTA_NOTE)
+    rec = records(pm_root)[-1]
+    assert rec["outcome"] == "git failed" and rec["error"].endswith(rs.QUOTA_NOTE)
+    monkeypatch.setattr(rs.store, "atomic_write_json", full)
+    n = len(records(pm_root))
+    with pytest.raises(rs.GitError) as e:
+        rs.sync(push=False)
+    assert "its record could not be written either" in str(e.value)
+    assert str(e.value).count(rs.QUOTA_NOTE) == 2 and len(records(pm_root)) == n

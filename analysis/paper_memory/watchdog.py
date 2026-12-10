@@ -1235,6 +1235,7 @@ class Watchdog:
                 self.guarded("settle", self._settle, cancelled)
             self.guarded("ended jobs", self._ended, now)
             self.guarded("done runs", self._done_runs)
+            self.guarded("results sync", self._results_sync)
             complete = True
         finally:
             self.write_status(now, squeue_ok=squeue_ok, complete=complete)
@@ -2113,6 +2114,17 @@ class Watchdog:
                    **kw)
 
     # -- 4. records -------------------------------------------------------
+
+    def _results_sync(self) -> None:
+        """B20's nightly results copy: a person event when
+        ``results_sync.alert()`` finds it not in order (the latest sync
+        failed, no push for results_sync.STALE_AFTER_S, or the chain lost
+        its successor), once per alert key."""
+        from analysis.paper_memory import results_sync
+        found = results_sync.alert()
+        if found is not None:
+            self.note_once(f"results-sync:{found[0]}", "person", reason=found[1],
+                           action="nothing done; pm results-sync --status shows the records")
 
     def _rates(self) -> dict[str, float]:
         """status/rates.json's rates by run kind ({"kinds": {"ictx-train@10":
