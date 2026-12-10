@@ -205,7 +205,9 @@ def draw_d(ax, p: Panel) -> None:
     _lines(ax, p.rows, "N", ms=2.0)
 
 
-def draw_e(ax, p: Panel, inset: bool = True) -> None:
+def draw_e(ax, p: Panel, iax=None) -> None:
+    """The forgetting curve on ``ax``; the in-context agent's one-variable
+    tests as bars on ``iax``, a narrow axes beside it (none: no bars)."""
     ax.set_xlim(-0.5, 29.5)
     ax.set_xticks([0, 10, 20, 29])
     ax.set_xlabel("Arenas learned since")
@@ -215,14 +217,18 @@ def draw_e(ax, p: Panel, inset: bool = True) -> None:
         _empty(ax)
     else:
         _lines(ax, p.rows, "since", ms=2.0)
-    ins = p.extra.get("inset")
-    if not inset:
-        return
-    iax = ax.inset_axes([0.55, 0.08, 0.43, 0.38])
+    if iax is not None:
+        draw_e_inset(iax, p.extra.get("inset"))
+
+
+def draw_e_inset(iax, ins: pd.DataFrame | None) -> None:
+    """Two bars per in-context arm: long stays at N = 10 and more arenas at
+    training-like stays; a dotted line on each marks the training condition
+    (k10pass at N = 10)."""
     iax.set_ylim(0, 1)
-    iax.set_yticks([0, 1])
+    iax.set_yticks([0, 0.5, 1])
     iax.tick_params(labelsize=FONT_PT - 2, length=1.5)
-    iax.set_title("in-context, one variable", fontsize=FONT_PT - 2, pad=2)
+    iax.set_title("in-context:\none variable", fontsize=FONT_PT - 1, pad=3)
     if ins is None or ins.empty:
         iax.set_xticks([])
         _empty(iax, "no runs")
@@ -244,10 +250,11 @@ def draw_e(ax, p: Panel, inset: bool = True) -> None:
             for x in xs:
                 iax.plot([x - width / 2, x + width / 2], [ref["ACC"].iloc[0]] * 2,
                          color=INK, lw=0.8, ls=(0, (1, 1)))
+    iax.set_xlim(-0.6, len(tests) - 0.4)
     iax.set_xticks(range(len(tests)))
-    iax.set_xticklabels([t.replace(", ", "\n") for t in tests], fontsize=FONT_PT - 2)
-    iax.text(1.0, 1.0, f"dotted: {K10PASS}, N = {TRAIN_N}", transform=iax.transAxes,
-             ha="right", va="bottom", fontsize=FONT_PT - 3, color=INK_2)
+    short = {"long stays, N = 10": "long\nstays", "more arenas, N = 30": "more\narenas"}
+    iax.set_xticklabels([short.get(t, t) for t in tests], fontsize=FONT_PT - 2)
+    iax.set_xlabel(f"dotted: {K10PASS},\nN = {TRAIN_N}", fontsize=FONT_PT - 2, color=INK_2)
 
 
 def _steps_label(v, _pos=None) -> str:
@@ -268,11 +275,11 @@ def draw_f(ax, p: Panel) -> None:
     ax.set_ylabel(f"Final success, {TRAIN_N} arenas")
     _unit_axis(ax)
     budget, cap = p.extra.get("agenthash_steps"), p.extra.get("cap_steps")
-    for x, text in ((budget, "Agent-HaSH"), (cap, "10x cap")):
+    for x, text in ((budget, "Agent-HaSH's steps"), (cap, "10x cap")):
         if x:
             ax.axvline(x, color=INK_MUTED, lw=0.6, ls=(0, (1, 1.5)), zorder=0)
-            ax.text(x, 1.02, f" {text}", color=INK_2, ha="left", va="bottom",
-                    fontsize=FONT_PT - 1, transform=ax.get_xaxis_transform())
+            ax.text(x, 0.5, f"{text} ", color=INK_2, ha="right", va="center",
+                    rotation=90, fontsize=FONT_PT - 2, transform=ax.get_xaxis_transform())
     if p.rows.empty:
         _empty(ax)
         return
@@ -300,9 +307,15 @@ def save(fig, stem: Path) -> list[Path]:
 def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) -> list[Path]:
     """One panel on its own, with its legend beside it."""
     apply_style()
-    fig, ax = plt.subplots(figsize=(2.4, 2.1))
     kind = p.name[0]
-    DRAW[kind](ax, p)
+    if kind == "E":
+        fig = plt.figure(figsize=(3.3, 2.1))
+        gs = fig.add_gridspec(1, 2, width_ratios=[2.4, 0.9], wspace=0.35)
+        ax = fig.add_subplot(gs[0, 0])
+        draw_e(ax, p, fig.add_subplot(gs[0, 1]))
+    else:
+        fig, ax = plt.subplots(figsize=(2.4, 2.1))
+        DRAW[kind](ax, p)
     if kind != "B" and legend_rows is not None and not legend_rows.empty:
         ax.legend(handles=main_legend_handles(legend_rows), loc="upper left",
                   bbox_to_anchor=(1.02, 1.0), borderaxespad=0, handlelength=2.2,
@@ -313,30 +326,35 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
 def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> list[Path]:
     """Panels A to F on a 2 x 3 grid with the main models' legend below."""
     apply_style()
-    fig = plt.figure(figsize=(7.2, 5.4))
-    gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.32], hspace=0.62, wspace=0.55)
+    fig = plt.figure(figsize=(7.2, 5.6))
+    gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.42], hspace=0.62, wspace=0.55)
+    ge = gs[1, 1].subgridspec(1, 2, width_ratios=[2.4, 0.9], wspace=0.45)
     axes = {"A": fig.add_subplot(gs[0, 0]), "B": fig.add_subplot(gs[0, 1]),
             "C": fig.add_subplot(gs[0, 2]), "D": fig.add_subplot(gs[1, 0]),
-            "E": fig.add_subplot(gs[1, 1]), "F": fig.add_subplot(gs[1, 2])}
+            "E": fig.add_subplot(ge[0, 0]), "F": fig.add_subplot(gs[1, 2])}
     draw_a(axes["A"])
     handles_b = draw_b(axes["B"], panels["B"], legend=False)
-    for k in "CDEF":
+    for k in "CDF":
         DRAW[k](axes[k], panels[k])
+    draw_e(axes["E"], panels["E"], fig.add_subplot(ge[0, 1]))
     for k, ax in axes.items():
         _letter(ax, k)
-    lax = fig.add_subplot(gs[2, :])
-    lax.set_axis_off()
+    gl = gs[2, :].subgridspec(1, 2, width_ratios=[1.0, 1.7], wspace=0.05)
     main_rows = pd.concat([panels[k].rows for k in "CDEF" if not panels[k].rows.empty]
                           or [pd.DataFrame(columns=["key"])])
     main = main_legend_handles(main_rows) if len(main_rows) else []
+    lax = fig.add_subplot(gl[0, 0])
+    lax.set_axis_off()
     if main:
-        lax.legend(handles=main, loc="upper left", ncol=4, handlelength=2.2,
-                   columnspacing=1.2, labelspacing=0.3, title="Panels C to F",
-                   title_fontsize=FONT_PT - 1)
+        lax.legend(handles=main, loc="upper left", ncol=2, handlelength=2.2,
+                   columnspacing=1.0, labelspacing=0.3, title="Panels C to F",
+                   title_fontsize=FONT_PT - 1, borderaxespad=0)
+    bax = fig.add_subplot(gl[0, 1])
+    bax.set_axis_off()
     if handles_b:
-        fig.legend(handles=handles_b, loc="upper left", bbox_to_anchor=(0.36, 0.105),
-                   ncol=6, fontsize=FONT_PT - 2, handletextpad=0.2, columnspacing=0.8,
-                   labelspacing=0.2, title="Panel B", title_fontsize=FONT_PT - 1)
+        bax.legend(handles=handles_b, loc="upper left", ncol=4, fontsize=FONT_PT - 2,
+                   handletextpad=0.2, columnspacing=0.8, labelspacing=0.25,
+                   title="Panel B", title_fontsize=FONT_PT - 1, borderaxespad=0)
     if title:
         fig.suptitle(title, fontsize=FONT_PT, color=INK_2, y=0.995)
     return save(fig, stem)

@@ -466,7 +466,9 @@ def panel_b(view: View, schedule, best: str | None, meta: str | None, width: int
     version), one point per model and arm."""
     name = "B" if n == TRAIN_N else f"B{n}"
     missing, rows, used = Missing(), [], []
-    entries = panel_b_entries(view, best, width)
+    # At 30 arenas only the models of panels D and E have runs (plan §2.6).
+    entries = (panel_b_entries(view, best, width) if n == TRAIN_N
+               else main_entries(view, best, meta, width))
     if meta is None:
         missing.add(name, "meta-learned in-weights agent", "every cell",
                     "no complete test-set runs (T3)")
@@ -581,15 +583,26 @@ _MILLIONS = re.compile(r"^([0-9]+)M$")
 _UPDATE = re.compile(r"^u([0-9]+)$")
 
 
+def parent_training(e: Entry, training_id: str) -> str:
+    """The training a protocol run's checkpoint belongs to. An in-weights or
+    meta-learned test names its method before the parent's name (runbook
+    §6): ``T2-iw-er-pre-noxi-s42`` tests ``T2-iw-pre-noxi-s42``'s
+    checkpoints. Other ids name their training directly."""
+    if e.family not in ("iw", "meta"):
+        return training_id
+    r = store.parse_run_id(training_id)
+    return store.training_id(r.thread, f"{e.family}-{e.pretraining}", r.arm, r.seed)
+
+
 def checkpoint_steps(view: View, e: Entry, training_id: str, label: str) -> int | None:
     """Environment steps at a checkpoint label: ``16M`` is 16,000,000 (the
     shared step targets); ``u250`` is update 250 of Agent-HaSH's 1,000, at
-    its training's steps per update; ``final`` is the training's recorded
-    environment steps."""
+    its training's steps per update; ``final`` is the parent training's
+    recorded environment steps."""
     m = _MILLIONS.match(label)
     if m:
         return int(m.group(1)) * 1_000_000
-    total = view.training_steps(training_id)
+    total = view.training_steps(parent_training(e, training_id))
     m = _UPDATE.match(label)
     if m:
         if e.family != "agenthash" or total is None:

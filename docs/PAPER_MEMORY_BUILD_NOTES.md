@@ -34,7 +34,7 @@ temporary directory so no test touches the real store.
 | `contract.py` | B4 | `load()`, `sha256()`, `check(kind, arm, config)` raising `ContractError` with every mismatch |
 | `store.py` | B5 | run ids, manifests, atomic writes, `Heartbeat`, `TrainingHook`, `validate(run_id)`, `register_finished_training(dir)`, the index (`index/runs.csv`; pyarrow is not installed, so no parquet) |
 | `score.py` | B5 | `score(run_id)`, the one scorer; writes `summary.json` |
-| `results.py` | B5 | the loader: `runs()`, `blockend()`, `per_update()`, `summary()`, `table()` |
+| `results.py` | B5 | the loader: `runs()`, `blockend()`, `per_update()`, `summary()`, `table()`; `manifest()` (B22: one run's manifest, with summary()'s superseded check) |
 | `protocol.py` | B6 | the driver and the adapter interface (runbook §3.3); the Agent-HaSH adapter |
 | `launcher.py` | B7 | profiles, chains, the run queue and workers |
 | `watchdog.py`, `scripts/pm_watchdog.py` | B8 | stalls, resubmission, status, ledger |
@@ -51,6 +51,7 @@ temporary directory so no test touches the real store.
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
 | `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
 | `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
+| `fig6/` (a subpackage) | B22 | Figure 6 and the S4 and S5 tables: `registry.classify(run id)` (model, family, arm, color, line style, marker), `data.View()` (one read of the index), `data.best_iw`, `data.default_schedule`, `data.panel_b` to `panel_f`, `tables.s4`, `tables.s5_matrices`, `tables.s5_selection`, `render.render(out)` and the CLI `python -m analysis.paper_memory.fig6` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
