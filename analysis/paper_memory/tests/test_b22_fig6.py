@@ -115,7 +115,10 @@ def _manifest(rid: str, kind: str, **over) -> dict:
     return m
 
 
-def fake_protocol(rid: str, diag: float, off: float, final: bool = True) -> None:
+def fake_protocol(rid: str, diag: float, off: float, final: bool = True,
+                  complete: bool = True) -> None:
+    """A protocol run; with ``complete`` False it stops at the running
+    manifest, and ``finish_protocol`` completes it later."""
     r = store.parse_run_id(rid)
     entry = registry.classify(r.training_id)
     method = entry.method if entry is not None else None
@@ -129,6 +132,14 @@ def fake_protocol(rid: str, diag: float, off: float, final: bool = True) -> None
     d.mkdir(parents=True)
     m = _manifest(rid, "protocol", method=method, final=final, config=cfg)
     store.atomic_write_json(d / store.MANIFEST, m)
+    if complete:
+        finish_protocol(rid, diag, off)
+
+
+def finish_protocol(rid: str, diag: float, off: float) -> None:
+    r = store.parse_run_id(rid)
+    d = paths.run_dir(rid)
+    m = json.loads((d / store.MANIFEST).read_text())
     store.write_record(rid, store.BLOCKEND, _blockend(_matrix(r.n_arenas, diag, off)))
     m.update(status="complete", validation={"verdict": "valid", "time": store.now_iso()})
     store.atomic_write_json(d / store.MANIFEST, m)
@@ -294,8 +305,11 @@ def test_panels_d_e_f_and_the_inset(view):
     assert er["checkpoint"].tolist() == ["16M", "final"]
     assert er["env_steps"].tolist() == [16_000_000, 160_001_000]
     assert f.extra["agenthash_steps"] == 16_000_000 and f.extra["cap_steps"] == 160_000_000
-    gone = {m["what"] for m in f.missing if m["model"] == "Agent-HaSH"}
-    assert "10x100@u250" in gone and "10x100@u50" not in gone
+    # u250 has no runs; u50 has seeds 42 and 43 only, so it is drawn and
+    # listed as incomplete.
+    gone = {m["what"]: m["detail"] for m in f.missing if m["model"] == "Agent-HaSH"}
+    assert gone["10x100@u250"].startswith("no complete")
+    assert gone["10x100@u50"].startswith("incomplete") and "44" in gone["10x100@u50"]
 
 
 def test_missing_models_and_seeds_are_listed(view):
@@ -387,7 +401,7 @@ def test_csvs_and_tables(rendered):
     assert "iw:er:ahc:noxi" in set(mats["key"])
     sel = pd.read_csv(out / "S5_selection.csv")
     row = sel[(sel["key"] == "iw:er:pre:noxi") & (sel["schedule"].astype(str) == "100")
-              & (sel["checkpoint"] == "final")]
+              & (sel["checkpoint"] == "final") & (sel["n_arenas"] == 10)]
     assert row["config_id"].item() == "G_er" and bool(row["agree"].item())
     assert "| after block |" in (out / "S5_matrices.md").read_text()
 
@@ -416,10 +430,16 @@ def test_a_render_never_replaces_an_earlier_one(rendered):
 # ---------------------------------------------------------------------------
 
 def test_a_stale_index_stops_the_render_or_falls_back_to_a_scratch_index(tmp_path, capsys):
+    # The loader's check covers runs the index lists: one indexed while
+    # running and complete since makes the index stale (as in the real
+    # store on 12-09, where 8 T4 PPO tuning trainings finished after it).
+    rid = "T2-iw-si-pre-noxi-s42@final--10x100--p0"
+    contract.install()
+    fake_protocol(rid, 0.5, 0.5, complete=False)
     build_store()
     real_index = store.index_path()
     before = real_index.read_bytes()
-    fake_protocol("T2-iw-si-pre-noxi-s42@final--10x100--p0", 0.5, 0.5)   # after the index
+    finish_protocol(rid, 0.5, 0.5)                      # after the index
     store_root = paths.root()
     with pytest.raises(results.StaleIndex):
         data.View()
@@ -429,7 +449,7 @@ def test_a_stale_index_stops_the_render_or_falls_back_to_a_scratch_index(tmp_pat
     sv = s["scratch_view"]
     assert sv["real_root"] == str(store_root)
     assert sv["real_index_sha256"] != s["index_sha256"]
-    assert "T2-iw-si-pre-noxi-s42@final--10x100--p0" in sv["why"]
+    assert rid in sv["why"]
     side = json.loads((tmp_path / "b" / "fig6_B.json").read_text())
     assert side["scratch_view"]["dir"].startswith(str(tmp_path / "scratch"))
-    assert "T2-iw-si-pre-noxi-s42@final--10x100--p0" in side["run_ids"]
+    assert rid in side["run_ids"]

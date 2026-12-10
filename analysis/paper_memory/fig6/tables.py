@@ -184,6 +184,21 @@ def _learner(m: dict) -> dict:
             "given_arena_id": inner.get("given_arena_id")}
 
 
+def _ckpt_rank(label: str) -> tuple[int, float]:
+    """Checkpoint labels in training order: ``1M`` < ``64M`` < ``final``."""
+    if label.endswith("M") and label[:-1].isdigit():
+        return (0, float(label[:-1]))
+    if label.startswith("u") and label[1:].isdigit():
+        return (0, float(label[1:]))
+    return (1, 0.0)
+
+
+def _sched_rank(schedule) -> tuple[int, float, str]:
+    """Numeric schedules first, in order, then named ones (``k10pass``)."""
+    text = str(schedule)
+    return (0, float(text), "") if text.isdigit() else (1, 0.0, text)
+
+
 def s5_selection(view: View) -> tuple[pd.DataFrame, list[str]]:
     """Each in-weights and meta-learned method's configuration at each
     cell, from its test-set runs' manifests. ``agree`` is False when the
@@ -193,7 +208,8 @@ def s5_selection(view: View) -> tuple[pd.DataFrame, list[str]]:
         if e.family not in ("iw", "meta"):
             continue
         sub = view.runs[view.runs["key"] == e.key]
-        for ck, n, sched in sorted(_cells(sub), key=lambda c: (c[0], c[1], str(c[2]))):
+        for ck, n, sched in sorted(_cells(sub), key=lambda c: (
+                _ckpt_rank(c[0]), c[1], _sched_rank(c[2]))):
             df = view.cell(e.key, ck, n, sched)
             got = [_learner(results.manifest(r, include_superseded=True))
                    for r in df["run_id"]]
