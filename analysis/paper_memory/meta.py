@@ -1165,7 +1165,7 @@ class MetaTrainer:
         in a new-arena trial, over the rows not set aside.
         ``inner_skipped_surv`` is not a mean: it is the number of step slots
         the surviving rows did not step, summed over them (the logged name
-        stays). An update with no surviving
+        stays); under after_find a masked slot counts. An update with no surviving
         row counts in ``dead_updates``, the updates in a row with every row
         set aside, which ``raise_if_dead`` reads; without the recurrent-weight
         penalty it takes no step (``outer_skipped``).
