@@ -90,8 +90,10 @@ lists the ``pm-`` names it left alone, and why.
      the launcher ended ``unclear`` with ``wait_for: person`` (a scancel
      without pm stop) unless the watchdog sent that scancel, and a chain
      whose last link never started (``launcher.last_link_unstarted``: no
-     link_start or link_end of the last submitted job, whatever else
-     follows its submit) unless the watchdog cancelled that link itself.
+     link_start, trainer_start or link_end of the last submitted job,
+     whatever else follows its submit) unless the watchdog cancelled that
+     link itself. A trainer_start alone counts as a start, so a link whose
+     link_start line was torn is judged as a started link (B7 round 19).
    - A run a person stopped (``pm stop``: a record in queue/stops/, an end
      with outcome ``stopped``, or a killed run whose cause is ``stopped``,
      ``stop_end``) is a person's decision: it is logged and never
@@ -125,6 +127,19 @@ lists the ``pm-`` names it left alone, and why.
    ended-jobs or done-runs step raising as a whole) takes no baseline, and
    the next pass is a first pass again. An error on one job is reported
    once and the pass goes on; the state is saved after every Slurm action.
+5. The file system and the results copy (B8 round 7). Each pass reads the
+   used file count of the store's file system (df -i's IUsed) into
+   status.json and sends an ``alert`` (an event for a person, as ``person``
+   is) once when its headroom under POOL_FILE_LIMIT, the pool's per-user
+   file quota, falls below 50,000 and again below 10,000. A pass whose
+   writes the file system refuses for room (EDQUOT, ENOSPC) alerts on
+   stderr and in events.log, files that exist already, and the job's
+   successor then logs under SCRATCH_LOGS, so Slurm can open its log on a
+   full pool. A successor that finds no room for its lock waits for room
+   until its own successor is due, then hands on. B20's nightly results
+   copy (``results_sync.latest_status()``, through the hook
+   ``results_sync_status``) is an alert when it is not in order or its
+   last push is over RESULTS_SYNC_MAX_AGE_S old.
 
 The watchdog never changes a run's config, never passes ``beyond_limit``
 and never resubmits past a store limit (RESUBMIT_LIMIT, KILL_LIMIT): the
@@ -136,8 +151,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import errno
 import getpass
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -147,7 +164,7 @@ import socket
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -281,6 +298,27 @@ SUCCESSOR_MARGIN_S = 20 * 60.0
 LOCK_RETRY_S = 30.0
 LOCK_WAIT_S = 30 * 60.0
 
+# The pool's per-user file quota (B8 round 7). On 2026-12-10 the pool
+# (/orcd/pool/003/jackking) reached it at 08:14 UTC (df -i: 1,100,091 files
+# used); every write that needed a new file failed with EDQUOT until 14:28,
+# and the watchdog's chain died: its passes could write neither the state nor
+# status.json, and Slurm could not open its successor's log on the pool. Each
+# pass reads the used file count of the store's file system (what df -i
+# reads, ``pool_files_used``) and alerts once when the headroom under
+# POOL_FILE_LIMIT falls below each of POOL_HEADROOM_ALERTS.
+POOL_FILE_LIMIT = 1_100_000
+POOL_HEADROOM_ALERTS = (50_000, 10_000)
+# A write refused with one of these errnos found no room: EDQUOT (a quota,
+# such as the pool's file limit) or ENOSPC (a full device). A pass that hits
+# one alerts without a new file (``alert``), and the watchdog's successor then
+# logs under SCRATCH_LOGS, a file system with its own quota.
+NO_ROOM_ERRNOS = (errno.EDQUOT, errno.ENOSPC)
+SCRATCH_LOGS = Path("/orcd/scratch/orcd/003/jackking/cls_runs/logs")
+# B20's nightly copy of the store's small files (pm results-sync): a pass
+# reports it when ``results_sync.latest_status()`` says it is not in order,
+# or when its last push went through more than RESULTS_SYNC_MAX_AGE_S ago.
+RESULTS_SYNC_MAX_AGE_S = 30 * 3600.0
+
 # Runbook §10's allocations, GPU-hours by thread, and §5.3's stop share.
 ALLOCATIONS = {"T0": 60, "T1": 100, "T2": 500, "T3": 550, "T4": 1400, "T5": 10}
 ALLOCATION_STOP = 0.6
@@ -315,6 +353,131 @@ def store_root() -> str:
     """This store's root with symlinks resolved, as the state file records
     it (a state file of another store is not trusted)."""
     return os.path.realpath(paths.root())
+
+
+# ---------------------------------------------------------------------------
+# A full file system, and the nightly results copy (B8 round 7)
+# ---------------------------------------------------------------------------
+
+def no_room(exc: BaseException | None) -> OSError | None:
+    """The OSError in ``exc``, or in the exceptions it was raised from
+    (``__cause__``, ``__context__``), whose errno is one of NO_ROOM_ERRNOS;
+    None when there is none."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno in NO_ROOM_ERRNOS:
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def pool_files_used(path: str | os.PathLike) -> int | None:
+    """How many files the file system holding ``path`` has in use, the
+    IUsed of ``df -i`` (statvfs: its file count less its free files). None
+    when statvfs fails or the file system reports no file count."""
+    try:
+        s = os.statvfs(path)
+    except OSError:
+        return None
+    if s.f_files <= 0:
+        return None
+    return int(s.f_files - s.f_ffree)
+
+
+def no_room_text(exc: OSError) -> str:
+    """What a write refused for room hit, naming the quota and the count
+    df -i reads now."""
+    code = errno.errorcode.get(exc.errno, str(exc.errno))
+    used = pool_files_used(store_root())
+    count = "" if used is None else f"; df -i reads {used:,} files in use"
+    what = ("the store's file system refused a new file or block under the user's quota "
+            f"(the pool's per-user file limit, POOL_FILE_LIMIT, is {POOL_FILE_LIMIT:,} files"
+            f"{count})" if exc.errno == errno.EDQUOT else
+            f"the device holding the store is full{count}")
+    return f"{code} ({exc.strerror}) writing {exc.filename}: {what}"
+
+
+def append_existing(path: Path, line: str) -> bool:
+    """Append ``line`` to ``path`` only when the file exists already (no
+    O_CREAT), so the write needs no new file on a file system at its file
+    quota. Whether the whole line was written."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    except OSError:
+        return False
+    try:
+        data = line.encode()
+        while data:
+            data = data[os.write(fd, data):]
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def alert(reason: str, action: str, *, job: str | None = None, dry_run: bool = False,
+          **extra) -> dict:
+    """An ``alert`` for a person, written where no new file is needed: one
+    line on stderr (the job's log, which Slurm opened when the job started)
+    and, unless ``dry_run``, one line in status/events.log when that file
+    exists. For a pass or a job that cannot write a file on the store's file
+    system. Returns the record; ``written`` says whether events.log took it."""
+    rec = {"time": store.now_iso(), "event": "alert",
+           "job": job or os.environ.get("SLURM_JOB_ID"), "run_id": None, "tranche": None,
+           "reason": reason, "action": action, **extra}
+    print(f"{'DRY RUN ' if dry_run else ''}pm watchdog ALERT: {reason}; {action}",
+          file=sys.stderr, flush=True)
+    written = not dry_run and append_existing(status_path(EVENTS_LOG),
+                                              json.dumps(rec, sort_keys=False) + "\n")
+    return dict(rec, written=written)
+
+
+def results_sync_status() -> Any | None:
+    """The hook to B20's nightly results copy: ``results_sync.latest_status()``
+    (a SyncStatus), or None while this tree has no results_sync module. Any
+    other import error is raised."""
+    name = f"{__package__}.results_sync"
+    try:
+        mod = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            raise
+        return None
+    return mod.latest_status()
+
+
+def results_sync_problem(st: Any, now: float) -> tuple[str, str] | None:
+    """(a key, the reason) when the results copy ``st`` (a SyncStatus) is
+    not in order, else None. Not in order: ``st.ok`` is False (the latest
+    sync failed, was refused or did not push, or no sync has written a
+    record), or the last push went through more than
+    RESULTS_SYNC_MAX_AGE_S before ``now``. The key names the latest record
+    and, while the copy is that old or has never pushed, the UTC day, so
+    a new failure is reported when it appears and an old copy once a day.
+    Only SyncStatus's documented fields are read, and ``reason`` when
+    B20 round 4's SyncStatus has it."""
+    if st is None:
+        return None
+    pushed = st.last_pushed
+    age = None if pushed is None else now - pushed.timestamp()
+    old = age is not None and age > RESULTS_SYNC_MAX_AGE_S
+    if st.ok and not old:
+        return None
+    why = []
+    if not st.ok:
+        why.append(getattr(st, "reason", None) or (
+            "no sync has written a record" if st.record is None else
+            f"the latest sync ({st.record}) ended {st.outcome}"
+            + (f": {st.error}" if st.error else "")))
+    if old:
+        why.append(f"the last push went through at {pushed.isoformat()}, {age / 3600:.0f} h "
+                   f"ago (RESULTS_SYNC_MAX_AGE_S is {RESULTS_SYNC_MAX_AGE_S / 3600:g} h)")
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") \
+        if pushed is None or old else ""
+    key = f"{Path(st.record).name if st.record else 'none'}|{st.outcome}|{day}"
+    return key, "the nightly results copy is not in order: " + "; ".join(why)
 
 
 # ---------------------------------------------------------------------------
@@ -831,10 +994,13 @@ def stop_end(m: Mapping, events: Sequence[Mapping], job: str) -> bool | None:
 def never_started(rid: str, job: str) -> bool:
     """Whether ``job`` is the chain's last link and never started, by the
     launcher's one rule (``launcher.last_link_unstarted``, B7 round 18): the
-    chain's last ``submitted`` is the job's, and no ``link_start`` or
-    ``link_end`` of it follows, whatever else does (a ``finish_requested``,
-    a ``stop_lifted``, pm stop's ``scancel``). pm launch and submit_link
-    refuse such a chain without --resume, as a person's case: a pending
+    chain's last ``submitted`` is the job's, and no ``link_start``,
+    ``trainer_start`` or ``link_end`` of it follows, whatever else does (a
+    ``finish_requested``, a ``stop_lifted``, pm stop's ``scancel``). A
+    ``trainer_start`` alone is a start (B7 round 19 item 8): a link whose
+    link_start line was torn has started, and its end is judged as a
+    started link's. pm launch and submit_link refuse a chain whose last
+    link never started without --resume, as a person's case: a pending
     link cancelled by hand, or a node that failed before the link started.
     The rule calls no Slurm command."""
     return launcher.last_link_unstarted(rid) == job
@@ -1066,6 +1232,10 @@ class Watchdog:
         self.acct_failed = False
         self.submitted_now: set[str] = set()
         self.jobs: list[Job] = []
+        # Writes this pass the file system refused for room (``no_room``),
+        # and the pool's file count (``_check_pool``).
+        self.no_room: list[OSError] = []
+        self.pool: dict = {}
         self.book = Book()
         self._exclude: dict | None = None
         self._kinds: dict[str, str | None] = {}
@@ -1116,6 +1286,9 @@ class Watchdog:
         try:
             return fn(*args)
         except Exception as exc:          # noqa: BLE001 -- reported; the pass goes on
+            room = no_room(exc)
+            if room is not None:
+                self.no_room.append(room)
             text = f"{type(exc).__name__}: {str(exc)[:500]}"
             self.errors.append({"what": what, "job": job, "run_id": run_id,
                                 "tranche": tranche, "error": text})
@@ -1138,7 +1311,7 @@ class Watchdog:
         what = " ".join(f"{k}={v}" for k, v in (("job", job), ("run", run_id),
                                                  ("tranche", tranche)) if v)
         self.out(f"{'DRY RUN ' if self.dry_run else ''}{event:<12} {what}: {action} ({reason})")
-        if event == "person":
+        if event in ("person", "alert"):
             self.needs_person.append(rec)
             self.state["person"] = (self.state.get("person") or [])[-(PERSON_KEEP - 1):] + [rec]
         if self.dry_run:
@@ -1201,8 +1374,11 @@ class Watchdog:
         self.events, self.needs_person, self.ended_now, self.errors = [], [], [], []
         self._exclude, self._kinds, self.acct_failed = None, {}, False
         self.submitted_now: set[str] = set()
+        self.no_room, self.pool = [], {}
         squeue_ok = complete = False
         try:
+            # Before squeue: a pass squeue does not answer reads it too.
+            self.guarded("pool files", self._check_pool)
             # The book first: a job it lists was submitted before squeue
             # answered, so one squeue does not list has left it, unless sacct
             # calls it live. A link the launcher submits after the book is
@@ -1235,6 +1411,7 @@ class Watchdog:
                 self.guarded("settle", self._settle, cancelled)
             self.guarded("ended jobs", self._ended, now)
             self.guarded("done runs", self._done_runs)
+            self.guarded("results sync", self._results_sync, now)
             complete = True
         finally:
             self.write_status(now, squeue_ok=squeue_ok, complete=complete)
@@ -1728,10 +1905,11 @@ class Watchdog:
             self.event("person", job=job, run_id=rid, reason=f"{why}; {problem}",
                        action="left for a person; nothing resubmitted")
             return True
-        # The watchdog's own stall cancel of this job, from its state file
-        # (never from sacct, where a person's scancel reads the same, nor
-        # from a submitted event's own_cancel, which a failed sacct leaves
-        # out): submit_link lets that job's unstarted end through.
+        # The watchdog's own stall cancel of this job, from its state file,
+        # the one record of who cancelled it: sacct reads a person's scancel
+        # the same way, and a submitted event's own_cancel only echoes what
+        # an earlier submit was passed. submit_link lets that job's
+        # unstarted end through.
         own = self.state["cancelled"].get(job) or {}
         own_cancel = job if own.get("for") == "stall" else None
         if self.dry_run:
@@ -2114,6 +2292,60 @@ class Watchdog:
 
     # -- 4. records -------------------------------------------------------
 
+    def _results_sync(self, now: float) -> None:
+        """B20's nightly results copy, through the hook
+        ``results_sync_status``: an ``alert`` once per key of
+        ``results_sync_problem`` (a sync that failed or did not push, no
+        record, a last push over RESULTS_SYNC_MAX_AGE_S old, then once a
+        day). Nothing while the tree has no results_sync module."""
+        found = results_sync_problem(results_sync_status(), now)
+        if found is not None:
+            self.note_once(f"results-sync:{found[0]}", "alert", reason=found[1],
+                           action="nothing done; `scripts/pm results-sync --status` shows the "
+                                  "records, and a person decides")
+
+    def _check_pool(self) -> None:
+        """The used file count of the store's file system against
+        POOL_FILE_LIMIT, into status.json (``pool_files``). Headroom under
+        each floor of POOL_HEADROOM_ALERTS is an ``alert``, once, naming the
+        lowest floor crossed; a floor the headroom is back over alerts again
+        the next time it is crossed."""
+        used = pool_files_used(self.root)
+        headroom = None if used is None else POOL_FILE_LIMIT - used
+        self.pool = {"path": self.root, "used": used, "limit": POOL_FILE_LIMIT,
+                     "headroom": headroom, "alerts_below": list(POOL_HEADROOM_ALERTS)}
+        if headroom is None:
+            return
+        noted = self.state["noted"]
+        under = [f for f in POOL_HEADROOM_ALERTS if headroom < f]
+        for f in POOL_HEADROOM_ALERTS:
+            if f not in under:
+                noted.pop(f"pool-files:{f}", None)
+        if not under:
+            return
+        floor = min(under)
+        self.note_once(f"pool-files:{floor}", "alert", reason=(
+            f"the store's file system ({self.root}) has {used:,} files in use (df -i), "
+            f"{headroom:,} under the pool's per-user limit of {POOL_FILE_LIMIT:,} "
+            f"(POOL_FILE_LIMIT): less than {floor:,} left"), action=(
+            "nothing done; at the limit every new file on the pool fails with EDQUOT, the "
+            "watchdog's state and status.json included. A person frees files there"))
+        for f in under:
+            noted.setdefault(f"pool-files:{f}", store.now_iso())
+
+    def alert_no_room(self) -> dict:
+        """The ``alert`` of a pass whose writes the file system refused for
+        room (``no_room``), written without a new file (``alert``): stderr,
+        and events.log when it exists. status.json and the state may be
+        those of the last pass that could write them."""
+        first = self.no_room[0]
+        where = sorted({str(e.filename) for e in self.no_room if e.filename})
+        return alert(f"a watchdog pass hit {no_room_text(first)}",
+                     "this alert went to the job's log (stderr) and events.log only; a "
+                     "watchdog job that saw it gives its successor a log under "
+                     f"{SCRATCH_LOGS}, and a person frees files on the pool",
+                     dry_run=self.dry_run, refused=where[:20])
+
     def _rates(self) -> dict[str, float]:
         """status/rates.json's rates by run kind ({"kinds": {"ictx-train@10":
         steps per second, ...}}), or {} with no file: no throughput rule."""
@@ -2276,6 +2508,8 @@ class Watchdog:
             # Runs a person stopped (pm stop, B7 round 16).
             "stopped": stopped_list(),
             "exclude_nodes": self.exclude_nodes(),
+            # The store's file system against the pool's file limit (B8 round 7).
+            "pool_files": self.pool,
             "rates": getattr(self, "rates", {}),
             "not_ours": getattr(self, "not_ours", []),
         }
@@ -2373,10 +2607,16 @@ def lock_stale(held: Mapping, host: str, now: float | None = None) -> bool:
     return now - newest > LOCK_STALE_S
 
 
+class LockNoRoom(launcher.LaunchError):
+    """The lock could not be created: the file system had no room for a new
+    file (``no_room``)."""
+
+
 def take_watchdog_lock() -> dict:
     """status/watchdog.lock for this process, created with O_EXCL. A stale
     lock (``lock_stale``) is replaced; otherwise LaunchError names its
-    holder."""
+    holder. LockNoRoom when the file system refuses the new file for room
+    (no lock file exists, so no watchdog holds it)."""
     p = status_path(LOCK)
     p.parent.mkdir(parents=True, exist_ok=True)
     me = {"job": os.environ.get("SLURM_JOB_ID"), "job_name": os.environ.get("SLURM_JOB_NAME"),
@@ -2398,24 +2638,43 @@ def take_watchdog_lock() -> dict:
             with contextlib.suppress(FileNotFoundError):
                 p.unlink()
             continue
+        except OSError as exc:
+            if no_room(exc) is None:
+                raise
+            raise LockNoRoom(f"cannot create {p}: {no_room_text(exc)}") from exc
         with os.fdopen(fd, "w") as f:
             json.dump(me, f)
         return me
     raise launcher.LaunchError(f"could not take {p}")
 
 
-def wait_for_watchdog_lock(out: Callable[[str], None] = print) -> dict:
+def wait_for_watchdog_lock(out: Callable[[str], None] = print, *,
+                           room_until: float | None = None) -> dict:
     """take_watchdog_lock, tried every LOCK_RETRY_S while another watchdog
-    holds the lock, for up to LOCK_WAIT_S; then its LaunchError."""
+    holds the lock, for up to LOCK_WAIT_S; then its LaunchError. A lock the
+    file system has no room for (LockNoRoom) is an ``alert`` at the first
+    try and is tried until ``room_until`` (a Unix time; None: not again),
+    then raised: a full pool can last hours, and the job waits for room
+    rather than end the chain."""
     deadline = time.time() + LOCK_WAIT_S
+    alerted = False
     while True:
         try:
             return take_watchdog_lock()
+        except LockNoRoom as exc:
+            if not alerted:
+                alert(f"the watchdog's job could not take its lock: {exc}",
+                      "it runs no pass until the file system has room, trying every "
+                      f"{LOCK_RETRY_S:g} s; a person frees files on the pool")
+                alerted = True
+            if room_until is None or time.time() + LOCK_RETRY_S > room_until:
+                raise
+            out(f"pm watchdog: {exc}; trying again in {LOCK_RETRY_S:g} s")
         except launcher.LaunchError as exc:
             if time.time() + LOCK_RETRY_S > deadline:
                 raise
             out(f"pm watchdog: {exc}; trying again in {LOCK_RETRY_S:g} s")
-            time.sleep(LOCK_RETRY_S)
+        time.sleep(LOCK_RETRY_S)
 
 
 def status_gave_up(rec: Mapping) -> None:
@@ -2445,12 +2704,14 @@ def drop_watchdog_lock(me: Mapping) -> None:
 
 def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
                   now: float | None = None, after: str | None = None,
-                  partition: str = WATCHDOG_PARTITION) -> list[str]:
+                  partition: str = WATCHDOG_PARTITION,
+                  log_dir: Path | None = None) -> list[str]:
     """The sbatch options of the watchdog's job: WATCHDOG_PARTITION unless
     ``partition`` names others, 1 CPU, 2 GB, a limit fitted around the
     maintenance window with the launcher's fit_window (shortened to end
-    before it, or held to its end). LaunchError for a partition list that
-    is not one, or a limit over a listed partition's cap
+    before it, or held to its end), and its log in ``log_dir`` (the logs
+    directory of CLS_RUNS by default). LaunchError for a partition list
+    that is not one, or a limit over a listed partition's cap
     (launcher.PARTITION_MAX_MIN)."""
     if not PARTITION_LIST.match(partition or ""):
         raise launcher.LaunchError(f"--partition {partition!r} is not a comma-separated list of "
@@ -2466,7 +2727,8 @@ def watchdog_args(*, name: str, time_min: int = WATCHDOG_TIME_MIN,
     args = [f"--job-name={name}", f"--partition={partition}",
             f"--time={_hms(fit.time_min)}", f"--cpus-per-task={WATCHDOG_CPUS}",
             f"--mem={WATCHDOG_MEM_GB}G",
-            f"--output={launcher.cls_paths.logs_dir() / 'pm_%j.out'}", "--open-mode=append",
+            f"--output={Path(log_dir or launcher.cls_paths.logs_dir()) / 'pm_%j.out'}",
+            "--open-mode=append",
             "--no-requeue"]
     if fit.begin is not None:
         args.append(f"--begin={fit.begin:%Y-%m-%dT%H:%M:%S}")
@@ -2479,7 +2741,7 @@ def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
                     every_s: float = EVERY_S,
                     after: str | None = None, dry_run: bool = False,
                     time_min: int = WATCHDOG_TIME_MIN, max_cycles: int | None = None,
-                    partition: str = WATCHDOG_PARTITION,
+                    partition: str = WATCHDOG_PARTITION, log_dir: Path | None = None,
                     out: Callable[[str], None] = print) -> str | None:
     """Submit the watchdog's job from the snapshot ``code_dir`` (it must
     record its commit, GIT_COMMIT). Refuses while a live job has its name,
@@ -2487,9 +2749,10 @@ def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
     given ``max_cycles`` stops after that many passes and submits no
     successor (a smoke test's). A ``partition`` or ``time_min`` other than
     the default goes on the job's command line, so its successor asks for
-    the same, and so does --widen-pi-evelina9 (WIDEN_HELD). A dry run with no
-    ``code_dir`` makes no snapshot: it prints the sbatch it would make from
-    the snapshot a real submit would take."""
+    the same, and so does --widen-pi-evelina9 (WIDEN_HELD). ``log_dir``, made
+    if missing: where the job's log goes (``successor_log_dir``), for this
+    job only. A dry run with no ``code_dir`` makes no snapshot: it prints
+    the sbatch it would make from the snapshot a real submit would take."""
     if code_dir is None:
         if not dry_run:
             raise launcher.LaunchError("no code snapshot given; the watchdog runs only from one")
@@ -2506,7 +2769,8 @@ def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
     live = [j for j in launcher.live_named(jobs, name) if j != after]
     if live:
         raise launcher.LaunchError(f"a watchdog job {live} is live; nothing submitted")
-    args = watchdog_args(name=name, time_min=time_min, after=after, partition=partition)
+    args = watchdog_args(name=name, time_min=time_min, after=after, partition=partition,
+                         log_dir=log_dir)
     batch = {"batch": f"watchdog-{datetime.now():%Y%m%d-%H%M%S}", "code": code,
              "env": {k: os.environ[k] for k in ("PM_ROOT", "CLS_RUNS") if os.environ.get(k)}}
     command = ["scripts/pm", "watchdog", "--loop", "--every", f"{every_s:g}", "--job-name", name]
@@ -2525,9 +2789,44 @@ def submit_watchdog(*, code_dir: Path | None, name: str = WATCHDOG_NAME,
         out("sbatch " + " ".join(args))
         out("  # job script:\n" + "\n".join("  # " + ln for ln in script.splitlines()))
         return None
+    if log_dir is not None:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
     job = launcher.sbatch(args, script)
-    out(f"submitted  {name} job {job} from {code['snapshot']} ({code['sha'][:12]})")
+    log = next(a.split("=", 1)[1] for a in args if a.startswith("--output="))
+    out(f"submitted  {name} job {job} from {code['snapshot']} ({code['sha'][:12]}), log "
+        f"{log.replace('%j', str(job))}")
     return job
+
+
+def successor_log_dir(no_room_seen: bool, headroom: int | None) -> Path | None:
+    """Where the watchdog's successor logs: SCRATCH_LOGS when a pass of
+    this job hit a write refused for room, or the pool's last headroom
+    reading is under the lowest floor of POOL_HEADROOM_ALERTS; else None
+    (the logs directory of CLS_RUNS). Slurm opens the log as the job
+    starts, and a job whose log it cannot create FAILS at once (job
+    32512245 on 2026-12-10)."""
+    low = headroom is not None and headroom < min(POOL_HEADROOM_ALERTS)
+    return SCRATCH_LOGS if no_room_seen or low else None
+
+
+def run_pass(w: Watchdog) -> Watchdog:
+    """One pass of ``w`` (``Watchdog.cycle``). Writes the file system
+    refused for room (``no_room``), raised out of the pass or caught on one
+    job, are an ``alert`` written with no new file
+    (``Watchdog.alert_no_room``), and ``w.no_room`` lists them. Any other
+    exception is raised, after that alert."""
+    try:
+        w.cycle()
+    except Exception as exc:              # noqa: BLE001 -- only a refusal for room is kept
+        room = no_room(exc)
+        if room is None:
+            raise
+        w.no_room.append(room)
+    finally:
+        if w.no_room:
+            with contextlib.suppress(Exception):
+                w.alert_no_room()
+    return w
 
 
 def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WATCHDOG_NAME,
@@ -2546,14 +2845,49 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
     watchdog holds is tried again every LOCK_RETRY_S for up to LOCK_WAIT_S:
     a successor can start while the job before it is still COMPLETING.
     ``scancel --name=pm-watchdog -u $USER`` stops the chain: it cancels the
-    running job and a successor pending on it."""
+    running job and a successor pending on it.
+
+    A full pool (B8 round 7) does not end the chain. A pass that hits a
+    write refused for room alerts (``run_pass``), and the successor's log
+    goes where ``successor_log_dir`` says, under SCRATCH_LOGS after such a
+    pass. A lock the pool has no room for is tried until SUCCESSOR_MARGIN_S
+    before the job's limit; then the job submits its successor, logging
+    under SCRATCH_LOGS, and exits with no pass. A successor that cannot be
+    submitted is an ``alert``."""
     stop: list[int] = []
 
     def on_signal(signum, frame):
         stop.append(signum)
 
+    end = launcher.job_end_time()
+    chains = (max_cycles is None and not dry_run and bool(os.environ.get("SLURM_JOB_ID"))
+              and os.environ.get("SLURM_JOB_NAME") == name)
+
+    def successor(log_dir: Path | None) -> str | None:
+        try:
+            return submit_watchdog(code_dir=launcher.REPO_ROOT, name=name, every_s=every_s,
+                                   after=os.environ["SLURM_JOB_ID"], partition=partition,
+                                   time_min=time_min, log_dir=log_dir, out=out)
+        except launcher.LaunchError as exc:
+            out(f"pm watchdog: NO SUCCESSOR, a person must submit one "
+                f"(scripts/pm watchdog --submit): {exc}")
+            alert(f"the watchdog's job could not submit its successor: {exc}",
+                  "the chain ends with this job; a person submits a watchdog "
+                  "(scripts/pm watchdog --submit)")
+            return None
+
     try:
-        lock = None if dry_run else wait_for_watchdog_lock(out)
+        lock = None if dry_run else wait_for_watchdog_lock(
+            out, room_until=None if end is None else end - SUCCESSOR_MARGIN_S)
+    except LockNoRoom as exc:
+        # No pass ran. The pool had no room for the lock file, so no watchdog
+        # holds it: the chain goes on through a successor that tries again.
+        job = successor(SCRATCH_LOGS) if chains else None
+        alert(f"the watchdog's job gave up on its lock: {exc}", "it exits with no pass; " + (
+            f"its successor, job {job}, logs under {SCRATCH_LOGS} and tries again" if job else
+            "a person submits a watchdog (scripts/pm watchdog --submit) once the pool has "
+            "room"))
+        raise
     except launcher.LaunchError as exc:
         # This job ends with no pass and no successor: the chain stops here.
         with contextlib.suppress(Exception):
@@ -2565,28 +2899,27 @@ def run_loop(*, every_s: float = EVERY_S, dry_run: bool = False, name: str = WAT
             status_gave_up(w.events[-1])
         raise
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
-    end = launcher.job_end_time()
     n = 0
+    no_room_seen, headroom = False, None
     try:
         while not stop:
             t0 = time.time()
+            w = None
             try:
-                Watchdog(dry_run=dry_run, out=out).cycle()
+                w = Watchdog(dry_run=dry_run, out=out)
+                run_pass(w)
             except Exception as exc:          # noqa: BLE001 -- reported; the next pass runs
                 out(f"pm watchdog: the pass failed: {type(exc).__name__}: {exc}")
+            if w is not None:
+                no_room_seen = no_room_seen or bool(w.no_room)
+                if w.pool.get("headroom") is not None:
+                    headroom = w.pool["headroom"]
             n += 1
             if max_cycles is not None and n >= max_cycles:
                 break
             if end is not None and time.time() > end - SUCCESSOR_MARGIN_S:
-                if (max_cycles is None and not dry_run and os.environ.get("SLURM_JOB_ID")
-                        and os.environ.get("SLURM_JOB_NAME") == name):
-                    try:
-                        submit_watchdog(code_dir=launcher.REPO_ROOT, name=name,
-                                        every_s=every_s, after=os.environ["SLURM_JOB_ID"],
-                                        partition=partition, time_min=time_min, out=out)
-                    except launcher.LaunchError as exc:
-                        out(f"pm watchdog: NO SUCCESSOR, a person must submit one "
-                            f"(scripts/pm watchdog --submit): {exc}")
+                if chains:
+                    successor(successor_log_dir(no_room_seen, headroom))
                 break
             while not stop and time.time() < t0 + every_s:
                 time.sleep(min(5.0, max(0.0, t0 + every_s - time.time())))
@@ -2629,6 +2962,20 @@ def ledger_summary(rows: Sequence[Mapping]) -> list[dict]:
     return out
 
 
+def alerts_after(time_iso: str) -> list[dict]:
+    """The ``alert`` lines of status/events.log's last 64 KB written after
+    ``time_iso`` (store.now_iso times compare as text): what passes that
+    could not write status.json reported."""
+    out = []
+    for line in log_tail(status_path(EVENTS_LOG)).splitlines():
+        with contextlib.suppress(ValueError):
+            e = json.loads(line)
+            if isinstance(e, dict) and e.get("event") == "alert" and \
+                    str(e.get("time") or "") > time_iso:
+                out.append(e)
+    return out
+
+
 def _cmd_status(args) -> int:
     p = status_path(STATUS_JSON)
     if not p.exists():
@@ -2642,6 +2989,17 @@ def _cmd_status(args) -> int:
     if isinstance(gave_up, dict):
         print(f"WATCHDOG JOB {gave_up.get('job') or '-'} GAVE UP at {gave_up.get('time')}: "
               f"{str(gave_up.get('reason'))[:300]}; {gave_up.get('action')}")
+    pool = d.get("pool_files") or {}
+    if pool.get("used") is not None and pool.get("headroom") is not None:
+        low = pool["headroom"] < max(POOL_HEADROOM_ALERTS)
+        print(f"pool files: {pool['used']:,} in use, {pool['headroom']:,} under the limit of "
+              f"{pool.get('limit', POOL_FILE_LIMIT):,}" + ("  LOW" if low else ""))
+    late = alerts_after(str(d.get("updated") or ""))
+    if late:
+        print(f"ALERTS AFTER THIS STATUS ({len(late)}, from {status_path(EVENTS_LOG)}; a pass "
+              "that cannot write status.json writes them there):")
+        for e in late[-10:]:
+            print(f"  {e.get('time')} {e.get('job') or '-'}: {str(e.get('reason'))[:300]}")
     print("jobs: " + (", ".join(f"{k} {v}" for k, v in (d.get("counts") or {}).items())
                       or "none"))
     for j in d.get("jobs") or []:
@@ -2685,7 +3043,7 @@ def run_once(*, dry_run: bool = False, out: Callable[[str], None] = print) -> in
     try:
         lock = None if dry_run else take_watchdog_lock()
         try:
-            Watchdog(dry_run=dry_run, out=out).cycle()
+            run_pass(Watchdog(dry_run=dry_run, out=out))
         finally:
             if lock is not None:
                 drop_watchdog_lock(lock)
