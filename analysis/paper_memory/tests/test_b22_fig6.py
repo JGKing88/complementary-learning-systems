@@ -49,7 +49,7 @@ TRAININGS = {
 
 # Agent-HaSH's protocol seeds per training seed are unequal on purpose: the
 # mean of seed means differs from the pooled mean.
-AH_OFF = {42: (0.9, 0.95), 43: (0.85,), 44: (1.0, 0.95, 0.6)}
+AH_OFF = {42: (0.9, 0.95), 43: (0.85,), 44: (0.6, 0.65, 0.7)}
 ER100_OFF = (0.40, 0.45, 0.45, 0.50)
 ER200_OFF = (0.55, 0.60)
 ICTX16M_STEPS = 16_040_000
