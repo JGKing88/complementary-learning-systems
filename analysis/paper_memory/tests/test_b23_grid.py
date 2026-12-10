@@ -313,6 +313,7 @@ def test_train_navigate_refuses_the_grid_scale_without_its_input_or_a_rect():
         raise Fail(msg)
 
     cfg = TrainConfig()
+    cfg.agent.input_encoded_state = False         # the default reads xi
     cfg.agent.grid_code_unit_var = True
     cfg.place_region = "rect:0,0,858,1716"
     with pytest.raises(Fail, match="needs --input_grid_code"):
@@ -719,8 +720,9 @@ def test_the_isolation_wrappers_scale_the_grid_code_as_the_agent_does(arch):
             got = B10._outputs(w, x)
             worst = max(rel(got[n], ref[n]) for n in ref)
             assert worst < 1e-5, (task, worst)
-    # isolate_nav builds the same wrappers around a copy
-    built = isolate.isolate_nav(agent, arch, 2)
+    # isolate_nav builds the same wrappers around a copy (XdG with every
+    # unit active, so it is still the agent)
+    built = isolate.isolate_nav(agent, arch, 2, gating=0.0)
     built.set_task(1)
     got = B10._outputs(built, x)
     assert max(rel(got[n], ref[n]) for n in ref) < 1e-5
