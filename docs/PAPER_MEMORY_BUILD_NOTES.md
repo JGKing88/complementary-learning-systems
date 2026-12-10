@@ -2455,6 +2455,37 @@ Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
     sha256 unchanged, no reinstall | additive; reinstall's dry run on a
     copy of the store's contract does nothing | code only"
 
+**B24 round 2 (12-10).** Branch `pm-B24-r2`: round 1's two commits rebased
+onto `worktree-pm-wave1` 1b52658, now 2c5dbbc and 77ca21c, then c86425d. The
+one conflict was in this file, where B17 round 5's block and this one append
+after the same paragraph; both are kept. The review's items:
+
+- An in-context run on a trained-region set, end to end
+  (`test_an_ictx_run_reads_the_trained_region_set_end_to_end`). The plan
+  names the `test_same` set, and the run loads its arenas, which
+  check_arenas holds to the plan.
+- `results.region_of` gives `held_out` only to an id with no set suffix.
+  `SUFFIX_REGIONS` maps a suffix to its region (`same` to `trained`); a
+  suffix it does not list is its own region. `REGIONS` follows
+  `contract.RUN_ID_SET_SUFFIXES`, so a suffix added there never lands in
+  the held-out table.
+- The fig3 regression refuses an id with a set suffix, before it resolves
+  the parent.
+- `xi_tables._minted` raises XiTableError on a name in `sha256.json` that
+  is no set's name, and `check()` reports such a name as a failing
+  `set names` row. The real store's three lists hold only set names.
+- The "test_same first" comments are gone: the file-name regex
+  backtracks, so the order of its alternatives does not matter.
+
+Mutants (job 32518971, one node-local copy of the snapshot): M27 (the ictx
+plan without `testset_kind`), M28 (`ictx_run` reading the held-out set), the
+old `region_of` for an unlisted suffix, no regression refusal, `_minted`
+skipping again, and `check()` without the row. The targeted tests kill all
+six and pass on the copy without a mutant. The paper_memory fast suite from
+snapshot `pm-build-B24r2-c86425d` (job 32518970, `-m "not slow"`): 1631
+passed, 7 skipped, 1 xfailed, 0 failed. Round 2 changes no world code, so
+the goldens were not rerun.
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
