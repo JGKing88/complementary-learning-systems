@@ -20,6 +20,7 @@ import torch
 
 from analysis.paper_memory import contract, launcher, paths, score, store, testsets
 from analysis.paper_memory import inweights_adapter as IW
+from analysis.paper_memory.label_modes import after_find_mask
 from analysis.paper_memory import protocol as P
 from analysis.paper_memory.tests.fixtures_b4b5 import (  # noqa: F401 (fixture)
     parent_checkpoint, parent_config, pretraining, repo_contract)
@@ -143,7 +144,8 @@ def test_a_mode_token_gives_its_spec(mode):
 @pytest.mark.parametrize("rid,match", [
     ("smoke--T2-iw-ppo-naive-af-pre-noxi-s42@final--3x2--p0", "PPO takes no labels"),
     ("smoke--T2-iw-ppo-ewc-sil-pre-noxi-s42@final--3x2--p0", "PPO takes no labels"),
-    ("smoke--T3-meta-naive-af-pre-noxi-s42@final--3x2--p0", "not of a meta start"),
+    ("smoke--T3-meta-naive-sil-pre-noxi-s42@final--3x2--p0",
+     "is not one a meta-protocol run takes"),
 ])
 def test_a_mode_is_refused_where_it_has_no_meaning(rid, match):
     tc = dataclasses.asdict(small_cfg())
@@ -151,6 +153,17 @@ def test_a_mode_is_refused_where_it_has_no_meaning(rid, match):
     with pytest.raises(P.ProtocolError, match=match):
         IW.learner_spec(rid, tc, protocol_seed=0, n_arenas=3, driver_args=args,
                         parent_name=("pre",))
+
+
+def test_a_meta_test_takes_after_find():
+    """Plan §7 decision 3 (12-10): the meta-learned agent's test uses the
+    same rule, through B11's learner."""
+    tc = dataclasses.asdict(small_cfg())
+    s = IW.learner_spec("smoke--T3-meta-naive-af-pre-noxi-s42@final--3x2--p0", tc,
+                        protocol_seed=0, n_arenas=3, driver_args=["--grid-config", "R_none"],
+                        parent_name=("pre",))
+    assert s["label_mode"] == "after_find" and s["method_token"] == "naive-af"
+    assert s["labels"]["teacher_mode"] == "goal"
 
 
 def test_the_launcher_names_a_mode_in_the_method():
@@ -164,6 +177,78 @@ def test_the_launcher_names_a_mode_in_the_method():
         "T2-iw-er-af-pre-xi-s42@final--10x100--p3",
         "T2-iw-er-sil-pre-xi-s42@final--10x100--p9001--g14"]
     assert {s.driver for s in specs} == {"iw"}
+
+
+COMMITTED = Path(IW.__file__).resolve().parent / "tranches"
+
+
+@pytest.mark.parametrize("name,n", [("T2-iw-panelB-cloning", 320), ("T2-iw-best-er-a", 160),
+                                    ("T2-iw-best-er-b", 48)])
+def test_the_panel_b_and_best_agent_tranches_copy_under_after_find(name, n):
+    """Plan §7 decision 3 (12-10) reruns panel B's cloning sets and the best
+    agent's runs under after_find at the configurations selected under the
+    oracle. label_mode_tranche_text's file expands to the same runs with
+    ``-af`` after the method token; every run keeps its parent, checkpoint,
+    schedule, arenas, seed and driver arguments, and its learner spec is the
+    oracle run's with the label mode added (same grid configuration)."""
+    import yaml
+
+    path = COMMITTED / f"{name}.yaml"
+    src = yaml.safe_load(path.read_text())
+    text = IW.label_mode_tranche_text(path)
+    assert text.startswith(f"# {name}-af: {name}.yaml (sha256 ")
+    new = yaml.safe_load(text)
+    assert new == IW.label_mode_tranche(src)
+    assert new["tranche"] == f"{name}-af" and "hold" not in new
+    a, b = launcher.expand(src), launcher.expand(new)
+    assert len(a) == len(b) == n
+    for x, y in zip(a, b):
+        rid = store.parse_run_id(x.run_id)
+        parent = store.parse_run_id(x.pretraining.split("@", 1)[0]).model.split("-")[1:]
+        head = f"-{rid.model}-{rid.arm}-"
+        method = "-".join(rid.model.split("-")[1:-len(parent)])
+        assert y.run_id == x.run_id.replace(
+            head, f"-iw-{method}-af-{'-'.join(parent)}-{rid.arm}-")
+        assert y.method == f"{x.method}-af"
+        assert (y.pretraining, y.checkpoint, y.n_arenas, y.episodes, y.protocol_seed,
+                y.driver_args, y.driver, y.profile) == (
+            x.pretraining, x.checkpoint, x.n_arenas, x.episodes, x.protocol_seed,
+            x.driver_args, x.driver, x.profile)
+        tc = dataclasses.asdict(small_cfg(rid.arm))
+        kw = dict(protocol_seed=rid.protocol_seed, n_arenas=rid.n_arenas,
+                  driver_args=list(x.driver_args), parent_name=tuple(parent))
+        so = IW.learner_spec(x.run_id, tc, **kw)
+        sa = IW.learner_spec(y.run_id, tc, **kw)
+        assert sa.pop("label_mode") == "after_find"
+        assert sa.pop("label_rule") == IW.AFTER_FIND_RULE
+        assert sa.pop("method_token") == so.pop("method_token") + "-af"
+        assert sa == so
+
+
+@pytest.mark.parametrize("run,match", [
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "ppo-ewc", "schedules": [100],
+      "n_arenas": 10, "protocol_seeds": [0]}, "PPO takes no labels"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "method": "er-af", "schedules": [100],
+      "n_arenas": 10, "protocol_seeds": [0]}, "already names a label mode"),
+    ({"pretraining": "T2-iw-pre-noxi-s42@final", "schedules": [100], "n_arenas": 10,
+      "protocol_seeds": [0]}, "no method"),
+    ({"training": "T2-iw-pre-noxi-s42"}, "not a protocol run"),
+])
+def test_label_mode_tranche_refuses(run, match):
+    with pytest.raises(ValueError, match=match):
+        IW.label_mode_tranche({"tranche": "t", "profile": "worker", "runs": [run]})
+
+
+def test_label_mode_tranche_takes_meta_tests_under_after_find_only():
+    t = {"tranche": "m", "profile": "worker", "hold": "not yet", "runs": [
+        {"pretraining": "T3-meta-pre-noxi-s42@final", "method": "naive", "schedules": [100],
+         "n_arenas": 10, "protocol_seeds": [0]}]}
+    new = IW.label_mode_tranche(t)
+    assert [s.run_id for s in launcher.expand(new)] == [
+        "T3-meta-naive-af-pre-noxi-s42@final--10x100--p0"]
+    assert "hold" not in new and new["tranche"] == "m-af"
+    with pytest.raises(ValueError, match="takes no label mode self_imitation"):
+        IW.label_mode_tranche(t, "self_imitation")
 
 
 def test_the_store_ties_the_label_mode_to_the_run_ids_method():
@@ -186,6 +271,16 @@ def test_the_store_ties_the_label_mode_to_the_run_ids_method():
                for p in store._iw_method_problems(plain, c2, m2))
     c2["learner_config"].pop("label_mode")
     assert store._iw_method_problems(plain, c2, m2) == []
+    # a meta test gets the label-mode check, and only that one
+    meta = store.parse_run_id("T3-meta-naive-af-pre-noxi-s42@final--10x100--p3")
+    m3 = {"method": "naive-af", "parent": "T3-meta-pre-noxi-s42"}
+    assert store._iw_method_problems(
+        meta, {"learner_config": {"label_mode": "after_find"}}, m3) == []
+    assert any("names label mode 'after_find'" in p for p in store._iw_method_problems(
+        meta, {"learner_config": {}}, m3))
+    oracle_meta = store.parse_run_id("T3-meta-naive-pre-noxi-s42@final--10x100--p3")
+    assert store._iw_method_problems(oracle_meta, {"learner_config": {}},
+                                     {"method": "naive", "parent": "T3-meta-pre-noxi-s42"}) == []
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +291,7 @@ def test_the_contract_lists_the_modes_the_code_has():
     tt = contract.load()["labels"]["test_time"]
     assert tt["config_key"] == "label_mode" and tt["default"] == "oracle"
     assert tuple(tt["modes"]["iw-protocol"]) == contract.LABEL_MODES
-    assert tt["modes"]["meta-protocol"] == ["oracle"]
+    assert tt["modes"]["meta-protocol"] == ["oracle", "after_find"]
     assert contract.file_sha256(contract.CONTRACT_PATH) == contract.CONTRACT_V1_SHA256
 
 
@@ -209,7 +304,8 @@ def test_the_contract_lists_the_modes_the_code_has():
     ("iw-protocol", "ppo", {"label_mode": "after_find"}, False),
     ("iw-protocol", "ppo", {}, True),
     ("meta-protocol", "cloning", {}, True),
-    ("meta-protocol", "cloning", {"label_mode": "after_find"}, False),
+    ("meta-protocol", "cloning", {"label_mode": "after_find"}, True),
+    ("meta-protocol", "cloning", {"label_mode": "self_imitation"}, False),
 ])
 def test_the_contract_checks_the_label_mode(kind, learner, lc, ok):
     got = contract._check_label_mode(contract.load(), kind, learner,
@@ -408,7 +504,7 @@ def test_a_failed_episode_gives_zero_loss_and_no_update_under_self_imitation(mod
     start = far_start(arenas[0])
     seen = []
     real_clone_batch = ad._clone_batch
-    ad._clone_batch = lambda ep, keep=True: seen.append(real_clone_batch(ep, keep)) or seen[-1]
+    ad._clone_batch = lambda ep, lmask=None: seen.append(real_clone_batch(ep, lmask)) or seen[-1]
     f0 = learner_state(ad)
     for u in range(1, 4):
         res, vals = play(ad, arenas[0], u, cap=2, start=start)
@@ -428,6 +524,151 @@ def test_a_failed_episode_gives_zero_loss_and_no_update_under_self_imitation(mod
     assert not res.stored and vals == {"store_labelled": 0}
     assert learner_state(ad) == f1 and same_grads(g1, grads(ad.policy))
     assert len(buffer(ad)) == 1
+
+
+# ---------------------------------------------------------------------------
+# The shared after_find function (label_modes), which meta's inner loop calls
+# ---------------------------------------------------------------------------
+
+MASK = np.array([[1, 1, 1, 0], [1, 1, 0, 0], [1, 1, 1, 1], [1, 0, 0, 0]], dtype=np.float32)
+REACHED = np.array([True, False, False, True])
+FOUND = np.array([False, True, False, True])
+KEPT = np.array([[1, 1, 1, 0], [1, 1, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]], dtype=np.float32)
+
+
+def test_after_find_mask_keeps_rows_found_before_or_reached_now():
+    kept, after = after_find_mask(MASK, REACHED, FOUND)
+    assert kept.dtype == MASK.dtype and np.array_equal(kept, KEPT)
+    assert after.dtype == bool and after.tolist() == [True, True, False, True]
+    assert MASK[2].sum() == 4, "the input is not changed"
+    kept, after = after_find_mask(MASK, REACHED)          # found None: no row
+    assert np.array_equal(kept, MASK * REACHED[:, None]) and after.tolist() == REACHED.tolist()
+    t = torch.from_numpy(MASK).double()
+    kt, at = after_find_mask(t, torch.from_numpy(REACHED), torch.from_numpy(FOUND))
+    assert kt.dtype == torch.float64 and at.dtype == torch.bool
+    assert torch.equal(kt, torch.from_numpy(KEPT).double())
+    assert at.tolist() == [True, True, False, True]
+    # one episode: an (L,) mask and bools
+    k1, a1 = after_find_mask(MASK[1], False, True)
+    assert np.array_equal(k1, MASK[1]) and bool(a1)
+    k1, a1 = after_find_mask(MASK[1], False, False)
+    assert not k1.any() and not bool(a1)
+    with pytest.raises(ValueError, match="one row of steps per episode"):
+        after_find_mask(MASK, REACHED[:3])
+    with pytest.raises(ValueError, match="found has shape"):
+        after_find_mask(MASK, REACHED, FOUND[:2])
+
+
+def test_after_find_mask_counts_the_first_find_and_never_adds_a_labelled_step():
+    """Threaded over one arena's episodes, rows are kept from the first
+    arrival's episode on, reached or not; a kept row is the input row
+    (its arrival step keeps its 0), any other row is all 0."""
+    rng = np.random.default_rng(0)
+    found = None
+    seen = []
+    for reached in ([False, True, False], [False, False, False],
+                    [True, False, False], [False, False, True]):
+        mask = (rng.random((3, 6)) < 0.8).astype(np.float32)
+        mask[:, 0], mask[:, -1] = 1.0, 0.0      # a first move; the last step unlabelled
+        kept, found = after_find_mask(mask, np.array(reached), found)
+        for r in range(3):
+            assert np.array_equal(kept[r], mask[r]) == bool(found[r])
+            assert np.array_equal(kept[r], mask[r]) or not kept[r].any()
+        assert ((kept != 0) <= (mask != 0)).all()
+        seen.append(found.tolist())
+    assert seen == [[False, True, False], [False, True, False],
+                    [True, True, False], [True, True, True]]
+
+
+def test_label_modes_imports_no_torch():
+    """meta.py calls it from the training loop, so it pulls in nothing but
+    numpy."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[3]
+    code = ("import sys, analysis.paper_memory.label_modes; print(sorted(m for m in "
+            "('torch', 'analysis.paper_memory.store') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True,
+                         text=True, check=True)
+    assert out.stdout.strip() == "[]"
+
+
+def test_the_adapter_applies_after_find_through_the_shared_function(model, monkeypatch):
+    calls = []
+    real = IW.after_find_mask
+
+    def spy(mask, reached, found=None):
+        out = real(mask, reached, found)
+        calls.append((np.array(mask), bool(reached), bool(found), out[0].copy(), bool(out[1])))
+        return out
+    monkeypatch.setattr(IW, "after_find_mask", spy)
+    ad = adapter_for(model, mode_spec("after_find"))
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    start = far_start(arenas[0])
+    play(ad, arenas[0], 1, cap=2, start=start)
+    assert len(calls) == 1 and calls[0][1:3] == (False, False) and not calls[0][3].any()
+    u, res, vals = until_reached(ad, arenas[0], 2)
+    mask, reached, found, kept, after = calls[-1]
+    assert (reached, found, after) == (True, False, True)
+    assert np.array_equal(kept, mask) and kept.sum() == vals["store_labelled"]
+    _, vals = play(ad, arenas[0], u + 1, cap=2, start=start)
+    assert calls[-1][1:3] == (False, True) and vals == {"store_labelled": 2}
+
+
+# ---------------------------------------------------------------------------
+# Replay hygiene for every method
+# ---------------------------------------------------------------------------
+
+def held_items(method) -> list:
+    """Every episode a method keeps: replay buffers and EWC's Fisher samples."""
+    return [*getattr(method, "_buf", []), *getattr(method, "_block_rollouts", [])]
+
+
+@pytest.mark.parametrize("key", sorted(GRID_ARGS))
+def test_after_find_leaves_every_method_untouched_until_the_first_arrival(model, key):
+    """For each cloning configuration of B11's tests: episodes before the
+    arena's first arrival change nothing the fingerprint covers (weights,
+    gradients, Adam, the method's state, buffers included), take no update
+    and are held by no method. The first arrival's episode is learned, and
+    every episode a method holds then has labelled steps."""
+    ad = adapter_for(model, mode_spec("after_find", key=key, grid_config=GRID_ARGS[key]))
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    f0 = learner_state(ad)
+    start = far_start(arenas[0])
+    for u in range(1, 4):
+        res, vals = play(ad, arenas[0], u, cap=2, start=start)
+        assert not res.stored and vals == {"store_labelled": 0}
+    assert learner_state(ad) == f0
+    assert ad.learner.n_updates == 0 and ad.learner.n_skipped == 3
+    assert all(p.grad is None for p in ad.policy.parameters())
+    assert held_items(ad.learner.method) == []
+    u, res, vals = until_reached(ad, arenas[0], 4)
+    assert res.stored and vals == {"store_labelled": int(res.steps)}
+    assert learner_state(ad) != f0 and ad.learner.n_updates == 1
+    assert all(float(i.move_label_mask.sum()) > 0 for i in held_items(ad.learner.method))
+
+
+@pytest.mark.parametrize("key", ["er", "er_reservoir", "derpp", "clear"])
+def test_after_find_replay_buffers_are_offered_only_learned_episodes(model, key):
+    """Over a whole protocol run (3 arenas x 8, store cap 25): a replay
+    method is offered exactly the updates that learned (``_seen``), and
+    every item it holds has one learned update's labelled steps."""
+    ad = adapter_for(model, mode_spec("after_find", key=key, grid_config=GRID_ARGS[key]))
+    rec = P.run_protocol(ad, arenas_for(model.cfg, 3), schedule=8, keys=P.Keys(42, 0),
+                         store_cap=25)
+    n = rec["per_update"]["store_labelled"]
+    assert (n == 0).any() and (n > 0).any()
+    meth = ad.learner.method
+    assert meth._seen == int((n > 0).sum()) == ad.learner.n_updates
+    got = sorted(int(round(float(i.move_label_mask.sum()))) for i in meth._buf)
+    assert len(got) == min(meth._seen, meth.buffer_size) and min(got) > 0
+    if meth.buffer_size >= meth._seen:
+        assert got == sorted(n[n > 0].tolist())
+    else:
+        assert set(got) <= set(n[n > 0].tolist())
 
 
 # ---------------------------------------------------------------------------

@@ -1546,6 +1546,18 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
 METHOD_FAMILY = "iw"
 
 
+def _label_mode_problems(token: str, lc: Mapping) -> list[str]:
+    """B25: a label-mode token at the end of a protocol id's method token
+    (``er-af``, ``naive-sil``) is the config's ``learner_config.label_mode``;
+    no such token, no ``label_mode`` (the oracle default)."""
+    _, mode = contract.split_label_mode(token)
+    have = lc.get("label_mode", "oracle")
+    if have != mode:
+        return [f"config learner_config.label_mode {have!r}, but the run id's method "
+                f"{token!r} names label mode {mode!r}"]
+    return []
+
+
 def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     """An in-weights protocol id names its method and, for a tuning id, its
     grid point; the run must record the same ones (round 15 item 6c). The
@@ -1562,8 +1574,11 @@ def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     ``learner_config.grid_point``), the configuration's 0-based index in
     its grid file. A final id names its configuration by ``--grid-config``,
     so its grid point is not checked against the id. A parent the id does
-    not end in, or no named parent, is ``_parent_problems``' to report."""
-    if model_family(rid.model) != METHOD_FAMILY:
+    not end in, or no named parent, is ``_parent_problems``' to report.
+    A meta-protocol id (B25) gets only the label-mode check: its method
+    token's mode is the config's ``learner_config.label_mode``."""
+    family = model_family(rid.model)
+    if family not in (METHOD_FAMILY, "meta"):
         return []
     named = m.get("parent") if isinstance(m.get("parent"), str) else cfg.get(PRETRAINING_KEY)
     if not isinstance(named, str):
@@ -1578,6 +1593,8 @@ def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     out = []
     lc = cfg.get("learner_config")
     lc = lc if isinstance(lc, Mapping) else {}
+    if family != METHOD_FAMILY:
+        return _label_mode_problems(token, lc)
     for what, v in (("the manifest's method", m.get("method", "missing")),
                     ("config method", cfg.get("method", "missing")),
                     *((("config learner_config.method_token", lc["method_token"]),)
@@ -1588,13 +1605,7 @@ def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     if (learner == "ppo") != token.startswith("ppo-"):
         out.append(f"config learner {learner!r}, but the run id's method {token!r} is "
                    + ("a PPO learner's" if token.startswith("ppo-") else "a cloning method's"))
-    # B25: a label-mode token at the end of the method (er-af, er-sil) is the
-    # learner_config's label_mode; no such token, no label_mode (oracle).
-    _, mode = contract.split_label_mode(token)
-    have = lc.get("label_mode", "oracle")
-    if have != mode:
-        out.append(f"config learner_config.label_mode {have!r}, but the run id's method "
-                   f"{token!r} names label mode {mode!r}")
+    out += _label_mode_problems(token, lc)
     if rid.grid is not None:
         # The adapter's grid points are two digits; any other token matches
         # no index.

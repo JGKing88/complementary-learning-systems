@@ -80,8 +80,12 @@ self_imitation), so an oracle run's config hashes as before. Such a run also
 writes per_update's ``store_labelled``, the labelled steps each update
 trained on from its episode (0 when it took none), and its learner lines
 hold ``labelled`` (and, under after_find, ``found``). A PPO learner takes no
-label mode, and neither does a meta-learned start's test (contract
-``labels.test_time``).
+label mode. A meta-learned start's test takes after_find but not
+self_imitation (contract ``labels.test_time``). Since 12-10 after_find is
+the main panels' rule (plan §7 decision 3 changed). The adapter applies it
+through ``label_modes.after_find_mask``, the function meta's inner loop
+calls too, and ``label_mode_tranche`` copies a tranche with every run under
+a label mode.
 
 **Inputs.** The adapter builds the channels ``channel_specs`` gives for the
 checkpoint's config from the driver's ``Obs``; xi comes from B18's per-arena
@@ -170,6 +174,7 @@ import torch
 
 from . import contract, method_grid, paths, store, testsets
 from . import protocol as P
+from .label_modes import after_find_mask
 from .agenthash_adapter import sample_actions
 from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
 
@@ -707,10 +712,11 @@ def learner_spec(run_id: str, train_config, *, protocol_seed: int, n_arenas: int
         spec = _clone_spec(method, opts, rid, protocol_seed, n_arenas)
         spec["labels"] = _labels(tc)
     else:
-        if parts[0] != MODEL:
-            raise P.ProtocolError(f"{run_id}: label mode {mode!r} is for tests of the "
-                                  f"in-weights agent's own pretrainings ({MODEL}), not "
-                                  f"of a {parts[0]} start (contract labels.test_time)")
+        kind = f"{parts[0]}-protocol"
+        allowed = contract.load()["labels"]["test_time"]["modes"].get(kind, ["oracle"])
+        if mode not in allowed:
+            raise P.ProtocolError(f"{run_id}: label mode {mode!r} is not one a {kind} run "
+                                  f"takes ({', '.join(allowed)}; contract labels.test_time)")
         spec = _clone_spec(method, opts, rid, protocol_seed, n_arenas)
         spec["method_token"] = token
         spec["label_mode"] = mode
@@ -1813,8 +1819,14 @@ class InWeightsAdapter(Adapter):
                                   f"reports {result.steps} (reached {result.reached})")
         if ep.pending is not None:
             self._finish_reward(ep, ep.env)
-        batch = self._clone_batch(ep, self._keeps_labels(ep, result)) \
-            if self.spec["learner"] == "cloning" else self._rollout(ep, result)
+        found_after = False
+        if self.spec["learner"] != "cloning":
+            batch = self._rollout(ep, result)
+        elif self.label_mode == "oracle":
+            batch = self._clone_batch(ep)
+        else:
+            lmask, found_after = self._labelled_mask(ep, result)
+            batch = self._clone_batch(ep, lmask)
         k = self.block
         with seeded_torch(derived_seed(self.stream, self.protocol_seed, "update",
                                        self.n_store), self.device):
@@ -1829,7 +1841,7 @@ class InWeightsAdapter(Adapter):
             # B25: the arena's find is noted after the update, which trained on
             # the find episode in full; the record keeps the episode's
             # labelled steps the update trained on
-            if self.label_mode == "after_find" and result.reached:
+            if self.label_mode == "after_find" and found_after:
                 self.found.add(int(ep.arena.index))
             self._labelled = (int(round(float(batch.move_label_mask.sum())))
                               if learned else 0)
@@ -1849,37 +1861,42 @@ class InWeightsAdapter(Adapter):
         n, self._labelled = self._labelled, None
         return {"store_labelled": n}
 
-    def _keeps_labels(self, ep: _Episode, result: EpisodeResult) -> bool:
-        """Whether a store-allowed episode keeps its labelled steps (B25):
-        always under oracle; under after_find when the arena's goal was
-        found in an earlier store-allowed episode or this one reached it;
-        under self_imitation when this one reached it."""
-        if self.label_mode == "oracle":
-            return True
+    def _labelled_mask(self, ep: _Episode, result: EpisodeResult):
+        """(step mask, found after) of a store-allowed episode under a label
+        mode other than oracle (B25). after_find is
+        ``label_modes.after_find_mask`` on the oracle's step mask, the same
+        function meta's inner loop calls; self_imitation keeps the mask of
+        an episode that reached the goal and zeroes any other."""
+        m = np.asarray(ep.lmask, dtype=np.float32)
         if self.label_mode == "self_imitation":
-            return bool(result.reached)
-        return int(ep.arena.index) in self.found or bool(result.reached)
+            return (m if result.reached else np.zeros_like(m)), False
+        kept, found_after = after_find_mask(m, bool(result.reached),
+                                            int(ep.arena.index) in self.found)
+        return kept, bool(found_after)
 
-    def _clone_batch(self, ep: _Episode, keep: bool = True):
-        """The cloning batch of a store-allowed episode. One that does not
-        keep its labels (B25) has a zero mask and zero labels, so the
-        learner takes no update on it; after_find makes a kept episode's
-        labels here, from the positions it recorded."""
+    def _clone_batch(self, ep: _Episode, lmask=None):
+        """The cloning batch of a store-allowed episode. ``lmask`` None: the
+        oracle's batch, built as before B25. Otherwise ``lmask`` is the
+        step mask (``_labelled_mask``): a zero mask gets zero labels, and
+        the learner takes no update on it; after_find makes a kept
+        episode's labels here, from the positions it recorded."""
         from hopfield_nav.continual.policy_io import CloneBatch
 
         dev = self.device
-        lmask = ep.lmask
-        if not keep:
-            labels = np.zeros((len(ep.lmask), 2), dtype=np.float32)
-            lmask = [0.0] * len(ep.lmask)
-        elif self.label_mode == "after_find":
-            labels = np.stack([self.goal_label(p, ep.arena.goal) for p in ep.pos])
+        if lmask is None:
+            labels, mask = np.stack(ep.labels), [ep.lmask]
         else:
-            labels = np.stack(ep.labels)
+            mask = np.asarray(lmask, dtype=np.float32)[None]
+            if not mask.any():
+                labels = np.zeros((mask.shape[1], 2), dtype=np.float32)
+            elif self.label_mode == "after_find":
+                labels = np.stack([self.goal_label(p, ep.arena.goal) for p in ep.pos])
+            else:
+                labels = np.stack(ep.labels)
         return CloneBatch(
             obs=torch.cat(ep.xs, dim=1),
             teacher_move_action=torch.from_numpy(labels).to(dev).unsqueeze(0),
-            move_label_mask=torch.tensor([lmask], dtype=torch.float32, device=dev),
+            move_label_mask=torch.tensor(mask, dtype=torch.float32, device=dev),
             initial_h=None)
 
     @torch.no_grad()
@@ -2077,6 +2094,77 @@ def plan_fields(run_id: str, *, checkpoint: str | None = None,
                  driver_args=driver_args)[0]
 
 
+def label_mode_tranche(t, mode: str = "after_find", *, tranche: str | None = None,
+                       note: str | None = None) -> dict:
+    """A copy of tranche ``t`` (a loaded tranche mapping) whose protocol runs
+    use label mode ``mode`` (B25): each run's ``method`` gains the mode's
+    token (``er`` becomes ``er-af``), and nothing else changes, so every
+    run keeps its parent, checkpoint, schedules, arenas, protocol seeds and
+    its configuration (``--grid-config`` or ``grid_points``). The copy is
+    named ``tranche`` (default: the source's name plus ``-af`` or
+    ``-sil``) and carries no ``hold``: its run ids are not the source's.
+    Raises ValueError on a run that is not an iw or meta protocol run, has
+    no method, has a PPO method, already names a label mode, or asks a
+    mode its kind does not take (contract ``labels.test_time``)."""
+    import copy as _copy
+
+    tokens = {v: k for k, v in contract.LABEL_MODE_TOKENS.items()}
+    if mode not in tokens:
+        raise ValueError(f"label mode {mode!r}: one of {sorted(tokens)}")
+    modes = contract.load()["labels"]["test_time"]["modes"]
+    out = {k: _copy.deepcopy(v) for k, v in t.items() if k not in ("hold", "runs")}
+    out["tranche"] = tranche or f"{t['tranche']}-{tokens[mode]}"
+    out["note"] = note or (f"{t.get('note') or t['tranche']}, under label mode {mode} "
+                           f"(B25; copy of {t['tranche']})")
+    runs = []
+    for i, r in enumerate(t["runs"]):
+        where = f"{t['tranche']} run {i}"
+        if "pretraining" not in r:
+            raise ValueError(f"{where}: not a protocol run")
+        family = r.get("model") or store.model_family(
+            store.parse_run_id(str(r["pretraining"]).split("@", 1)[0]).model)
+        method = r.get("method")
+        if not isinstance(method, str) or not method:
+            raise ValueError(f"{where}: no method to add the label mode to")
+        if method in PPO_TOKENS or method.startswith("ppo-"):
+            raise ValueError(f"{where}: {method} is a PPO method; PPO takes no labels")
+        if contract.split_label_mode(method)[1] != "oracle":
+            raise ValueError(f"{where}: {method} already names a label mode")
+        if mode not in modes.get(f"{family}-protocol", ["oracle"]):
+            raise ValueError(f"{where}: a {family}-protocol run takes no label mode {mode}")
+        r2 = _copy.deepcopy(r)
+        r2["method"] = f"{method}-{tokens[mode]}"
+        runs.append(r2)
+    out["runs"] = runs
+    return out
+
+
+def label_mode_tranche_text(path, mode: str = "after_find", **kw) -> str:
+    """``label_mode_tranche`` of the tranche file ``path``, as the text of
+    a tranche file: a comment naming the source file and its sha256, then
+    the YAML. Write it beside the source:
+
+        python -c "from analysis.paper_memory import inweights_adapter as IW; import sys; \\
+        sys.stdout.write(IW.label_mode_tranche_text(sys.argv[1]))" \\
+        analysis/paper_memory/tranches/T2-iw-panelB-cloning.yaml \\
+        > analysis/paper_memory/tranches/T2-iw-panelB-cloning-af.yaml
+    """
+    import hashlib
+    from pathlib import Path
+
+    import yaml
+
+    raw = Path(path).read_bytes()
+    t = yaml.safe_load(raw)
+    new = label_mode_tranche(t, mode, **kw)
+    head = (f"# {new['tranche']}: {Path(path).name} (sha256 "
+            f"{hashlib.sha256(raw).hexdigest()[:16]}) with every run under label mode "
+            f"{mode}\n# (B25; plan §7 decision 3, changed 12-10). Each run keeps the "
+            f"source's configuration;\n# only the method token gains its label-mode token. "
+            f"See the source for why each\n# configuration was chosen.\n")
+    return head + yaml.safe_dump(new, sort_keys=False, default_flow_style=None, width=100)
+
+
 def check_iw_model_is_planned(model: InWeightsModel, config: dict, parent: P.Parent,
                               adapter: InWeightsAdapter) -> None:
     """The loaded model and the adapter are the ones the config planned: the
@@ -2239,6 +2327,7 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = ["ADAPTER_VERSION", "AFTER_FIND_RULE", "AGENTHASH_PPO", "CLONE_TOKENS",
            "CloneLearner", "INPUT_CHANNELS", "InWeightsAdapter", "InWeightsModel",
            "LABEL_MODES", "LABEL_MODE_RULES", "LABEL_RULE", "SELF_IMITATION_RULE",
+           "after_find_mask", "label_mode_tranche", "label_mode_tranche_text",
            "CPU_THREADS", "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner",
            "PPO_RECORD_MOTION", "PPO_RECORD_STATS", "PPO_TOKENS",
            "STORE_MIN", "StateDigest", "StateDigestAudit", "check_iw_model_is_planned",
