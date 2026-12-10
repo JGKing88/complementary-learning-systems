@@ -5269,26 +5269,26 @@ reached a person. The coordinator restarted the chain as job 32518091 from
    leaves `own_cancel` out of the submitted event (stale since B7 round 19
    item 1) now says the state file is the one record of the watchdog's own
    cancel.
-4. B20's results copy. results_sync is not on worktree-pm-wave1 yet, so
-   the hook is `results_sync_status()`, which returns
+4. B20's results copy. results_sync is not on worktree-pm-wave1 yet, so the
+   hook is `results_sync_status()`, which returns
    `results_sync.latest_status()` or None while the module is missing (any
    other import error is raised). `results_sync_problem` reads only
-   SyncStatus's documented fields: a copy is not in order when `ok` is
-   False or the last push went through more than RESULTS_SYNC_MAX_AGE_S
-   (30 h) ago. It uses round 4's `reason` when SyncStatus has one, and
-   adds no age text of its own then, since round 4's `ok` covers the age
-   and its reason names it. Each problem is an `alert` once per latest
-   record, and once a day while the copy is that old or has never pushed.
-   The tests stub the module and the status. A check against the real
-   module: in a copy of the round 7 snapshot with origin/pm-B20-r4's
-   results_sync.py, paths.py and cli.py laid over it, and a temporary
-   store, the hook read round 4's SyncStatus. With no record it reported
-   "no sync record in ...; no sync has pushed" (once a day; round 4's own
-   `alert()` reports nothing until the chain is started). With a push 31 h
-   old it reported round 4's reason, and with one 2 h old nothing. B20 round 4's work in progress (85bbec7, not pushed) also
-   adds a `_results_sync` to watchdog.py, which calls a new
-   `results_sync.alert()`. The two edits sit at the same places, so a
-   merge conflicts instead of running both.
+   SyncStatus's documented fields: a copy is not in order when `ok` is False
+   or the last push went through more than RESULTS_SYNC_MAX_AGE_S (30 h)
+   ago. It uses round 4's `reason` when SyncStatus has one, and adds no age
+   text of its own then, since round 4's `ok` covers the age and its reason
+   names it. Each problem is an `alert` once per latest record, and once a
+   day while the copy is that old or has never pushed. The tests stub the
+   module and the status. A check against the real module: in a copy of the
+   round 7 snapshot with origin/pm-B20-r4's results_sync.py, paths.py and
+   cli.py laid over it, and a temporary store, the hook read round 4's
+   SyncStatus. With no record it reported "no sync record in ...; no sync
+   has pushed" (once a day; round 4's own `alert()` reports nothing until
+   the chain is started). With a push 31 h old it reported round 4's reason,
+   and with one 2 h old nothing. B20 round 4's work in progress (85bbec7,
+   pushed since on origin/pm-B20-r4) also adds a `_results_sync` to
+   watchdog.py, which calls a new `results_sync.alert()`. The two edits sit
+   at the same places, so a merge conflicts instead of running both.
 test_watchdog.py has 157 tests. Each runs with a pool that has room and
 no results module unless it says otherwise (the autouse
 `_pool_with_room`), so the real pool's count cannot alert in a test. The
@@ -5296,6 +5296,21 @@ no results module unless it says otherwise (the autouse
 `fill()` on, a new file or directory under PM_ROOT or CLS_RUNS fails
 with EDQUOT, and a write to one that exists goes through, as on the
 real pool.
+
+The jobs ran from the snapshot pm-build-B8r7-77992ef (snapshot_code.sh,
+GIT_COMMIT 77992ef, clean), with CLS_CODE_ROOT, PM_ROOT, CLS_RUNS and the
+logs under smoke/pm_build/B8/r7 on the pool, since scratch took no new file;
+the guard refuses the real runs root and store. On pi_fiete,ou_bcs_low,
+account mit_general, excluding node5900-c1. The fast suite
+(pm-build-B8r7-fast, job 32521078, `-m "not slow"` over
+analysis/paper_memory/tests): 1622 passed, 7 skipped, 89 deselected, 1
+xfailed in 1274 s. test_watchdog.py in full (pm-build-B8r7-mut, job
+32521079): 155 passed, 1 skipped, 1 xfailed in 152 s. Then the same job ran
+tools/mutate7.py, rounds 4 to 6's 131 mutants and round 7's 37 on one copy
+of the snapshot in node-local TMPDIR, mutated in place and restored per
+mutant: 168 of 168 killed in 1050 s. Neither job left a file in its scratch
+store, and no test made ~/pm_watchdog_logs or a probe file on the real
+scratch.
 
 **Proposed §0.4 rows.** Each row is how the code stands on `pm-B8-r7` (on
 worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
@@ -5492,19 +5507,19 @@ worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
     events.log when that file exists, and it creates no file. It names the
     errno, the file refused, the pool's limit of 1,100,000 files and the
     count df -i reads. status.json and the state stay as the last pass that
-    could write them left them. No Slurm action whose record cannot be
-    saved first is taken (a stalled link waits). The watchdog's successor
-    logs in `/orcd/scratch/orcd/003/jackking/cls_runs/logs`, or in
-    `~/pm_watchdog_logs` when scratch takes no new file (each is probed
-    with a file made and removed), when a pass of the job before it hit
-    such a refusal or when the job's last reading left under 10,000 files;
-    with neither taking a file, an alert. A job that finds no room for its
-    lock alerts, waits for room until its successor is due, then submits it
-    (log on scratch or home) and exits with no pass. A successor that cannot be submitted
-    is an alert. `pm status` lists the alerts written after its
+    could write them left them. No Slurm action whose record cannot be saved
+    first is taken (a stalled link waits). The watchdog's successor logs in
+    `/orcd/scratch/orcd/003/jackking/cls_runs/logs`, or in
+    `~/pm_watchdog_logs` when scratch takes no new file (each is probed with
+    a file made and removed), when a pass of the job before it hit such a
+    refusal or when the job's last reading left under 10,000 files; with
+    neither taking a file, an alert. A job that finds no room for its lock
+    alerts, waits for room until its successor is due, then submits it (log
+    on scratch or home) and exits with no pass. A successor that cannot be
+    submitted is an alert. `pm status` lists the alerts written after its
     status.json. Before round 7 a full pool ended the chain: the 12-10
-    successor (32512245) FAILED because Slurm could not open its log on
-    the pool.
+    successor (32512245) FAILED because Slurm could not open its log on the
+    pool.
 16. **The pool's file count (round 7).** Each pass reads the used file
     count of the store's file system (df -i's IUsed) into status.json
     (`pool_files`) and sends an `alert` once when the headroom under
