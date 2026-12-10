@@ -6559,6 +6559,12 @@ Jobs, from snapshots, in node-local tmp:
   four that fail on main. Job 32570089 printed the
   layering test's full output: none of its hits names a file under
   `analysis/paper_memory/`.
+- 32570176: B7 round 21 (9788b66 to 81a3a4e) changes launcher.py,
+  tests/conftest.py and tests/test_launcher.py, none of which this series
+  edits, and `git merge-tree` of 0b124e1 with 81a3a4e has no conflict. A
+  node-local copy of the snapshot 11b68a4 with those three files from
+  81a3a4e laid over it ran the B20, launcher and watchdog test files: 643
+  passed, 2 skipped, 1 xfailed.
 
 ## Where code runs
 
