@@ -170,7 +170,8 @@ class Entry:
             how = ("plain steps" if self.variant == "naive"
                    else METHOD_LABEL.get(self.variant, self.variant))
             return f"meta-learned ({how})"
-        return {"main": "in-context", "aided": "in-context, aided",
+        # Plan §2.5: the aided arm is reported as "given storage supervision".
+        return {"main": "in-context", "aided": "in-context, given storage supervision",
                 "ppo": "in-context, PPO", "pilot": f"in-context pilot {self.width}",
                 "ppo-tune": "in-context PPO tuning"}.get(self.variant, "in-context")
 
@@ -181,6 +182,8 @@ class Entry:
         return f"{self.model_label}, {ARM_LABEL.get(self.arm, self.arm)}"
 
 
+# A rerun suffix (``gru512r2``) maps to the same entry as ``gru512``;
+# ``one_training_each`` refuses a store that holds both for one seed.
 _ICTX = re.compile(rf"^ictx-gru(?P<w>[0-9]+)(?:r[0-9]+)?"
                    rf"(?P<rest>-pilot|-ppo|-ppo-(?:{store.PPO_TUNING_CONFIG})|-dpre)?$")
 _IW = re.compile(r"^iw-(?P<method>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<pt>pre|ahc)$")
@@ -221,3 +224,19 @@ def classify(training_id: str) -> Entry | None:
             variant = "main"
         return Entry("ictx", variant, arm, width=int(m["w"]))
     return None
+
+
+def one_training_each(pairs) -> None:
+    """Refuse two training ids that the registry maps to one model, arm and
+    training seed (for example ``gru512`` and its rerun ``gru512r2``), which
+    the figure would otherwise pool as one model. ``pairs``: (training id,
+    entry key, seed) for every run."""
+    seen: dict[tuple[str, int], set[str]] = {}
+    for tid, key, seed in pairs:
+        seen.setdefault((key, int(seed)), set()).add(tid)
+    bad = {k: sorted(v) for k, v in seen.items() if len(v) > 1}
+    if bad:
+        raise ValueError(
+            "several trainings map to one model, arm and training seed, so the figure "
+            "would pool them: " + "; ".join(f"{k} s{s}: {v}" for (k, s), v in sorted(bad.items()))
+            + "; name the one to draw in the registry before rendering")

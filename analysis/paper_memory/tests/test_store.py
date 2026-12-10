@@ -3882,7 +3882,8 @@ def test_a_superseded_run_is_left_out_of_the_index_loader_and_scorer(tmp_path, c
     row = results.runs(include_superseded=True, run_id=rid16)
     assert row["superseded"].iloc[0].startswith(why) and bool(row["valid"].iloc[0])
     assert results.table(model="iw").empty
-    for load in (results.blockend, results.per_update, results.summary):
+    for load in (results.blockend, results.per_update, results.summary,
+                 results.manifest):                 # manifest(): B22
         with pytest.raises(store.Superseded, match=re.escape(f"{rid16} is superseded ({why}")):
             load(rid16)
         assert load(rid16, include_superseded=True)
