@@ -366,8 +366,12 @@ agent never sees its labels; they are the oracle's moves and enter only the
 loss. But every oracle move points toward the goal from the first episode in
 an arena, so each gradient step writes the goal into the weights whether or
 not the network reached it. The in-context agent and Agent-HaSH get the goal
-only when they reach it. This favours the in-weights agents, and is kept as
-the conservative choice (§7, decision 3).
+only when they reach it. This favoured the in-weights agents, and was first
+kept as the conservative choice. Changed 2026-12-10 (§7, decision 3): with ξ,
+ER cloning from early pretraining checkpoints reached final success 1.0 on
+labels alone, so the in-weights agents now get the oracle's labels only after
+their own first arrival at the goal in each arena, and the loss is masked
+before it.
 
 **Agent-HaSH's store is given, not learned.** At test Agent-HaSH stores by
 oracle at the first arrival (`--oracle_store_at_goal --lock_store_after_goal`;
@@ -1216,9 +1220,12 @@ Parked, for the rest of part 2:
 2. Decided 2026-12-01: the reward inputs carry that run's goal and time
    reward, and its shaped reward enters only PPO returns (§2.4); the
    alternatives train up to about 10 times its 16M steps (§2.5).
-3. Decided 2026-12-01: the in-weights agents keep the oracle's goal-directed
-   labels from the first episode (conservative), and the meta-learned agent's
-   inner loop uses the same labels.
+3. Decided 2026-12-01, changed 2026-12-10: the in-weights agents get the
+   oracle's goal-directed labels only after their own first arrival at the
+   goal in each arena (the loss is masked before it), and the meta-learned
+   agent's inner loop uses the same rule. Labels from the first episode, the
+   first choice, let ER with ξ reach final success 1.0 without ever needing to
+   find a goal (runbook §0.4, 12-10).
 4. S1 and the wave 2 items: decide when their triggers are read.
 5. S8, the plastic-network memory as a separate module: keep (rerun) or drop,
    now that its question is asked in part 1.
