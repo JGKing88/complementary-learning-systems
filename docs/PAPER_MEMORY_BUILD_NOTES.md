@@ -4328,8 +4328,15 @@ T4-ictx-aided-full --k 1` had made 14 snapshots of commit 492461c.
 - Not changed: pm plan's and pm worker's locks, and the watchdog's, still
   raise an EDQUOT OSError as a traceback. The watchdog catches LaunchError
   from take_lock as "deferred ... next pass", so converting inside
-  take_lock would change its behaviour; that is a question for the
-  coordinator.
+  take_lock would change its behaviour. The coordinator's decision (12-10):
+  leave take_lock as it is, since B8 round 7 handles the watchdog's own
+  lock on a full file system (LockNoRoom).
+- The coordinator's decision (12-10): bytecode caches stay allowed in a
+  reusable snapshot.
+- Round 21b: round 21's test helper `_git_repo(tmp_path)` replaced the
+  file's existing `_git_repo(repo, n)` at module level, and three older
+  tests failed with a TypeError in the fast suite at 1bf5e93 (job
+  32521166). The helper is now `_commit_repo`.
 - conftest's `pm_root` fixture sets CLS_CODE_ROOT to the test's temporary
   directory, so no test lists or writes the real code directory.
 
