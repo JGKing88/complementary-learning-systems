@@ -130,6 +130,10 @@ def realized(K: int, diag: float, off: float) -> np.ndarray:
     return a
 
 
+def R_spec(rid: str, diag: float, off: float) -> np.ndarray:
+    return realized(store.parse_run_id(rid).n_arenas, diag, off)
+
+
 def R(rid: str) -> np.ndarray:
     sp = {**DESIGN, **NONFINAL}[rid]
     return realized(store.parse_run_id(rid).n_arenas, sp["diag"], sp["off"])
@@ -309,6 +313,45 @@ def test_registry_reads_every_run_id_family():
     assert c("T1-agenthash-noxi-s42").color == registry.INK
     assert registry.Entry("ictx", "main", "grid", width=512).linestyle == \
         registry.ARM_STYLE["grid"]["linestyle"]
+
+
+def test_label_modes_come_from_one_mapping(monkeypatch):
+    """The current runs have no label token: labels from the first episode,
+    keys unchanged. A token added to LABEL_MODES (B25's, once fixed) makes
+    its runs their own entries."""
+    c = registry.classify
+    er = c("T2-iw-er-pre-noxi-s42@final--10x100--p0")
+    assert er.key == "iw:er:pre:noxi" and er.labels == registry.FIRST_EPISODE
+    assert er.label == "ER, view only, labels from the first episode"
+    assert c("T2-iw-ppo-naive-pre-noxi-s42").label == "PPO naive, view only"
+    assert c("T2-iw-er-af-pre-noxi-s42") is None       # no such token yet
+    monkeypatch.setitem(registry.LABEL_MODES, "af", registry.AFTER_FIND)
+    af = c("T2-iw-er-af-pre-noxi-s42@final--10x100--p0")
+    assert (af.variant, af.pretraining, af.labels) == ("er", "pre", registry.AFTER_FIND)
+    assert af.key == "iw:er:pre:after_find:noxi"
+    assert af.label == "ER, view only, labels after its own first find"
+    assert c("T2-iw-er-pre-af-noxi-s42").key == af.key      # any position after "iw-"
+    assert c("T3-meta-naive-af-pre-noxi-s42").labels == registry.AFTER_FIND
+    assert c("T2-iw-er-pre-noxi-s42").key == "iw:er:pre:noxi"
+
+
+def test_after_find_runs_draw_beside_the_current_ones(monkeypatch):
+    monkeypatch.setitem(registry.LABEL_MODES, "af", registry.AFTER_FIND)
+    build_store()
+    for S in (100, 200):
+        fake_protocol(f"T2-iw-er-af-pre-noxi-s42@final--10x{S}--p0", _spec(0.9, 0.7))
+    assert cli.main(["index"]) == 0
+    v = data.View()
+    b = data.panel_b(v, 100, "er", None, 512)
+    af = _row(b.rows, key="iw:er:pre:after_find:noxi")
+    a = R_spec("T2-iw-er-af-pre-noxi-s42@final--10x100--p0", 0.9, 0.7)
+    assert af["ACC"] == pytest.approx(ACC_at(a, 10), abs=1e-12) and not af["best_iw"]
+    assert _row(b.rows, key="iw:er:pre:noxi")["best_iw"]
+    gone = {m["model"] for m in b.missing if m["detail"] == data.AFTER_FIND_MISSING}
+    assert "ER, view only, labels after its own first find" not in gone
+    assert "ER, with xi, labels after its own first find" in gone
+    assert data.best_iw(v).computed == "er"             # the rules read the current runs
+    assert data.labels_caption(v).startswith("Panel B draws both")
 
 
 def test_two_trainings_for_one_model_and_seed_are_refused():
@@ -533,7 +576,10 @@ def test_missing_models_and_seeds_are_listed(view):
     b = data.panel_b(view, 100, "er", "naive", 512)
     miss = {(m["model"], m["detail"].split(":")[0]) for m in b.missing}
     assert ("in-context, PPO, view only", data.NO_RUNS) in miss
-    assert ("SI, view only", data.NO_RUNS) in miss
+    assert ("SI, view only, labels from the first episode", data.NO_RUNS) in miss
+    after = {m["model"] for m in b.missing if m["detail"] == data.AFTER_FIND_MISSING}
+    assert len(after) == 2 * len(registry.CLONING_METHODS)
+    assert "ER, view only, labels after its own first find" in after
     assert ("in-context, with xi", "incomplete") in miss
     assert ("meta-learned (plain steps), with xi", data.NO_RUNS) in miss
     drawn = set(b.rows["key"])
@@ -544,9 +590,10 @@ def test_missing_models_and_seeds_are_listed(view):
     assert any("s43 lacks protocol seeds [1, 2, 3, 4, 5, 6, 7]" in m["detail"] for m in gaps)
 
 
-def test_meta_with_one_schedule_is_drawn_and_its_choice_is_pending(view):
+def test_meta_with_one_schedule_is_drawn_and_its_choice_is_decided(view):
     c = data.meta_method(view, "er")
-    assert c.computed == "naive" and c.status.startswith("pending")
+    assert c.computed == "naive" and c.status.startswith("decided 12-10")
+    assert "favours the meta-learned agent" in c.caption
     assert c.details["naive"]["schedules_missing"] == [200]
     assert c.details["basis"].startswith("partial")
     with pytest.raises(ValueError):
@@ -613,8 +660,8 @@ def test_second_pretraining_row(view):
     assert (ahc["P"], ahc["ACC"]) == (pytest.approx(P_at(a, 10)), pytest.approx(ACC_at(a, 10)))
     assert pre["ACC"] == pytest.approx(np.mean(
         [ACC_at(R(r), 10) for r in ids("T2-iw-er-pre-noxi-s42@final--10x100")]), abs=1e-12)
-    assert ("ER (from Agent-HaSH), with xi", "every cell") in {(m["model"], m["what"])
-                                                                for m in miss}
+    assert ("ER (from Agent-HaSH), with xi, labels from the first episode", "every cell") in {
+        (m["model"], m["what"]) for m in miss}
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +685,10 @@ def test_sidecars_hold_the_index_hash_run_ids_and_choices(rendered):
         side = json.loads((out / f"{stem}.json").read_text())
         assert side["index_sha256"] == sha, stem
         assert side["choices"]["best_iw"]["value"] == "er"
-        assert side["choices"]["meta_method"]["status"].startswith("pending")
+        assert side["choices"]["meta_method"]["status"].startswith("decided 12-10")
+        assert any("favours the meta-learned agent" in c for c in side["captions"])
+        assert any("given storage supervision" in c for c in side["captions"])
+        assert any("labels from the first episode" in c for c in side["captions"])
         og = side["choices"]["ictx_arm"]
         assert og["value"] == "aided" and og["details"]["checks"]["main, noxi"]["pass"] is False
         assert side["run_ids"] == sorted(side["run_ids"])
@@ -654,7 +704,9 @@ def test_missing_list_is_printed_and_written(rendered, capsys):
     render.print_summary(summary)
     text = capsys.readouterr().out
     assert "missing (" in text and "in-context, PPO, view only" in text
-    assert "PENDING the user's decision" in text and "one-goal check, main, noxi" in text
+    assert "decided 12-10" in text and "one-goal check, main, noxi" in text
+    assert "caption: The meta-learned agent" in text
+    assert "favours the meta-learned agent" in (out / "captions.md").read_text()
     panels = {m["panel"] for m in summary["missing"]}
     assert {"S5 trained region", "S4 probe", "S5 fading"} <= panels
     rj = json.loads((out / "render.json").read_text())

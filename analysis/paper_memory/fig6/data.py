@@ -36,7 +36,8 @@ import numpy as np
 import pandas as pd
 
 from .. import results, store
-from .registry import (CLONING_METHODS, ERROR_OVER_PROTOCOL_SEEDS, EXPECTED_SEEDS,
+from .registry import (AFTER_FIND, CLONING_METHODS, ERROR_OVER_PROTOCOL_SEEDS, EXPECTED_SEEDS,
+                       FIRST_EPISODE,
                        GIVEN_ARENA_ID, IW_METHODS, Entry, classify, one_training_each)
 
 TRAIN_N = 10            # the shared training N; panels B, C and F score at 10 arenas
@@ -72,8 +73,13 @@ FIXED_LAGS = 20
 ONE_GOAL_SUCCESS = 0.9
 ONE_GOAL_PATH_RATIO = 1.5
 ICTX_ARMS = ("auto", "main", "aided")
-META_PENDING = ("pending: which meta-learned test the main panels carry is the user's "
-                "decision (coordinator, 12-09); until it is made, this rule picks it")
+META_DECIDED = ("decided 12-10 (runbook §0.4): the main panels carry the test this "
+                "rule picks")
+META_CAPTION = ("The meta-learned agent in panels C to F is its better test on the test "
+                "sets (plain steps or the best in-weights method), a choice that favours "
+                "the meta-learned agent (decided 12-10).")
+AFTER_FIND_MISSING = ("no runs yet: B25 reruns panel B's cloning sets with oracle labels "
+                      "only after the agent's own first find (runbook §0.4 decision 3, 12-10)")
 
 _GATE = re.compile(r"lifetime gate: arenas=([0-9]+)")
 
@@ -337,11 +343,12 @@ class Choice:
     overridden: bool
     details: dict = field(default_factory=dict)
     status: str = "settled"
+    caption: str = ""       # a line for the figure's caption notes, if the choice needs one
 
     def as_dict(self) -> dict:
         return {"value": self.value, "computed": self.computed, "rule": self.rule,
                 "overridden": self.overridden, "status": self.status,
-                "details": self.details}
+                "caption": self.caption, "details": self.details}
 
 
 def _mean_acc(view: View, key: str, n: int, schedule, family: str, at: int | None = None
@@ -422,8 +429,9 @@ def default_schedule(view: View, best: str | None, override: int | None = None) 
 def meta_method(view: View, best: str | None, override: str | None = None) -> Choice:
     """Which test of the meta-learned agent the main panels carry. Plan §2.5
     tests it with plain steps (naive) and with the best in-weights method;
-    neither is named for the main text, and the choice is the user's,
-    pending (``status``). Until then: the test with the better final success
+    neither is named for the main text. The user decided on 12-10 to keep
+    this rule (``status``), which favours the meta-learned agent (the
+    caption says so): the test with the better final success
     at 10 arenas averaged over 100 and 200 per arena, without xi (plan §1's
     measure for the best in-weights agent), from the first 10 blocks of its
     30-arena runs, else its 10-arena runs. With runs at only some of those
@@ -464,7 +472,7 @@ def meta_method(view: View, best: str | None, override: str | None = None) -> Ch
     details["basis"] = basis
     value = override if override is not None else computed
     return Choice("meta_method", value, computed, rule, override is not None, details,
-                  status=META_PENDING)
+                  status=META_DECIDED, caption=META_CAPTION)
 
 
 def ictx_width(view: View, override: int | None = None) -> Choice:
@@ -566,8 +574,28 @@ def ictx_arm(view: View, width: int | None, override: str | None = None) -> Choi
         computed = "main"
         why = "the main arm fails or has no runs, and the aided arm has no final runs"
     value = computed if override in (None, "auto") else override
+    if value == "aided":
+        caption = ("The in-context agent in panels B to F is its aided arm, given storage "
+                   f"supervision: {why} (plan §2.5, S4).")
+    else:
+        caption = (f"The in-context agent in panels B to F is its main arm: {why} "
+                   "(plan §2.5, S4).")
     return Choice("ictx_arm", value, computed, rule, override not in (None, "auto"),
-                  {"main_passes": main_pass, "why": why, "checks": checks})
+                  {"main_passes": main_pass, "why": why, "checks": checks},
+                  caption=caption)
+
+
+def labels_caption(view: View) -> str:
+    """The caption line on the in-weights agents' oracle-label mode
+    (runbook §0.4 decision 3, 12-10)."""
+    after = view.has(lambda e: e.labels == AFTER_FIND)
+    if not after:
+        return ("The in-weights cloning agents got oracle labels from the first episode; "
+                "the after-find reruns (runbook §0.4 decision 3, 12-10) have no runs yet "
+                "and are listed as missing.")
+    return ("Panel B draws both oracle-label modes (from the first episode, and after the "
+            "agent's own first find); the rules and panels C to F read the first-episode "
+            "runs.")
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +660,7 @@ class Panel:
 
 def _style(e: Entry) -> dict:
     return {"key": e.key, "label": e.label, "model": e.model_label, "family": e.family,
-            "variant": e.variant,
+            "variant": e.variant, "labels": e.labels_text,
             "pretraining": e.pretraining, "arm": e.arm, "color": e.color,
             "marker": e.marker, "fill": e.fill, "linestyle": str(e.linestyle)}
 
@@ -653,6 +681,8 @@ def panel_b_entries(view: View, best: str | None, width: int | None,
     unless the aided arm has taken its place (``ictx``), its main arm, and
     Agent-HaSH."""
     want = [Entry("iw", m, a, "pre") for m in IW_METHODS for a in ("noxi", "xi")]
+    want += [Entry("iw", m, a, "pre", labels=AFTER_FIND)
+             for m in CLONING_METHODS for a in ("noxi", "xi")]
     if _has_meta(view):
         want += [Entry("meta", m, a, "pre")
                  for m in dict.fromkeys(["naive"] + ([best] if best else []))
@@ -726,6 +756,9 @@ def panel_b(view: View, schedule, best: str | None, meta: str | None, width: int
             cell_n, src = ten_arena_cell(view, e, schedule)
         else:
             cell_n, src = n, f"{n}x{schedule}@{FINAL}"
+        if e.labels == AFTER_FIND and not view.has(lambda x, k=e.key: x.key == k):
+            missing.add(name, e.label, f"{n} arenas at {schedule} per arena", AFTER_FIND_MISSING)
+            continue
         got = measure(view, e, FINAL, cell_n, schedule,
                       lambda s: [at_n(s, n)[k] for k in ("P", "ACC", "forgetting")],
                       name, missing, what=f"{n} arenas at {schedule} per arena ({src})")
@@ -738,7 +771,8 @@ def panel_b(view: View, schedule, best: str | None, meta: str | None, width: int
                      "ACC_se": agg.se[1], "forgetting": agg.mean[2],
                      "forgetting_se": agg.se[2], "n": agg.n, "n_unit": agg.unit,
                      "n_runs": agg.n_runs,
-                     "best_iw": e.family == "iw" and e.variant == best and e.pretraining == "pre",
+                     "best_iw": (e.family == "iw" and e.variant == best and e.pretraining == "pre"
+                                 and e.labels == FIRST_EPISODE),
                      "given_arena_id": e.given_arena_id})
     return Panel(name, pd.DataFrame(rows), sorted(set(used)), missing.items)
 
