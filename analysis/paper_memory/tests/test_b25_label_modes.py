@@ -449,10 +449,11 @@ def test_an_oracle_run_writes_the_records_it_wrote_before(model):
 @pytest.mark.skipif(not GOLDEN.exists(), reason="no golden file")
 def test_oracle_runs_match_the_golden_from_the_commit_before_b25():
     """``b25_oracle_golden.py`` on this tree gives the digests it gave on
-    the commit B25 started from (written on an A100 node's CPU), for every
-    cloning configuration of B11's tests and both PPO learners: the same
-    records, weights, learner lines and fingerprints. A CPU run repeats only
-    on a host of the same CPU capability, so another host skips."""
+    the commit B25 started from, 892933a (job 32471857 on node3807, CPU
+    capability AVX2, torch 2.9.1), for every cloning configuration of B11's
+    tests and both PPO learners: the same records, weights, learner lines
+    and fingerprints. A CPU run repeats only on a host of the same CPU
+    capability and torch, so another host skips."""
     from analysis.paper_memory.tests import b25_oracle_golden as G
 
     want = json.loads(GOLDEN.read_text())

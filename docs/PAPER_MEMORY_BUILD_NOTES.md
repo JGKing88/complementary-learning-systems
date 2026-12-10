@@ -1788,6 +1788,109 @@ Caveats: the decoder is linear and arena-general, so a code specific to each
 arena would not show; `succfit_top` and the head partly track the intended
 move (noxi 27 degrees on pre-find steps).
 
+**B25: test-time label modes for the in-weights cloning learner (12-09).**
+Branch `pm-B25-labels`, cut from `origin/worktree-pm-wave1` at 892933a.
+Plan §2.3 and §7 decision 3. The in-weights cloning learner
+(`inweights_adapter.py`, `CloneLearner` around B10's runner) takes one of
+three label modes. A run id picks the mode by a token after the method
+token, and the config records it as `learner_config.label_mode`:
+
+| mode | run-id method | labels |
+|---|---|---|
+| `oracle` (default) | `er` | B11's goal teacher at every step taken outside the goal radius (`LABEL_RULE`); the config has no `label_mode` key |
+| `after_find` | `er-af` | the oracle's labels, kept only from each arena's first arrival on (`AFTER_FIND_RULE`) |
+| `self_imitation` | `er-sil` | the agent's own sampled moves in episodes that reached the goal (`SELF_IMITATION_RULE`) |
+
+- Masking and filtering rules. A store-allowed episode either keeps its
+  labelled steps or has none. A kept episode's step mask is the oracle's:
+  1 at every step taken from outside the goal radius, 0 at the arrival
+  step, which ends the episode. An episode with no labelled step gives
+  `CloneLearner.learn` a zero mask. `learn` then returns before it calls the
+  runner, so no gradient is computed, Adam takes no step, and no method
+  hook runs. ER, DER++ and CLEAR buffers, EWC's Fisher samples, SI's path
+  integral and LwF's targets never see such an episode.
+  - `after_find`: an episode keeps its steps if its arena is in the
+    adapter's `found` set, or if the episode itself reached the goal. The
+    episode of the first arrival counts in full, and so does every later
+    store-allowed episode in that arena, reached or not. The labels are
+    made at the episode's end from the positions it recorded
+    (`goal_label`, the same arithmetic as `label`), so the goal enters no
+    label before the arrival. The arena joins `found` after the update.
+    `found` is learner state: the fingerprint covers it, and evaluation
+    episodes never change it. An EWC block with no find has no Fisher
+    samples, so `_estimate_fisher` adds nothing; its anchor still moves at
+    block end, to weights that did not change in the block.
+  - `self_imitation`: an episode keeps its steps only if it reached the
+    goal. Each label is the action `act` returned at that step; the polar
+    head's `log_prob` recovers the sampled heading and speed exactly. The
+    spec's `labels` is None, the adapter sets no `label_speed`, and
+    neither `label` nor `goal_label` is called. A test makes both raise
+    and runs a whole protocol.
+- Records. A run in either new mode writes per_update `store_labelled`
+  (int32, one per update): the labelled steps the update trained on, and 0
+  for an update that did not learn. For these modes `store_stored` equals
+  `store_labelled > 0`. The store treats it as an optional per_update
+  array (`Field.optional`). `record_dims` requires it when the manifest's
+  `learner_config` has `label_mode`, and refuses it otherwise. The
+  validator also refuses a count outside `[0, store_steps]`. The adapter
+  passes it through `Adapter.per_update_fields` and `store_values()`, which
+  `run_protocol` reads after each store-allowed episode, and
+  `run_k10pass` refuses such an adapter. Learner lines gain `labelled`,
+  and `found` under after_find. An oracle run writes the same arrays and
+  learner lines as before.
+- Run ids. The mode token goes after the method token, in the model
+  part: `T2-iw-er-af-pre-xi-s42@final--30x200--p3`,
+  `T2-iw-er-sil-pre-xi-s42@final--10x100--p9001--g14`. Each mode gets its
+  own id, so runbook §6's one-id-per-config rule holds. The model part
+  still ends in the parent's name, which `_parent_problems` and the
+  launcher read. The launcher's `METHOD_RE` already accepts `er-af`, so a
+  tranche writes `method: er-af` and nothing in the launcher changes. A
+  tuning id's `--gNN` indexes the same grid, since `learner_spec` splits
+  off the mode token (`contract.split_label_mode`) before it reads the
+  grid. Two other places were rejected. The arm names inputs and is part
+  of the training ids. A suffix after `--pN` would change the protocol-run
+  grammar of `store.parse_run_id`, which every module reads. The store
+  ties the token to the config: `_iw_method_problems` refuses a
+  `label_mode` that differs from the one the token names, with no token
+  meaning oracle. PPO methods and meta starts refuse a mode token.
+- Contract. `labels.test_time` is added (config key, default, the modes
+  each protocol kind allows: iw-protocol all three, meta-protocol oracle
+  only). `_check_label_mode` refuses a `label_mode` on a PPO learner, the
+  explicit value `oracle`, or a mode the kind does not list. A config
+  without the key passes as before. The sha256 goes from 3e300e4d… to
+  9cd226ca…. A dry run of `pm contract reinstall` against a scratch copy
+  of the store's contract directory (job 32472001) would move
+  contract_v1.json and contract_v1.sha256 into
+  `contract/retired/3e300e4d…_<UTC>/`, install 9cd226ca…, and leave the
+  registry alone (the two copies are identical). It wrote nothing. On the
+  real store, `--apply` (workers stopped) re-stamps every run that names
+  3e300e4d…. No run should need a rerun, since `_check_label_mode` returns
+  nothing for a config without `label_mode`. B23 changes the hash too, so
+  land both and run one reinstall.
+- Files. `contract.py`, `contract/contract_v1.json`, `store.py`,
+  `protocol.py`, `inweights_adapter.py`; tests in
+  `tests/test_b25_label_modes.py`, `tests/b25_oracle_golden.py` and
+  `tests/data/b25_oracle_golden.json`. `meta.py` is unchanged.
+- Conflicts. With B23 (`origin/pm-B23-grid` at 00b4705), `git merge-tree`
+  gives one conflict, the `CONTRACT_V1_SHA256` line. Take neither value:
+  recompute the sha256 of the merged contract_v1.json, which merges
+  cleanly. `inweights_adapter.py` and `store.py` merge cleanly too.
+- Where after_find would go in `meta.py`, which B25 leaves alone. At test
+  (a meta-protocol run), the adapter is B11's, so the mode works once
+  `labels.test_time.modes["meta-protocol"]` lists it, `learner_spec` drops
+  its refusal for a non-iw family, and `driver_args_for` reads the method
+  with `contract.split_label_mode` (it reads `rid.model.split("-")[1]`
+  today, which happens to give `naive` for `meta-naive-af-pre`). At
+  meta-training, `MetaTrainer.run_lifetime` would keep a per-row,
+  per-arena found flag beside `fired[j]`, set from each trial's arrival.
+  It would multiply `_trial(r)`'s mask by that flag before
+  `self.inner_step`, and keep the unmasked trial for `outer_gradient`
+  unless the outer loss should mask as well. `origin/pm-B17-r5` rewrites
+  that same block of `run_lifetime` (its last-finite-weights handling of
+  diverged rows, and the end penalty after it), and adds stats keys in
+  `__init__`/`_reset`, so the training-side change would conflict there.
+  It does not touch `driver_args_for`.
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
