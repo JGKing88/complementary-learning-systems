@@ -204,8 +204,9 @@ CHAIN_TIME = "00:10:00"
 CHAIN_CPUS = 1
 CHAIN_MEM_GB = 2
 CHAIN_HOUR_UTC = 6
-# Every link writes here, the first one too, whatever CLS_RUNS the starter had.
-CHAIN_LOG = cls_paths.DEFAULT_RUNS_ROOT / "logs" / "pm_results_sync_%j.out"
+# Every link writes here, the first one too, whatever CLS_RUNS the starter had:
+# the logs directory's name (cls_paths.logs_dir) under the real runs root.
+CHAIN_LOG = cls_paths.DEFAULT_RUNS_ROOT / cls_paths.logs_dir().name / "pm_results_sync_%j.out"
 # Unset in the chain's job, so it copies the real store to the origin.
 CHAIN_UNSET = ("PM_ROOT", "CLS_RUNS", REMOTE_ENV)
 # Also unset in the chain's job: every variable of the submitting process
