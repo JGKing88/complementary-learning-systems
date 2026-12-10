@@ -218,7 +218,8 @@ def reads_grid(cfg) -> bool:
 
 def check_arm(cfg, arm: str) -> None:
     """The run id's arm and the checkpoint agree: noxi reads no xi, xi and
-    xi-aided read it, and only xi-aided has a decode head."""
+    xi-aided read it, only xi-aided has a decode head, and only grid (B23)
+    reads the grid code."""
     if arm not in ARM_READS_XI:
         raise P.ProtocolError(f"arm {arm!r}: this adapter runs {sorted(ARM_READS_XI)}")
     if ARM_READS_XI[arm] != reads_xi(cfg):
