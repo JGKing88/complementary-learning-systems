@@ -419,7 +419,7 @@ def test_a_failed_episode_gives_zero_loss_and_no_update_under_self_imitation(mod
     probe = copy.deepcopy(ad.policy).train()
     loss = clone_nll(probe, b.obs, b.teacher_move_action, b.move_label_mask)
     loss.backward()
-    assert float(loss) == 0.0
+    assert float(loss.detach()) == 0.0
     assert all(p.grad is None or not bool(p.grad.abs().sum() > 0) for p in probe.parameters())
     u, res, vals = until_reached(ad, arenas[0], 4)
     assert res.stored and vals == {"store_labelled": int(res.steps)} and len(buffer(ad)) == 1
