@@ -6621,6 +6621,38 @@ until scratch refused writes, then in node-local tmp:
   layering test's full output: none of its hits names a file under
   `analysis/paper_memory/`.
 
+**Round 4b (`pm-B20-r4b`, 12-10).** B8 round 7 adds the watchdog's hook
+to this copy (`watchdog.results_sync_status` and `results_sync_problem`,
+reading `latest_status()`), at the same spots in watchdog.py as round 4's
+`Watchdog._results_sync`. B8's lands first, so round 4b (11b68a4 here,
+5305178 on `pm-B20-r4`) drops round 4's hook and `results_sync.alert()`,
+which nothing else called. It also drops two tests,
+`test_alert_reports_a_new_problem_and_a_stale_copy_once_a_day` and
+`test_the_watchdog_reports_a_copy_not_in_order_once`, and the mutants Y11
+to Y15. The series is rebased onto `worktree-pm-wave1` at 9788b66 and
+pushed as `pm-B20-r4b`, since `pm-B20-r4` could not take the rebase
+without a force push. The rebase stopped at six commits. Five stops were
+the B20 row of the module table next to B22's new `fig6/` row: both rows
+are kept, the B20 row at its newest text. Two stops, one of them shared
+with a row stop, were watchdog.py, at 85bbec7 and at the round 4b commit:
+the wave's file (B8's) is kept whole, so the series changes nothing in
+watchdog.py. At 11b68a4 the series adds 666 lines to these notes and
+removes none.
+Jobs, from snapshots, in node-local tmp:
+- 32564542 (5305178, before the rebase): the B20 and watchdog files, 317
+  passed, 1 skipped, 1 xfailed.
+- 32567427 (11b68a4): the B20 and watchdog files, 329 passed, 1 skipped,
+  1 xfailed.
+- 32567429, 32567430, 32567431 (11b68a4): `tools/mutants_r4b.py`, the
+  round 4 set without Y11 to Y15. All 109 were caught: the reviewer's
+  round 3 set 50 of 50, the X set 33 of 33, the Y set 26 of 26.
+- 32567428 (11b68a4): the paper_memory CPU suite (`-m "not slow"`)
+  1,846 passed, 7 skipped, 89 deselected, 1 xfailed, exit 0, in 28 min;
+  the B20 file 174 passed; the layering test 29 passed and 4 failed, the
+  four that fail on main. Job 32570089 printed the
+  layering test's full output: none of its hits names a file under
+  `analysis/paper_memory/`.
+
 ## Where code runs
 
 - Your shell commands run in the orchestrator's Slurm job (node3905, 2 CPUs,
