@@ -2160,6 +2160,155 @@ answers item 7 with the penalty, and the recipe above is item 12.
     32M; the flat loss is a reason to doubt that it will. The u200
     numbers, and round 6's check under the after-find mask, follow.
 
+**B24: trained-region test sets (12-09, plan §5 S5).** Branch `pm-B24-same`
+(7a43de3 and up, on 892933a). It mints sets only in scratch and plans no run.
+
+    scripts/pm testset mint --stream 42 --same      # after the stream's test sets
+    scripts/pm xi build --stream 42 --kind test_same
+
+- The sets. `test_same_p{p}_n30.json` for protocol seeds 0 to 7, one per
+  stream, in `testsets/s<stream>/` beside the held-out sets and listed in the
+  same `sha256.json`. Arena j sits at a placement the stream's lines trained
+  on. Every pair of arenas in a set is at least the margin (80) apart. The
+  wall seed, goal, size, wall resolution and panorama of arena j are those of
+  arena j of `test_p{p}_n30.json`. The file records the pair as
+  `paired_with` (file and sha256).
+- The draw. `make_val_set(split, 30, place=same,wall=held_out,goal=held_out,
+  seed, space_same=True)` on the run's `world.json`, with the used placements
+  cut to the lines' (the 20 placements of the initial draw, which no update
+  trained on, are left out) and the validation walls excluded as for the
+  held-out sets. `seed` is the paired set's val seed
+  (`val_seed(stream, "test_same", p) == val_seed(stream, "test", p)`).
+  `make_val_set` draws walls, places and goals from separate generators, so
+  only the place draw changes. `space_same` (new, off by default) takes
+  training's placements in an order drawn by the place generator, keeps each
+  one at least the margin from those already taken, and stops at n.
+  Without it every draw is as before.
+- What the pairing means. Start cells and the driver's action noise are
+  keyed on stream, protocol seed and arena index, so they match too. A model
+  that reads no scaffold position (the noxi arms of iw, meta and ictx) sees
+  the same episodes on both sets and scores the same. Only Agent-HaSH (its
+  memory keys are scaffold positions), the xi arms and the grid-aided arm
+  can differ. S5 needs trained-region runs only for those.
+- Checks (`_same_problems`, run by `mint` and `verify`). Every footprint
+  lies inside the training region at one of the lines' placements. No arena
+  equals a stream arena (wall, placement, goal). Walls are new to the
+  stream, to its validation arenas and to the tuning sets. Goals are
+  reserved cells the stream never used. Every pair is at least the margin
+  apart. Walls and goals equal the paired set's. `verify` also mints each
+  set again and checks its start cells. A tuning set minted later checks its
+  walls against the trained-region sets as well.
+- Names. `testsets.parse_file_name` gives (kind, seed, n). `verify` and
+  `xi_tables._minted` used `name.split("_")[0]`, which reads
+  `test_same_p0_n30.json` as a test set; both use it now. `pm xi build
+  --all` still builds the test and tuning sets; `--kind test_same` builds
+  the trained-region tables, and `pm xi check` covers every minted set.
+- Run ids. A protocol run reads a trained-region set only under the
+  held-out id plus `--same`: `T1-agenthash-noxi-s42@final--30x200--p3--same`
+  (`store.PROTOCOL_RE`; `RunId.testset`; `store.protocol_id(...,
+  testset="same")`; `store.set_kind_of(rid)`). A grid point and `--same`
+  never go together. `_id_problems` refuses a trained-region set under an
+  id without `--same`, and any other set under an id with it. The manifest
+  and the index gain no field.
+- Contract. `contract_v1.json` and its sha256 (3e300e4d...) are unchanged.
+  The registry takes kind `test_same` (`contract.SET_KINDS`), which follows
+  v1's test values (protocol seeds 0 to 7, n 30), and `_check_protocol`
+  treats it as a test set (`FINAL_SET_KINDS`: final True). A dry run of `pm
+  contract reinstall` on a scratch copy of the store's contract directory
+  finds the installed and tree contracts equal and does nothing (no move,
+  no install, 0 re-stamps), before and after registering the 24 sets (job
+  32468397). Registering appends 24 entries (24 test, 24 test_same, 6 tune
+  after); git's copy would then hash to 2d45fe9b... Runs on held-out sets
+  from snapshots taken before that commit still pass `contract.check`,
+  which looks up only their own entry in git's copy; only `pm contract
+  check` from such a snapshot reports the two copies differ.
+- Drivers. `protocol_config(testset_kind=)` records `arenas.kind` and reads
+  that kind's file. `protocol._plan`, `inweights_adapter._plan` and
+  `incontext_adapter._plan` pass `store.set_kind_of(rid)`; `check_arenas`,
+  the three run functions and `execute` (`check_set_kind`) read the
+  config's kind, not `kind_of(protocol_seed)`. meta delegates to the iw
+  driver. The measurement jobs (`meta_jobs`, `ictx_jobs`, `ictx_probe`)
+  are unchanged and read held-out sets only.
+- Launcher. A protocol entry takes `testset: same`: every id gets `--same`.
+  Such an entry refuses `grid_points` and protocol seeds from 9001.
+- Loader. `results.table(region=...)` is `held_out` by default, so a
+  trained-region run never enters a main figure; `trained` reads only those
+  runs, `both` reads all, and `results.region_of(run_id)` names a run's.
+- Overlap with training (job 32468397; per stream, 240 arenas over the 8
+  sets; region rect:0,0,858,1716; 20,000 line arenas at 19,831 / 19,814 /
+  19,842 distinct placements for 42 / 43 / 44). All 240 arenas are inside
+  the region at line placements, none at an initial-draw placement. Exact
+  stream arenas, shared wall seeds, shared goal cells and goals off the
+  reserved cells are all 0. The minimum wall Hamming distance to a stream
+  wall is 114 / 115 / 114 of 320 live bits. Within-set minimum gaps run
+  80 to 87 / 80 to 88 / 81 to 92. Each arena's own placement was used by 1
+  or 2 line arenas, and 6 to 45 line arenas overlap its footprint (median
+  25 / 25 / 26). Every cell of every arena was inside some line arena
+  (fraction 1.0), and the mean number of line arenas covering a cell is
+  2.4 to 13.2 (median 7.2 / 7.5 / 7.5). Placements repeat across a
+  stream's 8 sets 3 / 1 / 1 times (237 / 239 / 239 distinct offsets of 240).
+- Existing sets. Minting all 30 held-out sets again into an empty scratch
+  store gave bytes equal to the real store's for every file (job 32468397,
+  `REMINT 30 identical`). `verify` of each stream in the scratch store
+  (copies of the real sets plus the new ones) passed 120 of 120 rows,
+  remint included. The fake run's ten sets in test_testsets are pinned to
+  the bytes the code before B24 minted (`PRE_B24_SHAS`, from job 32466795).
+- Tests. `tests/test_b24_same.py` (new), two tests added to
+  `test_testsets.py`, four to `hopfield_nav/tests/test_splits.py`. Targeted
+  job 32468087: 107 passed. The paper_memory fast suite (job 32468398,
+  `-m "not slow"`): 1605 passed, 7 skipped, 1 xfailed, 0 failed. The slow
+  set was not run; the mint job's re-mint of all 30 real sets covers the
+  path of the slow real-stream test. The hopfield_nav fast suite (job
+  32468420): 1803 passed, 4 failed, the 4 known `test_layering.py`
+  failures. `test_golden_agenthash_run.py` and test_continue on node3807's
+  CPU (an A100 node, job 32469055): 29 passed.
+- xi tables (job 32469102, A100, B18's build): 8 tables per stream, 393.4 MB
+  per stream, the field built in 42 s each time; `pm xi check` 20 of 20 per
+  stream with the held-out tables linked in from the real store. The build
+  reads seed 42's `run.json` under `CLS_RUNS`, so a scratch `CLS_RUNS` needs
+  `agent_ckpts/navigate_embw_E4a95m2p_gseh_s4{2,3,4}` linked in.
+- Scratch outputs. `/orcd/scratch/orcd/003/jackking/b24/pm_root_mint/`
+  (sets, `sha256.json`, `b24_overlap.json`, `xi_tables/s4*/test_same_*.npz`), the scratch registry
+  `/orcd/scratch/orcd/003/jackking/b24/repo_contract_copy_32468397/testsets_v1.json`.
+- Into the real store, after landing, from a snapshot of the landed commit,
+  in Slurm jobs (none of this has been run):
+  1. CPU: `scripts/pm testset mint --stream S --same` for S 42, 43, 44, then
+     `scripts/pm testset verify --stream S`. Each `sha256.json` line for
+     `test_same_*` must equal the scratch store's.
+  2. A100: `scripts/pm xi build --stream S --kind test_same`, then `scripts/pm
+     xi check --stream S`, for each S.
+  3. From a git worktree of `worktree-pm-wave1`: `scripts/pm contract
+     register --stream S` for each S. It writes the store's registry and
+     git's copy; git's copy should then equal the scratch registry above
+     (sha256 2d45fe9b...). Commit `analysis/paper_memory/contract/testsets_v1.json`
+     and launch runs on these sets only from a snapshot taken after that
+     commit.
+- Proposed runbook §0.4 rows.
+  - "12-09 | Trained-region test sets (plan §5 S5) are `test_same_p{p}_n30.json`,
+    protocol seeds 0 to 7 per stream: 30 arenas at placements the stream's
+    lines trained on (the initial draw's 20 left out), every pair at least
+    80 cells apart (`make_val_set(..., space_same=True)`), new walls,
+    reserved goals, no exact stream arena | the plan's rule; the initial
+    draw was never trained on | before any run reads them, re-mint (seconds
+    a set) and rebuild their xi tables (about 45 s a stream on an A100);
+    after, every run on them is rerun"
+  - "12-09 | Each trained-region set has the walls, goals, start cells and
+    action noise of the held-out set of its protocol seed, arena by arena
+    (same val seed); only placements differ. Arms that read no scaffold
+    position (noxi iw, meta, ictx) score the same on both, so S5 runs
+    Agent-HaSH, the xi arms and the grid-aided arm | a paired comparison
+    shows what familiar scaffold positions do and nothing else | as above,
+    at an independent val seed"
+  - "12-09 | A run on a trained-region set has its held-out twin's id plus
+    `--same`; tranche key `testset: same`; `results.table` reads held-out
+    runs unless `region=` says otherwise | ids never collide, no manifest
+    or index field changes, and a main figure cannot pick up a
+    trained-region run | a code change while no `--same` run exists"
+  - "12-09 | `test_same` is a registry kind under contract v1 with v1's test
+    values (seeds 0 to 7, n 30, final True); contract_v1.json and its
+    sha256 unchanged, no reinstall | additive; reinstall's dry run on a
+    copy of the store's contract does nothing | code only"
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
