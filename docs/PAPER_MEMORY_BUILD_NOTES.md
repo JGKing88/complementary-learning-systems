@@ -51,7 +51,7 @@ temporary directory so no test touches the real store.
 | `ictx_jobs.py` | B14 | GPU measurement jobs outside the real store: `g2` (wall time and GPU memory of one protocol run) and `smoke-parent` (a scratch-store smoke training holding a copy of a checkpoint) |
 | `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
 | `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
-| `fig6/` (a subpackage) | B22 | Figure 6 and the S4 and S5 tables: `registry.classify(run id)` (model, family, arm, color, line style, marker), `data.View()` (one read of the index), `data.best_iw`, `data.default_schedule`, `data.panel_b` to `panel_f`, `tables.s4`, `tables.s5_matrices`, `tables.s5_selection`, `render.render(out)` and the CLI `python -m analysis.paper_memory.fig6` |
+| `fig6/` (a subpackage) | B22 | Figure 6 and the S4 and S5 tables: `registry.classify(run id)` (model, family, arm, label mode, color, line style, marker) and `registry.LABEL_MODES`, `data.View()` (one read of the index), `data.best_iw`, `data.default_schedule`, `data.meta_method`, `data.ictx_arm` (plan §2.5's one-goal check), `data.training_n`, `data.panel_b` to `panel_f`, `panel_e_all`, `panel_fading`, `tables.s4`, `tables.s5_matrices`, `tables.s5_selection`, `tables.s5_ahc`, `tables.one_goal_table`, `render.render(out)` and the CLI `python -m analysis.paper_memory.fig6` |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -1789,17 +1789,24 @@ Caveats: the decoder is linear and arena-general, so a code specific to each
 arena would not show; `succfit_top` and the head partly track the intended
 move (noxi 27 degrees on pre-find steps).
 
-**B22: Figure 6 and the part 1 supplement (12-09).** Branch `pm-B22-fig6`
-(3908ae1 to the tip), on `worktree-pm-wave1` at 892933a.
+**B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
+Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
+892933a; a local rebase onto 492461c is `pm-B22-fig6-on-492461c`.
 
     python -m analysis.paper_memory.fig6 [--out DIR] [--best-iw METHOD] [--schedule 100|200] \
-        [--meta-method METHOD] [--ictx-width W] [--stale-fallback DIR] [--no-supplement]
+        [--meta-method METHOD] [--ictx-width W] [--ictx-arm auto|main|aided] \
+        [--stale-fallback DIR] [--no-supplement]
 
 - Inputs and outputs. It reads the store only through `results`: `table()`,
-  `runs(kind="training")` for env steps, `summary()`, and `manifest()`, which
-  B22 added (one run's manifest, with `summary()`'s superseded check). It
-  writes only under `--out`, by default `paths.figures_dir()/fig6_<UTC
-  stamp>`, and refuses a directory that exists and is not empty.
+  `runs(kind="training")` for env steps, `summary()`, `blockend()` (the
+  one-goal check's path lengths), and `manifest()`, which B22 added (one
+  run's manifest, with `summary()`'s superseded check). It also reads each
+  training's `log` (the curriculum's last arena count) and each protocol
+  run's `adapter.json` (the env steps of the checkpoint it loaded). The view
+  reads the index once and raises `IndexChanged` if the index's hash moved
+  while it read; the render reads it again, up to 3 times. It writes only
+  under `--out`, by default `paths.figures_dir()/fig6_<UTC stamp>`, and
+  refuses a directory that exists and is not empty.
 - A stale index. The render exits 3 on `StaleIndex`. With `--stale-fallback
   DIR` it builds a scratch view under DIR: symlinks to every entry of the real
   root except `index/`, `PM_ROOT` pointed there, and `store.write_index()`
@@ -1807,73 +1814,125 @@ move (noxi 27 degrees on pre-find steps).
   the loader's reason. The loader checks only runs the index lists; a run
   the index never saw is not a stale index.
 - Registry (`fig6/registry.py`). `classify(training id)` gives family
-  (agenthash, iw, meta, ictx), variant, arm, pretraining and GRU width, and
-  from them the color, line style, fill and marker. Agent-HaSH is ink black,
-  the in-context agent palette slot 2, the meta-learned agent slot 3, each
-  in-weights method its own hue (ER slot 1). View only is solid and filled,
-  xi dashed and open, the wave-2 grid arm dotted and half filled. Squares mark
-  methods given the arena's identity, triangles PPO. It returns None for
-  `-dpre` runs, for unknown models and for the pretrainings themselves.
+  (agenthash, iw, meta, ictx), variant, arm, pretraining, GRU width and
+  oracle-label mode, and from them the color, line style, fill and marker.
+  Agent-HaSH is ink black, the in-context agent palette slot 2, the
+  meta-learned agent slot 3, each in-weights method its own hue (ER slot 1).
+  View only is solid and filled, xi dashed and open, the wave-2 grid arm
+  dotted and half filled. Squares mark methods given the arena's identity,
+  triangles PPO. It returns None for `-dpre` runs, for unknown models and for
+  the pretrainings themselves. A rerun suffix (`gru512r2`) maps to the same
+  entry as `gru512`, and the view refuses a store with two trainings for one
+  model, arm and training seed. The aided arm is labelled "in-context, given
+  storage supervision" (plan §2.5).
+- Label modes (runbook §0.4 decision 3, changed 12-10). `LABEL_MODES` maps
+  a label token in an iw or meta test's model part to its mode; "" (no
+  token, every current run) is labels from the first episode, and those runs
+  keep their keys and carry "labels from the first episode" in their
+  labels. B25's after-find runs enter by adding their token to that one
+  mapping; they then draw in panel B as their own entries (key
+  `iw:<method>:pre:after_find:<arm>`). Until they exist, panel B lists every
+  cloning method's after-find rows (10 methods x 2 arms) as missing. Before
+  the token is added, such an id reads as an unknown method (`er-af`). The
+  rules and panels C to F read the first-episode runs; which mode they read
+  once after-find runs exist is not wired.
 - Aggregation (plan §2.6). Each training seed is the mean of its protocol
   seeds; the error bar is the s.e. over training seeds (std with ddof 1 over
   sqrt n, NaN for one seed). In-weights agents have one pretraining, so their
   s.e. runs over protocol seeds. P10 and ACC10 from a 30-arena run read its
   first 10 blocks; at N = K they are checked against `summary.json`.
 - Rules, each computed from the index, overridable, and written to every
-  sidecar with its details. Best in-weights agent (plan §1): the best mean of
-  ACC at 10 arenas over the 100 and 200 schedules, 10-arena runs at final,
-  behaviour cloning, native pretraining, no xi; XdG, XdG + SI and multi-head
-  excluded (they are given the arena's identity); a method missing a
-  schedule is left out and listed; ties go alphabetically. Default schedule
-  (§2.6): 100 if that agent's P at 100 is at least 0.9 times its P at 200,
-  else 200. Meta-learned test in the main panels: the better of plain steps
-  and the best in-weights method by the same measure. In-context width: the
-  one GRU width among the main arm's test-set runs (two widths raise).
+  sidecar with its details and status. Best in-weights agent (plan §1): the
+  best mean of ACC at 10 arenas over the 100 and 200 schedules, 10-arena runs
+  at final, behaviour cloning, native pretraining, no xi; XdG, XdG + SI and
+  multi-head excluded (they are given the arena's identity); a method
+  missing a schedule is left out and listed; ties go alphabetically.
+  Default schedule (§2.6): 100 if that agent's P at 100 is at least 0.9
+  times its P at 200, else 200. Meta-learned test in the main panels
+  (decided 12-10): the better of plain steps and the best in-weights method
+  by the same measure on the test sets; with one schedule present it scores
+  on that one and lists the other; the caption says the choice favours the
+  meta-learned agent. In-context width: the one GRU width among the main
+  arm's test-set runs (two widths raise). In-context arm (`--ictx-arm`,
+  default auto, plan §2.5 and the 12-10 decision): each arm's success at N =
+  1 (`success_vs_n[0]` of its final 30-arena runs, else 10-arena runs, every
+  schedule) and its path ratio (blockend `path_len / optimal_len` on the
+  first arena's successful episodes at the end of its block, each run's
+  median, aggregated as above; the mean is kept as `path_ratio_mean`); the
+  main arm passes only if each input arm with runs has success >= 0.9 and
+  median ratio < 1.5; if it fails, the aided arm takes its place in panels B
+  to F and the main arm stays in S4. The median, because the runbook's
+  Agent-HaSH rows report it and Agent-HaSH's mean ratio on the store is
+  1.647 against a median of 1.402 (48 runs, job 32476489), so a mean would
+  fail the model that plainly walks straight.
+- Captions. The choices that need a caption line (the in-context arm, the
+  meta-learned test) and the label mode give one each; every sidecar,
+  `render.json` and `captions.md` hold them.
 - Panels. B: P against ACC at 10 arenas for every model and arm, y = x, error
   bars on both axes, a ring on the best in-weights agent; points at 100 and
   200 come from the first 10 blocks of 30-arena runs when those exist, else
   from 10-arena runs, and each row records its source. C: ACC at 10 arenas
-  against episodes per arena. D: `success_vs_n` of the 30-arena runs, a line
-  at N = 10. E: the forgetting curve, the mean of a[j + d][j] over j, with
-  the in-context agent's two one-variable tests as bars in a narrow axes
-  beside it (long stays at N = 10 from 30x{S}; 30 arenas from 30xk10pass) and
-  a dotted line at the training condition (30xk10pass at N = 10). F: ACC at
-  10 arenas against the parent training's env steps (`NM` is N million, `uN`
-  is update N of Agent-HaSH's 1,000, `final` the training's recorded steps;
-  an iw or meta test's parent is `T2-iw-pre-<arm>-s42`), with lines at
-  Agent-HaSH's steps and 10 times them.
+  against episodes per arena. D: `success_vs_n` of the 30-arena runs, with a
+  short tick on each model's line at its training N: 10 for Agent-HaSH, the
+  lowest arena count the curriculum reached over a model's trainings (the
+  last `lifetime gate: arenas=` line of each training's `log`), capped at 10,
+  and none for the in-weights agents. On the store the four main trainings'
+  logs end at 2 arenas and both aided trainings' at 4 (job 32476489). E: the forgetting curve over the first
+  10 arenas, the mean of a[j + d][j] over j = 0 to 9 for d = 0 to 20 (the
+  same arenas at every lag), with the in-context agent's two one-variable
+  tests as bars beside it. F: ACC at 10 arenas against the parent training's
+  env steps, step targets from 10-arena runs and the final point from the
+  same runs as B and C; a step target within 1% of final's steps (Agent-HaSH
+  u1000, the 160M target) is the final checkpoint again, so final is drawn
+  and the target is listed in the sidecar's `same_point`. Steps come from the
+  runs' recorded `adapter.json` steps where present, else from the label
+  (`NM` is N million, `uN` update N of Agent-HaSH's 1,000 at its training's
+  steps, `final` the parent training's steps).
 - Missing. Each panel lists every model, cell and checkpoint it expected and
   did not draw, as "no complete, validated, scored test-set runs" or
   "incomplete: <seed gaps>" against `registry.EXPECTED_SEEDS`. The list is
   printed and written to each sidecar and to `render.json`.
 - Supplement. The other schedule's panels (`figS_s<S>_*`); B at 30 arenas
-  (`figS_B30_s<S>`); S4 (the in-context arms at every cell and checkpoint,
-  and the pilot as tuning-set rows in `S4_ictx_pilot`); S5 matrices (each
-  model and arm's per-arena success after each block, from `summary.json`'s
-  `a`, which `pm score` computed from blockend); S5 selection (each in-weights
-  method's learner, configuration id, grid point, grid name and sha256, lr
-  and given-arena-id flag per cell, from the manifests, with `agree` False if
-  a cell's runs differ). Every table is CSV and markdown, and every panel has
-  a CSV beside its PDF.
+  (`figS_B30_s<S>`); the forgetting curve over every arena with the number of
+  arenas behind each point, 30 - d (`figS_E_all_s<S>`); S4 (the in-context
+  arms at every cell and checkpoint, the pilot as tuning-set rows, and the
+  one-goal check per arm in `S4_one_goal`); S5 matrices; S5 selection; S5
+  fading against overwriting, one curve per schedule (10, 50, 100, 200)
+  within 10 arenas for every model and arm (`S5_fading`); S5's second
+  pretraining, the best method from Agent-HaSH's controller beside its
+  native pretraining (`S5_second_pretraining`); and, as missing items, S5's
+  trained-region test arenas (not minted) and S4's arena-identity probe (not
+  read). Every table is CSV and markdown, and every panel has a CSV beside
+  its PDF.
 - Figures. PDF and PNG per panel and assembled, core Helvetica only
   (`pdf.use14corefonts`, mathtext off, log tick labels formatted by hand), so
   Illustrator opens them without substitutes.
-- Tests. `tests/test_b22_fig6.py` (16 tests) on a synthetic store built
-  through the store's own writes, `score.score` and `pm index`: 16 passed, and
-  test_score with test_store (not slow) 288 passed (jobs 32468208 and
-  32468514, at c65f85c and fdf10ca).
-  `hopfield_nav/tests/test_layering.py` gives 29 passed and 4 failed both on
-  the branch and on the base 892933a, with the same violations, none in
-  `analysis/paper_memory`.
-- Draft (job 32468517, code fdf10ca):
-  `/orcd/pool/003/jackking/cls_runs/figures/paper_memory/fig6_20261210T034028Z`
-  (64 files over 1798 runs; earlier drafts are in `superseded_drafts/`). The
-  real index was stale on 12-09 (8 T4 PPO tuning trainings complete since it
-  was written), so the draft read a scratch view under
-  `/orcd/scratch/orcd/003/jackking/b22/views/` (index ef66ded3); the store's
-  index (ed758965) was not touched. The rules gave ER as the best in-weights
-  agent and 100 as the default schedule; no meta-learned test-set runs exist
-  yet.
+- Tests. `tests/test_b22_fig6.py` (29 tests) on a synthetic store built
+  through the store's own writes, `score.score` and `pm index`. Each block-end
+  matrix varies with arena and block; Agent-HaSH has unequal protocol seeds
+  per training seed; the store holds non-final and 10x/30x runs of one model,
+  ties, the 0.9 boundary, a duplicate training, and both one-goal outcomes.
+  On the rebase (e1fb82b, job 32475030): 29 passed, test_score with
+  test_store (not slow) 288 passed (test_store now checks `manifest()`'s
+  superseded refusal too), and `hopfield_nav/tests/test_layering.py` 29
+  passed and 4 failed, the same 4 as on the base 492461c. Mutants of the
+  figure code (job 32476166, at e1fb82b, 44 mutants, the review's 30 and 14
+  of round 2's features): 44 of 44 killed, the baseline passing. They run one after another in one repo
+  copy per worker (`run_seq.py` in B22's scratch `mutants/`): a copy per
+  mutant (job 32475031) hit the scratch quota on files and is void.
+- Draft (job 32475029, code e1fb82b):
+  `/orcd/pool/003/jackking/cls_runs/figures/paper_memory/fig6_20261210T050013Z`
+  (80 files over 1750 runs; round 1's draft is beside it and earlier drafts
+  are in `superseded_drafts/`). The real index was stale again on 12-10 (9
+  T4 PPO tuning runs complete after the rebuild), so the draft read a
+  scratch view under `/orcd/scratch/orcd/003/jackking/b22/views/` (index
+  d99864d4); the store's index was not touched. The rules gave ER and the
+  100 schedule. The one-goal check: the main arm's success at N = 1 is
+  0.194 view only and 0.116 with xi (48 runs each, median path ratio 8.29
+  and 7.04), so the aided arm (success 0.564, ratio 4.80, 32 runs) carries
+  the main panels. The aided arm has final runs only at 10x100 and 10x200
+  so far, so its other cells in C to F are listed as missing. No
+  meta-learned test-set runs exist yet.
 
 ## Run ids, parents and the store (B4, B5)
 
