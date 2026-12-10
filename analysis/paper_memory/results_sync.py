@@ -106,6 +106,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -114,7 +115,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
@@ -145,6 +146,11 @@ ARRAY_SUFFIXES = frozenset({".npz", ".npy", ".pt", ".pth", ".ckpt", ".pkl", ".pi
 
 AUTHOR = ("pm results-sync", "pm-results-sync@invalid")
 STORE_KEY = "pmresultssync.store"     # in the results repository's config
+# Every key the results repository's own config holds when _create made it, as
+# ``git config --local --list`` names them. _check refuses a repository whose
+# config holds any other key (include.*, url.*, core.sshCommand, core.hooksPath).
+FRESH_CONFIG_KEYS = frozenset({"core.repositoryformatversion", "core.filemode", "core.bare",
+                               "core.logallrefupdates", STORE_KEY})
 GIT_TIMEOUT_S = 120
 PUSH_TIMEOUT_S = 600
 ZERO_SHA = "0" * 40
@@ -162,8 +168,16 @@ CHAIN_TIME = "00:10:00"
 CHAIN_CPUS = 1
 CHAIN_MEM_GB = 2
 CHAIN_HOUR_UTC = 6
+# Every link writes here, the first one too, whatever CLS_RUNS the starter had.
+CHAIN_LOG = cls_paths.DEFAULT_RUNS_ROOT / "logs" / "pm_results_sync_%j.out"
 # Unset in the chain's job, so it copies the real store to the origin.
 CHAIN_UNSET = ("PM_ROOT", "CLS_RUNS", REMOTE_ENV)
+# Also unset in the chain's job: every variable of the submitting process
+# with one of these prefixes (chain_command).
+CHAIN_DROP_PREFIXES = ("GIT_", "SSH_", "PM_")
+# A link in one of these states has started, so a link with a higher job id
+# that sees it is a duplicate (_check_queue).
+CHAIN_STARTED_STATES = frozenset({"CONFIGURING", "RUNNING"})
 # A successor's squeue check is tried this many times, CHAIN_SQUEUE_WAIT_S apart.
 CHAIN_SQUEUE_TRIES = 3
 CHAIN_SQUEUE_WAIT_S = 20.0
@@ -188,6 +202,18 @@ class PushRefused(SyncError):
 class GitError(SyncError):
     """A git call failed, or git hashed an object differently from the sync."""
     outcome = "git failed"
+
+
+class DuplicateLink(SyncError):
+    """A link of the chain found another link running with a lower job id.
+    That link is tonight's: this one neither submits a successor nor syncs,
+    and records this outcome."""
+    outcome = "duplicate"
+
+
+class ChainPending(launcher.LaunchError):
+    """Another link of the chain is pending, so nothing is submitted. For a
+    link this is not a failure: the pending link continues the chain."""
 
 
 # ---------------------------------------------------------------------------
@@ -511,13 +537,15 @@ def _git_env() -> dict[str, str]:
 
 
 def _git(git_dir: Path, args, *, input: bytes | None = None, check: bool = True,
-         timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess:
-    """Run ``git -c core.hooksPath=/dev/null --git-dir=<git_dir> <args>``
-    inside ``git_dir`` with ``_git_env()``, never in the caller's directory.
-    ``git_dir`` is made absolute first, so it means the same inside itself."""
+         timeout: float = GIT_TIMEOUT_S, opts: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """Run ``git -c core.hooksPath=/dev/null <opts> --git-dir=<git_dir>
+    <args>`` inside ``git_dir`` with ``_git_env()``, never in the caller's
+    directory. ``git_dir`` is made absolute first, so it means the same
+    inside itself. ``opts`` are more options before the command (the push's
+    protocol limits)."""
     git_dir = Path(os.path.abspath(git_dir))
     shown = " ".join(str(a) for a in args)
-    cmd = ["git", *_GIT_OPTS, f"--git-dir={git_dir}", *[str(a) for a in args]]
+    cmd = ["git", *_GIT_OPTS, *opts, f"--git-dir={git_dir}", *[str(a) for a in args]]
     try:
         r = subprocess.run(cmd, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            cwd=str(git_dir), env=_git_env(), timeout=timeout)
@@ -618,17 +646,36 @@ class ResultsRepo:
                 shutil.rmtree(tmp, ignore_errors=True)
 
     def _check(self, store_root: Path) -> None:
+        """Refuse, before the sync writes anything, a repository that is not
+        bare, uses sha256, holds a config key outside FRESH_CONFIG_KEYS, or
+        records another store."""
         r = self.git("rev-parse", "--is-bare-repository", check=False)
         if r.returncode or _out(r) != "true":
             raise SyncError(f"{self.path} is not a bare git repository")
         fmt = _out(self.git("rev-parse", "--show-object-format"))
         if fmt != "sha1":
             raise SyncError(f"{self.path} uses {fmt} object names; the sync hashes sha1")
+        extra = sorted(set(self.config_keys()) - FRESH_CONFIG_KEYS)
+        if extra:
+            raise SyncError(
+                f"the results repository {self.path} has {', '.join(extra)} in its own config, "
+                "which pm results-sync never sets there; a url rewrite, an include or a "
+                "command in that file could send the push elsewhere or run a program, so the "
+                f"sync stops before it writes anything. Remove the key by hand (git "
+                f"--git-dir={self.path} config --local --unset-all <key>)")
         got = _out(self.git("config", "--get", STORE_KEY, check=False))
         want = os.path.realpath(store_root)
         if got != want:
             raise SyncError(f"{self.path} holds the copy of the store {got or '(none)'}, not "
                             f"of {want}; pm results-sync did not make it for this store")
+
+    def config_keys(self) -> list[str]:
+        """Every key in the repository's own config file, as git names them
+        (section and name in lower case), an include directive listed as the
+        key include.path and not followed."""
+        r = self.git("config", "--local", "--no-includes", "--list", "-z")
+        return [e.split(b"\n", 1)[0].decode(errors="replace")
+                for e in r.stdout.split(b"\0") if e]
 
     def tip(self) -> str | None:
         r = self.git("rev-parse", "--verify", "--quiet", f"{REF}^{{commit}}", check=False)
@@ -753,11 +800,23 @@ def remote_url(remote: str | None = None) -> str:
     return str(local)
 
 
+def push_protocols(url: str) -> tuple[str, ...]:
+    """The git options that limit a push to ``url`` to one transport: ssh
+    for the origin REMOTE, the local transport (git's "file", which covers
+    a plain path) for anything else, which remote_url has checked is a local
+    bare repository. Git refuses every other transport, so a url rewrite
+    that reached git anyway could not turn a local push into a network one."""
+    allowed = "ssh" if url == REMOTE else "file"
+    return ("-c", "protocol.allow=never", "-c", f"protocol.{allowed}.allow=always")
+
+
 def _push(repo: ResultsRepo, url: str) -> tuple[bool, str]:
-    """Push the branch tip to ``url`` with REFSPEC, never forced. Returns
-    (whether the remote now has the tip, what git said)."""
+    """Push the branch tip to ``url`` with REFSPEC, never forced, over the
+    one transport ``push_protocols`` allows. Returns (whether the remote now
+    has the tip, what git said)."""
     spec = _checked_refspec()
-    r = repo.git("push", "--porcelain", url, spec, check=False, timeout=PUSH_TIMEOUT_S)
+    r = repo.git("push", "--porcelain", url, spec, check=False, timeout=PUSH_TIMEOUT_S,
+                 opts=push_protocols(url))
     said = {" ": "fast-forward", "*": "new branch", "=": "up to date"}
     for line in r.stdout.decode(errors="replace").splitlines():
         parts = line.split("\t")
@@ -813,16 +872,98 @@ def _message(copy: CopySet, tree: str) -> str:
 
 
 def _write_record(res: Result, error: SyncError | None = None) -> Path:
+    """Write the record of ``res`` (with ``error``'s outcome and message, if
+    given). ``time`` is when the sync started, ``finished`` when it wrote
+    this record; the file name carries ``finished`` too, so the names sort
+    in the order the records were written."""
+    now = datetime.now(timezone.utc)
     rec = {k: v for k, v in res.__dict__.items() if k != "record"}
     rec.update(branch=BRANCH, host=socket.gethostname(), pid=os.getpid(),
                left_out=[list(x) for x in res.left_out][:200],
+               finished=now.isoformat(timespec="seconds"),
                error=None if error is None else str(error))
     if error is not None:
         rec["outcome"] = error.outcome
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    stamp = now.strftime("%Y%m%dT%H%M%S.%fZ")
     path = paths.results_sync_dir() / f"sync_{stamp}_{os.getpid()}.json"
     store.atomic_write_json(path, rec)
     return path
+
+
+_RECORD_NAME = re.compile(r"^sync_\d{8}T\d{6}\.\d{6}Z_\d+\.json$")
+
+
+@dataclass(frozen=True)
+class SyncStatus:
+    """What ``latest_status`` returns. B8's watchdog reads these fields, so
+    their names and meanings stay as they are.
+
+    - ``record``: the path of the latest sync record; None when no sync has
+      written one.
+    - ``outcome``: that record's outcome (committed, unchanged, refused, push
+      refused, git failed, failed), "unreadable" when the file is not a JSON
+      object, None with no record.
+    - ``ok``: the outcome is committed or unchanged and the push went
+      through, or the sync was ``--no-push`` (``Result.ok``). False with no
+      record and for an unreadable one.
+    - ``pushed``: whether that sync's push went through.
+    - ``finished``: when that sync wrote its record, an aware UTC time; None
+      with no record or an unreadable one.
+    - ``error``: that sync's error message; None when it had none.
+    - ``last_pushed``: when the latest record whose push went through was
+      written (aware, UTC); None when no sync has pushed.
+
+    Records of duplicate links (outcome "duplicate") are not syncs and are
+    skipped: the latest record is the latest sync's."""
+    record: str | None
+    outcome: str | None
+    ok: bool
+    pushed: bool
+    finished: datetime | None
+    error: str | None
+    last_pushed: datetime | None
+
+
+def _finished(rec: dict) -> datetime | None:
+    try:
+        return datetime.fromisoformat(rec["finished"]).astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def latest_status(records_dir: Path | None = None) -> SyncStatus:
+    """The latest sync record in ``records_dir`` (the store's,
+    ``paths.results_sync_dir()``, by default) and the time of the last sync
+    whose push went through; see SyncStatus. Reads only; never raises for a
+    missing directory or a record that does not parse."""
+    d = Path(records_dir) if records_dir is not None else paths.results_sync_dir()
+    try:
+        names = sorted((n for n in os.listdir(d) if _RECORD_NAME.match(n)), reverse=True)
+    except FileNotFoundError:
+        names = []
+    latest: SyncStatus | None = None
+    for name in names:
+        path = d / name
+        try:
+            rec = json.loads(path.read_text())
+            if not isinstance(rec, dict):
+                raise ValueError(f"not a JSON object but {type(rec).__name__}")
+        except (OSError, ValueError) as exc:
+            if latest is None:
+                latest = SyncStatus(str(path), "unreadable", False, False, None,
+                                    f"{type(exc).__name__}: {exc}", None)
+            continue
+        if rec.get("outcome") == DuplicateLink.outcome:
+            continue
+        pushed = rec.get("pushed") is True
+        if latest is None:
+            ok = rec.get("outcome") in ("committed", "unchanged") and \
+                (pushed or rec.get("push_wanted") is False)
+            latest = SyncStatus(str(path), rec.get("outcome"), ok, pushed, _finished(rec),
+                                rec.get("error"), None)
+        if pushed:
+            return replace(latest, last_pushed=_finished(rec))
+    return latest or SyncStatus(None, None, False, False, None, None, None)
 
 
 def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,
@@ -939,6 +1080,24 @@ def _sync_and_report(*, push: bool, dry_run: bool) -> int:
     return 0
 
 
+def print_status(out=print) -> int:
+    """``--status``: print ``latest_status()``. Exit status 0 when the latest
+    sync is ok, 1 when it is not or no sync has written a record."""
+    s = latest_status()
+    out(f"pm results-sync --status: store {paths.root()}")
+    if s.record is None:
+        out(f"latest sync  none: no sync record in {paths.results_sync_dir()}")
+    else:
+        when = s.finished.isoformat() if s.finished else "unknown"
+        out(f"latest sync  {s.outcome}, {'ok' if s.ok else 'NOT OK'}; pushed "
+            f"{'yes' if s.pushed else 'no'}; finished {when}")
+        out(f"record       {s.record}")
+        if s.error:
+            out(f"error        {s.error}")
+    out(f"last pushed  {s.last_pushed.isoformat() if s.last_pushed else 'never'}")
+    return 0 if s.ok else 1
+
+
 # ---------------------------------------------------------------------------
 # The nightly chain
 # ---------------------------------------------------------------------------
@@ -955,18 +1114,36 @@ def next_begin(now: datetime | None = None) -> datetime:
 
 
 def chain_args(begin: datetime) -> list[str]:
-    """The sbatch options of a link of the chain."""
+    """The sbatch options of a link of the chain. Every link, the first one
+    too, logs to CHAIN_LOG under the real runs root."""
     return [f"--job-name={CHAIN_NAME}", f"--partition={CHAIN_PARTITION}",
             f"--time={CHAIN_TIME}", f"--cpus-per-task={CHAIN_CPUS}", f"--mem={CHAIN_MEM_GB}G",
-            f"--output={cls_paths.logs_dir() / 'pm_results_sync_%j.out'}",
+            f"--output={CHAIN_LOG}",
             "--open-mode=append", "--no-requeue", f"--begin={begin:%Y-%m-%dT%H:%M:%S}"]
 
 
-def chain_command() -> list[str]:
-    """What a link runs from its snapshot: ``--chain`` with PM_ROOT, CLS_RUNS
-    and PM_RESULTS_REMOTE unset, whatever the shell that submitted it had."""
-    unset = [a for k in CHAIN_UNSET for a in ("-u", k)]
-    return ["env", *unset, "scripts/pm", "results-sync", "--chain"]
+def chain_command(env: Mapping[str, str] | None = None) -> list[str]:
+    """What a link runs from its snapshot: ``env -u NAME ... scripts/pm
+    results-sync --chain``. The names are CHAIN_UNSET and every variable of
+    ``env`` (default os.environ, the environment of the process that calls
+    sbatch) whose name starts with GIT_, SSH_ or PM_. sbatch hands the job
+    that whole environment (it is called without --export), so the names
+    cover every such variable the submitter had, and none of them reaches
+    scripts/pm (which reads PM_PYTHON), the link's pm process, or the
+    successor that process submits."""
+    env = os.environ if env is None else env
+    names = sorted(set(CHAIN_UNSET) | {k for k in env if k.startswith(CHAIN_DROP_PREFIXES)})
+    return ["env", *[a for k in names for a in ("-u", k)], "scripts/pm", "results-sync",
+            "--chain"]
+
+
+def chain_script(code: Mapping) -> str:
+    """A link's job script: launcher.job_script's, from the snapshot
+    ``code``, running ``chain_command()``, without the cuda module line. The
+    link runs on a CPU node, and the pm CLI imports without that module."""
+    batch = {"batch": f"results-sync-{datetime.now():%Y%m%d-%H%M%S}", "code": code, "env": {}}
+    lines = launcher.job_script(batch, chain_command(), f"nightly {CHAIN_NAME}").splitlines()
+    return "\n".join(ln for ln in lines if not ln.startswith("module load cuda/")) + "\n"
 
 
 def _chain_jobs(tries: int, sleep) -> list[tuple[str, str, str]] | None:
