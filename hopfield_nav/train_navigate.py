@@ -1536,6 +1536,15 @@ def train_navigate(
         with torch.no_grad():
             agent.encoded_state_scale.copy_(_xi.to(device))
         print(xi_scale.describe(_xi_info), flush=True)
+    if getattr(cfg.agent, "grid_code_unit_var", False):
+        # B23: the grid code's fixed per-element scale over the training
+        # region, by xi's rule (policy/grid_scale.py). A fork or a
+        # continuation replaces it below with the one its checkpoint carries.
+        from .policy import grid_scale
+        _gs, _gs_info = grid_scale.unit_var_scale(cfg)
+        with torch.no_grad():
+            agent.grid_code_scale.copy_(_gs.to(device))
+        print(grid_scale.describe(_gs_info), flush=True)
 
     # B12: a fresh run started from another run's controller. A continuation
     # restores its own weights below instead.
@@ -2707,6 +2716,7 @@ def _add_b16_args(p: argparse.ArgumentParser) -> None:
 # variance and step-target checkpoints. Every flag defaults to off.
 CFG_FIELDS.update({
     "encoded_state_unit_var": ("agent.encoded_state_unit_var",),
+    "grid_code_unit_var": ("agent.grid_code_unit_var",),     # B23
     "ckpt_step_targets": ("ckpt_step_targets",),
     "stop_at_last_step_target": ("stop_at_last_step_target",),
     "lifetime_order": ("lifetime_order",),
@@ -2740,6 +2750,12 @@ def _add_b13_args(p: argparse.ArgumentParser) -> None:
                         "per element, by a scale computed once from the scaffold's "
                         "codes over --place_region and saved in the checkpoint "
                         "(policy/xi_scale.py). Never a batch statistic.")
+    g.add_argument("--grid_code_unit_var", action=argparse.BooleanOptionalAction,
+                   default=False,
+                   help="B23: scale the grid-code input (--input_grid_code) to unit "
+                        "variance per element by xi's rule, from the code over "
+                        "--place_region, saved in the checkpoint "
+                        "(policy/grid_scale.py). The paper's grid arm.")
     g.add_argument("--ckpt_step_targets", type=step_targets_io.parse_target,
                    nargs="+", default=None,
                    help="Save navigate_s<label>.pt the first time cum_env_steps "
@@ -3049,6 +3065,20 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
             fail(f"--place_region: {exc}")
         if not isinstance(_region, Rect):
             fail(f"--encoded_state_unit_var computes xi's scale over the "
+                 f"training region, so --place_region must be rect:X0,Y0,W,H "
+                 f"(got {cfg.place_region!r}, which includes the held-out half)")
+    if cfg.agent.grid_code_unit_var:
+        # B23: the grid code's scale, by xi's rule over the same region.
+        if not cfg.agent.input_grid_code:
+            fail("--grid_code_unit_var scales the grid code, so it needs "
+                 "--input_grid_code")
+        from .world.domains import Rect, parse_place
+        try:
+            _region = parse_place(cfg.place_region)
+        except ValueError as exc:
+            fail(f"--place_region: {exc}")
+        if not isinstance(_region, Rect):
+            fail(f"--grid_code_unit_var computes the grid code's scale over the "
                  f"training region, so --place_region must be rect:X0,Y0,W,H "
                  f"(got {cfg.place_region!r}, which includes the held-out half)")
     life = [st for st in stages if st.kind == "lifetime"]

@@ -26,8 +26,10 @@ not only the first.
 Kinds and what ``check`` reads
 ------------------------------
 Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
-``grid-aided`` (the in-context agent's aided arm and its labelled fallback);
-Agent-HaSH has ``noxi`` only.
+``grid-aided`` (the in-context agent's aided arm and its labelled fallback),
+and ``grid`` (B23, wave 2: the grid code the encoder reads in place of xi,
+for the in-weights, meta-learned and in-context agents, the last by DAgger
+only); Agent-HaSH has ``noxi`` only.
 
 Trainer kinds (``iw-pretrain``, ``iw-transplant``, ``meta-train``,
 ``ictx-train``, ``ictx-ppo-train``, ``ictx-ppo-tune``, ``ictx-decode-pretrain``,
@@ -117,7 +119,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "3e300e4d435b8588b34a6cf69830c09aaad2fff840a924184a18035cb1ba5316"
+CONTRACT_V1_SHA256 = "56afcc8f983f1f784c45f20c8892d0a3398a9f53350caaf797a5ea32618da181"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -125,7 +127,7 @@ CONTRACT_PATH = HERE / "contract_v1.json"
 CONTRACT_NAME = "contract_v1.json"
 HASH_NAME = "contract_v1.sha256"
 
-ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
+ARMS = ("noxi", "xi", "xi-aided", "grid-aided", "grid")
 _FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 

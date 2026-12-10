@@ -7010,6 +7010,7 @@ def test_an_added_field_off_its_default_or_unregistered_is_a_different_config(
 # were planned; a new value would re-read all of their manifests without a
 # word, and fail the ones planned since, which hold the old value.
 REGISTERED_ADDED_FIELDS: dict[str, object] = {
+    "agent.grid_code_unit_var": False,  # B23, the grid arm (listed first to merge cleanly)
     "meta_inner_config": "",        # B17
     "meta_per_weight_lr": False,    # B17
     "ppo.adv_center": True,         # B11, std-only advantages

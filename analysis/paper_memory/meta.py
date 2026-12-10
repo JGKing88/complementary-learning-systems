@@ -350,13 +350,9 @@ class StackedPolicy:
         return out
 
     def _inputs(self, x: torch.Tensor, dtype) -> torch.Tensor:
-        x = x.to(dtype)
-        sl = getattr(self.agent, "_xi_slice", None)
-        if sl is not None:
-            a, b = sl
-            scale = self.agent.encoded_state_scale.to(x.device, dtype)
-            x = torch.cat([x[..., :a], x[..., a:b] * scale, x[..., b:]], dim=-1)
-        return x
+        # xi and (B23) the grid code at unit variance, as NavAgent.forward.
+        from hopfield_nav.policy.agent import scale_inputs
+        return scale_inputs(self.agent, x.to(dtype))
 
     def trunk(self, params: dict, x: torch.Tensor, h0: torch.Tensor | None = None,
               alive: torch.Tensor | None = None):

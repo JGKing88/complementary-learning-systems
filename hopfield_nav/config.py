@@ -409,6 +409,16 @@ class AgentConfig:
     # the same weights differ by about 2e-7 from float rounding, because the
     # controller's terms land in other blocks of the matrix product.
     encoded_state_last: bool = False
+    # --- B23 (paper memory wave 2): the grid code at unit variance ----------
+    # Scale the grid-code input (`input_grid_code`, the smoothed grid code at
+    # the agent's cell, which is what the scaffold encoder reads) to unit
+    # variance per element before the trunk reads it, by the rule xi uses:
+    # computed once at the start of a fresh run from the code over the
+    # training region (`policy/grid_scale.py`, which runs
+    # `policy/xi_scale.unit_var_scale`), held fixed, and saved as the agent
+    # buffer `grid_code_scale`. The agent applies it in `forward`, so every
+    # caller feeds the raw code. The grid arm of the paper's part 1 uses it.
+    grid_code_unit_var: bool = False
 
 
 @dataclass

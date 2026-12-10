@@ -11,6 +11,8 @@ checkpoint's width, then each row's adapted weights against B11's learner
 in float64 on the same batches, and the live float32 run against B11's
 learner in float32. The collector's xi comes from the set's xi tables
 (``ictx_equivalence.TableField`` over a stub field), so no scaffold loads.
+In the grid arm (B23) the collector computes the grid code itself
+(``memory_backend.grid_code_for``, a few small tables), as in training.
 ``--checkpoint`` starts from a checkpoint's weights (read only); without it
 the start is a fresh initialisation of the same config.
 
@@ -52,11 +54,12 @@ def _stub_field(xi=None, specs=None):
 
 def _load(checkpoint: str | None, arm: str, device):
     """``(cfg, agent, embed_dim)``: a checkpoint's in-weights agent, after
-    checking that its xi input matches ``arm``."""
+    checking that its xi and grid-code inputs match ``arm``."""
     from hopfield_nav.training.clone_methods import load_inweights_agent
     cfg, agent, _ = load_inweights_agent(checkpoint, device)
     embed = int(cfg.agent.encoded_state_dim or 0) if cfg.agent.input_encoded_state else 0
-    if (arm == "xi") != bool(embed):
+    grid = bool(getattr(cfg.agent, "input_grid_code", False))
+    if (arm == "xi") != bool(embed) or (arm == "grid") != grid:
         raise ValueError(f"{checkpoint} is not the {arm} arm")
     return cfg, agent, embed
 
@@ -78,10 +81,12 @@ def g1(checkpoint: str, *, arm: str, fresh: bool, stream: int, protocol_seed: in
     if fresh:
         torch.manual_seed(0)
         agent = load_agent(cfg, None, embed, dev)
-        if embed:
+        if embed or arm == "grid":
             src = _load(checkpoint, arm, dev)[1]
             with torch.no_grad():
-                agent.encoded_state_scale.copy_(src.encoded_state_scale)
+                for buf in ("encoded_state_scale", "grid_code_scale"):
+                    if hasattr(src, buf):
+                        getattr(agent, buf).copy_(getattr(src, buf))
     agent.eval()
     cfg = copy.deepcopy(cfg)
     cfg.meta_inner_config = inner
@@ -179,15 +184,20 @@ def g3_run(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas: int,
         raise ValueError(f"protocol seed {protocol_seed} names a {kind} set; G3 reads "
                          "tuning sets only")
     model = IW.InWeightsModel.load(checkpoint, device=device)
-    arm = "xi" if model.cfg.agent.input_encoded_state else "noxi"
+    arm = ("xi" if model.cfg.agent.input_encoded_state
+           else "grid" if getattr(model.cfg.agent, "input_grid_code", False) else "noxi")
     rid = (f"smoke--T2-iw-naive-pre-{arm}-s{stream}@final--{n_arenas}x{episodes}"
            f"--p{protocol_seed}")
     spec = IW.learner_spec(rid, model.raw_config, protocol_seed=protocol_seed,
                            n_arenas=n_arenas, driver_args=["--grid-config", inner],
                            parent_name=("pre",))
     xi = xi_tables.load(stream, kind, protocol_seed, n_arenas) if arm == "xi" else None
+    grid = None
+    if arm == "grid":
+        from . import grid_tables
+        grid = grid_tables.load(stream, kind, protocol_seed, n_arenas)
     adapter = IW.InWeightsAdapter(model, spec, stream=stream, protocol_seed=protocol_seed,
-                                  xi=xi)
+                                  xi=xi, grid=grid)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
     arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                             P.GOAL_RADIUS)
@@ -242,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--checkpoint", required=True,
                    help="the in-weights checkpoint whose config (and, without --fresh, "
                         "weights) the lifetime runs")
-    a.add_argument("--arm", choices=("noxi", "xi"), required=True)
+    a.add_argument("--arm", choices=("noxi", "xi", "grid"), required=True)
     a.add_argument("--fresh", action="store_true")
     a.add_argument("--stream", type=int, default=42)
     a.add_argument("--protocol-seed", type=int, default=9001)

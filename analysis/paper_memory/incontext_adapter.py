@@ -58,9 +58,14 @@ and the fingerprint covers it.
 The arms (contract ``ictx-protocol``'s train kinds): the main arms (noxi and
 ξ, any width; ``ictx-train``), the aided arm (``xi-aided``,
 ``ictx-aided-train``) and the PPO arm (``ictx-ppo-train``, and
-``ictx-ppo-tune`` on the tuning sets). ``check_supported`` refuses anything
-this adapter does not run exactly: a memory, the grid-code input (D6's
-grid-aided fallback), an input channel outside ``INPUT_CHANNELS``, a
+``ictx-ppo-tune`` on the tuning sets). B23 adds the grid arm (``grid``,
+``ictx-train``): the grid code the encoder reads, from B23's per-arena
+tables (``grid_tables``) at the env's snapped cell, unscaled, in place of ξ;
+``NavAgent.forward`` multiplies its slice by ``grid_code_scale``.
+``check_supported`` refuses anything
+this adapter does not run exactly: a memory, the grid-code input beside ξ or
+an auxiliary loss (D6's grid-aided fallback), an input channel outside
+``INPUT_CHANNELS``, a
 training-only input dropout, a recurrent state of more than one tensor, an
 annealed spread clamp, and movement other than continuous.
 
@@ -104,11 +109,13 @@ from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
 
 ADAPTER_VERSION = 1
 MODEL = "ictx"
-#: The policy inputs this adapter builds (the contract's inputs, both arms).
+#: The policy inputs this adapter builds (the contract's inputs, every arm;
+#: ``grid_code`` is the grid arm's, B23).
 INPUT_CHANNELS = frozenset({"current_reward", "prev_reward", "prev_action",
-                            "prev_displacement", "sensory", "encoded_state"})
+                            "prev_displacement", "sensory", "encoded_state",
+                            "grid_code"})
 #: The arms of the run id and whether each reads xi.
-ARM_READS_XI = {"noxi": False, "xi": True, "xi-aided": True}
+ARM_READS_XI = {"noxi": False, "xi": True, "xi-aided": True, "grid": False}
 STATE_RULE = ("one recurrent state for the whole run, None (zeros) before the first "
               "store-allowed step: a store-allowed episode runs on it and its final "
               "state is kept; every evaluation episode runs on its own copy, which is "
@@ -120,6 +127,15 @@ INPUT_RULE = ("channels.build_policy_input over channel_specs(checkpoint config)
               "xi tables at the env's snapped cell, unscaled (NavAgent.forward applies "
               "encoded_state_scale); the driver zeroes the previous inputs at every "
               "episode start, as collect_rollout does at every trial start")
+#: B23: the grid arm's input rule. The other arms keep INPUT_RULE, which
+#: their planned configs record.
+INPUT_RULE_GRID = ("channels.build_policy_input over channel_specs(checkpoint config) "
+                   "from the driver's Obs: current reward, previous reward, previous "
+                   "action, previous displacement (float64 to float32), the view, and "
+                   "the grid code from the grid tables (B23) at the env's snapped cell, "
+                   "unscaled (NavAgent.forward applies grid_code_scale); the driver "
+                   "zeroes the previous inputs at every episode start, as "
+                   "collect_rollout does at every trial start")
 NOT_AT_TEST = ("teacher (teacher_beta), epsilon-greedy exploration (epsilon_explore) and "
                "the decode head (goal_disp_head, an output the action never reads) are "
                "training-only and do not run")
@@ -155,8 +171,13 @@ def check_supported(cfg) -> None:
         problems.append(f"movement_mode {a.movement_mode!r}")
     if getattr(a, "rnn_cell", "gru") not in ("rnn", "gru"):
         problems.append(f"rnn_cell {a.rnn_cell!r} (the state is one tensor)")
-    if getattr(a, "input_grid_code", False):
-        problems.append("input_grid_code (D6's grid-aided fallback is not run)")
+    if getattr(a, "input_grid_code", False) and (
+            a.input_encoded_state or float(a.aux_disp_weight or 0.0) > 0
+            or float(a.aux_goal_weight or 0.0) > 0):
+        # B23 runs the grid arm, the grid code alone; D6's grid-aided
+        # fallback (with xi or an auxiliary loss) is not run.
+        problems.append("input_grid_code beside xi or an auxiliary loss (D6's "
+                        "grid-aided fallback is not run)")
     if getattr(a, "recurrent_memory_checkpoint", "") or getattr(a, "trainable_memory",
                                                                  False):
         problems.append("a recurrent or trainable memory")
@@ -190,6 +211,11 @@ def reads_xi(cfg) -> bool:
     return bool(cfg.agent.input_encoded_state)
 
 
+def reads_grid(cfg) -> bool:
+    """B23: the grid arm's checkpoint reads the grid code."""
+    return bool(getattr(cfg.agent, "input_grid_code", False))
+
+
 def check_arm(cfg, arm: str) -> None:
     """The run id's arm and the checkpoint agree: noxi reads no xi, xi and
     xi-aided read it, and only xi-aided has a decode head."""
@@ -198,6 +224,10 @@ def check_arm(cfg, arm: str) -> None:
     if ARM_READS_XI[arm] != reads_xi(cfg):
         raise P.ProtocolError(f"the run id is the {arm} arm, but the checkpoint "
                               f"{'reads' if reads_xi(cfg) else 'does not read'} xi")
+    if (arm == "grid") != reads_grid(cfg):
+        raise P.ProtocolError(f"the run id is the {arm} arm, but the checkpoint "
+                              f"{'reads' if reads_grid(cfg) else 'does not read'} the "
+                              "grid code")
     aided = float(getattr(cfg.agent, "aux_disp_weight", 0.0) or 0.0) > 0
     if aided != (arm == "xi-aided"):
         raise P.ProtocolError(f"the run id is the {arm} arm, but the checkpoint's "
@@ -214,16 +244,21 @@ def describe_model(train_config, checkpoint) -> dict:
     check_supported(tc)
     xi = reads_xi(tc)
     a = tc.agent
+    # B23: the grid arm names its tables; the other arms' records are as they
+    # were before the key existed.
+    grid = ({"grid_source": "grid_tables (B23) at the env's float64 position"}
+            if reads_grid(tc) else {})
     return {"name": InContextAdapter.name, "version": ADAPTER_VERSION,
             "checkpoint": str(checkpoint),
             "inputs": [s.name for s in channels.channel_specs(
                 a, int(a.encoded_state_dim or 0) if xi else 0, tc.env.observation_size)],
             "xi_source": ("xi_tables (B18) at the env's float64 position" if xi
                           else None),
+            **grid,
             "network": {"cell": getattr(a, "rnn_cell", "gru"),
                         "layers": int(a.num_rnn_layers), "hidden": int(a.hidden_size)},
             "state": STATE_RULE,
-            "input_rule": INPUT_RULE,
+            "input_rule": INPUT_RULE_GRID if reads_grid(tc) else INPUT_RULE,
             "not_at_test": NOT_AT_TEST,
             "sampling": "numpy Generator.vonmises / .beta per episode stream",
             "evaluation": "every evaluation episode from a copy of the true state; the "
@@ -299,11 +334,12 @@ class InContextModel:
 # Inputs
 # ---------------------------------------------------------------------------
 
-def policy_input(specs, obs: list, xi, device) -> torch.Tensor:
+def policy_input(specs, obs: list, xi, device, grid=None) -> torch.Tensor:
     """x, (B, 1, input_dim), from the driver's ``Obs`` (``INPUT_RULE``).
 
     ``xi`` is one set's xi tables, or a list of them with one entry per row
-    (the arena-identity probe batches lifetimes of several sets)."""
+    (the arena-identity probe batches lifetimes of several sets). ``grid``
+    is the grid arm's tables (B23), one set's or a list as ``xi``."""
     from hopfield_nav.evaluation.protocols import env_xy_float
     from hopfield_nav.policy import channels
 
@@ -326,6 +362,13 @@ def policy_input(specs, obs: list, xi, device) -> torch.Tensor:
         if len(tables) != B:
             raise ValueError(f"{len(tables)} xi tables for {B} rows")
         values["encoded_state"] = torch.from_numpy(np.stack(
+            [t.at(o.arena.index, env_xy_float(o.env)) for t, o in zip(tables, obs)])
+        ).float().to(device)
+    if grid is not None:
+        tables = list(grid) if isinstance(grid, (list, tuple)) else [grid] * B
+        if len(tables) != B:
+            raise ValueError(f"{len(tables)} grid tables for {B} rows")
+        values["grid_code"] = torch.from_numpy(np.stack(
             [t.at(o.arena.index, env_xy_float(o.env)) for t, o in zip(tables, obs)])
         ).float().to(device)
     return channels.build_policy_input(specs, values, batch_size=B).unsqueeze(1)
@@ -372,7 +415,7 @@ class InContextAdapter(Adapter):
     supports_batch = True
     supports_k10pass = True
 
-    def __init__(self, model: InContextModel, *, xi=None):
+    def __init__(self, model: InContextModel, *, xi=None, grid=None):
         from hopfield_nav.policy import channels
 
         self.model = model
@@ -382,6 +425,9 @@ class InContextAdapter(Adapter):
         if reads_xi(self.cfg) and xi is None:
             raise P.ProtocolError("a xi arm needs its xi tables")
         self.xi = xi if reads_xi(self.cfg) else None
+        if reads_grid(self.cfg) and grid is None:
+            raise P.ProtocolError("the grid arm needs its grid tables")
+        self.grid = grid if reads_grid(self.cfg) else None
         self.specs = channels.channel_specs(self.cfg.agent, model.embed_dim,
                                             self.cfg.env.observation_size)
         if int(self.policy.rnn.input_size) != sum(s.width for s in self.specs):
@@ -412,6 +458,10 @@ class InContextAdapter(Adapter):
             meta = dict(getattr(self.xi, "meta", {}) or {})
             meta.pop("arenas", None)
             out["xi_tables"] = meta
+        if self.grid is not None:
+            meta = dict(getattr(self.grid, "meta", {}) or {})
+            meta.pop("arenas", None)
+            out["grid_tables"] = meta
         return out
 
     def fingerprint(self) -> str:
@@ -441,6 +491,11 @@ class InContextAdapter(Adapter):
             have = self.xi.arenas[arena.index] if arena.index < len(self.xi) else None
             if have != arena.spec:
                 raise P.ProtocolError(f"arena {arena.index}: the xi table holds another "
+                                      "arena")
+        if self.grid is not None:
+            have = self.grid.arenas[arena.index] if arena.index < len(self.grid) else None
+            if have != arena.spec:
+                raise P.ProtocolError(f"arena {arena.index}: the grid table holds another "
                                       "arena")
         self.model.check_weights(f"block {k}'s start")
         self.block = int(k)
@@ -478,7 +533,7 @@ class InContextAdapter(Adapter):
         ep = self._ep
         if ep is None or ep.mode != obs.mode:
             raise P.ProtocolError(f"an {obs.mode} step outside an {obs.mode} episode")
-        x = policy_input(self.specs, [obs], self.xi, self.device)
+        x = policy_input(self.specs, [obs], self.xi, self.device, grid=self.grid)
         out = self._forward(x, ep.h)
         ep.h = out[3]
         if ep.mode == STORE:
@@ -505,7 +560,8 @@ class InContextAdapter(Adapter):
             raise P.ProtocolError("batched steps are evaluation steps")
         idx = torch.as_tensor(rows, dtype=torch.long, device=self.device)
         h = self._batch["h"][:, idx].contiguous()
-        out = self._forward(policy_input(self.specs, obs, self.xi, self.device), h)
+        out = self._forward(policy_input(self.specs, obs, self.xi, self.device,
+                                         grid=self.grid), h)
         self._batch["h"][:, idx] = out[3]
         return self._sample(out[0], obs)
 
@@ -661,11 +717,13 @@ def check_ictx_model_is_planned(model: InContextModel, config: dict, parent: P.P
 
 def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | None = None,
              stream: int, protocol_seed: int, n_arenas: int, episodes, driver_args=(),
-             model: InContextModel | None = None, xi=None, log: str | None = None) -> dict:
+             model: InContextModel | None = None, xi=None, log: str | None = None,
+             grid=None) -> dict:
     """Plan and run one in-context protocol run into the store; see
     ``plan_fields`` and ``protocol.execute``. ``model`` reuses a loaded model
     across runs in one process (each run has its own state); ``xi`` the xi
-    tables (default: ``xi_tables.load`` for the run's set)."""
+    tables (default: ``xi_tables.load`` for the run's set); ``grid`` the grid
+    arm's tables (default: ``grid_tables.load``, B23)."""
     P.set_numerics()
     fields, parent = _plan(run_id, checkpoint=checkpoint, pretraining=pretraining,
                            stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
@@ -685,7 +743,12 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
     if reads_xi(model.cfg):
         xi_tables.check_xi_scaffold(model.cfg, xi)
-    adapter = InContextAdapter(model, xi=xi)
+    if reads_grid(model.cfg):
+        from . import grid_tables
+        if grid is None:
+            grid = grid_tables.load(stream, kind, protocol_seed, n_arenas)
+        grid_tables.check_grid_scaffold(model.cfg, grid)
+    adapter = InContextAdapter(model, xi=xi, grid=grid)
     d = paths.run_dir(run_id)
     m0 = store.read_manifest(d) if (d / store.MANIFEST).exists() else None
     planned = m0.get("config") if m0 is not None else None
@@ -758,7 +821,7 @@ __all__ = ["ADAPTER_VERSION", "ARM_READS_XI", "INPUT_CHANNELS", "INPUT_RULE",
            "InContextAdapter", "InContextModel", "MODEL", "NOT_AT_TEST", "STATE_RULE",
            "check_arm", "check_ictx_model_is_planned", "check_supported", "describe_model",
            "ictx_run", "main", "parse_episodes", "plan_fields", "policy_input",
-           "protocol_train_kinds", "reads_xi"]
+           "protocol_train_kinds", "reads_grid", "reads_xi"]
 
 if __name__ == "__main__":
     sys.exit(main())
