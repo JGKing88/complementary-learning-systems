@@ -1919,7 +1919,27 @@ below were.
   refusals; B14's bitwise lifetime equivalence for the in-context grid arm;
   B17's stacked forward and G1 inner loop; B11's adapter on grid tables
   ending at the meta loop's weights; the contract; and the run ids.
-  [[TESTS]]
+  Results:
+  - Quick job 32468456 (4 CPUs, b23-2e6d1b6, the B23, contract, store,
+    B9, B11, B14, B17, ξ-table, CLI, channel and layering files): 753
+    passed, 5 failed, 2 skipped. The four test_layering failures fail on
+    main too. B14's `test_a_reverted_trial_boundary_rule_fails_the_comparison`
+    failed because its four-argument stand-in for `policy_input` was handed
+    `grid=`; 00b4705 passes `grid` only in the grid arm.
+  - CPU job 32469301 (8 CPUs, b23-00b4705). The paper_memory fast suite:
+    1643 passed, 1 failed, 7 skipped, 1 xfailed. The failure was this file's
+    stacked-forward test at 1.3e-5 against an absolute bound of 1e-5;
+    52cb60b makes the bound relative. The hopfield_nav suite: 1870 passed,
+    7 failed, the same 7 with the same messages on 892933a (test_layering's
+    four and test_trunk_cost's three). `PM_B23_FULL=1` on the real scaffold:
+    240,000 cells in 600 arenas, the four corner arenas among them, equal
+    bit for bit; the scaled std is within 4e-8 of 1.
+  - GPU job 32469300 (A100 80GB, b23-00b4705): the goldens and
+    test_continue, 61 passed; the paper_memory slow tests, 85 passed and 3
+    skipped (two need Agent-HaSH's run directories, one a store with ξ
+    tables).
+  - Quick job 32472310 (8 CPUs, b23-52cb60b, the same files as 32468456):
+    754 passed, 4 failed, 2 skipped; the 4 are test_layering's, as on main.
 
 **B23: proposed runbook §0.4 rows.**
 
