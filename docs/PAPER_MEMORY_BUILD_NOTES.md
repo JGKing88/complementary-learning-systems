@@ -3554,6 +3554,41 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 20c (branch `pm-B7-r20c`, from 892933a on worktree-pm-wave1): round
+20's three commits cherry-picked one at a time with no conflicts (96f85e3,
+e0962c8 and 027aa24), then the delta review's two fixes (340d997) and these
+notes.
+
+- Must-fix. test_b17_meta.py's
+  `test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it` copied
+  round 19b's hold refusal word for word, ending "...committed file has a
+  hold", so round 20's longer tail broke it on the landing tree.
+  launcher.py now has `HELD_TAIL`, the end of every hold refusal
+  (`_held_message` returns the head plus it), and that test's `held()`
+  helper and test_launcher's `HELD_TAIL` build the message from it. The
+  B17 test changes in `held()` only. B17 rounds 4 and 5 (origin/pm-B17-r5,
+  bf3e4fe) edit the same test's word list a few lines above; `git
+  merge-tree --write-tree 340d997 origin/pm-B17-r5` merges with no
+  conflict in any file.
+- Should-fix (the review's M14). set_stopped's re-read could match the
+  move's history entry by status alone with no test failing. The new test
+  `test_a_stop_lost_after_an_earlier_kill_is_made_again` kills the run,
+  plans it again and starts it again, so its history already holds a
+  killed entry, then loses the second stop's move to a concurrent write:
+  the move must be made again, and the history ends with both killed
+  entries. The match is on status, time and reason, and the time has
+  one-second resolution (store.now_iso), so an earlier entry with the
+  same status and reason written in the same second would still hide a
+  loss; a kill, a resume and a second kill within one second do not happen
+  through pm.
+- Committed tranches on the landing tree: see round 20's decision 2
+  (updated).
+
+Tests (CPU, from a `scripts/snapshot_code.sh` snapshot of the tip; PM_ROOT
+and CLS_RUNS in temp directories) and the M14 mutant: in the hand-back
+report and the coordinator's landing notes, since a commit that records
+them would change the tip they ran on.
+
 Round 20 (branch `pm-B7-r20b`: pm-B7-r20's two commits, cut from 29a30f8,
 rebased onto f775250 on worktree-pm-wave1, where B4/B5 round 20 has
 landed, as e89435b and b2978a4; then this notes commit). It answers the
@@ -3729,10 +3764,12 @@ Decisions (the coordinator's answers on the first cut, and one left):
 2. Item 8 fails closed for pm plan, pm launch and pm plan --rerun, and pm
    finish only warns about committed files other than its own tranche's
    (the coordinator's split, above). Before round 20, such a file refused
-   only the tranche of its own name. The three committed tranches at the
-   tip read and expand, and none is held (`r20/check_committed.py` in jobs
-   31729227 and 31729700: T2-iw-pretrain-s42 has 4 runs,
-   T4-ictx-aided-dpre-s42 1 and T4-ictx-pilot-s42 2).
+   only the tranche of its own name. On f775250 the three committed
+   tranches read and expanded and none was held (`r20/check_committed.py`
+   in jobs 31729227 and 31729700). On the landing tree (892933a, round 20c)
+   there are 27 committed tranches; all read and expand; T3-meta-train is
+   held and covers 4 run ids; and refuse_held, run on each of them, refuses
+   only T3-meta-train, by its own name (the reviewer's job 32466400).
 3. Item 6 ignores a job that is not the last link rather than refusing the
    submit (confirmed). The submit is the one the caller would make without
    `own_cancel`, and refusing it would stop the watchdog's resubmit over a
