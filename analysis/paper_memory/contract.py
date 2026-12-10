@@ -90,8 +90,8 @@ Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
     learner_config.label_mode
                        absent (oracle), or a mode the kind lists in
                        labels.test_time.modes: iw-protocol takes after_find
-                       and self_imitation, meta-protocol none; a cloning
-                       learner only (B25, ``_check_label_mode``)
+                       and self_imitation, meta-protocol after_find; a
+                       cloning learner only (B25, ``_check_label_mode``)
     oracle_store_at_goal, lock_store_after_goal   True (agenthash-protocol only)
     trials_per_new_arena 10, pass_over_earlier, carry_state,
     blockend_from_state_copies True                (schedule "k10pass" only)

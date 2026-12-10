@@ -420,14 +420,24 @@ def test_after_find_through_the_protocol_counts_and_buffers_only_labelled_steps(
                                  **dims) == []
     assert any("unexpected arrays ['store_labelled']" in p
                for p in store.record_problems(store.PER_UPDATE, pu, **dims))
-    bad = dict(pu, store_labelled=pu["store_steps"] + 1)
-    assert any("store_labelled outside" in p for p in store.record_problems(
-        store.PER_UPDATE, bad, optional=("store_labelled",), **dims))
+    assert np.array_equal(n[n > 0], steps[n > 0])
+    opt = dict(optional=("store_labelled",), **dims)
+    for bad_n in (pu["store_steps"] + 1, np.maximum(pu["store_steps"] - 1, 0),
+                  -np.ones_like(n)):
+        bad = dict(pu, store_labelled=bad_n.astype(np.int32))
+        assert any("store_labelled must be 0 or store_steps" in p
+                   for p in store.record_problems(store.PER_UPDATE, bad, **opt))
+    flipped = pu["store_stored"].copy()
+    flipped[np.flatnonzero(n > 0)[0]] = False
+    assert any("store_stored must be store_labelled > 0" in p for p in store.record_problems(
+        store.PER_UPDATE, dict(pu, store_stored=flipped), **opt))
 
 
-def test_the_find_is_learner_state_and_evaluation_never_changes_it(model):
-    """The fingerprint covers the arenas found; an evaluation batch, even
-    one whose episodes reach the goal, leaves it as it was."""
+@pytest.mark.parametrize("batched", [True, False])
+def test_the_find_is_learner_state_and_evaluation_never_changes_it(model, batched):
+    """The fingerprint covers the arenas found; evaluation episodes, even
+    ones that reach the goal, leave it as it was, batched or one at a time
+    (the driver's --unbatched, through end_episode)."""
     ad = adapter_for(model, mode_spec("after_find"))
     arenas = arenas_for(model.cfg, 3)
     ad.begin_block(0, arenas[0])
@@ -441,8 +451,108 @@ def test_the_find_is_learner_state_and_evaluation_never_changes_it(model):
                   key=lambda c: float(np.linalg.norm(np.asarray(c, dtype=np.float64) - g)))
     rows = [dataclasses.replace(keys.row(arenas[0], P.PHASE_UPDATE_EVAL, 1, e), start=s)
             for e, s in enumerate(near[:16])]
-    res = P.evaluate(ad, rows, P.EVAL_CAP, batched=True)
+    res = P.evaluate(ad, rows, P.EVAL_CAP, batched=batched)
     assert any(r.reached for r in res) and ad.found == set() and ad.fingerprint() == f0
+
+
+def test_an_unbatched_after_find_run_counts_store_arrivals_only(model):
+    """The whole protocol with unbatched evaluation (the driver's
+    --unbatched): the arenas found are exactly those with a store-allowed
+    arrival, whatever the evaluation episodes reached."""
+    ad = adapter_for(model, mode_spec("after_find"))
+    arenas = arenas_for(model.cfg, 2)
+    rec = P.run_protocol(ad, arenas, schedule=4, keys=P.Keys(42, 0), store_cap=25,
+                         batched=False)
+    pu = rec["per_update"]
+    want = {arenas[k].index for k in range(2) if pu["store_reached"][pu["block"] == k].any()}
+    assert ad.found == want
+
+
+def oracle_recorder(ad) -> list:
+    """Wrap ``ad.act`` to record, at every step of every store-allowed
+    episode, the oracle rule's label (``InWeightsAdapter.label``) on the
+    step's own observation. Returns the list, one list per episode."""
+    oracle = []
+    real = ad.act
+
+    def act(obs):
+        if obs.mode == P.STORE:
+            if obs.t == 0:
+                oracle.append([])
+            oracle[-1].append(np.asarray(IW.InWeightsAdapter.label(ad, obs), dtype=np.float32))
+        return real(obs)
+    ad.act = act
+    return oracle
+
+
+def test_after_find_labels_are_the_oracles_labels_at_each_step(model):
+    """Every learned episode's labels, as the ER buffer holds them, equal the
+    oracle's label on that step's observation at each labelled step: the
+    find episode, later episodes that reach the goal, and later episodes
+    that do not. Masked episodes in the arena before the find enter no
+    buffer."""
+    ad = adapter_for(model, mode_spec("after_find"))
+    oracle = oracle_recorder(ad)
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    start = far_start(arenas[0])
+    for u in range(1, 4):
+        res, _ = play(ad, arenas[0], u, cap=2, start=start)
+        assert not res.stored
+    u, res, _ = until_reached(ad, arenas[0], 4)
+    plan = [(2, start), (P.STORE_CAP, None), (3, start), (P.STORE_CAP, None), (2, start)]
+    episodes = [(res, oracle[-1])]
+    for v, (cap, st) in enumerate(plan, u + 1):
+        r, _ = play(ad, arenas[0], v, cap=cap, start=st)
+        assert r.stored
+        episodes.append((r, oracle[-1]))
+    items = buffer(ad)
+    assert len(items) == len(episodes) == ad.learner.n_updates
+    assert episodes[0][0].reached and any(not r.reached for r, _ in episodes[1:])
+    for (r, want), item in zip(episodes, items):
+        got = item.teacher_move_action[0].numpy()
+        m = item.move_label_mask[0].numpy() > 0
+        want = np.stack(want)
+        assert got.shape == want.shape and int(m.sum()) == int(r.steps)
+        assert np.array_equal(got[m], want[m]), (r.reached, r.steps)
+
+
+def method_rngs(method) -> dict:
+    """The state of every random generator a method holds."""
+    out = {}
+    for k, v in vars(method).items():
+        if isinstance(v, np.random.RandomState):
+            st = v.get_state()
+            out[k] = (st[1].tobytes(), st[2:])
+        elif isinstance(v, np.random.Generator):
+            out[k] = repr(v.bit_generator.state)
+        elif isinstance(v, torch.Generator):
+            out[k] = v.get_state().numpy().tobytes()
+    return out
+
+
+@pytest.mark.parametrize("key", ["er", "er_reservoir", "derpp", "clear"])
+def test_masked_episodes_in_a_later_arena_leave_the_learner_untouched(model, key):
+    """After a find in arena 0 the buffer holds an episode. In arena 1,
+    episodes before that arena's own first arrival change nothing the
+    fingerprint covers, draw nothing from the method's generators (no
+    replay is sampled), and add nothing to the buffer."""
+    ad = adapter_for(model, mode_spec("after_find", key=key, grid_config=GRID_ARGS[key]))
+    arenas = arenas_for(model.cfg, 3)
+    ad.begin_block(0, arenas[0])
+    u, _, _ = until_reached(ad, arenas[0], 1)
+    ad.block_boundary(0)
+    ad.begin_block(1, arenas[1])
+    meth = ad.learner.method
+    assert len(meth._buf) == 1 and method_rngs(meth)
+    f1, r1, n1 = learner_state(ad), method_rngs(meth), ad.learner.n_skipped
+    start = far_start(arenas[1])
+    for v in range(u + 1, u + 5):
+        res, vals = play(ad, arenas[1], v, cap=2, start=start)
+        assert not res.stored and vals == {"store_labelled": 0}
+        assert learner_state(ad) == f1 and method_rngs(meth) == r1
+        assert len(meth._buf) == 1 and meth._seen == 1
+    assert ad.learner.n_skipped == n1 + 4 and ad.found == {arenas[0].index}
 
 
 # ---------------------------------------------------------------------------

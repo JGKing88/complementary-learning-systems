@@ -5433,8 +5433,9 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
     every eval entry at its fill value. ``optional`` names the optional
     arrays the record must hold (``record_dims`` reads them from the run's
     config); any other optional array is unexpected. store_labelled (B25)
-    lies in [0, store_steps]: an update trains on at most the episode's
-    moves.
+    is 0 or store_steps: an episode keeps every move (each is taken from
+    outside the goal radius, since the episode ends on arrival) or none,
+    and store_stored is store_labelled > 0.
     """
     fields = _record_fields(name, optional)
     problems = []
@@ -5491,9 +5492,11 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
         if (arrays["store_start_cell"] < 0).any():
             problems.append(f"{name}: store_start_cell has negative cells")
         if "store_labelled" in arrays:
-            n = arrays["store_labelled"]
-            if (n < 0).any() or (n > s).any():
-                problems.append(f"{name}: store_labelled outside [0, store_steps]")
+            n = np.asarray(arrays["store_labelled"])
+            if n.shape != s.shape or not ((n == 0) | (n == s)).all():
+                problems.append(f"{name}: store_labelled must be 0 or store_steps")
+            elif not np.array_equal(np.asarray(arrays["store_stored"]).astype(bool), n > 0):
+                problems.append(f"{name}: store_stored must be store_labelled > 0")
     for f in fields:
         a = np.asarray(arrays[f.name])
         if f.fill is None:
