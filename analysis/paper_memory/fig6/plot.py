@@ -25,7 +25,7 @@ from matplotlib import font_manager  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter  # noqa: E402
 
-from .data import K10PASS, TRAIN_N, Panel  # noqa: E402
+from .data import FIXED_LAGS, K10PASS, SCHEDULES, TRAIN_N, Panel  # noqa: E402
 from .registry import ARM_STYLE, INK  # noqa: E402
 
 INK_2 = "#52514e"
@@ -190,12 +190,15 @@ def draw_c(ax, p: Panel) -> None:
     _lines(ax, p.rows, "episodes_per_arena", "ACC")
 
 
+TICK_KW = {"marker": "|", "markersize": 9, "markeredgewidth": 1.4, "ls": "none",
+           "zorder": 6}
+
+
 def draw_d(ax, p: Panel) -> None:
+    """Success against N; each model's training N (the shared 10, or the N
+    its curriculum reached if lower) as a short tick on its own line."""
     ax.set_xlim(0.5, 30.5)
     ax.set_xticks([1, 10, 20, 30])
-    ax.axvline(TRAIN_N, color=INK_MUTED, lw=0.6, ls=(0, (1, 1.5)), zorder=0)
-    ax.text(TRAIN_N, 1.02, " training N", color=INK_2, ha="left", va="bottom",
-            fontsize=FONT_PT - 1, transform=ax.get_xaxis_transform())
     ax.set_xlabel("Arenas N")
     ax.set_ylabel("Success")
     _unit_axis(ax)
@@ -203,14 +206,25 @@ def draw_d(ax, p: Panel) -> None:
         _empty(ax)
         return
     _lines(ax, p.rows, "N", ms=2.0)
+    for key, t in (p.extra.get("training_n") or {}).items():
+        g = p.rows[(p.rows["key"] == key) & (p.rows["N"] == t.get("N"))]
+        if len(g):
+            ax.plot(g["N"], g["success"], color=g["color"].iloc[0], **TICK_KW)
+
+
+def tick_handle() -> Line2D:
+    return Line2D([], [], color=INK, label="tick: training N (or the curriculum's, if lower)",
+                  **TICK_KW)
 
 
 def draw_e(ax, p: Panel, iax=None) -> None:
     """The forgetting curve on ``ax``; the in-context agent's one-variable
     tests as bars on ``iax``, a narrow axes beside it (none: no bars)."""
-    ax.set_xlim(-0.5, 29.5)
-    ax.set_xticks([0, 10, 20, 29])
-    ax.set_xlabel("Arenas learned since")
+    top = p.extra.get("max_since", FIXED_LAGS)
+    ax.set_xlim(-0.5, top + 0.5)
+    ax.set_xticks([0, 5, 10, 15, 20] if top == FIXED_LAGS else [0, 10, 20, top])
+    ax.set_xlabel("Arenas learned since" + (" (first 10 arenas)" if top == FIXED_LAGS
+                                            else " (every arena)"))
     ax.set_ylabel("Success on the arena")
     _unit_axis(ax)
     if p.rows.empty:
@@ -308,7 +322,7 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
     """One panel on its own, with its legend beside it."""
     apply_style()
     kind = p.name[0]
-    if kind == "E":
+    if kind == "E" and "inset" in p.extra:
         fig = plt.figure(figsize=(3.3, 2.1))
         gs = fig.add_gridspec(1, 2, width_ratios=[2.2, 1.0], wspace=0.35)
         ax = fig.add_subplot(gs[0, 0])
@@ -319,7 +333,10 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
         DRAW[kind](ax, p)
         side = ax
     if kind != "B" and legend_rows is not None and not legend_rows.empty:
-        side.legend(handles=main_legend_handles(legend_rows), loc="upper left",
+        handles = main_legend_handles(legend_rows)
+        if p.extra.get("training_n"):
+            handles.append(tick_handle())
+        side.legend(handles=handles, loc="upper left",
                   bbox_to_anchor=(1.02, 1.0), borderaxespad=0, handlelength=2.2,
                   labelspacing=0.3)
     return save(fig, stem)
@@ -345,6 +362,8 @@ def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> l
     main_rows = pd.concat([panels[k].rows for k in "CDEF" if not panels[k].rows.empty]
                           or [pd.DataFrame(columns=["key"])])
     main = main_legend_handles(main_rows) if len(main_rows) else []
+    if main and panels["D"].extra.get("training_n"):
+        main.append(tick_handle())
     lax = fig.add_subplot(gl[0, 0])
     lax.set_axis_off()
     if main:
@@ -361,3 +380,46 @@ def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> l
         fig.suptitle(title, fontsize=FONT_PT, color=INK_2, y=0.995)
     return save(fig, stem)
 
+
+
+# One hue, light to dark, for episodes per arena (a magnitude).
+SCHEDULE_RAMP = {10: "#a8c8ef", 50: "#6aa3e6", 100: "#257de0", 200: "#143f73"}
+
+
+def fading_figure(p: Panel, stem: Path) -> list[Path]:
+    """S5's fading against overwriting: one small panel per main model and
+    arm, one line per schedule (light to dark: 10 to 200 episodes per
+    arena), success on an arena against arenas learned since, within 10
+    arenas."""
+    apply_style()
+    keys = [k for k in p.extra.get("main_keys", [])
+            if len(p.rows) and k in set(p.rows["key"])]
+    if not keys:
+        fig, ax = plt.subplots(figsize=(2.4, 2.1))
+        _empty(ax)
+        return save(fig, stem)
+    ncol = min(3, len(keys))
+    nrow = -(-len(keys) // ncol)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(2.3 * ncol, 1.9 * nrow), squeeze=False)
+    for ax in axs.flat[len(keys):]:
+        ax.set_axis_off()
+    for ax, key in zip(axs.flat, keys):
+        g = p.rows[p.rows["key"] == key]
+        ax.set_title(g["label"].iloc[0], fontsize=FONT_PT)
+        for S in SCHEDULES:
+            h = g[g["schedule"] == S].sort_values("since")
+            if len(h):
+                ax.errorbar(h["since"], h["success"], yerr=h["success_se"].fillna(0.0),
+                            color=SCHEDULE_RAMP[S], lw=1.0, elinewidth=0.5, capsize=0,
+                            marker="o", ms=2.0, label=f"{S} per arena")
+        ax.set_xlim(-0.5, TRAIN_N - 0.5)
+        ax.set_xticks([0, 3, 6, 9])
+        ax.set_xlabel("Arenas learned since")
+        ax.set_ylabel("Success on the arena")
+        _unit_axis(ax)
+    handles = [Line2D([], [], color=SCHEDULE_RAMP[S], lw=1.0, marker="o", ms=2.0,
+                      label=f"{S} episodes per arena") for S in SCHEDULES]
+    fig.legend(handles=handles, loc="upper center", ncol=len(SCHEDULES),
+               bbox_to_anchor=(0.5, 1.02))
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    return save(fig, stem)

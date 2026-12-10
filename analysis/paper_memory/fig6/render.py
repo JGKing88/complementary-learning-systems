@@ -2,16 +2,20 @@
 
     python -m analysis.paper_memory.fig6 [--out DIR] [--best-iw METHOD]
         [--schedule 100|200] [--meta-method METHOD] [--ictx-width W]
-        [--stale-fallback DIR] [--no-supplement]
+        [--ictx-arm auto|main|aided] [--stale-fallback DIR] [--no-supplement]
 
 The output directory defaults to ``paths.figures_dir()/fig6_<UTC time>``
 (``cls_paths`` owns the figures root, runbook §6) and must be new or empty,
 so a render never replaces an earlier one. It holds, for the default
 schedule, each panel's PDF, PNG preview and CSV of the plotted numbers, the
 assembled figure, and with the supplement the same panels on the other
-schedule, panel B at 30 arenas and the S4 and S5 tables. Every figure and
-table has a JSON sidecar with the index's sha256, the run ids it used, the
-choices made by rule (and any override) and its ``missing`` list.
+schedule, panel B at 30 arenas, the forgetting curve over every arena, and
+the S4 and S5 tables and figures (one-goal check, fading against
+overwriting, the second pretraining). Every figure and table has a JSON
+sidecar with the index's sha256, the run ids it used, the choices made by
+rule (and any override; the one-goal check's numbers are in the
+``ictx_arm`` choice) and its ``missing`` list. Supplement items the store
+cannot give yet are listed as missing too.
 
 A stale index (``results.StaleIndex``) stops the render, since the store is
 never indexed from here. With ``--stale-fallback DIR`` the render instead
@@ -95,9 +99,20 @@ def scratch_view(base: Path, reason: str) -> dict:
             "why": reason[:4000], "built": _now()}
 
 
+def _view() -> data.View:
+    """A View, read again if the index was rewritten while it was read."""
+    for attempt in range(VIEW_ATTEMPTS):
+        try:
+            return data.View()
+        except data.IndexChanged:
+            if attempt == VIEW_ATTEMPTS - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
 def load_view(stale_fallback: Path | None) -> tuple[data.View, dict | None]:
     try:
-        return data.View(), None
+        return _view(), None
     except results.StaleIndex as exc:
         if stale_fallback is None:
             raise
@@ -105,7 +120,7 @@ def load_view(stale_fallback: Path | None) -> tuple[data.View, dict | None]:
     for attempt in range(VIEW_ATTEMPTS):
         scratch = scratch_view(stale_fallback, reason)
         try:
-            return data.View(), scratch
+            return _view(), scratch
         except results.StaleIndex as exc:           # the store moved while indexing
             reason = f"attempt {attempt + 1}: {exc}"
             os.environ["PM_ROOT"] = scratch["real_root"]
@@ -155,11 +170,12 @@ class Render:
     def figure_set(self, schedule, prefix: str, title: str) -> dict[str, data.Panel]:
         v, c = self.view, self.choices
         best, meta, width = c["best_iw"].value, c["meta_method"].value, c["ictx_width"].value
-        panels = {"B": data.panel_b(v, schedule, best, meta, width),
-                  "C": data.panel_c(v, best, meta, width),
-                  "D": data.panel_d(v, schedule, best, meta, width),
-                  "E": data.panel_e(v, schedule, best, meta, width),
-                  "F": data.panel_f(v, schedule, best, meta, width)}
+        arm = c["ictx_arm"].value
+        panels = {"B": data.panel_b(v, schedule, best, meta, width, ictx=arm),
+                  "C": data.panel_c(v, best, meta, width, ictx=arm),
+                  "D": data.panel_d(v, schedule, best, meta, width, ictx=arm),
+                  "E": data.panel_e(v, schedule, best, meta, width, ictx=arm),
+                  "F": data.panel_f(v, schedule, best, meta, width, ictx=arm)}
         legend_rows = pd.concat([panels[k].rows for k in "CDEF" if not panels[k].rows.empty]
                                 or [pd.DataFrame()])
         for k, p in panels.items():
@@ -176,31 +192,73 @@ class Render:
         self.sidecar(stem, run_ids, missing, files)
 
 
-def choose(view: data.View, best_iw=None, schedule=None, meta=None, width=None) -> dict:
+def choose(view: data.View, best_iw=None, schedule=None, meta=None, width=None,
+           ictx_arm=None) -> dict:
     b = data.best_iw(view, best_iw)
+    w = data.ictx_width(view, width)
     return {"best_iw": b,
             "default_schedule": data.default_schedule(view, b.value, schedule),
             "meta_method": data.meta_method(view, b.value, meta),
-            "ictx_width": data.ictx_width(view, width)}
+            "ictx_width": w,
+            "ictx_arm": data.ictx_arm(view, w.value, ictx_arm)}
+
+
+# Supplement items the store cannot give yet (plan §5), listed as missing.
+NOT_YET = [
+    {"panel": "S5 trained region", "model": "every model and arm",
+     "what": "test arenas in the trained region",
+     "detail": "no runs: the trained-region test sets are a build (plan S5) and not minted"},
+    {"panel": "S4 probe", "model": "in-context agent", "what": "arena-identity probe",
+     "detail": "not drawn: B22 does not read the probe's results"},
+]
 
 
 def render(out: Path | None = None, best_iw: str | None = None, schedule: int | None = None,
            meta: str | None = None, width: int | None = None,
-           stale_fallback: Path | None = None, supplement: bool = True) -> dict:
+           stale_fallback: Path | None = None, supplement: bool = True,
+           ictx_arm: str | None = None) -> dict:
     """Render everything into ``out``; return the run's summary (also
     written as ``render.json``)."""
+    if ictx_arm is not None and ictx_arm not in data.ICTX_ARMS:
+        raise ValueError(f"--ictx-arm must be one of {data.ICTX_ARMS}")
     out = _prepare_out(out or default_out())
     view, scratch = load_view(stale_fallback)
-    choices = choose(view, best_iw, schedule, meta, width)
+    choices = choose(view, best_iw, schedule, meta, width, ictx_arm)
     r = Render(out, view, scratch, choices)
     S = choices["default_schedule"].value
     other = 200 if S == 100 else 100
     r.figure_set(S, "fig6", "")
     if supplement:
         r.figure_set(other, f"figS_s{other}", f"Figure 6 on the other schedule, {other} per arena")
-        b30 = data.panel_b(view, S, choices["best_iw"].value, choices["meta_method"].value,
-                           choices["ictx_width"].value, n=data.LONG_N)
+        best, meta_m = choices["best_iw"].value, choices["meta_method"].value
+        width, arm = choices["ictx_width"].value, choices["ictx_arm"].value
+        b30 = data.panel_b(view, S, best, meta_m, width, n=data.LONG_N, ictx=arm)
         r.panel(b30, f"figS_B30_s{S}", None)
+        e_all = data.panel_e_all(view, S, best, meta_m, width, ictx=arm)
+        r.panel(e_all, f"figS_E_all_s{S}", e_all.rows if len(e_all.rows) else None)
+        fad = data.panel_fading(view, best, meta_m, width, ictx=arm)
+        fad.rows.to_csv(out / "S5_fading.csv", index=False)
+        ffiles = [out / "S5_fading.csv"] + plot.fading_figure(fad, out / "S5_fading")
+        r.sidecar("S5_fading", fad.run_ids, fad.missing, ffiles, {"panel": fad.name,
+                                                                  **fad.extra})
+        ahc, rid_ahc, miss_ahc = tables.s5_ahc(view, best)
+        r.table(ahc, "S5_second_pretraining",
+                "S5: the best in-weights method from Agent-HaSH's controller (ahc) and "
+                "from its native pretraining (pre)",
+                ["each row from its own runs at the cell (10-arena runs at final); means "
+                 "with standard errors over protocol seeds (one pretraining each)",
+                 "P, ACC and forgetting at 10 arenas"], rid_ahc, miss_ahc)
+        og, rid_og = tables.one_goal_table(choices["ictx_arm"])
+        r.table(og, "S4_one_goal",
+                "S4: the one-goal pass check for each in-context arm (plan §2.5)",
+                [f"passes with success at N = 1 >= {data.ONE_GOAL_SUCCESS} and path ratio of "
+                 f"successful episodes < {data.ONE_GOAL_PATH_RATIO}",
+                 "success at N = 1: success_vs_n[0]; path ratio: blockend path_len / "
+                 "optimal_len at the first arena's own block, each run's mean, aggregated "
+                 "over training seeds",
+                 f"main panels carry: {choices['ictx_arm'].value} "
+                 f"({choices['ictx_arm'].details.get('why')})"], rid_og, [])
+        r.sidecar("not_yet", [], NOT_YET, [], {"note": "supplement items with no runs yet"})
         df4, df4p, rid4, rid4p, miss4 = tables.s4(view)
         r.table(df4, "S4_ictx", "S4: the in-context agent's arms on the test sets",
                 ["one row per arm and cell (checkpoint, arenas, schedule); means with "
@@ -252,7 +310,15 @@ def print_summary(s: dict) -> None:
         print(f"  scratch view: {s['scratch_view']['dir']} (the real index was stale)")
     for k, c in s["choices"].items():
         how = "override" if c["overridden"] else "rule"
-        print(f"  {k}: {c['value']} ({how}; the rule gives {c['computed']})")
+        pending = ("; PENDING the user's decision"
+                   if str(c.get("status", "")).startswith("pending") else "")
+        print(f"  {k}: {c['value']} ({how}; the rule gives {c['computed']}{pending})")
+    checks = (s["choices"].get("ictx_arm", {}).get("details", {}).get("checks") or {})
+    for name, c in checks.items():
+        sr = "-" if c["success_n1"] is None else f"{c['success_n1']:.3f}"
+        pr = "-" if c["path_ratio"] is None else f"{c['path_ratio']:.3f}"
+        print(f"  one-goal check, {name}: success at N = 1 {sr}, path ratio {pr}, "
+              f"{c['runs']} runs, pass {c['pass']}")
     print(f"  missing ({len(s['missing'])}):")
     for m in s["missing"]:
         print(f"    [{m['panel']}] {m['model']}: {m['what']}: {m['detail']}")
@@ -273,13 +339,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="override the meta-learned agent's test in the main panels")
     ap.add_argument("--ictx-width", type=int, default=None,
                     help="the in-context agent's GRU width, if its runs hold several")
+    ap.add_argument("--ictx-arm", default="auto", choices=data.ICTX_ARMS,
+                    help="the in-context arm in the main panels: auto (plan §2.5's one-goal "
+                         "rule), main or aided")
     ap.add_argument("--stale-fallback", type=Path, default=None,
                     help="on a stale index, build a scratch view with a fresh index here")
     ap.add_argument("--no-supplement", action="store_true")
     a = ap.parse_args(argv)
     try:
         s = render(a.out, a.best_iw, a.schedule, a.meta_method, a.ictx_width,
-                   a.stale_fallback, not a.no_supplement)
+                   a.stale_fallback, not a.no_supplement, a.ictx_arm)
     except results.StaleIndex as exc:
         print(f"fig6: the index is stale; nothing rendered (pass --stale-fallback DIR "
               f"to render against a scratch index): {exc}", file=sys.stderr)

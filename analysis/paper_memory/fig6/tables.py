@@ -9,6 +9,11 @@
   checkpoint, aggregated as the figure's points are (plan §2.6).
 - S5 selection: each in-weights and meta-learned method's configuration,
   read from its runs' manifests, where the selection is recorded.
+- S5 second pretraining: the best in-weights method started from
+  Agent-HaSH's controller (``ahc``) beside the same method from its native
+  pretraining, at the cells the ``ahc`` runs hold.
+- S4 one-goal check: plan §2.5's check for each in-context arm, as the
+  ``ictx_arm`` choice computed it.
 
 The matrices are the scorer's ``a`` from each run's summary.json (pm score
 computes it from blockend.npz), so no record is rescored here.
@@ -22,7 +27,8 @@ import numpy as np
 import pandas as pd
 
 from .. import results
-from .data import (TRAIN_N, Missing, View, aggregate, at_n, checkpoint_steps, seed_gaps)
+from .data import (FINAL, NO_RUNS, TRAIN_N, Choice, Missing, View, aggregate, at_n,
+                   point_steps, seed_gaps)
 from .registry import Entry
 
 SCALARS = ("P", "ACC", "forgetting", "spl_own", "spl_final")
@@ -70,11 +76,9 @@ def _cell_rows(view: View, e: Entry, frame: pd.DataFrame, panel: str,
     for ck, n, sched in _cells(sub):
         df = view.cell(e.key, ck, n, sched, frame)
         seeds = df["seed"].astype("int64").to_numpy()
-        steps = [checkpoint_steps(view, e, t, ck) for t in sorted(set(df["training_id"]))]
-        rec = {"model": e.label, "key": e.key, "checkpoint": ck,
-               "env_steps": (float(np.mean(steps)) if steps and None not in steps
-                             else None),
-               "n_arenas": n, "schedule": sched}
+        steps, how = point_steps(view, e, df, ck)
+        rec = {"model": e.label, "key": e.key, "checkpoint": ck, "env_steps": steps,
+               "steps_from": how, "n_arenas": n, "schedule": sched}
         sums = [view.summary(r) for r in df["run_id"]]
         unit = aggregate(np.zeros(len(sums)), seeds, e.family)
         for k in SCALARS:
@@ -224,4 +228,61 @@ def s5_selection(view: View) -> tuple[pd.DataFrame, list[str]]:
                 rec[k] = "; ".join(vals)
             rec["agree"] = agree
             rows.append(rec)
+    return pd.DataFrame(rows), sorted(set(used))
+
+
+def s5_ahc(view: View, best: str | None) -> tuple[pd.DataFrame, list[str], list[dict]]:
+    """Plan §5, S5: the best in-weights method started from Agent-HaSH's
+    controller (``ahc``) and the same method from its native pretraining
+    (``pre``), at every final cell the ``ahc`` runs hold, each from its own
+    runs at that cell (10-arena runs, not the 30-arena runs' first blocks, so
+    the two compare like with like)."""
+    missing, rows, used = Missing(), [], []
+    if best is None:
+        missing.add("S5 ahc", "best in-weights agent", "every cell", "no best method")
+        return pd.DataFrame(rows), used, missing.items
+    for arm in ("noxi", "xi"):
+        ahc = Entry("iw", best, arm, "ahc")
+        pre = Entry("iw", best, arm, "pre")
+        cells = sorted({(int(n), str(sc)) for n, sc in view.runs.loc[
+            (view.runs["key"] == ahc.key) & (view.runs["checkpoint"] == FINAL),
+            ["n_arenas", "schedule"]].itertuples(index=False)},
+            key=lambda c: (c[0], _sched_rank(c[1])))
+        if not cells:
+            missing.add("S5 ahc", ahc.label, "every cell", NO_RUNS)
+        for n, sched in cells:
+            for e in (ahc, pre):
+                df = view.cell(e.key, FINAL, n, sched)
+                if df.empty:
+                    missing.add("S5 ahc", e.label, f"{n}x{sched}@{FINAL}", NO_RUNS)
+                    continue
+                sums = [view.summary(r) for r in df["run_id"]]
+                seeds = df["seed"].astype("int64").to_numpy()
+                rec = {"model": e.label, "key": e.key, "pretraining": e.pretraining,
+                       "arm": arm, "checkpoint": FINAL, "n_arenas": n, "schedule": sched}
+                for k in ("P", "ACC", "forgetting"):
+                    agg = aggregate(np.array([at_n(s, TRAIN_N)[k] for s in sums]), seeds,
+                                    e.family)
+                    rec[k], rec[f"{k}_se"] = float(agg.mean), float(agg.se)
+                rec.update({"n": agg.n, "n_unit": agg.unit, "n_runs": agg.n_runs,
+                            "gaps": seed_gaps(df, e.family) or ""})
+                rows.append(rec)
+                used += list(df["run_id"])
+    return pd.DataFrame(rows), sorted(set(used)), missing.items
+
+
+def one_goal_table(choice: Choice) -> tuple[pd.DataFrame, list[str]]:
+    """The one-goal check per in-context arm, from the ``ictx_arm`` choice."""
+    rows, used = [], []
+    for name, c in (choice.details.get("checks") or {}).items():
+        rows.append({"arm": name, "model": c["label"], "key": c["key"], "runs": c["runs"],
+                     "source": c["source"], "success_n1": c["success_n1"],
+                     "success_n1_se": c["success_n1_se"], "path_ratio": c["path_ratio"],
+                     "path_ratio_se": c["path_ratio_se"],
+                     "path_ratio_median_pooled": c["path_ratio_median_pooled"],
+                     "runs_with_success": c["runs_with_success"], "pass": c["pass"],
+                     "per_schedule": "; ".join(
+                         f"{k}: {v['success_n1']:.3f} ({v['runs']} runs)"
+                         for k, v in sorted(c["per_schedule"].items()))})
+        used += c.get("run_ids") or []
     return pd.DataFrame(rows), sorted(set(used))
