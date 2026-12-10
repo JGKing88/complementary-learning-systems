@@ -6,6 +6,7 @@
     scripts/pm results-sync --start [--dry-run] [--snapshot DIR]
                                          # start the nightly chain (once, by hand)
     scripts/pm results-sync --chain      # what each job of the chain runs
+    scripts/pm results-sync --status     # the latest sync record; exit 1 unless it is ok
 
 The pool is not under git. This command copies the store's small files into
 the tree of the branch ``paper-memory-results`` at
@@ -19,9 +20,15 @@ is versioned. Large arrays and checkpoints stay on the pool.
 - ``index/runs.csv``;
 - every file under ``grids/`` and under ``contract/``, ``contract/retired/``
   included;
-- ``testsets/s<stream>/sha256.json``, the test-set hash lists.
+- ``testsets/s<stream>/sha256.json``, the test-set hash lists;
+- ``diagnostics/goal_decode/<training>@<label>/<sets>/summary.json`` and
+  ``summary.md``, the goal decoder's summaries (B21);
+- ``probes/<grid>/<axis>/<run>/run.json``, ``lifetime_ppo.jsonl`` and
+  ``arena_hashes.jsonl``, the PPO grid's probe runs (B16): what each ran and
+  the records ``ppo_grid.probe_center`` reads.
 
-Heartbeats, records (``.npz``), checkpoints, logs, the queue, status files,
+Heartbeats, records (``.npz``, the decoder's ``trials.npz`` included),
+checkpoints, logs, the probes' ``world.json``, the queue, status files,
 streams, xi tables, capacity results, the test sets and their provenance all
 stay out.
 
@@ -45,12 +52,19 @@ names the directory it works on with ``--git-dir`` and runs inside it: the
 results repository (under a temporary name while ``_create`` makes it), or,
 for the bareness check, a local remote. No call runs in the caller's
 directory. Every call runs with ``-c core.hooksPath=/dev/null``, so no hook
-runs, and with git's system and global config switched off
-(``GIT_CONFIG_NOSYSTEM=1``, ``GIT_CONFIG_GLOBAL=/dev/null``), so no setting
-in /etc/gitconfig, ~/.gitconfig or $XDG_CONFIG_HOME/git/config applies: no
-url rewrite (``insteadOf``, ``pushInsteadOf``), hook path, init template,
-object format or signing rule. The caller's ``GIT_*`` variables are removed
-except ``GIT_SSH``, ``GIT_SSH_COMMAND``, ``GIT_SSH_VARIANT`` and
+of the results repository runs (a local bare remote's own receive-side
+hooks, such as post-receive, do run: git runs them in that repository), and
+with git's system and global config switched off (``GIT_CONFIG_NOSYSTEM=1``,
+``GIT_CONFIG_GLOBAL=/dev/null``), so no setting in /etc/gitconfig,
+~/.gitconfig or $XDG_CONFIG_HOME/git/config applies: no url rewrite
+(``insteadOf``, ``pushInsteadOf``), hook path, init template, object format
+or signing rule. The results repository's own config may hold only the keys
+it holds when the sync made it (``FRESH_CONFIG_KEYS``, listed by ``git
+config --local --no-includes --list``); a repository with any other key
+(``include.path``, ``url.*``, ``core.sshCommand``, ``core.hooksPath``) is
+refused, naming the key, before the sync writes anything. The caller's
+``GIT_*`` variables are removed except ``GIT_SSH``, ``GIT_SSH_COMMAND``,
+``GIT_SSH_VARIANT`` and
 ``GIT_ASKPASS``, so no call can reach the repository, index, HEAD or stash
 of the checkout the command runs from, and no ``git -c`` setting passed
 through the environment (``GIT_CONFIG_COUNT``, ``GIT_CONFIG_PARAMETERS``)
@@ -68,7 +82,9 @@ the error names the file for a person to remove. The branch is an orphan:
 its first commit has no parent, and its tree holds only ``results/``.
 
 **Push.** ``git push --porcelain <remote> REFSPEC``, where ``REFSPEC`` is the
-fixed ``refs/heads/paper-memory-results:refs/heads/paper-memory-results``.
+fixed ``refs/heads/paper-memory-results:refs/heads/paper-memory-results``,
+with ``-c protocol.allow=never`` and one transport allowed: ssh for the
+origin, the local transport (``protocol.file.allow=always``) for a path.
 No function takes a ref name, and ``_checked_refspec`` refuses any refspec
 built from ``BRANCH`` that is not ``REFSPEC`` or does not push ``REF`` (the
 ref the commits go to), and main or master outright. There is no ``+``, so
@@ -84,22 +100,29 @@ never contacts a remote.
 
 **Records.** Every sync but a dry run writes one JSON record into
 ``paths.results_sync_dir()`` (``status/results_sync/`` in the store) by
-atomic rename: time, outcome, commit, tree, file count, run count, the
-index's sha256, whether the push went through, and the temporary
-directories that killed syncs left beside the repository (``leftovers``,
-reported, never removed). A refused or failed sync gets a record too, with
-the error. Nothing else in the store is written.
+atomic rename: start time (``time``) and finish time (``finished``),
+outcome, commit, tree, file count, run count, the index's sha256, whether
+the push went through, and the temporary directories that killed syncs left
+beside the repository (``leftovers``, reported, never removed). A refused or
+failed sync gets a record too, with the error, and so does a duplicate link
+of the chain (outcome "duplicate"). Nothing else in the store is written.
+``latest_status()`` reads the records (``SyncStatus``: the latest sync's
+outcome, whether it is ok and pushed, its finish time and error, and when a
+push last went through), and ``--status`` prints it.
 
 **The nightly chain.** ``--start`` submits a 1-CPU job named
 ``pm-results-sync`` on mit_normal, with a 10 minute limit, that begins at the
 next 06:00 UTC and runs ``scripts/pm results-sync --chain`` from a code
-snapshot (``scripts/snapshot_code.sh``) with ``PM_ROOT``, ``CLS_RUNS`` and
-``PM_RESULTS_REMOTE`` unset, so it copies the real store to the origin. The
-job first submits its successor from the same snapshot, beginning at the
-next 06:00 UTC, and then syncs, so a failed night does not end the chain.
-Neither the start nor a successor is submitted while a ``pm-results-sync``
-job of this user is pending. ``scancel --name=pm-results-sync -u $USER``
-stops the chain.
+snapshot (``scripts/snapshot_code.sh``, made after the queue check), so it
+copies the real store to the origin. ``env -u`` in the job's command drops
+``PM_ROOT``, ``CLS_RUNS``, ``PM_RESULTS_REMOTE`` and every ``GIT_*``,
+``SSH_*`` and ``PM_*`` variable the submitter had, and every link logs to
+``CHAIN_LOG``. The job first submits its successor from the same snapshot,
+beginning at the next 06:00 UTC, and then syncs, so a failed night does not
+end the chain. No link is submitted while another ``pm-results-sync`` job of
+this user is pending, and a link that finds one started with a lower job id
+neither submits nor syncs (outcome "duplicate"). ``scancel
+--name=pm-results-sync -u $USER`` stops the chain.
 """
 from __future__ import annotations
 
@@ -115,6 +138,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
@@ -140,7 +164,19 @@ REMOTE_ENV = "PM_RESULTS_REMOTE"
 # come to about 0.5 MB of index and 40 MB of manifests and summaries.
 MAX_FILE_BYTES = 8 << 20
 MAX_TOTAL_BYTES = 256 << 20
-TEXT_SUFFIXES = frozenset({".json", ".csv", ".sha256", ".yaml", ".yml", ".md", ".txt"})
+TEXT_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".sha256", ".yaml", ".yml", ".md",
+                           ".txt"})
+# The goal decoder's (B21) summaries, in diagnostics/goal_decode/<training>@<label>/<sets>/:
+# goal_decode.SUMMARY and goal_decode.TABLE_MD, not its trials.npz. The names
+# are written out here so the sync does not import the decoder (and torch).
+GOAL_DECODE_DIR = "goal_decode"
+GOAL_DECODE_FILES = ("summary.json", "summary.md")
+# The PPO grid's probe runs (B16; ppo_grid.probe_dir), in probes/<grid>/<axis>/<run>/:
+# each run's run.json, its records (lifetime_ppo.RECORD_NAME, which
+# ppo_grid.probe_center reads) and its arena hashes, not its log, world.json
+# or checkpoints.
+PROBES_DIR = "probes"
+PROBE_FILES = ("run.json", "lifetime_ppo.jsonl", "arena_hashes.jsonl")
 ARRAY_SUFFIXES = frozenset({".npz", ".npy", ".pt", ".pth", ".ckpt", ".pkl", ".pickle",
                             ".h5", ".hdf5", ".safetensors", ".bin", ".gz", ".zip", ".tar"})
 
@@ -309,19 +345,22 @@ def _subdir(dir_fd: int, name: str, rel: str):
 
 
 @contextlib.contextmanager
-def _maybe_dir(dir_fd: int, name: str):
-    """``_subdir`` for a top-level directory of the store, or None if the
-    store has none (a new store has no grids/ yet). ``name`` is one part: a
-    path of several would let the kernel follow a symlink in its middle."""
+def _maybe_dir(dir_fd: int, name: str, rel: str | None = None):
+    """``_subdir`` for a directory the copy set starts from (a top-level one
+    such as grids/, or diagnostics/goal_decode/), or None if the store has
+    none (a new store has no grids/ yet). ``name`` is one part: a path of
+    several would let the kernel follow a symlink in its middle. ``rel``
+    names it in errors (default ``name``)."""
     if "/" in name:
         raise ValueError(f"{name} is not a single directory name")
-    kind = _kind(dir_fd, name, name)
+    rel = rel or name
+    kind = _kind(dir_fd, name, rel)
     if kind is None:
         yield None
         return
     if kind != "dir":
-        raise Refused(f"{name} is not a directory")
-    with _subdir(dir_fd, name, name) as fd:
+        raise Refused(f"{rel} is not a directory")
+    with _subdir(dir_fd, name, rel) as fd:
         yield fd
 
 
@@ -420,6 +459,26 @@ def _whole_dir(dir_fd: int, rel: str, got: _Gathered, max_file: int) -> None:
             raise Refused(f"{r} is not a regular file")
 
 
+def _listed_tree(dir_fd: int, rel: str, depth: int, names: tuple[str, ...], got: _Gathered,
+                 max_file: int) -> None:
+    """The files ``names`` (each one a listed file) in every directory
+    ``depth`` levels below ``dir_fd``: diagnostics/goal_decode/ at depth 2,
+    probes/ at depth 3. On the way down, as in runs/, a symlink is refused
+    and an entry that is not a directory is left out and listed. Nothing
+    else in those directories is opened."""
+    for name in sorted(os.listdir(dir_fd)):
+        r = f"{rel}/{name}"
+        if _kind(dir_fd, name, r) != "dir":
+            got.left_out.append((r, "not a directory"))
+            continue
+        with _subdir(dir_fd, name, r) as sub:
+            if depth > 1:
+                _listed_tree(sub, r, depth - 1, names, got, max_file)
+            else:
+                for fname in names:
+                    got.add(_listed_file(sub, fname, f"{r}/{fname}", max_file))
+
+
 def collect(*, max_file: int = MAX_FILE_BYTES, max_total: int = MAX_TOTAL_BYTES) -> CopySet:
     """The copy set of the store at ``paths.root()``, read and checked. Raises
     Refused, naming the file, for anything it must not copy."""
@@ -427,6 +486,7 @@ def collect(*, max_file: int = MAX_FILE_BYTES, max_total: int = MAX_TOTAL_BYTES)
     runs, (index_dir, index_name) = _rel(paths.runs_dir()), Path(_rel(store.index_path())).parts
     grids, contract_dir = _rel(paths.grids_dir()), _rel(paths.contract_dir())
     testsets_top = _rel(paths.testsets_dir(0).parent)
+    diagnostics = _rel(paths.diagnostics_dir())
     got = _Gathered(max_total)
     # The root itself may be reached through a link: the caller named it.
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -455,6 +515,15 @@ def collect(*, max_file: int = MAX_FILE_BYTES, max_total: int = MAX_TOTAL_BYTES)
                 with _subdir(ts, name, rel) as d:
                     got.add(_listed_file(d, testsets.SHA_FILE, f"{rel}/{testsets.SHA_FILE}",
                                          max_file))
+        with _maybe_dir(root_fd, diagnostics) as diag:
+            if diag is not None:
+                gd_rel = f"{diagnostics}/{GOAL_DECODE_DIR}"
+                with _maybe_dir(diag, GOAL_DECODE_DIR, gd_rel) as gd:
+                    if gd is not None:
+                        _listed_tree(gd, gd_rel, 2, GOAL_DECODE_FILES, got, max_file)
+        with _maybe_dir(root_fd, PROBES_DIR) as pr:
+            if pr is not None:
+                _listed_tree(pr, PROBES_DIR, 3, PROBE_FILES, got, max_file)
     finally:
         os.close(root_fd)
     if not got.items:
@@ -537,7 +606,8 @@ def _git_env() -> dict[str, str]:
 
 
 def _git(git_dir: Path, args, *, input: bytes | None = None, check: bool = True,
-         timeout: float = GIT_TIMEOUT_S, opts: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+         timeout: float = GIT_TIMEOUT_S,
+         opts: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """Run ``git -c core.hooksPath=/dev/null <opts> --git-dir=<git_dir>
     <args>`` inside ``git_dir`` with ``_git_env()``, never in the caller's
     directory. ``git_dir`` is made absolute first, so it means the same
@@ -1158,23 +1228,55 @@ def _chain_jobs(tries: int, sleep) -> list[tuple[str, str, str]] | None:
     return None
 
 
+def _check_queue(after: str | None, *, out=print, sleep=time.sleep) -> None:
+    """The squeue check before a link of the chain is submitted; returns
+    when one may be. ``after`` is the job id of the link that asks; None for
+    ``--start``. Only jobs of this user named exactly CHAIN_NAME count.
+
+    - A link that finds another such job started (CHAIN_STARTED_STATES) with
+      a lower job id raises DuplicateLink: that link is tonight's.
+    - Another such job pending raises ChainPending.
+    - ``--start`` is also refused while such a job is live, and when squeue
+      does not answer (launcher.LaunchError).
+    - A link whose squeue gets no answer in CHAIN_SQUEUE_TRIES tries goes
+      on: a lost link ends the chain, while two chains meet again the next
+      night, where the rules above leave at most one."""
+    jobs = _chain_jobs(1 if after is None else CHAIN_SQUEUE_TRIES, sleep)
+    if jobs is None:
+        if after is None:
+            raise launcher.LaunchError("squeue did not answer; nothing submitted")
+        out(f"pm results-sync: squeue did not answer in {CHAIN_SQUEUE_TRIES} tries, so another "
+            f"{CHAIN_NAME} job cannot be ruled out; submitting the successor and syncing anyway "
+            "(two chains meet again at the next night's links)")
+        return
+    others = [(j, s) for j, n, s in jobs if n == CHAIN_NAME and j != after]
+    if after is not None and launcher.is_job_id(after):
+        lower = sorted((j for j, s in others if s in CHAIN_STARTED_STATES
+                        and launcher.is_job_id(j) and int(j) < int(after)), key=int)
+        if lower:
+            raise DuplicateLink(f"the {CHAIN_NAME} job {lower[0]} started before this one and "
+                                f"has a lower job id, so it is tonight's link; job {after} "
+                                "neither submits a successor nor syncs")
+    pending = [j for j, s in others if s == "PENDING"]
+    if pending:
+        raise ChainPending(f"a {CHAIN_NAME} job {pending} is pending; nothing submitted")
+    live = [j for j, s in others if s in launcher.LIVE_STATES]
+    if after is None and live:
+        raise launcher.LaunchError(f"a {CHAIN_NAME} job {live} is live and submits the "
+                                   "next link itself; nothing submitted")
+
+
 def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bool = False,
                  now: datetime | None = None, out=print, sleep=time.sleep) -> str | None:
     """Submit a link of the nightly chain from the snapshot ``code_dir`` (it
     must record its commit, GIT_COMMIT): a job named CHAIN_NAME on
     CHAIN_PARTITION with 1 CPU and a CHAIN_TIME limit, beginning at
-    ``next_begin(now)``, running ``chain_command()``. ``after`` is the job id
+    ``next_begin(now)``, running ``chain_script``. ``after`` is the job id
     of the link that submits its successor; None for the first link, which
     a person submits (``--start``). Returns the job id; None for a dry run,
     which prints the sbatch line and the job script and submits nothing.
-
-    Refuses with launcher.LaunchError, submitting nothing, while another
-    CHAIN_NAME job of this user is pending (squeue -u, the name matched
-    exactly). The first link is also refused while such a job is running,
-    and when squeue does not answer. A successor whose squeue check gets no
-    answer in CHAIN_SQUEUE_TRIES tries is submitted anyway: a lost link ends
-    the chain, while a duplicate chain ends at its next link, which finds
-    the other chain's successor pending."""
+    ``_check_queue`` runs first and raises, submitting nothing, when no link
+    may be submitted."""
     if code_dir is None:
         if not dry_run:
             raise launcher.LaunchError("no code snapshot given; the chain runs only from one")
@@ -1185,27 +1287,10 @@ def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bo
     if not code.get("snapshot") or not code.get("sha"):
         raise launcher.LaunchError(f"{code_dir} is not a code snapshot "
                                    "(scripts/snapshot_code.sh); the chain runs only from one")
-    jobs = _chain_jobs(1 if after is None else CHAIN_SQUEUE_TRIES, sleep)
-    if jobs is None:
-        if after is None:
-            raise launcher.LaunchError("squeue did not answer; nothing submitted")
-        out(f"pm results-sync: squeue did not answer in {CHAIN_SQUEUE_TRIES} tries, so a "
-            f"pending {CHAIN_NAME} job cannot be ruled out; submitting the successor anyway "
-            "(a duplicate chain ends at its next link)")
-    else:
-        others = [(j, s) for j, n, s in jobs if n == CHAIN_NAME and j != after]
-        pending = [j for j, s in others if s == "PENDING"]
-        if pending:
-            raise launcher.LaunchError(f"a {CHAIN_NAME} job {pending} is pending; nothing "
-                                       "submitted")
-        live = [j for j, s in others if s in launcher.LIVE_STATES]
-        if after is None and live:
-            raise launcher.LaunchError(f"a {CHAIN_NAME} job {live} is live and submits the "
-                                       "next link itself; nothing submitted")
+    _check_queue(after, out=out, sleep=sleep)
     begin = next_begin(now)
     args = chain_args(begin)
-    batch = {"batch": f"results-sync-{datetime.now():%Y%m%d-%H%M%S}", "code": code, "env": {}}
-    script = launcher.job_script(batch, chain_command(), f"nightly {CHAIN_NAME}")
+    script = chain_script(code)
     if dry_run:
         out("sbatch " + " ".join(args))
         out("  # job script:\n" + "\n".join("  # " + ln for ln in script.splitlines()))
@@ -1218,11 +1303,13 @@ def submit_chain(*, code_dir: Path | None, after: str | None = None, dry_run: bo
 
 def start_chain(*, snapshot: str | None, dry_run: bool, out=print) -> int:
     """``--start``: the chain's first link, submitted by a person once. It
-    makes a code snapshot unless ``snapshot`` names one; a dry run makes
-    none and submits nothing."""
+    makes a code snapshot unless ``snapshot`` names one, and only after the
+    queue check passed, so a refused start leaves no snapshot behind; a dry
+    run makes none and submits nothing."""
     code_dir = Path(snapshot) if snapshot else None
     try:
         if code_dir is None and not dry_run:
+            _check_queue(None, out=out)
             code = launcher.snapshot(f"{CHAIN_NAME}-{datetime.now():%Y%m%d-%H%M%S}")
             code_dir = Path(code["snapshot"])
         submit_chain(code_dir=code_dir, dry_run=dry_run, out=out)
@@ -1232,16 +1319,39 @@ def start_chain(*, snapshot: str | None, dry_run: bool, out=print) -> int:
     return 0
 
 
+def _record_duplicate(exc: DuplicateLink, out) -> int:
+    """A duplicate link's record (outcome "duplicate", the reason as its
+    error); the link's exit status."""
+    res = Result(time=store.now_iso(), store=str(paths.root()),
+                 repo=str(paths.results_repo_dir()), outcome=exc.outcome)
+    try:
+        out(f"record: {_write_record(res, exc)}")
+    except OSError as err:
+        out(f"pm results-sync: the duplicate link's record could not be written: {err}")
+        return 1
+    return 0
+
+
 def run_chain(out=print) -> int:
     """``--chain``, a link's command: submit the successor, then sync. Only a
     job named CHAIN_NAME submits a successor; ``--chain`` run by hand, or
-    inside an interactive job, only syncs. A failed submission does not stop
-    the sync; either failing makes the exit status 1."""
+    inside an interactive job, only syncs. A link that finds a started link
+    with a lower job id neither submits nor syncs and records outcome
+    "duplicate" (exit 0). A link that finds another link pending submits
+    nothing and syncs: the pending link continues the chain. Any other
+    failed submission does not stop the sync; either failing makes the exit
+    status 1."""
     rc = 0
     job, name = os.environ.get("SLURM_JOB_ID"), os.environ.get("SLURM_JOB_NAME")
     if job and name == CHAIN_NAME:
         try:
             submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
+        except DuplicateLink as exc:
+            out(f"pm results-sync: duplicate link: {exc}")
+            return _record_duplicate(exc, out)
+        except ChainPending as exc:
+            out(f"pm results-sync: no successor from job {job}: {exc}; that job continues "
+                "the chain")
         except Exception as exc:          # noqa: BLE001 -- reported; the sync still runs
             out(f"pm results-sync: NO SUCCESSOR; the chain ends with job {job} unless a person "
                 f"starts it again (scripts/pm results-sync --start): "
@@ -1258,6 +1368,12 @@ def run_chain(out=print) -> int:
 # ---------------------------------------------------------------------------
 
 def _cmd_results_sync(args) -> int:
+    if args.status and (args.dry_run or args.no_push or args.snapshot):
+        print("pm results-sync: --status goes with no other option; it only reads the "
+              "records", file=sys.stderr)
+        return 2
+    if args.status:
+        return print_status()
     chain = args.start or args.chain
     if chain and args.no_push:
         print("pm results-sync: --no-push does not go with --start or --chain; the chain "
@@ -1291,5 +1407,8 @@ def register(subparsers) -> None:
                    f"{CHAIN_PARTITION}, {CHAIN_HOUR_UTC:02d}:00 UTC) from a code snapshot")
     g.add_argument("--chain", action="store_true",
                    help="what a job of the chain runs: submit the next night's job, then sync")
+    g.add_argument("--status", action="store_true",
+                   help="print the latest sync record and when a push last went through; "
+                   "exit 1 unless the latest sync is ok")
     p.add_argument("--snapshot", help="with --start: an existing code snapshot to run from")
     p.set_defaults(func=_cmd_results_sync)
