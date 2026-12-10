@@ -2246,21 +2246,45 @@ mode against its parent's, all four pairs; and a slow e2e after_find
 training. Jobs from the `scripts/snapshot_code.sh` snapshot
 `pm-build-B17r6-5e43e0b`, with PM_ROOT and CLS_RUNS on scratch: the fast
 suite (job 32519825), B17's slow tests (job 32519827), and the goldens
-and test_continue on an A100 node (job 32519837). They were queued when
-round 6 handed back; their logs are in
+and test_continue on an A100 node (job 32519837). B17's slow tests: 10
+passed. The fast suite was still running when round 6 handed back, and
+the goldens job is held until scratch takes new files again. Logs are in
 `/orcd/scratch/orcd/003/jackking/b17r5/logs/`.
 
 **B17 round 6: the recipe under the mask.** both10t125 at 10 arenas with
 `--meta_label_mode after_find`, 30 updates from a fresh start, seed 42,
 one run on an A100 (job 32519816, snapshot `pm-build-B17r6-5e43e0b`,
 list `b17r5/jobs/af10.txt`, records in
-`b17r5/runs/w6/af10_lr3e-4_both10t125/meta.jsonl`). It was queued when
-round 6 handed back. `b17r5/tools/compare.py
+`b17r5/runs/w6/af10_lr3e-4_both10t125/meta.jsonl`). `b17r5/tools/compare.py
 runs/w1/a10_lr3e-4_both10t125/meta.jsonl
 runs/w6/af10_lr3e-4_both10t125/meta.jsonl 30` gives, update by update
 and over u1-10, u11-20 and u21-30, rows set aside, the start's sigma,
 the end sigma (mean and largest), the outer loss, the first inner loss,
 inner steps and arenas found, against round 5's run.
+
+The run stopped after 3 updates (21 min, 380 s per update): writing its
+1M-step checkpoint's world.json failed with "Disk quota exceeded" on
+scratch, which had filled, and scratch still refused new files when
+round 6 handed back. Its 3 updates against round 5's first 3, from the
+same start (round 5 / after_find):
+
+| update | rows set aside | sigma end, mean | sigma end, max | inner steps per row | arenas found | outer loss | first inner loss |
+|---|---|---|---|---|---|---|---|
+| 1 | 3 / 0 | 1.649 / 1.161 | 2.000 / 1.359 | 98.5 / 32.3 | - / 0.525 | 1.89 / 5.61 | 5.97 / 3.37 |
+| 2 | 4 / 0 | 1.619 / 1.169 | 2.026 / 1.304 | 99.2 / 28.5 | - / 0.469 | 2.00 / 5.56 | 6.09 / 2.79 |
+| 3 | 3 / 1 | 1.609 / 1.326 | 2.015 / 1.881 | 98.9 / 26.4 | - / 0.440 | 2.02 / 5.13 | 6.47 / 3.12 |
+
+The start's sigma was 1.145 to 1.147 in both. Under the mask a row found
+the goal in about half its arenas, so it took about 29 inner steps in a
+lifetime instead of 99, and its W_hh grew less: the mean end sigma was
+1.16 to 1.33 against 1.61 to 1.65, and 1 row was set aside in 3 updates
+against 10. Three updates are too few to say the run is stable; they say
+the fresh start no longer loses rows on u1. The outer loss is not
+comparable across the two: it averages over all arenas at the adapted
+weights, and under the mask about half the arenas had no inner step. The
+first inner loss is not comparable either: under the mask it is the
+start's loss on the trial of the row's first find, a trial that reached
+the goal.
 
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
