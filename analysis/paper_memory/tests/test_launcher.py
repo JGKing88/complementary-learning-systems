@@ -6577,7 +6577,7 @@ def _git(repo, *args) -> str:
                            *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def _git_repo(tmp_path) -> tuple[Path, str]:
+def _commit_repo(tmp_path) -> tuple[Path, str]:
     """A commit with a module, an executable script and a symlink."""
     repo = tmp_path / "repo"
     (repo / "pkg").mkdir(parents=True)
@@ -6643,7 +6643,7 @@ def test_a_launch_at_a_commit_an_earlier_launch_snapshotted_reuses_its_snapshot(
     snapshots of commit 492461c (about 1,230 files each) and the pool hit its
     file quota. A second launch at one commit makes no snapshot: it names the
     first launch's, and marks it reused (its mtime is now)."""
-    repo, sha = _git_repo(tmp_path)
+    repo, sha = _commit_repo(tmp_path)
     made = _reuse_setup(monkeypatch, slurm, repo, sha)
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
@@ -6679,7 +6679,7 @@ def test_a_launch_at_a_commit_an_earlier_launch_snapshotted_reuses_its_snapshot(
 def test_a_snapshot_with_a_file_beyond_the_commit_is_not_reused(tmp_path, slurm, monkeypatch):
     """B7 round 21 item 1: only a snapshot whose files are git archive's is
     reused; otherwise the launch makes a fresh one and says why."""
-    repo, sha = _git_repo(tmp_path)
+    repo, sha = _commit_repo(tmp_path)
     made = _reuse_setup(monkeypatch, slurm, repo, sha)
     tp = _tranche(tmp_path, [_training()])
     assert launcher.plan(tp, out=_quiet) == 0
@@ -6769,7 +6769,7 @@ def test_a_snapshot_is_reusable_only_when_it_is_git_archives_copy(tmp_path, chan
     and the files are exactly git archive's (content, executable bit,
     symlink target), but GIT_COMMIT and the bytecode caches Python writes
     beside a module of the commit."""
-    repo, sha = _git_repo(tmp_path)
+    repo, sha = _commit_repo(tmp_path)
     snap = _archive(repo, sha, tmp_path / "code" / "snap")
     if change is not None:
         change(snap)
@@ -6782,7 +6782,7 @@ def test_the_newest_good_snapshot_of_the_commit_is_reused(tmp_path):
     of this commit count; the newest good one wins; a symlink (one moved
     away and linked back) is never reused; each newer one passed over is
     named."""
-    repo, sha = _git_repo(tmp_path)
+    repo, sha = _commit_repo(tmp_path)
     croot = launcher.code_root()
     good = _archive(repo, sha, croot / f"pm-T-x-{sha[:7]}-20261201-000000")
     older = _archive(repo, sha, croot / f"pm-T-x-{sha[:7]}-20261130-000000")
