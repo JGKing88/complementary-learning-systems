@@ -26,7 +26,7 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter  # noqa: E402
 
 from .data import FIXED_LAGS, K10PASS, SCHEDULES, TRAIN_N, Panel  # noqa: E402
-from .registry import ARM_STYLE, INK  # noqa: E402
+from .registry import AFTER_FIND, ARM_STYLE, FIRST_EPISODE, INK, LABEL_TEXT  # noqa: E402
 
 INK_2 = "#52514e"
 INK_MUTED = "#8a8985"
@@ -133,13 +133,21 @@ def draw_b(ax, p: Panel, legend: bool = True) -> list:
                     mew=0.7, zorder=4)
     handles = []
     seen = set()
+    modes = set()
     for row in p.rows.to_dict("records"):
         name = row["model"]
+        if row.get("labels") == LABEL_TEXT[AFTER_FIND]:
+            name += ", labels after find"
+        if row.get("labels"):
+            modes.add(row["labels"])
         if name in seen:
             continue
         seen.add(name)
         kw = _marker_kw({**row, "fill": "full"})
         handles.append(Line2D([], [], ls="none", label=name, **kw))
+    if modes == {LABEL_TEXT[FIRST_EPISODE]}:
+        handles.append(Line2D([], [], ls="none", label="in-weights: labels from the first "
+                              "episode"))
     handles += [Line2D([], [], ls="none", marker="o", ms=4, mfc=INK_2, mec=INK_2,
                        label="filled: view only"),
                 Line2D([], [], ls="none", marker="o", ms=4, mfc="white", mec=INK_2,

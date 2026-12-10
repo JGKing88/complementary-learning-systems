@@ -14,7 +14,8 @@ the S4 and S5 tables and figures (one-goal check, fading against
 overwriting, the second pretraining). Every figure and table has a JSON
 sidecar with the index's sha256, the run ids it used, the choices made by
 rule (and any override; the one-goal check's numbers are in the
-``ictx_arm`` choice) and its ``missing`` list. Supplement items the store
+``ictx_arm`` choice), the caption lines those choices need (also in
+``captions.md``) and its ``missing`` list. Supplement items the store
 cannot give yet are listed as missing too.
 
 A stale index (``results.StaleIndex``) stops the render, since the store is
@@ -131,6 +132,7 @@ def load_view(stale_fallback: Path | None) -> tuple[data.View, dict | None]:
 class Render:
     def __init__(self, out: Path, view: data.View, scratch: dict | None, choices: dict):
         self.out, self.view, self.scratch, self.choices = out, view, scratch, choices
+        self.captions = captions(view, choices)
         self.code = code_identity()
         self.all_missing: list[dict] = []
         self.all_runs: set[str] = set()
@@ -145,6 +147,7 @@ class Render:
                 "store_root": str(paths.root()), "scratch_view": self.scratch,
                 "code": self.code,
                 "choices": {k: c.as_dict() for k, c in self.choices.items()},
+                "captions": self.captions,
                 "files": names, "n_runs": len(set(run_ids)),
                 "run_ids": sorted(set(run_ids)), "missing": missing,
                 "unclassified_trainings": self.view.unclassified, **(extra or {})}
@@ -203,6 +206,13 @@ def choose(view: data.View, best_iw=None, schedule=None, meta=None, width=None,
             "ictx_arm": data.ictx_arm(view, w.value, ictx_arm)}
 
 
+def captions(view: data.View, choices: dict) -> list[str]:
+    """Caption lines for the figure notes: the choices that need one (the
+    in-context arm, the meta-learned test) and the in-weights agents' label
+    mode."""
+    return [c.caption for c in choices.values() if c.caption] + [data.labels_caption(view)]
+
+
 # Supplement items the store cannot give yet (plan §5), listed as missing.
 NOT_YET = [
     {"panel": "S5 trained region", "model": "every model and arm",
@@ -225,6 +235,9 @@ def render(out: Path | None = None, best_iw: str | None = None, schedule: int | 
     view, scratch = load_view(stale_fallback)
     choices = choose(view, best_iw, schedule, meta, width, ictx_arm)
     r = Render(out, view, scratch, choices)
+    (out / "captions.md").write_text(
+        "# Figure 6: caption notes\n\n" + "".join(f"- {c}\n" for c in r.captions))
+    r.files.append("captions.md")
     S = choices["default_schedule"].value
     other = 200 if S == 100 else 100
     r.figure_set(S, "fig6", "")
@@ -287,6 +300,7 @@ def render(out: Path | None = None, best_iw: str | None = None, schedule: int | 
     summary = {"out": str(out), "created": _now(), "index_sha256": view.index_sha256,
                "index_path": view.index_path, "scratch_view": scratch, "code": r.code,
                "choices": {k: c.as_dict() for k, c in choices.items()},
+               "captions": r.captions,
                "n_runs": len(r.all_runs), "missing": _dedupe(r.all_missing),
                "unclassified_trainings": view.unclassified, "files": sorted(set(r.files))}
     (out / "render.json").write_text(json.dumps(summary, indent=1, default=str) + "\n")
@@ -310,15 +324,17 @@ def print_summary(s: dict) -> None:
         print(f"  scratch view: {s['scratch_view']['dir']} (the real index was stale)")
     for k, c in s["choices"].items():
         how = "override" if c["overridden"] else "rule"
-        pending = ("; PENDING the user's decision"
-                   if str(c.get("status", "")).startswith("pending") else "")
-        print(f"  {k}: {c['value']} ({how}; the rule gives {c['computed']}{pending})")
+        status = c.get("status", "settled")
+        note = "" if status == "settled" else f"; {status.split(' (')[0]}"
+        print(f"  {k}: {c['value']} ({how}; the rule gives {c['computed']}{note})")
     checks = (s["choices"].get("ictx_arm", {}).get("details", {}).get("checks") or {})
     for name, c in checks.items():
         sr = "-" if c["success_n1"] is None else f"{c['success_n1']:.3f}"
         pr = "-" if c["path_ratio"] is None else f"{c['path_ratio']:.3f}"
         print(f"  one-goal check, {name}: success at N = 1 {sr}, path ratio {pr}, "
               f"{c['runs']} runs, pass {c['pass']}")
+    for line in s.get("captions", []):
+        print(f"  caption: {line}")
     print(f"  missing ({len(s['missing'])}):")
     for m in s["missing"]:
         print(f"    [{m['panel']}] {m['model']}: {m['what']}: {m['detail']}")

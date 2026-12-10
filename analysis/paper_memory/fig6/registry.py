@@ -73,6 +73,20 @@ CLONING_METHODS = ("naive", "ewc", "si", "xdg", "xdgsi", "er", "derpp", "clear",
 PPO_METHODS = ("ppo-naive", "ppo-ewc")
 IW_METHODS = CLONING_METHODS + PPO_METHODS
 
+# Oracle-label mode of an in-weights test (runbook §0.4 decision 3, as
+# changed on 12-10): the agents get oracle labels only after their own first
+# find. The current runs carry no label token and got labels from the first
+# episode. B25 (pm-B25-labels) reruns panel B's cloning sets in the
+# after-find mode under ids not fixed yet. This mapping, from the label token
+# in a test's model part (one or more "-" separated segments, anywhere after
+# "iw-" or "meta-") to the mode, is the one place those ids enter: add their
+# token (say "af": AFTER_FIND) and they draw as their own entries, keyed
+# apart from the current runs. "" is a model part with no token.
+FIRST_EPISODE, AFTER_FIND = "", "after_find"
+LABEL_MODES = {"": FIRST_EPISODE}
+LABEL_TEXT = {FIRST_EPISODE: "labels from the first episode",
+              AFTER_FIND: "labels after its own first find"}
+
 # Arms in ladder order; ``grid`` is the wave 2 grid-code arm, not yet in the
 # contract.
 ARMS = ("noxi", "xi", "grid", "xi-aided", "grid-aided")
@@ -117,12 +131,27 @@ class Entry:
     arm: str
     pretraining: str = ""   # pre or ahc (iw, meta)
     width: int | None = None  # the in-context agent's GRU width
+    labels: str = FIRST_EPISODE  # oracle-label mode (iw, meta); the current runs' mode is ""
 
     @property
     def key(self) -> str:
-        parts = [self.family, self.variant, self.pretraining,
+        # The first-episode mode adds nothing, so the current runs keep their keys.
+        parts = [self.family, self.variant, self.pretraining, self.labels,
                  f"gru{self.width}" if self.width else "", self.arm]
         return ":".join(p for p in parts if p)
+
+    @property
+    def cloning(self) -> bool:
+        """An in-weights agent trained by behaviour cloning on oracle labels."""
+        return self.family == "iw" and self.variant in CLONING_METHODS
+
+    @property
+    def labels_text(self) -> str:
+        """The oracle-label mode in words: every cloning in-weights agent, and
+        any test in the after-find mode; "" for the rest."""
+        if self.cloning or self.labels != FIRST_EPISODE:
+            return LABEL_TEXT.get(self.labels, self.labels)
+        return ""
 
     @property
     def method(self) -> str | None:
@@ -179,7 +208,8 @@ class Entry:
     def label(self) -> str:
         if self.family == "agenthash" or self.arm in ("xi-aided", "grid-aided"):
             return self.model_label
-        return f"{self.model_label}, {ARM_LABEL.get(self.arm, self.arm)}"
+        out = f"{self.model_label}, {ARM_LABEL.get(self.arm, self.arm)}"
+        return f"{out}, {self.labels_text}" if self.labels_text else out
 
 
 # A rerun suffix (``gru512r2``) maps to the same entry as ``gru512``;
@@ -188,6 +218,20 @@ _ICTX = re.compile(rf"^ictx-gru(?P<w>[0-9]+)(?:r[0-9]+)?"
                    rf"(?P<rest>-pilot|-ppo|-ppo-(?:{store.PPO_TUNING_CONFIG})|-dpre)?$")
 _IW = re.compile(r"^iw-(?P<method>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<pt>pre|ahc)$")
 _META = re.compile(r"^meta-(?P<method>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<pt>pre)$")
+
+
+def label_mode(model: str) -> tuple[str, str]:
+    """(the model part without its label token, the label mode), by
+    ``LABEL_MODES``. Only the segments after the family ("iw-", "meta-")
+    are searched, longest token first."""
+    head, _, rest = model.partition("-")
+    segs = rest.split("-")
+    for token in sorted((t for t in LABEL_MODES if t), key=lambda t: -len(t.split("-"))):
+        t = token.split("-")
+        for i in range(len(segs) - len(t) + 1):
+            if segs[i:i + len(t)] == t:
+                return "-".join([head] + segs[:i] + segs[i + len(t):]), LABEL_MODES[token]
+    return model, LABEL_MODES[""]
 
 
 def classify(training_id: str) -> Entry | None:
@@ -201,12 +245,14 @@ def classify(training_id: str) -> Entry | None:
     model, arm = rid.model, rid.arm
     if model == "agenthash":
         return Entry("agenthash", "", arm)
-    m = _IW.match(model)
-    if m:
-        return Entry("iw", m["method"], arm, m["pt"])
-    m = _META.match(model)
-    if m:
-        return Entry("meta", m["method"], arm, m["pt"])
+    if model.startswith(("iw-", "meta-")):
+        bare, labels = label_mode(model)
+        m = _IW.match(bare)
+        if m:
+            return Entry("iw", m["method"], arm, m["pt"], labels=labels)
+        m = _META.match(bare)
+        if m:
+            return Entry("meta", m["method"], arm, m["pt"], labels=labels)
     m = _ICTX.match(model)
     if m:
         rest = m["rest"] or ""
