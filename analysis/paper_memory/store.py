@@ -1555,7 +1555,10 @@ def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     the config's ``method`` (the adapter's ``config_keys``) are that token,
     and so is ``learner_config.method_token`` when the config holds one;
     the config's ``learner`` is ``ppo`` exactly when the token starts with
-    ``ppo-``. A tuning id's ``--gNN`` is the config's ``grid_point`` (and
+    ``ppo-``. A token that ends in a label-mode token (B25: ``er-af``,
+    ``er-sil``; ``contract.LABEL_MODE_TOKENS``) records that mode as
+    ``learner_config.label_mode``, and any other token records none (the
+    oracle default). A tuning id's ``--gNN`` is the config's ``grid_point`` (and
     ``learner_config.grid_point``), the configuration's 0-based index in
     its grid file. A final id names its configuration by ``--grid-config``,
     so its grid point is not checked against the id. A parent the id does
@@ -1585,6 +1588,13 @@ def _iw_method_problems(rid: RunId, cfg: Mapping, m: Mapping) -> list[str]:
     if (learner == "ppo") != token.startswith("ppo-"):
         out.append(f"config learner {learner!r}, but the run id's method {token!r} is "
                    + ("a PPO learner's" if token.startswith("ppo-") else "a cloning method's"))
+    # B25: a label-mode token at the end of the method (er-af, er-sil) is the
+    # learner_config's label_mode; no such token, no label_mode (oracle).
+    _, mode = contract.split_label_mode(token)
+    have = lc.get("label_mode", "oracle")
+    if have != mode:
+        out.append(f"config learner_config.label_mode {have!r}, but the run id's method "
+                   f"{token!r} names label mode {mode!r}")
     if rid.grid is not None:
         # The adapter's grid points are two digits; any other token matches
         # no index.
@@ -5326,11 +5336,14 @@ class Field:
     E block-end episodes, T updates, 2 a cell's (x, y). ``fill`` is the value
     an entry holds before its arena has arrived (block-end: arena j > block
     k; per-update: arena j > the update's block); None for arrays with no
-    such entries."""
+    such entries. An ``optional`` array is in a record only when the run's
+    config asks for it (``record_dims``' ``optional``), so every record
+    written before it existed keeps its schema."""
     name: str
     dtype: str
     dims: tuple[str, ...]
     fill: Any = None
+    optional: bool = False
 
 
 NAN = float("nan")
@@ -5355,19 +5368,33 @@ PER_UPDATE_FIELDS: tuple[Field, ...] = (
     Field("eval_path_len", "float32", ("T", "K"), NAN),
     Field("eval_optimal_len", "float32", ("T", "K"), NAN),
     Field("eval_start_cell", "int32", ("T", "K", "2"), -1),
+    # B25: the labelled steps the learning update after store-allowed episode
+    # t trained on from that episode (0 when it took no update). Only an
+    # in-weights run whose learner_config records a label_mode (after_find,
+    # self_imitation) writes it; under the default oracle rule every move is
+    # labelled, so the count would be store_steps and the array is absent.
+    Field("store_labelled", "int32", ("T",), optional=True),
 )
 
 RECORDS: dict[str, tuple[Field, ...]] = {BLOCKEND: BLOCKEND_FIELDS,
                                          PER_UPDATE: PER_UPDATE_FIELDS}
 
 
-def empty_record(name: str, K: int, E: int | None = None, T: int | None = None
-                 ) -> dict[str, np.ndarray]:
+def _record_fields(name: str, optional=()) -> tuple[Field, ...]:
+    """A record's fields: every required one, and the optional ones
+    ``optional`` names (names of another record's fields are ignored, so one
+    list serves both records)."""
+    return tuple(f for f in RECORDS[name] if not f.optional or f.name in set(optional))
+
+
+def empty_record(name: str, K: int, E: int | None = None, T: int | None = None,
+                 optional=()) -> dict[str, np.ndarray]:
     """Arrays of the right dtypes and shapes, every entry at its fill value
-    (or 0), for a writer to fill in."""
+    (or 0), for a writer to fill in. ``optional`` names the optional arrays
+    to include (B25's store_labelled)."""
     dims = {"K": K, "E": E, "T": T, "2": 2}
     out = {}
-    for f in RECORDS[name]:
+    for f in _record_fields(name, optional):
         shape = tuple(dims[d] for d in f.dims)
         out[f.name] = np.full(shape, 0 if f.fill is None else f.fill, dtype=f.dtype)
     return out
@@ -5383,7 +5410,7 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
                     E: int | None = None, T: int | None = None,
                     store_cap: int | None = None, eval_cap: int | None = None,
                     schedule: int | None = None, per_update_eval: bool = True,
-                    block_sizes: list[int] | None = None) -> list[str]:
+                    block_sizes: list[int] | None = None, optional=()) -> list[str]:
     """Everything wrong with a record against its schema; [] if nothing.
 
     Checks names, dtypes and shapes, then that entries before an arena's
@@ -5392,9 +5419,13 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
     for per_update that blocks run 0..K-1 in order, ``schedule`` updates each
     or ``block_sizes[k]`` in block k. A schedule with no per-update
     evaluation (``per_update_eval`` False: k10pass, one row per trial) holds
-    every eval entry at its fill value.
+    every eval entry at its fill value. ``optional`` names the optional
+    arrays the record must hold (``record_dims`` reads them from the run's
+    config); any other optional array is unexpected. store_labelled (B25)
+    lies in [0, store_steps]: an update trains on at most the episode's
+    moves.
     """
-    fields = RECORDS[name]
+    fields = _record_fields(name, optional)
     problems = []
     want = {f.name for f in fields}
     got = set(arrays)
@@ -5448,6 +5479,10 @@ def record_problems(name: str, arrays: Mapping[str, np.ndarray], *, K: int,
             problems.append(f"{name}: store_steps outside [0, {store_cap}]")
         if (arrays["store_start_cell"] < 0).any():
             problems.append(f"{name}: store_start_cell has negative cells")
+        if "store_labelled" in arrays:
+            n = arrays["store_labelled"]
+            if (n < 0).any() or (n > s).any():
+                problems.append(f"{name}: store_labelled outside [0, store_steps]")
     for f in fields:
         a = np.asarray(arrays[f.name])
         if f.fill is None:
@@ -5471,7 +5506,9 @@ def record_dims(m: Mapping) -> dict:
 
     The k10pass schedule (B14, ``protocol.run_k10pass``) has one per_update
     row per trial, ``trials_per_new_arena + k`` in block k, and no
-    per-update evaluation."""
+    per-update evaluation. ``optional`` names the optional arrays the run's
+    records hold: per_update's store_labelled when the config's
+    learner_config records a label_mode (B25)."""
     ev = contract.load()["evaluation"]["protocol"]
     cfg = m.get("config") or {}
     sch = m.get("schedule")
@@ -5479,6 +5516,10 @@ def record_dims(m: Mapping) -> dict:
     n_new = cfg.get("trials_per_new_arena")
     sizes = ([int(n_new) + k for k in range(K)]
              if sch == "k10pass" and isinstance(n_new, int) and isinstance(K, int) else None)
+    # B25: a run whose learner records a label mode (in-weights cloning,
+    # after_find or self_imitation) writes per_update's store_labelled.
+    lc = cfg.get("learner_config")
+    labelled = isinstance(lc, Mapping) and "label_mode" in lc
     return {"K": K,
             "E": cfg.get("blockend_episodes", ev["blockend_episodes"]),
             "T": (K * sch if isinstance(sch, int) and K else
@@ -5487,7 +5528,8 @@ def record_dims(m: Mapping) -> dict:
             "eval_cap": cfg.get("eval_cap", ev["eval_cap"]),
             "schedule": sch if isinstance(sch, int) else None,
             "per_update_eval": sch != "k10pass",
-            "block_sizes": sizes}
+            "block_sizes": sizes,
+            "optional": ("store_labelled",) if labelled else ()}
 
 
 def write_record(run: str | os.PathLike, name: str, arrays: Mapping[str, np.ndarray]) -> Path:
