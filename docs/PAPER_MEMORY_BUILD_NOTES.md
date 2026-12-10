@@ -5540,10 +5540,79 @@ second thread's write landed; with the old allowance the write through the
 16 (5662199), and the fast suite on the rebased head (snapshot of d637904,
 job 31685051) gave 1,448 passed, 0 failed, 3 skipped and 1 xfailed.
 
-**Proposed §0.4 rows.** Each row is how the code stands on
-`pm-B8-watchdog-r6b` (on B7 round 18, 5b141d7); the coordinator decides.
-Rows 10, 12 and 13 change in round 6, and row 14 is new. Part B changes
-rows 13 and 14 again.
+**Round 7** (branch `pm-B8-r7`, from worktree-pm-wave1 at 1b52658). The
+watchdog's chain died on 2026-12-10. At 08:14 UTC the pool
+(/orcd/pool/003/jackking) reached its per-user file limit (df -i: 1,100,091
+files used against about 1.1M). Every write that needed a new file failed
+with EDQUOT until 14:28, when the count fell just under the limit. The
+passes failed writing the temporary files of `.watchdog_state.json` and
+status.json. The successor, job 32512245, was submitted but FAILED at once
+because Slurm could not open its log on the pool, so no chain was left.
+Only the events.log line a failing pass wrote before the quota fully bit
+reached a person. The coordinator restarted the chain as job 32518091 from
+492461c.
+1. A pass whose writes the file system refuses for room (EDQUOT or ENOSPC,
+   `NO_ROOM_ERRNOS`, found in the exception or the ones it came from by
+   `no_room`) sends an `alert` that needs no new file (`alert`). It writes
+   one line to stderr, the job's log, which Slurm opened when the job
+   started. It also appends one line to status/events.log when that file
+   exists (`append_existing` opens without O_CREAT). The alert names the
+   errno, the file refused, the pool's limit (POOL_FILE_LIMIT, 1,100,000
+   files) and the count df -i reads now. `run_pass` gathers the refusals,
+   whether they were raised out of the pass or caught on one job
+   (`guarded`), and alerts once per pass. A stalled link is not cancelled
+   while its cancel record cannot be saved first. A job that saw such a
+   pass, or whose last reading left under 10,000 files, gives its
+   successor a log under SCRATCH_LOGS
+   (`/orcd/scratch/orcd/003/jackking/cls_runs/logs`, made if missing;
+   `successor_log_dir`). A job that cannot submit its successor alerts too.
+   Since the predecessor removes its lock file as it ends, a successor
+   that starts on a full pool cannot create the lock. It alerts once, tries
+   every 30 s until its own successor is due, then submits that successor
+   (log on scratch), alerts that it gave up and exits with no pass
+   (`LockNoRoom`). When the pool frees during the wait it takes the lock
+   and runs as usual. `pm status` prints the alerts in events.log written
+   after its status.json, since a pass that cannot write status.json
+   still writes those.
+2. Each pass reads the used file count of the store's file system, the
+   IUsed of df -i (`pool_files_used`: statvfs's file count less its free
+   files; on 12-10 at 09:40 it read 967,166, and df -i 968,523 a moment
+   before), into status.json as `pool_files`. It sends an `alert` once when
+   the headroom under POOL_FILE_LIMIT falls below 50,000 and once more
+   below 10,000 (`POOL_HEADROOM_ALERTS`). A floor the headroom is back over
+   alerts again the next time it is crossed. `pm status` prints the count
+   and marks it LOW under 50,000. An `alert` is a report for a person like
+   `person`: it goes into `needs_person` and `recent_person_reports`.
+3. The never_started docstrings name `trainer_start` (B7 round 19 item 8),
+   and a test shows a torn `link_start` with a `trainer_start` judged as a
+   started link. The comment in `resubmit_link` that said a failed sacct
+   leaves `own_cancel` out of the submitted event (stale since B7 round 19
+   item 1) now says the state file is the one record of the watchdog's own
+   cancel.
+4. B20's results copy. results_sync is not on worktree-pm-wave1 yet, so
+   the hook is `results_sync_status()`, which returns
+   `results_sync.latest_status()` or None while the module is missing (any
+   other import error is raised). `results_sync_problem` reads only
+   SyncStatus's documented fields: a copy is not in order when `ok` is
+   False or the last push went through more than RESULTS_SYNC_MAX_AGE_S
+   (30 h) ago. It uses round 4's `reason` when SyncStatus has one. Each
+   problem is an `alert` once per latest record, and once a day while the
+   copy is that old or has never pushed. The tests stub the module and
+   the status. B20 round 4's work in progress (85bbec7, not pushed) also
+   adds a `_results_sync` to watchdog.py, which calls a new
+   `results_sync.alert()`. The two edits sit at the same places, so a
+   merge conflicts instead of running both.
+test_watchdog.py has 157 tests. Each runs with a pool that has room and
+no results module unless it says otherwise (the autouse
+`_pool_with_room`), so the real pool's count cannot alert in a test. The
+`full_pool` fixture fills a test's pool with an audit hook. From
+`fill()` on, a new file or directory under PM_ROOT or CLS_RUNS fails
+with EDQUOT, and a write to one that exists goes through, as on the
+real pool.
+
+**Proposed §0.4 rows.** Each row is how the code stands on `pm-B8-r7` (on
+worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
+10 and 13 and adds rows 15 to 17.
 
 1. **The GPU rule.** GPU use under 10% for 15 minutes shows as `gpu_low` in
    status.json and cancels nothing. It cancels a training only when 4 or
@@ -5652,7 +5721,10 @@ rows 13 and 14 again.
     rest of the file as the holder wrote it, and `pm status` prints it; a
     holder that is alive writes the file again at its next pass. A link the
     watchdog resubmits gets the exclude list's nodes with scontrol in the
-    same pass (submit_link takes no exclude list).
+    same pass (submit_link takes no exclude list). A successor that cannot
+    create the lock because the file system has no room (round 7) waits for
+    room until its own successor is due, then submits that successor with
+    its log on scratch and exits (row 15).
 11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
     `--widen-pi-evelina9`, off by default; a job started with it hands it to
     its successors.
@@ -5692,26 +5764,28 @@ rows 13 and 14 again.
     time limit with no stop record: a scancel without pm stop) is reported
     once and left, whatever Slurm's end state, unless the watchdog sent that
     scancel itself for a stall; then it resubmits as before. A chain whose
-    last link never started (`launcher.last_link_unstarted`, B7 round 18:
-    no `link_start` or `link_end` of the last submitted job, whatever else
-    follows its submit, such as a `finish_requested`, a `stop_lifted` or pm
-    stop's `scancel`), where the job is no longer live and the watchdog did
-    not cancel it, is reported once and left: pm launch and submit_link
-    refuse it without `--resume` (B7 round 17). Such a job that a node
-    failure ended before its start was resubmitted until round 4. Until
-    part B the watchdog needed the submit to be the chain's last event, so
-    a later event made it decide resubmit, which submit_link refused at
-    every pass: a person heard after 3 refusals, as "the resubmission failed
-    3 times", and the watchdog kept trying. When the watchdog cancelled
-    such a link itself for a stall (it hung before its `link_start`), its
-    resubmit passes the job as submit_link's `own_cancel` (B7 round 18),
-    and the launcher lets that end through; until part B submit_link
-    refused it at every pass, and a person heard after 3. The watchdog
-    knows its own cancels from its state file only, never from sacct (a
-    person's scancel reads the same) or from the `submitted` event's
-    `own_cancel`, which round 18 leaves out when sacct fails. Both reports
-    name the command that continues the run, `pm launch TRANCHE --resume
-    RUN` with the run's tranche (`launcher.resume_cmd`).
+    last link never started (`launcher.last_link_unstarted`, B7 round 18: no
+    `link_start`, `trainer_start` or `link_end` of the last submitted job,
+    whatever else follows its submit, such as a `finish_requested`, a
+    `stop_lifted` or pm stop's `scancel`; a `trainer_start` alone counts as
+    a start since B7 round 19, so a link whose `link_start` line was torn is
+    judged as a started link), where the job is no longer live and the
+    watchdog did not cancel it, is reported once and left: pm launch and
+    submit_link refuse it without `--resume` (B7 round 17). Such a job that
+    a node failure ended before its start was resubmitted until round 4.
+    Until part B the watchdog needed the submit to be the chain's last
+    event, so a later event made it decide resubmit, which submit_link
+    refused at every pass: a person heard after 3 refusals, as "the
+    resubmission failed 3 times", and the watchdog kept trying. When the
+    watchdog cancelled such a link itself for a stall (it hung before its
+    `link_start`), its resubmit passes the job as submit_link's `own_cancel`
+    (B7 round 18), and the launcher lets that end through; until part B
+    submit_link refused it at every pass, and a person heard after 3. The
+    watchdog knows its own cancels from its state file only, never from
+    sacct (a person's scancel reads the same) or from the `submitted`
+    event's `own_cancel`, which only echoes what an earlier submit was
+    passed. Both reports name the command that continues the run, `pm launch
+    TRANCHE --resume RUN` with the run's tranche (`launcher.resume_cmd`).
 14. **A person's finish (B7 round 17).** `pm finish` writes a
     `finish_requested` chain event and a request in the run, and no stop.
     The watchdog reads neither an end nor a stop in it: the run's links are
@@ -5725,6 +5799,38 @@ rows 13 and 14 again.
     with the wrong cause (the review's f1). A training that ended through
     the finish (outcome `training_done` with the finish, the manifest
     complete) needs nothing.
+15. **A full file system (round 7).** A pass whose writes the file system
+    refuses for room (EDQUOT, the pool's file or byte quota, or ENOSPC)
+    sends an `alert` for a person. It goes to stderr (the job's log) and to
+    events.log when that file exists, and it creates no file. It names the
+    errno, the file refused, the pool's limit of 1,100,000 files and the
+    count df -i reads. status.json and the state stay as the last pass that
+    could write them left them. No Slurm action whose record cannot be
+    saved first is taken (a stalled link waits). The watchdog's successor
+    logs under `/orcd/scratch/orcd/003/jackking/cls_runs/logs` when a pass
+    of the job before it hit such a refusal, or when the job's last reading
+    left under 10,000 files. A job that finds no room for its lock alerts,
+    waits for room until its successor is due, then submits it (log on
+    scratch) and exits with no pass. A successor that cannot be submitted
+    is an alert. `pm status` lists the alerts written after its
+    status.json. Before round 7 a full pool ended the chain: the 12-10
+    successor (32512245) FAILED because Slurm could not open its log on
+    the pool.
+16. **The pool's file count (round 7).** Each pass reads the used file
+    count of the store's file system (df -i's IUsed) into status.json
+    (`pool_files`) and sends an `alert` once when the headroom under
+    1,100,000 files falls below 50,000, and once more below 10,000; a
+    floor the headroom is back over alerts again when crossed. `pm status`
+    prints the count. The limit is the pool's per-user quota as it stood on
+    12-10 (`POOL_FILE_LIMIT`); df -i reports the export's inodes, not the
+    quota, so the limit is a constant to change if the quota changes.
+17. **The results copy (round 7).** When results_sync is on the tree,
+    each pass reads `results_sync.latest_status()` and sends an `alert`
+    when the copy is not in order (`ok` False: the latest sync failed, was
+    refused or did not push, or none has run) or its last push went
+    through more than 30 h ago. Each record's problem is reported once, and
+    an old or never-pushed copy once a day. While the module is missing the
+    watchdog checks nothing.
 
 ## Where code runs
 
