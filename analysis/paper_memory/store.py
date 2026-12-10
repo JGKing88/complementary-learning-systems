@@ -425,6 +425,9 @@ ADDED_CONFIG_FIELDS: dict[str, Any] = {
     "meta_whh_end_coef": 0.0,
     "meta_whh_start_coef": 0.0,
     "meta_whh_sigma_max": 0.0,
+    # B17 round 6: the inner loop's labels (hopfield_nav/config.py); "oracle"
+    # is every new-arena trial's, as before.
+    "meta_label_mode": "oracle",
 }
 
 

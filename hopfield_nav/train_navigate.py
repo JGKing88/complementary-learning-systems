@@ -2712,6 +2712,14 @@ def _add_b17_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--meta_whh_sigma_max", type=float, default=None, metavar="S",
                    help="The threshold of both recurrent-weight penalties "
                         "(default 0: the penalty is C * sigma^2).")
+    g.add_argument("--meta_label_mode", choices=("oracle", "after_find"), default=None,
+                   help="With --meta_inner_config: the labels the inner loop steps "
+                        "on. oracle (the default): the goal teacher's on every "
+                        "new-arena trial. after_find (plan section 7 decision 3, "
+                        "12-10): the oracle's labels only from the row's own first "
+                        "arrival at the goal in each arena "
+                        "(analysis/paper_memory/label_modes.py). The outer loss "
+                        "reads the oracle's labels either way.")
 
 
 def _add_b16_args(p: argparse.ArgumentParser) -> None:
@@ -2760,11 +2768,12 @@ CFG_FIELDS.update({
     "meta_whh_end_coef": ("meta_whh_end_coef",),
     "meta_whh_start_coef": ("meta_whh_start_coef",),
     "meta_whh_sigma_max": ("meta_whh_sigma_max",),
+    "meta_label_mode": ("meta_label_mode",),
 })
 # The settings only a meta-training reads: a fork that drops the
 # meta-training drops these too, unless given (round 6, the review's N2).
 META_ONLY_FIELDS = ("meta_per_weight_lr", "meta_whh_end_coef", "meta_whh_start_coef",
-                    "meta_whh_sigma_max")
+                    "meta_whh_sigma_max", "meta_label_mode")
 
 
 def _add_b13_args(p: argparse.ArgumentParser) -> None:
@@ -3203,6 +3212,8 @@ def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=(),
         for k in ("meta_whh_end_coef", "meta_whh_start_coef", "meta_whh_sigma_max"):
             if float(getattr(cfg, k, 0.0) or 0.0) != 0.0:
                 fail(f"--{k} needs --meta_inner_config")
+        if (getattr(cfg, "meta_label_mode", "oracle") or "oracle") != "oracle":
+            fail("--meta_label_mode needs --meta_inner_config")
         return
     from analysis.paper_memory.meta import check as meta_check
     meta_check(cfg, stages, fail, typed=typed, forking=forking)
