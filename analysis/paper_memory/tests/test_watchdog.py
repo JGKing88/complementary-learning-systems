@@ -209,10 +209,11 @@ def _pool_with_room(monkeypatch, tmp_path):
     """Every pass reads the store's file system (statvfs) and B20's results
     copy. A test sees a pool with all its files free and no results_sync
     module unless it says otherwise, so the real pool's count never alerts
-    in a test, and the successor's scratch log directory lies in tmp_path."""
+    in a test, and the successor's other log directories lie in tmp_path."""
     monkeypatch.setattr(watchdog, "pool_files_used", lambda path: 0)
     monkeypatch.setattr(watchdog, "results_sync_status", lambda: None)
     monkeypatch.setattr(watchdog, "SCRATCH_LOGS", tmp_path / "scratch" / "logs")
+    monkeypatch.setattr(watchdog, "HOME_LOGS", tmp_path / "home" / "logs")
 
 
 _FULL: dict = {"roots": None, "added": False}
@@ -244,16 +245,17 @@ def _full_hook(event: str, args: tuple) -> None:
 @pytest.fixture
 def full_pool():
     """``fill()`` puts the pool at its file quota, as on 2026-12-10: from
-    then on a new file or directory under PM_ROOT or CLS_RUNS fails with
-    EDQUOT, and a write to one that exists goes through. ``fill(False)``
-    frees it; the fixture frees it at teardown, whatever the test did."""
+    then on a new file or directory under PM_ROOT or CLS_RUNS, and under
+    each directory in ``also``, fails with EDQUOT, and a write to one that
+    exists goes through. ``fill(False)`` frees them; the fixture frees them
+    at teardown, whatever the test did."""
     if not _FULL["added"]:
         sys.addaudithook(_full_hook)
         _FULL["added"] = True
 
-    def fill(on: bool = True) -> None:
-        _FULL["roots"] = ([os.path.realpath(paths.root()),
-                           os.path.realpath(cls_paths.RUNS_ROOT)] if on else None)
+    def fill(on: bool = True, also=()) -> None:
+        _FULL["roots"] = ([os.path.realpath(r) for r in
+                           (paths.root(), cls_paths.RUNS_ROOT, *also)] if on else None)
 
     try:
         yield fill
@@ -3497,6 +3499,7 @@ def test_a_dry_run_submit_makes_no_snapshot(tmp_path, wslurm, monkeypatch, capsy
 # ---------------------------------------------------------------------------
 
 _SCRATCH_LOGS = watchdog.SCRATCH_LOGS          # read at import, before the fixture
+_HOME_LOGS = watchdog.HOME_LOGS
 
 
 def _store_files() -> set[str]:
@@ -3609,17 +3612,37 @@ def test_after_a_pass_on_a_full_pool_the_successor_logs_on_scratch(tmp_path, wsl
     assert len(_events("alert")) == 1
 
 
-def test_the_successor_logs_on_scratch_after_a_refused_write_or_under_10k_files():
-    """successor_log_dir: SCRATCH_LOGS after a write refused for room, or
-    with the last reading under the lowest alert floor; else CLS_RUNS's
-    logs. SCRATCH_LOGS is on the scratch file system, not the pool."""
-    s = watchdog.SCRATCH_LOGS
+def test_the_successor_logs_off_the_pool_after_a_refused_write_or_under_10k_files(
+        tmp_path, wslurm, full_pool, capsys):
+    """successor_log_dir: CLS_RUNS's logs (None) unless a write was refused
+    for room or the last reading is under the lowest alert floor; then
+    SCRATCH_LOGS, or HOME_LOGS when scratch takes no new file (scratch was
+    full too on 2026-12-10), each probed with a file it makes and removes.
+    With neither, an alert and None. SCRATCH_LOGS is on scratch and
+    HOME_LOGS in home, neither on the pool."""
+    s, h = watchdog.SCRATCH_LOGS, watchdog.HOME_LOGS
     assert watchdog.successor_log_dir(False, None) is None
-    assert watchdog.successor_log_dir(False, 10_000) is None
-    assert watchdog.successor_log_dir(False, 9_999) == s
+    assert watchdog.successor_log_dir(False, 10_000) is None and not s.exists()
+    assert watchdog.successor_log_dir(False, 9_999) == s and os.listdir(s) == []
     assert watchdog.successor_log_dir(True, 500_000) == s
+    other = tmp_path / "other" / "logs"            # submit_watchdog makes a log_dir it is given
+    job = watchdog.submit_watchdog(code_dir=launcher.REPO_ROOT, log_dir=other, out=_quiet)
+    assert other.is_dir() and f"--output={other / 'pm_%j.out'}" in wslurm.sbatches()[-1][0]
+    wslurm.finish(job)
+    _events_exist()
+    full_pool(also=[s.parent])
+    assert watchdog.successor_log_dir(True, None) == h and os.listdir(h) == []
+    full_pool(also=[s.parent, h.parent])
+    capsys.readouterr()
+    assert watchdog.successor_log_dir(True, None) is None
+    (al,) = _events("alert")
+    assert al["reason"] == (f"no file system has room for the watchdog successor's log: "
+                            f"neither {s} nor {h} takes a new file")
+    assert "pm watchdog ALERT: no file system has room" in capsys.readouterr().err
     assert str(_SCRATCH_LOGS).startswith("/orcd/scratch/")
-    assert not str(_SCRATCH_LOGS).startswith(str(cls_paths.DEFAULT_RUNS_ROOT))
+    assert str(_HOME_LOGS).startswith(str(Path.home()))
+    for d in (_SCRATCH_LOGS, _HOME_LOGS):
+        assert not str(d).startswith(str(cls_paths.DEFAULT_RUNS_ROOT))
 
 
 def test_a_job_with_no_room_for_its_lock_waits_then_hands_on(tmp_path, wslurm, monkeypatch,
@@ -3654,7 +3677,7 @@ def test_a_job_with_no_room_for_its_lock_waits_then_hands_on(tmp_path, wslurm, m
     first, gave_up = _events("alert")
     assert "could not take its lock: cannot create" in first["reason"]
     assert "EDQUOT" in first["reason"] and "gave up on its lock" in gave_up["reason"]
-    assert f"its successor, job {job}, logs under {watchdog.SCRATCH_LOGS}" in gave_up["action"]
+    assert f"its successor, job {job}, logs in {watchdog.SCRATCH_LOGS} and" in gave_up["action"]
     assert not watchdog.status_path(watchdog.LOCK).exists()
     assert not watchdog.status_path(watchdog.STATUS_JSON).exists()        # no pass ran
     assert capsys.readouterr().err.count("pm watchdog ALERT") == 2

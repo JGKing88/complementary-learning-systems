@@ -5563,13 +5563,19 @@ reached a person. The coordinator restarted the chain as job 32518091 from
    (`guarded`), and alerts once per pass. A stalled link is not cancelled
    while its cancel record cannot be saved first. A job that saw such a
    pass, or whose last reading left under 10,000 files, gives its
-   successor a log under SCRATCH_LOGS
-   (`/orcd/scratch/orcd/003/jackking/cls_runs/logs`, made if missing;
-   `successor_log_dir`). A job that cannot submit its successor alerts too.
+   successor a log in the first of SCRATCH_LOGS
+   (`/orcd/scratch/orcd/003/jackking/cls_runs/logs`) and HOME_LOGS
+   (`~/pm_watchdog_logs`) that takes a new file now (`successor_log_dir`;
+   `has_room` makes the directory if missing, then a probe file it
+   removes). Scratch has its own quota, and it was full too on 12-10 at
+   14:56 UTC, while this round was built: a new file there failed with
+   EDQUOT. With neither directory taking a file, an alert, and the log
+   stays in CLS_RUNS's logs. A job that cannot submit its successor
+   alerts too.
    Since the predecessor removes its lock file as it ends, a successor
    that starts on a full pool cannot create the lock. It alerts once, tries
    every 30 s until its own successor is due, then submits that successor
-   (log on scratch), alerts that it gave up and exits with no pass
+   (log on scratch or home), alerts that it gave up and exits with no pass
    (`LockNoRoom`). When the pool frees during the wait it takes the lock
    and runs as usual. `pm status` prints the alerts in events.log written
    after its status.json, since a pass that cannot write status.json
@@ -5724,7 +5730,7 @@ worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
     same pass (submit_link takes no exclude list). A successor that cannot
     create the lock because the file system has no room (round 7) waits for
     room until its own successor is due, then submits that successor with
-    its log on scratch and exits (row 15).
+    its log on scratch or home and exits (row 15).
 11. **pi_evelina9 is held.** A pending job gains pi_evelina9 only with
     `--widen-pi-evelina9`, off by default; a job started with it hands it to
     its successors.
@@ -5807,11 +5813,13 @@ worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
     count df -i reads. status.json and the state stay as the last pass that
     could write them left them. No Slurm action whose record cannot be
     saved first is taken (a stalled link waits). The watchdog's successor
-    logs under `/orcd/scratch/orcd/003/jackking/cls_runs/logs` when a pass
-    of the job before it hit such a refusal, or when the job's last reading
-    left under 10,000 files. A job that finds no room for its lock alerts,
-    waits for room until its successor is due, then submits it (log on
-    scratch) and exits with no pass. A successor that cannot be submitted
+    logs in `/orcd/scratch/orcd/003/jackking/cls_runs/logs`, or in
+    `~/pm_watchdog_logs` when scratch takes no new file (each is probed
+    with a file made and removed), when a pass of the job before it hit
+    such a refusal or when the job's last reading left under 10,000 files;
+    with neither taking a file, an alert. A job that finds no room for its
+    lock alerts, waits for room until its successor is due, then submits it
+    (log on scratch or home) and exits with no pass. A successor that cannot be submitted
     is an alert. `pm status` lists the alerts written after its
     status.json. Before round 7 a full pool ended the chain: the 12-10
     successor (32512245) FAILED because Slurm could not open its log on
