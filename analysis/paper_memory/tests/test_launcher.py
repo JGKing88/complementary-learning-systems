@@ -6615,7 +6615,10 @@ def _reuse_setup(monkeypatch, slurm, repo, sha) -> list[str]:
         return REAL_TREE_CODE(_archive(repo, sha, launcher.code_root() / tag))
 
     def tree_code(root=launcher.REPO_ROOT):
-        if (Path(root) / "GIT_COMMIT").exists():
+        # The tree pm launch runs from is the commit; a snapshot is read as
+        # it is. A suite run from a snapshot has a GIT_COMMIT at REPO_ROOT
+        # too, so REPO_ROOT is told apart by path, not by that file.
+        if Path(root).resolve() != Path(launcher.REPO_ROOT).resolve():
             return REAL_TREE_CODE(root)
         return {"sha": sha, "branch": "b", "snapshot": None, "dirty": False}
 
