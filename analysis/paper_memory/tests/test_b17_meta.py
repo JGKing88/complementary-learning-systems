@@ -1194,9 +1194,7 @@ def test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it(tmp_path, capsy
         return sorted(str(p) for p in root.rglob("*")) if root.exists() else []
 
     def held(where):
-        return (f'tranche T3-meta-train is held: {where} says "{text}"; nothing written (no '
-                "plan, no queue file, no snapshot). pm plan, pm plan --rerun and pm launch "
-                "refuse a tranche while its file or its committed file has a hold")
+        return f'tranche T3-meta-train is held: {where} says "{text}"' + launcher.HELD_TAIL
 
     before = everything()
     copy = tmp_path / "T3-meta-train.yaml"

@@ -5751,9 +5751,7 @@ def _with_hold(tp: Path, hold) -> Path:
     return tp
 
 
-HELD_TAIL = ("; nothing written (no plan, no queue file, no snapshot). pm plan, pm plan "
-             "--rerun and pm launch refuse a tranche while its file or its committed file has "
-             "a hold, and a run that a held committed tranche lists, under any tranche name")
+HELD_TAIL = launcher.HELD_TAIL
 
 
 def _held(where: Path, name: str = "B7-test") -> str:
@@ -6317,6 +6315,33 @@ def test_a_stop_lost_to_a_concurrent_manifest_write_is_made_again(tmp_path, slur
         f"pm queue: {RID}'s move to killed was lost to a concurrent write of its manifest (it "
         "reads running again); making it once more\n")
 
+
+
+def test_a_stop_lost_after_an_earlier_kill_is_made_again(tmp_path, slurm, monkeypatch,
+                                                         capsys):
+    """Round 20c (the delta review's M14, which matched the move's history
+    entry by status alone): the run was killed once, planned again and
+    started again, so its history already holds a killed entry. The second
+    stop's move is lost to a concurrent write. The re-read matches the
+    entry by status, time and reason, so the earlier killed entry does not
+    count as the move, and the move is made again."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.set_status(RID, "running", job="1")
+    store.set_status(RID, "killed", reason="signal 15 (test)", cause="signal")
+    store.set_status(RID, "planned", reason="node lost (test)")
+    store.set_status(RID, "running", job="2")
+    calls, _real = _racing_set_status(
+        monkeypatch, lambda run, before: store.manifest_path(run).write_bytes(before))
+    capsys.readouterr()
+    assert launcher.set_stopped(RID, "killed", "a person's stop (test)", "signal") is None
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and calls == ["killed"] * 2
+    assert [e["reason"] for e in m["history"] if e["status"] == "killed"] == [
+        "signal 15 (test)", "a person's stop (test)"]
+    assert capsys.readouterr().err == (
+        f"pm queue: {RID}'s move to killed was lost to a concurrent write of its manifest (it "
+        "reads running again); making it once more\n")
 
 def test_a_stop_lost_twice_is_returned_as_a_message(tmp_path, slurm, monkeypatch, capsys):
     """Round 20 item 5: a move lost to a concurrent write on both attempts

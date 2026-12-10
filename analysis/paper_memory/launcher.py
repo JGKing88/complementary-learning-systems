@@ -977,6 +977,14 @@ def held_runs(problems: list[tuple[Path, str]] | None = None) -> dict[str, Hold]
     return out
 
 
+# The end of every hold refusal (``_held_message``). Tests build the
+# message they expect from it, so a change of wording is made here once
+# (B7 round 20c).
+HELD_TAIL = ("; nothing written (no plan, no queue file, no snapshot). pm plan, pm plan "
+             "--rerun and pm launch refuse a tranche while its file or its committed file has "
+             "a hold, and a run that a held committed tranche lists, under any tranche name")
+
+
 def _held_message(name: Any, h: Hold, more: int = 0) -> str:
     """The refusal of tranche ``name`` (or of a run of it) under hold ``h``;
     ``more``: how many more of its runs a run-id hold covers."""
@@ -986,9 +994,7 @@ def _held_message(name: Any, h: Hold, more: int = 0) -> str:
         runs = f"its run {h.run}" + (f" (and {more} more of its runs)" if more else "")
         head = (f"tranche {name} is held: {runs} is in tranche {h.tranche}, whose committed "
                 f'file {h.where} says "{h.text}"')
-    return (f"{head}; nothing written (no plan, no queue file, no snapshot). pm plan, pm plan "
-            "--rerun and pm launch refuse a tranche while its file or its committed file has "
-            "a hold, and a run that a held committed tranche lists, under any tranche name")
+    return head + HELD_TAIL
 
 
 def refuse_held(path: str | os.PathLike, t: Mapping) -> None:
