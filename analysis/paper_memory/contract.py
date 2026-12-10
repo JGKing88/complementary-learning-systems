@@ -131,6 +131,8 @@ CONTRACT_NAME = "contract_v1.json"
 HASH_NAME = "contract_v1.sha256"
 
 ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
+_FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
+
 # B25: the in-weights cloning learner's label modes at test (plan 2.3 and 7
 # decision 3). oracle is the default, the rule every run before B25 used, and
 # a config records learner_config.label_mode only for another mode.
@@ -139,7 +141,6 @@ ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
 # mode adds after the method token (T2-iw-er-af-pre-xi-s42, T2-iw-er-sil-...).
 LABEL_MODES = ("oracle", "after_find", "self_imitation")
 LABEL_MODE_TOKENS = {"af": "after_find", "sil": "self_imitation"}
-_FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 
 class ContractError(Exception):
