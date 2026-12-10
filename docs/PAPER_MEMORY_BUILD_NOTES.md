@@ -1967,7 +1967,10 @@ step that was not finite). That is the only signal such a row can give,
 and it points along the direction that grew. If every row of an update is
 set aside, the outer step is the penalty's alone, and such an update still
 counts toward the 3-update stop: a run whose penalty steps bring no row
-back still fails.
+back still fails. (Corrected in round 6: at round 5's code the other
+weights got a zero gradient in such an update, and torch's Adam still
+stepped them on their stored momentum. Since round 6 they get none, and
+only the recurrent matrix steps.)
 
 **B17 round 5: code.**
 
@@ -1995,7 +1998,8 @@ update unchanged and sigma logged; the end and the start penalty's steps;
 a row set aside in a trial counted at its last finite weights; a row whose
 inner step is not finite counted at its weights before that step; every
 row set aside, where the step is the penalty's alone (and no step when
-sigma_max is above every sigma); the flags, their refusals and the hash.
+sigma_max is above every sigma; this test used plain SGD, which hid the
+momentum step round 6 fixes); the flags, their refusals and the hash.
 The slow e2e test trains with both penalties, checks the records, and
 continues bit for bit from a resume point. From a `scripts/snapshot_code.sh`
 snapshot of bf3e4fe, with PM_ROOT and CLS_RUNS on scratch: the fast suite
@@ -2032,7 +2036,7 @@ each run's last 10 updates; losses are means over surviving rows.
 | a10_lr1e-4_off | 20 | 211 in 20, first u1 | 1.91 -> 1.92 | 9.52 -> 8.87 | 1.145 -> 1.146 (1.146) | 1.878 / 2.238 |
 | a10_lr1e-4_end10 | 20 | 70 in 13, first u1 | 2.00 -> 2.15 | 4.81 -> 5.73 | 1.145 -> 1.143 (1.145) | 1.392 / 2.058 |
 | a10_lr3e-4_end10 | 26 | 23 in 11, first u1 | 2.13 -> 1.93 | 6.49 -> 7.49 | 1.145 -> 1.716 (1.918) | 1.549 / 2.200 |
-| a10_lr3e-4_both10t125 (running) | 174 of 200 | 67 in 41, first u1; none in u131 to u174 | 2.17 -> 1.77 | 6.46 -> 5.02 | 1.145 -> 1.514 (1.693) | 1.806 / 2.410 |
+| a10_lr3e-4_both10t125 | 200 | 67 in 41, first u1; none in u131 to u200 | 2.17 -> 1.83 | 6.46 -> 4.98 | 1.145 -> 1.408 (1.712) | 1.640 / 2.410 |
 
 At 2 arenas without the penalty, both outer lrs diverge. At 3e-4 rows
 were set aside from u14, and the run failed at u22 after 3 updates with
@@ -2086,9 +2090,8 @@ measured.
 u60 resume point with `--schedule lifetime:200,envs=10,k=10,sup=1,beta=0`,
 one run per A100, in chained jobs 32377405, 32377411 and 32377413 (360 s
 per update), from a `scripts/snapshot_code.sh` snapshot of the same
-commit. At this commit it stands at u174 (70.3M env steps); job 32377413
-takes it to u200 at about 02:00 EST on 12-10, and the u200 numbers follow
-in a later commit.
+commit. It reached u200 (80.9M env steps) in job 32377413 on 12-10;
+round 6 added the u175 to u200 row.
 
 | updates | rows set aside | outer loss (survivors) | first inner loss | sigma start, range | largest sigma end |
 |---|---|---|---|---|---|
@@ -2097,19 +2100,20 @@ in a later commit.
 | u61-100 | 20 | 1.77 | 5.88 | 1.29-1.49 | 2.05 |
 | u101-140 | 5 | 1.77 | 5.32 | 1.20-1.63 | 2.21 |
 | u141-174 | 0 | 1.79 | 4.91 | 1.41-1.69 | 2.41 |
+| u175-200 | 0 | 1.83 | 4.92 | 1.32-1.71 | 2.18 |
 
-The run is stable: no update lost every row, and none of u131 to u174
+The run is stable: no update lost every row, and none of u131 to u200
 set a row aside. It stopped learning by u21: the outer loss over the
-surviving rows was 1.77 to 1.79 in every window from u21 on. The start's
+surviving rows was 1.77 to 1.83 in every window from u21 on. The start's
 own loss on each lifetime's first new-arena trial (the first inner loss)
-kept falling, from 6.97 to 4.91, which matters for first-episode success
+fell from 6.97 to 4.91 by u141 to u174 and then held, which matters for first-episode success
 (item 10). The start's sigma does not settle at 1.25. The coefficient 10
 is soft, and sigma swings between 1.2 and 1.7 over 20 to 30 updates as
 the cloning gradient and the penalty trade off through Adam's momentum.
 
 Round 5's GPU time on A100s: 8.0 h for the 2-arena sweep, 12.9 h for the
-10-arena sweep, 0.9 h for the ξ run, and about 14 h for the continuation
-(11.5 h in its first two links), about 36 h in all.
+10-arena sweep, 0.9 h for the ξ run, and 14.5 h for the continuation
+(5.8, 5.8 and 3.0 h in its three links), 36.4 h in all.
 
 **B17 round 5: the recipe for Jack.** These are proposals. The tranche,
 its hold and §0.4 are unchanged.
@@ -2131,12 +2135,12 @@ its hold and §0.4 are unchanged.
 5. What the recipe does not fix. At 10 arenas the fresh start loses 3 of
    16 rows on u1 at every setting: the inner loop grows W_hh by itself
    over up to 90 plain steps. In the long run rows set aside fell to none
-   over u131 to u174, so the set-aside rule (round 1, waiting on Jack) is
+   over u131 to u200, so the set-aside rule (round 1, waiting on Jack) is
    still needed early in a run. Keeping every row from u1 would need an
    inner change, such as a smaller inner lr or a cap on the inner step's
    effect on W_hh, which G1 rules out here. And the recipe makes the
    meta-training stable, not productive: at 10 arenas its outer loss was
-   flat from u21 (about 8M env steps) to u174.
+   flat from u21 (about 8M env steps) to u200 (81M).
 6. T3's inner loop uses the after-find labels. Jack's 12-10 decision
    (runbook §0.4, commit 492461c on `worktree-pm-wave1`; plan §7 decision
    3) has the in-weights agents, and the meta-learned agents' inner loop,
@@ -2159,8 +2163,9 @@ answers item 7 with the penalty, and the recipe above is item 12.
     row. The recipe makes T3 stable at 10 arenas from a fresh start, but
     the outer loss stopped falling by u21 (about 8M env steps). Whether a
     meta-trained start beats T2's pretraining is G3's question, read at
-    32M; the flat loss is a reason to doubt that it will. The u200
-    numbers, and round 6's check under the after-find mask, follow.
+    32M; the flat loss is a reason to doubt that it will. Round 6 added
+    the u200 numbers above and checks the recipe under the after-find
+    mask.
 
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at

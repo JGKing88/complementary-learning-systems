@@ -2748,6 +2748,10 @@ CFG_FIELDS.update({
     "meta_whh_start_coef": ("meta_whh_start_coef",),
     "meta_whh_sigma_max": ("meta_whh_sigma_max",),
 })
+# The settings only a meta-training reads: a fork that drops the
+# meta-training drops these too, unless given (round 6, the review's N2).
+META_ONLY_FIELDS = ("meta_per_weight_lr", "meta_whh_end_coef", "meta_whh_start_coef",
+                    "meta_whh_sigma_max")
 
 
 def _add_b13_args(p: argparse.ArgumentParser) -> None:
@@ -2876,6 +2880,13 @@ def build_run(argv: list[str] | None = None):
         # it would have this run overwrite its own parent.
         cfg.save_dir = args.save_dir
         cfg.pm_run_dir = args.pm_run_dir  # likewise the parent's store record
+        # B17: a fork without a meta-training (a meta parent forked with
+        # --meta_inner_config "") drops the settings only a meta-training
+        # reads, unless they were given, which _check_b17 then refuses.
+        if not getattr(cfg, "meta_inner_config", ""):
+            for k in META_ONLY_FIELDS:
+                if k not in explicit:
+                    setattr(cfg, k, getattr(TrainConfig(), k))
         # B15: a fork of a decode pretraining names it in its config, and
         # reads a store-recorded pretraining only through its recorded file;
         # a fork of anything else clears what the parent's config inherited.
@@ -3138,7 +3149,9 @@ def _check_b17(cfg: TrainConfig, stages: list[Stage], fail, typed=(),
     supervised update's flags when ``typed``, the flags given, holds one,
     unless ``forking`` (--load_checkpoint), where the default value resets
     the parent's), and --meta_per_weight_lr or a recurrent-weight penalty
-    without it. Without --meta_inner_config nothing is imported."""
+    without it. A fork without a meta-training has already dropped the
+    parent's values of these (``META_ONLY_FIELDS``), so only flags given
+    reach the refusal. Without --meta_inner_config nothing is imported."""
     if not getattr(cfg, "meta_inner_config", ""):
         if getattr(cfg, "meta_per_weight_lr", False):
             fail("--meta_per_weight_lr needs --meta_inner_config")

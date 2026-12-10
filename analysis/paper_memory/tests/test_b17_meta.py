@@ -1025,6 +1025,37 @@ def test_the_start_penalty_steps_the_start_on_its_own_top_singular_direction():
         float(torch.linalg.matrix_norm(before[M.WHH], ord=2)), rel=1e-6)
 
 
+def test_the_penalty_enters_the_outer_gradient_before_the_clip():
+    """The clip bounds the sum of the cloning gradient and both penalties'
+    gradients: with a clip that binds, every weight steps by that sum scaled
+    to the clip's norm, and the norm returned is the sum's. Adding the
+    penalty after the clip (the round 5 review's surviving mutant P10)
+    would scale the cloning gradient by its own norm instead."""
+    cfg, agent, t = penalty_trainer(end=10.0, start=10.0, sigma_max=0.0)
+    run_lifetime(t, cfg)
+    rec = t.records[0]
+    assert not rec["diverged"].any()
+    named, opt = _named_sgd(agent)
+    before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    _, g_end = _hinge_grads(rec["theta"][M.WHH], 10.0, 0.0)
+    _, g0 = _hinge_grads(before[M.WHH], 10.0, 0.0)
+    clone = {n: (t.acc[n] / t.rows).double() for n in M.ADAPTED}
+    want = dict(clone)
+    want[M.WHH] = clone[M.WHH] + g_end.sum(0) / 4 + g0
+    total = float(torch.sqrt(sum((v ** 2).sum() for v in want.values())))
+    clone_norm = float(torch.sqrt(sum((v ** 2).sum() for v in clone.values())))
+    assert total > 1.5 * clone_norm          # the two clips differ by more than 1.5x
+    t.max_grad_norm = 0.1 * clone_norm       # binds on either sum
+    stats = t.outer_step(opt)
+    assert stats["grad_norm"] == pytest.approx(total, rel=1e-4)
+    scale = t.max_grad_norm / total
+    for n in M.ADAPTED:
+        step = (before[n] - named[n].detach()).double()
+        ref = want[n] * scale
+        # float32 weights: compare each tensor's step by its relative L2 error
+        assert float((step - ref).norm()) <= 1e-3 * float(ref.norm()) + 1e-6, n
+
+
 def test_a_row_set_aside_in_a_trial_counts_in_the_penalty_at_its_last_finite_weights(
         monkeypatch):
     """Row 1 takes its steps in arena 0, then its state stops being finite
@@ -1095,37 +1126,66 @@ def test_a_row_whose_step_is_not_finite_counts_in_the_penalty_at_its_weights_bef
     assert torch.equal(rec["whh_end"][0], rec["theta"][M.WHH][0])
 
 
+def _adam(agent):
+    named = dict(agent.named_parameters())
+    return named, torch.optim.Adam([named[n] for n in M.ADAPTED], lr=1e-3)
+
+
 def test_an_update_with_every_row_set_aside_steps_on_the_penalty_alone(monkeypatch):
-    """With the penalty on, an update whose rows were all set aside steps the
-    start's recurrent matrix on the penalty's gradient at the rows' last
-    finite weights; the other weights stay. It still counts as a dead
-    update. Above every sigma the penalty has no gradient and nothing
-    steps, as without it."""
-    _nan_steps_while(monkeypatch, {"nan": True})
+    """With the penalty on, an update whose rows were all set aside steps only
+    the start's recurrent matrix, on the penalty's gradient at the rows' last
+    finite weights. The other weights get no gradient, so the outer Adam,
+    which would still move a weight with a zero gradient on its stored
+    momentum, leaves them and their moments as they were (the reviewer's
+    S1, round 6). It still counts as a dead update. Above every sigma the
+    penalty has no gradient and nothing steps, as without it."""
+    on = {"nan": False}
+    _nan_steps_while(monkeypatch, on)
     cfg, agent, t = penalty_trainer(end=1.0, sigma_max=0.0)
+    t.max_grad_norm = 1e12
+    named, opt = _adam(agent)
+    # one normal update first, so every adapted weight has Adam moments
     run_lifetime(t, cfg, n=1, k=3)
-    rec = t.records[0]
+    assert t.rows == 4
+    t.outer_step(opt)
+    for n in M.ADAPTED:
+        assert float(opt.state[named[n]]["exp_avg"].abs().sum()) > 0, n
+    on["nan"] = True
+    run_lifetime(t, cfg, n=1, k=3)
+    rec = t.records[-1]
     assert t.rows == 0 and rec["diverged"].all()
     # set aside at their first step, so at the start's recurrent matrix
     assert torch.equal(rec["whh_end"], rec["theta0"][M.WHH])
     _, g = _hinge_grads(rec["whh_end"], 1.0, 0.0)
-    t.max_grad_norm = 1e12
-    named, opt = _named_sgd(agent)
     before = {n: named[n].detach().clone() for n in M.ADAPTED}
+    moments = {n: {k: v.clone() for k, v in opt.state[named[n]].items()}
+               for n in M.ADAPTED}
+    seen = {}
+    orig_step = opt.step
+
+    def step(*a, **kw):
+        for n in M.ADAPTED:
+            gr = named[n].grad
+            seen[n] = None if gr is None else gr.detach().clone()
+        return orig_step(*a, **kw)
+    opt.step = step
     t.dead_updates = 2
     stats = t.outer_step(opt)
     assert stats["outer_skipped"] == 0.0 and stats["rows_kept"] == 0.0
     assert stats["dead_updates"] == 3.0 and stats["whh_penalty"] > 0
-    step = (before[M.WHH] - named[M.WHH].detach()).double()
-    assert torch.allclose(step, g.sum(0) / 4, rtol=1e-4, atol=1e-6)
+    assert torch.allclose(seen[M.WHH].double(), g.sum(0) / 4, rtol=1e-4, atol=1e-7)
+    assert not torch.equal(before[M.WHH], named[M.WHH].detach())
     for n in M.ADAPTED:
         if n != M.WHH:
+            assert seen[n] is None, n
             assert torch.equal(before[n], named[n].detach()), n
+            for k, v in moments[n].items():
+                assert torch.equal(opt.state[named[n]][k], v), (n, k)
     with pytest.raises(FloatingPointError, match="only the recurrent-weight penalty stepped"):
         t.raise_if_dead()
     cfg, agent, t = penalty_trainer(end=1.0, start=1.0, sigma_max=1e6)
     run_lifetime(t, cfg, n=1, k=3)
-    named, opt = _named_sgd(agent)
+    named, opt = _adam(agent)
     before = {n: named[n].detach().clone() for n in M.ADAPTED}
     stats = t.outer_step(opt)
     assert stats["outer_skipped"] == 1.0 and stats["whh_penalty"] == 0.0
@@ -1145,6 +1205,8 @@ def test_train_navigate_maps_the_penalty_flags_and_refuses_them_without_an_inner
 
     assert M.PENALTY_FIELDS == ("meta_whh_end_coef", "meta_whh_start_coef",
                                 "meta_whh_sigma_max")
+    # a fork that drops the meta-training drops these (round 6, N2)
+    assert set(tn.META_ONLY_FIELDS) == {"meta_per_weight_lr", *M.PENALTY_FIELDS}
     for k in M.PENALTY_FIELDS:
         assert getattr(TrainConfig(), k) == 0.0
         assert store.ADDED_CONFIG_FIELDS[k] == 0.0
@@ -1298,6 +1360,8 @@ def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
     (lambda c: setattr(c, "meta_whh_sigma_max", float("nan")), "meta_whh_sigma_max nan"),
     (lambda c: (setattr(c, "meta_per_weight_lr", True), setattr(c, "meta_whh_end_coef", 1.0)),
      "--meta_per_weight_lr with a recurrent-weight penalty"),
+    (lambda c: setattr(c, "meta_whh_sigma_max", 1.25),
+     "meta_whh_sigma_max 1.25 with both penalty coefficients 0"),
 ])
 def test_a_config_the_inner_loop_cannot_run_is_refused(change, match):
     cfg = small_cfg()
@@ -1795,6 +1859,17 @@ def meta_runs(tmp_path_factory):
                                    "--exit_before_slurm_end_min", "5"), near())
     out["pen2"] = _run(["hopfield_nav.train_navigate", "--continue_from",
                         str(root / "pen_link" / "resume" / "latest.pt")], far)
+    # Round 6 (N2): a fork of the penalised parent without a meta-training.
+    pen_parent = str(root / "pen" / "navigate_final.pt")
+
+    def no_meta(save, *extra):
+        args = [a for a in _train_args(enc, root / save, "lifetime:2,envs=1,k=1,sup=1,beta=0",
+                                       "--load_checkpoint", pen_parent, *extra)
+                if a not in ("--meta_inner_config", "R_none")]
+        return args + ["--meta_inner_config", ""]
+    out["pen_fork"] = _run(no_meta("pen_fork"), env)
+    out["pen_fork_bad"] = _run(no_meta("pen_fork_bad", "--meta_whh_end_coef", "1.0"), env,
+                               check=False)
     return out
 
 
@@ -1964,6 +2039,25 @@ def test_e2e_a_meta_training_forks_a_t2_like_start_once_its_value_targets_are_re
     final = _ck(root / "fork" / "navigate_final.pt")
     assert final["config"]["sup_value_targets"] == "mc"
     assert final["config"]["meta_inner_config"] == "R_none"
+
+
+@pytest.mark.slow
+def test_e2e_a_fork_without_a_meta_training_drops_the_parents_penalty(meta_runs):
+    """Round 6 (the round 5 review's N2): a fork of a penalised meta parent
+    with --meta_inner_config "" drops the penalty it would inherit, which
+    only a meta-training reads, and trains; a penalty flag given in such a
+    fork is still refused."""
+    root = meta_runs["root"]
+    parent = _ck(root / "pen" / "navigate_final.pt")["config"]
+    assert (parent["meta_whh_end_coef"], parent["meta_whh_sigma_max"]) == (1.0, 0.25)
+    assert "TRAINING_DONE reason=schedule_end u=2" in meta_runs["pen_fork"].stdout
+    final = _ck(root / "pen_fork" / "navigate_final.pt")["config"]
+    assert final["meta_inner_config"] == ""
+    assert all(final[k] == 0.0 for k in M.PENALTY_FIELDS)
+    assert final["meta_per_weight_lr"] is False
+    bad = meta_runs["pen_fork_bad"]
+    assert bad.returncode == 2
+    assert "--meta_whh_end_coef needs --meta_inner_config" in bad.stderr
 
 
 # A person's finish and the heartbeat, through the store (slow, CPU)
