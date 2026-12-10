@@ -600,7 +600,7 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         train_config=train_config, checkpoint=parent.path,
         adapter=describe_model(train_config, parent.path), batched=not opts.unbatched,
         checkpoint_sha256=parent.sha256, train_kind=train_kind,
-        pretraining=parent.pretraining)
+        pretraining=parent.pretraining, testset_kind=store.set_kind_of(rid))
     fields = P.protocol_fields(
         cfg, contract_kind="ictx-protocol" if paper else None, model=MODEL,
         parent_checkpoint=parent.path,
@@ -680,7 +680,7 @@ def ictx_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | N
     opts = _driver_opts(driver_args)
     if model is None:
         model = InContextModel.load(parent.path, device=opts.device)
-    kind = testsets.kind_of(protocol_seed)
+    kind = P.config_set_kind(cfg)
     if reads_xi(model.cfg) and xi is None:
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
     if reads_xi(model.cfg):

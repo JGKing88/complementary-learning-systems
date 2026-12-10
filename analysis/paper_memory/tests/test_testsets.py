@@ -388,9 +388,35 @@ def test_kind_n_and_seed_rules(store):
         ts.mint(SEED, 3, 10, "tune")
     assert ts.file_name("test", 4) == "test_p4_n30.json"
     assert ts.file_name("tune", 9002) == "tune_p9002_n10.json"
+    assert ts.file_name("test_same", 4) == "test_same_p4_n30.json"
+    with pytest.raises(ValueError, match="tune set"):
+        ts.file_name("test_same", 9001)
     assert ts.parse_seeds("0-7") == list(range(8))
     assert ts.parse_seeds("9001,9002") == [9001, 9002]
     assert ts.testset_path(SEED, 4) == paths.testsets_dir(SEED) / "test_p4_n30.json"
+
+
+# The sha256 of every set this file's run mints, as the code before B24 minted
+# them (snapshot pm-build-B24-base-892933a, job 32466795). B24 added
+# trained-region sets and make_val_set(space_same=); the test and tuning sets
+# must keep their bytes.
+PRE_B24_SHAS = {
+    "test_p0_n30.json": "bb922206c699392f6f104858b9cb29d5ab6dfffd12b56f078491a2e2b28e63cf",
+    "test_p1_n30.json": "127d302b331ff893f47d37695216ace422ab413ae719e2888ac90e717c02b0e6",
+    "test_p2_n30.json": "68372fe5e4efb5caa7b4f6f33d3a13d0e5ed907d2ad3ecf3014f9138ba944332",
+    "test_p3_n30.json": "043b06a3c6861037fa21a080dc1b6eed24314ca3349db6bdb90b59d8e3ecdbee",
+    "test_p4_n30.json": "01efa8ec3bb2c349d9398d12309db46f040ff09c3f30405ca18523b53c901dbb",
+    "test_p5_n30.json": "1bdd263ee63e8eba31e91f2a710619a70d5f7ece463f7ab42911847104441a3e",
+    "test_p6_n30.json": "0555efb9dac9a73a457625a97bcb537bbf45e38ff919e5139f80eda772e36b9a",
+    "test_p7_n30.json": "8d95b9ecca1e17b55766facca387a0dfc2156b0b3199f20355923a1048595d11",
+    "tune_p9001_n10.json": "d8f2f5ac53bb8b174685a7123e2e1a41086c8ca639997c271d3e8118d9d19121",
+    "tune_p9002_n10.json": "62035a587f5ac3b4c6ff43f3380601b0e4be01146d83e860160c9e2dd486346e",
+}
+
+
+def test_sets_mint_the_bytes_they_minted_before_b24(store):
+    _mint_all()
+    assert ts.sha256_list(SEED) == PRE_B24_SHAS
 
 
 def test_pm_testset_cli(store, capsys):

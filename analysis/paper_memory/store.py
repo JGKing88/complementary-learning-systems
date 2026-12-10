@@ -15,6 +15,7 @@ Run ids are deterministic, so the same run cannot go out twice under two names:
     training   {thread}-{model}-{arm}-s{seed}                   T4-ictx-gru2048-xi-s42
     protocol   {training id}@{ckpt}--{n}x{schedule}--p{seed}    T2-iw-ewc-pre-noxi-s42@final--10x200--p3
                ... optionally --g{grid point}, for tuning runs  T2-iw-ewc-pre-noxi-s42@final--10x200--p9001--g07
+               ... or --same, on a trained-region set          T1-agenthash-noxi-s42@final--30x200--p3--same
     probe      {training id}@{ckpt}--probe-{name}
     smoke      smoke--{any id above}                            smoke--T2-iw-noxi-s42@final--2x10--p9001
     regression regression--{any id above}                       regression--T1-agenthash-noxi-s42@final--5x200--p0
@@ -256,10 +257,15 @@ _ARM = "|".join(re.escape(a) for a in sorted(ARMS, key=len, reverse=True))
 ARM_TOKENS = frozenset(t for a in ARMS for t in a.split("-"))
 _TRAINING = rf"(?P<thread>T{_INT})-(?P<model>{_MODEL})-(?P<arm>{_ARM})-s(?P<seed>{_INT})"
 _AT = r"@(?P<ckpt>[A-Za-z0-9]+)"
+# A protocol id's last token names the set kind when it is not the protocol
+# seed's own (contract.RUN_ID_SET_SUFFIXES): ``--same`` reads the trained-region
+# set of that seed (B24). A grid point and a set suffix never go together: a
+# tuning-grid id reads a tuning set.
+_SET_SUFFIX = "|".join(re.escape(k) for k in sorted(contract.RUN_ID_SET_SUFFIXES))
 TRAINING_RE = re.compile(rf"^{_TRAINING}$")
 PROTOCOL_RE = re.compile(
     rf"^{_TRAINING}{_AT}--(?P<n>[1-9][0-9]*)x(?P<schedule>[1-9][0-9]*|[a-z][a-z0-9]*)"
-    rf"--p(?P<pseed>{_INT})(?:--g(?P<grid>{_TOKEN}))?$")
+    rf"--p(?P<pseed>{_INT})(?:--g(?P<grid>{_TOKEN})|--(?P<testset>{_SET_SUFFIX}))?$")
 PROBE_RE = re.compile(rf"^{_TRAINING}{_AT}--probe-(?P<probe>{_MODEL})$")
 
 
@@ -279,6 +285,7 @@ class RunId:
     protocol_seed: int | None = None
     grid: str | None = None
     probe: str | None = None
+    testset: str | None = None      # a set suffix (``same``), else None
 
 
 def parse_run_id(run_id: str) -> RunId:
@@ -308,10 +315,10 @@ def parse_run_id(run_id: str) -> RunId:
             n_arenas=int(g["n"]) if g.get("n") else None,
             schedule=(int(sch) if sch and sch.isdigit() else sch),
             protocol_seed=int(g["pseed"]) if g.get("pseed") else None,
-            grid=g.get("grid"), probe=g.get("probe"))
+            grid=g.get("grid"), probe=g.get("probe"), testset=g.get("testset"))
     raise StoreError(
         f"run id {run_id!r} fits none of: {{thread}}-{{model}}-{{arm}}-s{{seed}}; "
-        "{training id}@{ckpt}--{n}x{schedule}--p{seed}[--g{grid}]; "
+        "{training id}@{ckpt}--{n}x{schedule}--p{seed}[--g{grid} or --same]; "
         "{training id}@{ckpt}--probe-{name}; any of them after smoke-- or "
         "regression--")
 
@@ -333,9 +340,28 @@ def training_id(thread: str, model: str, arm: str, seed: int) -> str:
 
 
 def protocol_id(training: str, ckpt: str, n_arenas: int, schedule: int | str,
-                protocol_seed: int, grid: str | None = None) -> str:
+                protocol_seed: int, grid: str | None = None,
+                testset: str | None = None) -> str:
+    """A protocol run's id. ``testset`` is a set suffix
+    (contract.RUN_ID_SET_SUFFIXES: ``same``, the trained-region set), which a
+    grid point never comes with."""
+    if grid and testset:
+        raise StoreError(f"a protocol id takes a grid point (--g{grid}) or a set suffix "
+                         f"(--{testset}), not both: a tuning-grid run reads a tuning set")
     rid = f"{training}@{ckpt}--{n_arenas}x{schedule}--p{protocol_seed}"
-    return validate_run_id(rid + (f"--g{grid}" if grid else ""), "protocol").run_id
+    rid += f"--g{grid}" if grid else (f"--{testset}" if testset else "")
+    return validate_run_id(rid, "protocol").run_id
+
+
+def set_kind_of(rid: RunId) -> str:
+    """The kind of set a protocol run id reads: the kind its set suffix names
+    (``--same``: ``test_same``), else the protocol seed's own (tuning from
+    9001 up, else test)."""
+    if rid.shape != "protocol":
+        raise StoreError(f"{rid.run_id} is a {rid.shape} id, not a protocol run's")
+    if rid.testset is not None:
+        return contract.RUN_ID_SET_SUFFIXES[rid.testset]
+    return "tune" if rid.protocol_seed >= contract.TUNE_SEED_MIN else "test"
 
 
 # ---------------------------------------------------------------------------
@@ -1472,8 +1498,10 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     protocol run's config stream, the stream of the test set it reads and its
     model's training seed are the id's seed; the set's protocol seed is the
     id's; its arena count and schedule are the id's; the manifest's final,
-    the config's final and "the set is a test set" agree; an id with a grid
-    point (--g) reads a tuning set with final False; and it reads the file of
+    the config's final and "the set is a test set" agree (a trained-region
+    set is a test set); an id with a grid point (--g) reads a tuning set with
+    final False; an id ending --same reads a trained-region set (test_same)
+    and no other id does (``set_kind_of``); and it reads the file of
     its id's checkpoint label in its parent training, which its id or its
     config's ``pretraining`` names (``_parent_problems``; ``planning`` at
     plan_run, which receives the parent in ``resolved``); an in-weights id's
@@ -1531,7 +1559,17 @@ def _id_problems(rid: RunId, m: Mapping, planning: bool = False,
     if not _int_is(entry.get("protocol_seed"), rid.protocol_seed):
         out.append(f"the test set {entry['file']} has protocol seed "
                    f"{entry.get('protocol_seed')}, but the run id says p{rid.protocol_seed}")
-    is_test = entry.get("kind") == "test"
+    # The id names the set's kind (B24): a set suffix (--same) reads the
+    # kind it names, and an id without one never reads a trained-region set,
+    # so held-out and trained-region runs never share an id.
+    want_kind = set_kind_of(rid)
+    if entry.get("kind") == "test_same" or rid.testset is not None:
+        if entry.get("kind") != want_kind:
+            out.append(f"the set {entry['file']} is a {entry.get('kind')} set, but the run "
+                       f"id reads a {want_kind} set"
+                       + (f" (it ends --{rid.testset})" if rid.testset else
+                          " (only an id ending --same reads a trained-region set)"))
+    is_test = entry.get("kind") in contract.FINAL_SET_KINDS
     if is_test != bool(m.get("final")):
         out.append(f"the set {entry['file']} is a {entry.get('kind')} set, but the "
                    f"manifest's final is {m.get('final')!r}")
