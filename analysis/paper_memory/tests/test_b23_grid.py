@@ -661,6 +661,71 @@ def test_the_stacked_forward_scales_the_grid_code_as_navagent_does():
     assert float((f2 - feats).abs().max()) > 1e-3
 
 
+def _b10_grid_agent(seed: int = 0):
+    """B10's small in-weights agent with the grid arm's input: the grid code
+    last, at a scale from 0.5 to 7 so a skipped scale shows."""
+    from analysis.paper_memory.tests import test_b10_methods as B10
+    from hopfield_nav.policy.action_head import action_bounds_from
+    from hopfield_nav.policy.agent import NavAgent, compute_input_dim
+
+    cfg = B10._cfg(False)
+    a = cfg.agent
+    a.input_grid_code, a.grid_code_unit_var, a.grid_code_dim = True, True, NG
+    dim = compute_input_dim(a, B10.EMBED, cfg.env.observation_size)
+    torch.manual_seed(seed)
+    agent = NavAgent(a, dim, action_bounds=action_bounds_from(cfg.env))
+    with torch.no_grad():
+        agent.grid_code_scale.copy_(torch.linspace(0.5, 7.0, NG))
+    return agent
+
+
+@pytest.mark.parametrize("arch", ["multihead", "xdg"])
+def test_the_isolation_wrappers_scale_the_grid_code_as_the_agent_does(arch):
+    """The multi-head and XdG wrappers run the trunk themselves, so they must
+    apply the grid scale as NavAgent.forward does (``_scale_inputs``, which
+    is ``agent.scale_inputs``). At construction each equals the agent it
+    wraps: multi-head bit for bit, as B10 pins it for noxi and xi; XdG with
+    every unit active to float32 rounding, on both its fused path and its
+    step loop. XdG's bound is relative to 1 + |value| because the scale runs
+    to 7, and absolute rounding then passes 1e-5. A wrapper that skipped the
+    scale would give the agent's outputs on the unscaled code, which the
+    test first checks are far from the agent's."""
+    from analysis.paper_memory.tests import test_b10_methods as B10
+    from hopfield_nav.policy import isolate
+
+    def rel(a, b):
+        return float(((a - b).abs() / (1 + b.abs())).max())
+
+    agent = _b10_grid_agent()
+    x = torch.randn(2, 9, int(agent.rnn.input_size),
+                    generator=torch.Generator().manual_seed(3))
+    ref = B10._outputs(agent, x)
+    unscaled = copy.deepcopy(agent)
+    with torch.no_grad():
+        unscaled.grid_code_scale.fill_(1.0)
+    skipped = B10._outputs(unscaled, x)
+    assert max(rel(skipped[n], ref[n]) for n in ref) > 1e-2
+    if arch == "multihead":
+        w = isolate.MultiHeadNavAgent(agent, 2)
+        for task in (0, 1):
+            w.set_task(task)
+            got = B10._outputs(w, x)
+            assert all(torch.equal(got[n], ref[n]) for n in ref), task
+    else:
+        w = isolate.XdGNavAgent(agent, 2, gating=0.0, seed=0)
+        assert w.fused and float(w.masks.min()) == 1.0
+        for task in (1, [0, 1]):                     # the fused path, the step loop
+            w.set_task(task)
+            got = B10._outputs(w, x)
+            worst = max(rel(got[n], ref[n]) for n in ref)
+            assert worst < 1e-5, (task, worst)
+    # isolate_nav builds the same wrappers around a copy
+    built = isolate.isolate_nav(agent, arch, 2)
+    built.set_task(1)
+    got = B10._outputs(built, x)
+    assert max(rel(got[n], ref[n]) for n in ref) < 1e-5
+
+
 def test_g1_the_grid_arms_inner_loop_ends_where_b11s_learner_does():
     from analysis.paper_memory.tests import test_b17_meta as B17
     cfg, agent, t = _meta_grid()
