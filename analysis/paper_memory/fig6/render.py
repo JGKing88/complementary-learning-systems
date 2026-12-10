@@ -231,8 +231,11 @@ def render(out: Path | None = None, best_iw: str | None = None, schedule: int | 
     written as ``render.json``)."""
     if ictx_arm is not None and ictx_arm not in data.ICTX_ARMS:
         raise ValueError(f"--ictx-arm must be one of {data.ICTX_ARMS}")
-    out = _prepare_out(out or default_out())
+    out = Path(out or default_out())
+    if out.exists() and any(out.iterdir()):
+        _prepare_out(out)                          # raises before any reading
     view, scratch = load_view(stale_fallback)
+    out = _prepare_out(out)                        # created only once the view loads
     choices = choose(view, best_iw, schedule, meta, width, ictx_arm)
     r = Render(out, view, scratch, choices)
     (out / "captions.md").write_text(

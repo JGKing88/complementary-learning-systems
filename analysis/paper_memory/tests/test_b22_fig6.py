@@ -798,6 +798,7 @@ def test_a_stale_index_stops_the_render_or_falls_back_to_a_scratch_index(tmp_pat
     with pytest.raises(results.StaleIndex):
         data.View()
     assert render.main(["--out", str(tmp_path / "a"), "--no-supplement"]) == render.STALE_EXIT
+    assert not (tmp_path / "a").exists()               # a stale exit leaves no directory
     s = render.render(tmp_path / "b", stale_fallback=tmp_path / "scratch", supplement=False)
     assert real_index.read_bytes() == before          # the store's index is untouched
     sv = s["scratch_view"]
