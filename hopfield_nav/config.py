@@ -868,6 +868,12 @@ class TrainConfig:
     meta_whh_end_coef: float = 0.0
     meta_whh_start_coef: float = 0.0
     meta_whh_sigma_max: float = 0.0
+    # The labels the meta-training's inner loop steps on (B17 round 6):
+    # "oracle", the goal teacher's on every new-arena trial, or "after_find"
+    # (plan §7 decision 3 as changed on 12-10, B25's label_modes rule), the
+    # oracle's labels only from the row's own first arrival at the goal in
+    # each arena. The outer loss reads the oracle's labels either way.
+    meta_label_mode: str = "oracle"
 
 
 @dataclass

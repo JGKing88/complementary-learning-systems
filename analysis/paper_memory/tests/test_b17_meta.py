@@ -1206,7 +1206,8 @@ def test_train_navigate_maps_the_penalty_flags_and_refuses_them_without_an_inner
     assert M.PENALTY_FIELDS == ("meta_whh_end_coef", "meta_whh_start_coef",
                                 "meta_whh_sigma_max")
     # a fork that drops the meta-training drops these (round 6, N2)
-    assert set(tn.META_ONLY_FIELDS) == {"meta_per_weight_lr", *M.PENALTY_FIELDS}
+    assert set(tn.META_ONLY_FIELDS) == {"meta_per_weight_lr", "meta_label_mode",
+                                        *M.PENALTY_FIELDS}
     for k in M.PENALTY_FIELDS:
         assert getattr(TrainConfig(), k) == 0.0
         assert store.ADDED_CONFIG_FIELDS[k] == 0.0
@@ -1229,6 +1230,136 @@ def test_train_navigate_maps_the_penalty_flags_and_refuses_them_without_an_inner
     old = {k: v for k, v in base.items() if k not in M.PENALTY_FIELDS}
     assert store.config_hash(base) == store.config_hash(old)
     assert store.config_hash({**base, "meta_whh_end_coef": 1.0}) != store.config_hash(old)
+
+
+# ---------------------------------------------------------------------------
+# The after_find labels (round 6)
+# ---------------------------------------------------------------------------
+
+def after_find_trainer(rows=4, seed=0):
+    cfg = small_cfg("noxi", rows)
+    cfg.meta_label_mode = "after_find"
+    agent = small_agent(cfg, seed)
+    t = M.MetaTrainer(cfg, agent)
+    t.records = []
+    return cfg, agent, t
+
+
+def test_reached_is_goal_reached_on_an_alive_step():
+    from types import SimpleNamespace
+    gr = torch.tensor([[0, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]],
+                      dtype=torch.float32)
+    alive = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 0, 0]],
+                         dtype=torch.bool)
+    got = M._reached(SimpleNamespace(goal_reached=gr, alive_mask=alive))
+    assert got.tolist() == [True, False, False, True]
+
+
+def test_oracle_labels_by_default_step_on_every_new_arena_trial():
+    cfg, agent, t = lifetime_trainer()
+    assert (cfg.meta_label_mode, t.label_mode, t.after_find) == ("oracle", "oracle", False)
+    assert "inner labels oracle" in t.describe()
+    run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    assert len(rec["inner_masks"]) == len(rec["trials"])
+    for tr, m, it in zip(rec["trials"], rec["inner_masks"], M.inner_trials(rec)):
+        assert torch.equal(tr[2], m) and torch.equal(it[2], m)
+    stats = t.outer_step(_named_sgd(agent)[1])
+    assert "arenas_found_surv" not in stats
+
+
+def test_after_find_masks_each_rows_inner_steps_until_its_own_first_arrival(monkeypatch):
+    """Under --meta_label_mode after_find, a row's new-arena trials in an
+    arena step on no label until its own first arrival at that arena's goal
+    (B25's after_find_mask, with found kept per arena beside fired): the
+    arrival's trial and every later new-arena trial there keep the oracle's
+    mask, the others are zeroed and take no step. The pass takes no step and
+    is not masked. The outer loss reads the oracle's masks, and gate G1
+    replays the masks the inner steps read."""
+    from hopfield_nav.rollout.lifetime import RETURN, trial_kinds
+
+    # arrivals in the four new-arena trials (arena 0 twice, then arena 1)
+    script = [[True, False, False, False], [False, True, False, False],
+              [False, False, False, True], [False, False, False, False]]
+    calls = []
+
+    def reached(r):
+        calls.append(1)
+        return torch.tensor(script[len(calls) - 1])
+    monkeypatch.setattr(M, "_reached", reached)
+    cfg, agent, t = after_find_trainer()
+    assert "inner labels after_find" in t.describe()
+    _, rollouts, order = run_lifetime(t, cfg, n=2, k=2)
+    rec = t.records[0]
+    assert [int(k) == RETURN for k in trial_kinds(order)] == [False] * 4 + [True]
+    assert len(calls) == 4
+    keep = {0: [True, False, False, False], 1: [True, True, False, False],
+            2: [False, False, False, True], 3: [False, False, False, True]}
+    for i, r in enumerate(rollouts):
+        oracle = M._trial(r)[2].detach().cpu()
+        assert torch.equal(rec["trials"][i][2], oracle), i
+        want = oracle
+        if i in keep:
+            want = oracle * torch.tensor(keep[i], dtype=oracle.dtype).unsqueeze(1)
+        assert torch.equal(rec["inner_masks"][i], want), i
+    assert len(rec["steps"]) == 4
+    for i, st in enumerate(rec["steps"]):
+        assert st["active"].tolist() == (rec["inner_masks"][i].sum(1) > 0).tolist(), i
+    assert any(bool(rec["trials"][i][2][2].sum() > 0) for i in keep)
+    # row 2 never arrived: it took no step and ends at the start
+    for n in M.ADAPTED:
+        assert torch.equal(rec["theta"][n][2], rec["theta0"][n][2]), n
+    rows = M.g1_rows(t, rec)
+    assert rows[2]["steps"] == 0 and rows[0]["steps"] >= 1 and rows[3]["steps"] >= 1
+    for row in rows:
+        assert row["replay_vs_b11"]["max_over_lr"] < 1e-6, row
+        assert row["live_vs_b11"]["max_over_lr"] < 5e-2, row
+    # the first and last inner losses are at each row's first and last
+    # active slots, over the rows that stepped (row 2 took none)
+    act = torch.stack([st["active"] for st in rec["steps"]], 1)
+    loss = torch.stack([st["loss"] for st in rec["steps"]], 1)
+    firsts = [float(loss[r, int(torch.nonzero(act[r])[0])]) for r in range(4) if act[r].any()]
+    lasts = [float(loss[r, int(torch.nonzero(act[r])[-1])]) for r in range(4) if act[r].any()]
+    assert len(firsts) == 3
+    stats = t.outer_step(_named_sgd(agent)[1])
+    assert stats["inner_loss_first_surv"] == pytest.approx(float(np.mean(firsts)), rel=1e-6)
+    assert stats["inner_loss_last_surv"] == pytest.approx(float(np.mean(lasts)), rel=1e-6)
+    # arenas found per row: 1 of 2, 1 of 2, 0, 1 of 2
+    assert stats["arenas_found_surv"] == pytest.approx(0.375)
+    assert stats["rows_kept"] == 4.0
+
+
+def test_train_navigate_maps_the_label_mode_flag_and_refuses_it_without_an_inner_learner():
+    import hopfield_nav.train_navigate as tn
+    from hopfield_nav.config import TrainConfig
+
+    class Refused(Exception):
+        pass
+
+    def fail(msg):
+        raise Refused(msg)
+
+    assert M.LABEL_MODES == ("oracle", "after_find")
+    assert TrainConfig().meta_label_mode == "oracle"
+    assert store.ADDED_CONFIG_FIELDS["meta_label_mode"] == "oracle"
+    assert tn.CFG_FIELDS["meta_label_mode"] == ("meta_label_mode",)
+    assert tn.build_parser().parse_args([]).meta_label_mode is None
+    args = tn.build_parser().parse_args(["--meta_label_mode", "after_find"])
+    assert args.meta_label_mode == "after_find"
+    with pytest.raises(SystemExit):
+        tn.build_parser().parse_args(["--meta_label_mode", "self_imitation"])
+    cfg = small_cfg()
+    cfg.meta_inner_config = ""
+    cfg.meta_label_mode = "after_find"
+    with pytest.raises(Refused, match="--meta_label_mode needs --meta_inner_config"):
+        tn._check_b17(cfg, _stages(), fail)
+    cfg.meta_inner_config = "R_none"
+    tn._check_b17(cfg, _stages(), fail)
+    # every config planned before round 6 hashes as before; after_find does not
+    base = dataclasses.asdict(TrainConfig())
+    old = {k: v for k, v in base.items() if k != "meta_label_mode"}
+    assert store.config_hash(base) == store.config_hash(old)
+    assert store.config_hash({**base, "meta_label_mode": "after_find"}) != store.config_hash(old)
 
 
 # ---------------------------------------------------------------------------
@@ -1362,6 +1493,8 @@ def test_the_inner_learner_is_one_plain_cloning_step_of_the_grid():
      "--meta_per_weight_lr with a recurrent-weight penalty"),
     (lambda c: setattr(c, "meta_whh_sigma_max", 1.25),
      "meta_whh_sigma_max 1.25 with both penalty coefficients 0"),
+    (lambda c: setattr(c, "meta_label_mode", "self_imitation"),
+     "meta_label_mode 'self_imitation'"),
 ])
 def test_a_config_the_inner_loop_cannot_run_is_refused(change, match):
     cfg = small_cfg()
@@ -1515,6 +1648,32 @@ def test_the_driver_refuses_a_parent_it_cannot_test(over, match):
     ckpt = make_parent(PARENT, "final", kind="meta-train", cfg=meta_parent_config(**over))
     with pytest.raises(P.ProtocolError, match=match):
         M.driver_args_for(META, checkpoint=ckpt, pretraining=f"{PARENT}@final")
+
+
+AF = "T3-meta-naive-af-pre-noxi-s42@final--10x10--p0"
+
+
+@pytest.mark.usefixtures("repo_contract")
+@pytest.mark.parametrize("parent_mode,run_id,ok", [("oracle", META, True),
+                                                   ("oracle", AF, False),
+                                                   ("after_find", META, False),
+                                                   ("after_find", AF, True)])
+def test_a_naive_test_runs_the_label_mode_its_parent_meta_trained_with(parent_mode, run_id,
+                                                                       ok):
+    """Round 6: a naive test's plain steps are the inner learner's, its
+    labels included. B25's af token after the method (naive-af) tests under
+    after_find, no token under the oracle; the parent's meta_label_mode must
+    be the same."""
+    contract.install()
+    ckpt = make_parent(PARENT, "final", kind="meta-train",
+                       cfg=meta_parent_config(meta_label_mode=parent_mode))
+    kw = dict(checkpoint=ckpt, pretraining=f"{PARENT}@final")
+    if ok:
+        assert M.driver_args_for(run_id, **kw) == ["--grid-config", "R_none"]
+    else:
+        with pytest.raises(P.ProtocolError, match=f"meta-trained its inner loop under "
+                                                  f"'{parent_mode}'"):
+            M.driver_args_for(run_id, **kw)
 
 
 def test_the_launcher_runs_meta_protocol_runs_with_this_driver():
@@ -1867,7 +2026,10 @@ def meta_runs(tmp_path_factory):
                                        "--load_checkpoint", pen_parent, *extra)
                 if a not in ("--meta_inner_config", "R_none")]
         return args + ["--meta_inner_config", ""]
-    out["pen_fork"] = _run(no_meta("pen_fork"), env)
+    # Round 6: the after_find labels, with the recipe's penalty.
+    out["af"] = _run(_train_args(enc, root / "af", five, *PEN_FLAGS, "--meta_label_mode",
+                                 "after_find"), env, check=False)
+    out["pen_fork"] = _run(no_meta("pen_fork"), env, check=False)
     out["pen_fork_bad"] = _run(no_meta("pen_fork_bad", "--meta_whh_end_coef", "1.0"), env,
                                check=False)
     return out
@@ -2042,6 +2204,25 @@ def test_e2e_a_meta_training_forks_a_t2_like_start_once_its_value_targets_are_re
 
 
 @pytest.mark.slow
+def test_e2e_an_after_find_meta_training_trains_and_logs_the_arenas_found(meta_runs):
+    """Round 6: --meta_label_mode after_find trains, says so, records the
+    mode in its config and logs each update's share of arenas found."""
+    root, proc = meta_runs["root"], meta_runs["af"]
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    out = proc.stdout
+    assert "inner labels after_find" in out
+    assert "TRAINING_DONE reason=schedule_end u=5" in out
+    assert out.count("| after_find: arenas found=") == 5
+    final = _ck(root / "af" / "navigate_final.pt")
+    assert final["config"]["meta_label_mode"] == "after_find"
+    recs = M.read(root / "af" / M.RECORD_NAME)
+    assert [r["update"] for r in recs] == [1, 2, 3, 4, 5]
+    assert all(0.0 <= r["arenas_found_surv"] <= 1.0 for r in recs)
+    ref = M.read(root / "pen" / M.RECORD_NAME)
+    assert all("arenas_found_surv" not in r for r in ref)
+
+
+@pytest.mark.slow
 def test_e2e_a_fork_without_a_meta_training_drops_the_parents_penalty(meta_runs):
     """Round 6 (the round 5 review's N2): a fork of a penalised meta parent
     with --meta_inner_config "" drops the penalty it would inherit, which
@@ -2050,7 +2231,9 @@ def test_e2e_a_fork_without_a_meta_training_drops_the_parents_penalty(meta_runs)
     root = meta_runs["root"]
     parent = _ck(root / "pen" / "navigate_final.pt")["config"]
     assert (parent["meta_whh_end_coef"], parent["meta_whh_sigma_max"]) == (1.0, 0.25)
-    assert "TRAINING_DONE reason=schedule_end u=2" in meta_runs["pen_fork"].stdout
+    fork = meta_runs["pen_fork"]
+    assert fork.returncode == 0, fork.stderr[-3000:]
+    assert "TRAINING_DONE reason=schedule_end u=2" in fork.stdout
     final = _ck(root / "pen_fork" / "navigate_final.pt")["config"]
     assert final["meta_inner_config"] == ""
     assert all(final[k] == 0.0 for k in M.PENALTY_FIELDS)

@@ -20,6 +20,18 @@ cloning step on that trial's labels (D8: the goal-mode teacher's labels, the
 labels the in-weights agents get at test). The trials of the pass over
 earlier arenas (``RETURN``) take no step.
 
+Which labels the step reads is ``--meta_label_mode`` (round 6). ``oracle``,
+the default, is the goal teacher's labels on every new-arena trial.
+``after_find`` is plan section 7 decision 3 as changed on 12-10, through
+B25's ``label_modes.after_find_mask``: a row's new-arena trials in an arena
+have their labels masked until the row's own first arrival at that arena's
+goal; the trial of the arrival is labelled in full, and so is every later
+new-arena trial there, reached or not. A masked trial gives the row no
+labelled step, so it takes no step. The outer loss below reads the oracle's
+labels in both modes: it is the meta-training's supervision across arenas,
+as the teacher's labels are T2's pretraining's, while the rule governs what
+the learner sees inside an arena, which is the inner loop.
+
 Each row has its own copy of the weights. The copies are one stacked tensor
 per parameter, of shape (rows, ...), and one forward pass runs every row:
 the one-layer ReLU RNN by batched matrix products (``bmm``), the heads by
@@ -165,6 +177,12 @@ PENALTY_FIELDS = ("meta_whh_end_coef", "meta_whh_start_coef", "meta_whh_sigma_ma
 #: penalty. The end values are over every row of the update, a row set aside
 #: at its last finite weights; the start value is the start before the step.
 WHH_STATS = ("whh_sigma_start", "whh_sigma_end_mean", "whh_sigma_end_max", "whh_penalty")
+#: The inner loop's label modes (round 6): ``oracle``, the goal teacher's
+#: labels on every new-arena trial, and ``after_find`` (plan section 7
+#: decision 3 as changed on 12-10), B25's ``label_modes.after_find_mask``:
+#: the oracle's labels only from the row's own first arrival at the goal in
+#: each arena. The outer loss reads the oracle's labels in both.
+LABEL_MODES = ("oracle", "after_find")
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +334,10 @@ def problems(cfg, stages) -> list[str]:
     if sigma_max != 0.0 and not any(c != 0.0 for c in coefs):
         out.append(f"meta_whh_sigma_max {sigma_max!r} with both penalty coefficients 0; "
                    "the threshold would do nothing")
+    mode = getattr(cfg, "meta_label_mode", "oracle") or "oracle"
+    if mode not in LABEL_MODES:
+        out.append(f"meta_label_mode {mode!r}; the inner loop's label modes are "
+                   f"{', '.join(LABEL_MODES)}")
     if getattr(cfg, "meta_per_weight_lr", False) and any(
             float(getattr(cfg, k, 0.0) or 0.0) > 0.0
             for k in ("meta_whh_end_coef", "meta_whh_start_coef")):
@@ -687,6 +709,37 @@ def _trial(r):
             alive.sum(1).to(torch.int64))
 
 
+def _after_find(r, tr, found):
+    """B25's after_find rule (``label_modes.after_find_mask``) on one new-arena
+    trial of rollout ``r``, ``tr`` its ``_trial`` tuple: returns the tuple
+    with each row's mask zeroed until the row's own first arrival at this
+    arena's goal, and the rows that have arrived by the end of the trial.
+    ``reached`` is the row's ``goal_reached`` on an alive step (the trial
+    ends on arrival); ``found`` holds the arena's earlier new-arena trials'
+    arrivals (None in the arena's first trial)."""
+    from .label_modes import after_find_mask
+
+    mask = tr[2]
+    kept, found_after = after_find_mask(mask, _reached(r).to(mask.device), found)
+    return (tr[0], tr[1], kept, tr[3]), found_after
+
+
+def _reached(r) -> torch.Tensor:
+    """(R,) bool: whether each row of rollout ``r`` arrived at the goal,
+    its ``goal_reached`` on an alive step (a trial ends on arrival)."""
+    return ((r.goal_reached > 0) & (r.alive_mask > 0)).any(1)
+
+
+def inner_trials(record: dict) -> list:
+    """A lifetime record's trials as its inner steps read them: under
+    after_find each trial's mask is the kept one (``inner_masks``); the
+    record's ``trials`` hold the oracle's, which the outer loss reads."""
+    masks = record.get("inner_masks")
+    if masks is None:
+        return record["trials"]
+    return [(o, lab, m, n) for (o, lab, _, n), m in zip(record["trials"], masks)]
+
+
 def _alive(n_alive: torch.Tensor, length: int) -> torch.Tensor:
     """(R, length) bool: step t of row r is alive when t < n_alive[r] (a
     trial's alive steps are a prefix: it ends on arrival or at the cap)."""
@@ -729,6 +782,11 @@ class MetaTrainer:
         self.whh_end_coef = float(getattr(cfg, "meta_whh_end_coef", 0.0) or 0.0)
         self.whh_start_coef = float(getattr(cfg, "meta_whh_start_coef", 0.0) or 0.0)
         self.whh_sigma_max = float(getattr(cfg, "meta_whh_sigma_max", 0.0) or 0.0)
+        # the inner loop's labels (round 6); the outer loss reads the oracle's
+        self.label_mode = getattr(cfg, "meta_label_mode", "oracle") or "oracle"
+        if self.label_mode not in LABEL_MODES:
+            raise ValueError(f"meta_label_mode {self.label_mode!r}, not one of {LABEL_MODES}")
+        self.after_find = self.label_mode == "after_find"
         self._reset()
 
     def _reset(self) -> None:
@@ -744,7 +802,7 @@ class MetaTrainer:
                                        "inner_first": [], "inner_last": [],
                                        "inner_steps": [], "inner_skipped": [],
                                        "inner_grad_norm": [], "rows_diverged": [],
-                                       "whh_end": [], "pen_end": []}
+                                       "whh_end": [], "pen_end": [], "arenas_found": []}
 
     def describe(self) -> str:
         i = self.inner
@@ -757,7 +815,7 @@ class MetaTrainer:
                 f"grid {i['grid']['name']} v{i['grid']['version']}), outer Adam at lr "
                 f"{self.cfg.ppo.lr:g} clip {self.max_grad_norm:g}, first-order, "
                 f"per-weight lr {'on' if self.per_weight else 'off'}, recurrent-weight "
-                f"penalty {pen}")
+                f"penalty {pen}, inner labels {self.label_mode}")
 
     # -- the inner loop ------------------------------------------------------
 
@@ -844,7 +902,10 @@ class MetaTrainer:
         opt = self.new_optimizer(theta)
         rows_agent = RowsAgent(self.policy, theta, theta0=theta0)
         fired = [None] * n_envs
-        rollouts, trials, steps = [], [], []
+        # after_find (round 6): whether each row has arrived at arena j's goal
+        # in one of its new-arena trials, kept beside fired[j]
+        found = [None] * n_envs
+        rollouts, trials, steps, inner_masks = [], [], [], []
         for t, j in enumerate(order):
             env = envs[j]
             was_active = getattr(env, "goals_active", True)
@@ -861,12 +922,20 @@ class MetaTrainer:
             fired[j] = r.store_fired_final
             rollouts.append(r)
             tr = _trial(r)
+            # The outer loss reads the oracle's mask (``trials``); under
+            # after_find the inner step reads B25's kept mask, which zeroes a
+            # row until its own first arrival in the arena. A RETURN trial
+            # takes no step, so it neither masks nor finds.
+            inner_tr = tr
+            if self.after_find and int(kinds[t]) != RETURN:
+                inner_tr, found[j] = _after_find(r, tr, found[j])
             trials.append(tr)
+            inner_masks.append(inner_tr[2])
             # A row set aside during the trial holds the starting weights.
             theta = rows_agent.params
             if int(kinds[t]) != RETURN:
                 prev = theta
-                theta, st = self.inner_step(theta, opt, tr, skip=rows_agent.diverged)
+                theta, st = self.inner_step(theta, opt, inner_tr, skip=rows_agent.diverged)
                 bad = st["diverged"]
                 if bool(bad.any()):
                     # The rows' last finite weights, which set_aside keeps for
@@ -881,6 +950,13 @@ class MetaTrainer:
         keep = ~rows_agent.diverged
         outer = self.outer_gradient(theta, trials, order, opt, keep=keep)
         self._note(steps, outer, keep)
+        if self.after_find:
+            # each row's share of the lifetime's arenas it found, over the
+            # rows not set aside
+            got = torch.stack([f.to(torch.bool) if f is not None
+                               else torch.zeros(R, dtype=torch.bool, device=keep.device)
+                               for f in found], dim=1).float().mean(1)
+            self.stats["arenas_found"].extend(got[keep.to(got.device)].cpu().tolist())
         # Every row's recurrent matrix at the lifetime's end; a row set aside
         # at its last finite weights.
         w_end = theta[WHH].detach()
@@ -893,6 +969,8 @@ class MetaTrainer:
                 "theta0": {n: v.detach().cpu() for n, v in theta0.items()},
                 "theta": {n: v.detach().cpu() for n, v in theta.items()},
                 "trials": [tuple(x.detach().cpu() for x in tr) for tr in trials],
+                # the masks the inner steps read (after_find: B25's kept ones)
+                "inner_masks": [m.detach().cpu() for m in inner_masks],
                 "steps": [{k2: v.detach().cpu() for k2, v in st.items()} for st in steps],
                 "outer": {k2: (v.detach().cpu() if torch.is_tensor(v) else v)
                           for k2, v in outer.items() if k2 != "grads"},
@@ -1050,9 +1128,22 @@ class MetaTrainer:
             norms = torch.stack([s["grad_norm"].cpu() for s in steps], 1)
             if kept is not None:
                 act, losses, norms = act[kept], losses[kept], norms[kept]
-        if steps and act.shape[0]:
+        if steps and act.shape[0] and self.after_find:
+            # Under after_find a row steps only from its first find on, so its
+            # first active slot still holds the start: the first and last
+            # losses are at the row's first and last active slots, over the
+            # rows that stepped (a masked slot's loss is 0, not a loss).
+            S = act.shape[1]
+            slot = torch.arange(S).expand_as(act)
+            first = torch.where(act, slot, torch.full_like(slot, S)).min(1).values
+            last = torch.where(act, slot, torch.full_like(slot, -1)).max(1).values
+            rows_ = torch.nonzero(act.any(1)).flatten()
+            self.stats["inner_first"].extend(losses[rows_, first[rows_]].tolist())
+            self.stats["inner_last"].extend(losses[rows_, last[rows_]].tolist())
+        elif steps and act.shape[0]:
             self.stats["inner_first"].extend(losses[:, 0].tolist())
             self.stats["inner_last"].extend(losses[:, -1].tolist())
+        if steps and act.shape[0]:
             self.stats["inner_steps"].extend(act.sum(1).tolist())
             self.stats["inner_skipped"].append(int((~act).sum()))
             self.stats["inner_grad_norm"].extend(norms[act].tolist())
@@ -1066,7 +1157,12 @@ class MetaTrainer:
         each row's loss at its first inner step (the starting weights on its
         first new-arena trial) and ``inner_loss_last_surv`` its loss at its
         last step slot, computed before that step is applied (with k = 10 at
-        2 arenas: the weights after 19 steps, on trial 20).
+        2 arenas: the weights after 19 steps, on trial 20). Under after_find
+        both are at the row's first and last active slots, over the rows
+        that stepped: a row's first active slot is its first find's trial,
+        still at the starting weights. ``arenas_found_surv`` (after_find
+        only) is the mean share of a lifetime's arenas whose goal a row found
+        in a new-arena trial, over the rows not set aside.
         ``inner_skipped_surv`` is not a mean: it is the number of step slots
         the surviving rows did not step, summed over them (the logged name
         stays). An update with no surviving
@@ -1126,6 +1222,10 @@ class MetaTrainer:
                "inner_skipped_surv": float(sum(s["inner_skipped"])),
                "inner_grad_norm_surv": mean(s["inner_grad_norm"]),
                "grad_norm": float(gn), **whh, **out}
+        if self.after_find:
+            # round 6: each surviving row's share of its lifetime's arenas
+            # whose goal it found in a new-arena trial, the update's mean
+            out["arenas_found_surv"] = mean(s["arenas_found"])
         self._reset()
         return out
 
@@ -1266,6 +1366,8 @@ def format_line(rec: dict) -> str:
         whh = (f" | W_hh sigma: start={rec['whh_sigma_start']:.3f} end over all {total} "
                f"rows mean={rec['whh_sigma_end_mean']:.3f} max={rec['whh_sigma_end_max']:.3f}"
                f" penalty={rec['whh_penalty']:.4g}")
+    if "arenas_found_surv" in rec:
+        whh += f" | after_find: arenas found={rec['arenas_found_surv']:.3f}"
     return (f"  u{rec['update']} meta: arenas={rec['n_arenas']} rows kept {kept} of {total} "
             f"(set aside {int(rec['rows_diverged'])}) | outer step: {step} | means over "
             f"the {kept} surviving rows: {surv}{whh}")
@@ -1324,13 +1426,14 @@ def row_batches(record: dict, row: int) -> list[tuple[int, object]]:
     """One row's inner-step batches from a lifetime record, as B11's adapter
     builds them (``CloneBatch`` of one sequence cut to the row's own alive
     steps), with the arena of each: [(arena, CloneBatch)] in trial order,
-    the new-arena trials only."""
+    the new-arena trials only, with the masks the inner steps read
+    (``inner_trials``)."""
     from hopfield_nav.continual.policy_io import CloneBatch
     from hopfield_nav.rollout.lifetime import RETURN, trial_kinds
 
     out = []
     kinds = trial_kinds(record["order"])
-    for (obs, labels, mask, n_alive), j, kind in zip(record["trials"], record["order"],
+    for (obs, labels, mask, n_alive), j, kind in zip(inner_trials(record), record["order"],
                                                      kinds):
         if int(kind) == RETURN:
             continue
@@ -1422,7 +1525,7 @@ def g1_rows(trainer: MetaTrainer, record: dict, *, dtype=torch.float64,
     R = next(iter(record["theta0"].values())).shape[0]
     kinds = trial_kinds(record["order"])
     theta0 = {n: v.to(device=device, dtype=dtype) for n, v in record["theta0"].items()}
-    trials = [tuple(x.to(device) for x in tr) for tr in record["trials"]]
+    trials = [tuple(x.to(device) for x in tr) for tr in inner_trials(record)]
     # The stacked forward computes in the weights' dtype (inputs are cast),
     # so the trainer's own policy replays in float64 from float64 weights.
     theta_rep, _, _ = trainer.run_inner(theta0, trials, kinds)
@@ -1507,6 +1610,19 @@ def driver_args_for(run_id: str, *, checkpoint: str | None, pretraining: str | N
             raise P.ProtocolError(f"{run_id}: --grid-config {given}, but the parent "
                                   f"meta-trained with {inner_id}; plain steps at test are "
                                   "the inner learner's")
+        # Round 6: the labels too. The method token sits between the family
+        # and the parent's name (naive, or naive-af under B25's after_find).
+        from . import contract
+        name = store.parse_run_id(parent.training).model.split("-")[1:]
+        parts = rid.model.split("-")
+        method = "-".join(parts[1:len(parts) - len(name)])
+        mode = contract.split_label_mode(method)[1]
+        want = tc.get("meta_label_mode") or "oracle"
+        if mode != want:
+            raise P.ProtocolError(f"{run_id}: the method {method!r} tests with label mode "
+                                  f"{mode!r}, but the parent {parent.training} meta-trained "
+                                  f"its inner loop under {want!r}; plain steps at test are "
+                                  "the inner learner's")
     return args
 
 
@@ -1561,12 +1677,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-__all__ = ["ADAPTED", "DEAD_UPDATES", "DEFAULT_INNER_CONFIG", "FAMILY", "MetaTrainer",
-           "NOT_ADAPTED", "RECORD_NAME", "RowAdam", "RowsAgent", "SUPERVISED_FLAGS",
-           "SURVIVOR_MEANS", "StackedPolicy", "append", "b11_adapted", "check",
-           "compare_weights", "driver_args_for", "format_line", "g1_rows", "heartbeat",
-           "inner_learner", "main", "plan_fields", "problems", "read", "record",
-           "row_batches"]
+__all__ = ["ADAPTED", "DEAD_UPDATES", "DEFAULT_INNER_CONFIG", "FAMILY", "LABEL_MODES",
+           "MetaTrainer", "NOT_ADAPTED", "RECORD_NAME", "RowAdam", "RowsAgent",
+           "SUPERVISED_FLAGS", "SURVIVOR_MEANS", "StackedPolicy", "append", "b11_adapted",
+           "check", "compare_weights", "driver_args_for", "format_line", "g1_rows",
+           "heartbeat", "inner_learner", "inner_trials", "main", "plan_fields", "problems",
+           "read", "record", "row_batches"]
 
 if __name__ == "__main__":
     sys.exit(main())
