@@ -1218,6 +1218,11 @@ def test_train_navigate_maps_the_penalty_flags_and_refuses_them_without_an_inner
         with pytest.raises(Refused, match=f"--{k} needs --meta_inner_config"):
             tn._check_b17(cfg, _stages(), fail)
         cfg.meta_inner_config = "R_none"
+        if k == "meta_whh_sigma_max":
+            # a threshold with both coefficients 0 does nothing (round 6, N3)
+            with pytest.raises(Refused, match="with both penalty coefficients 0"):
+                tn._check_b17(cfg, _stages(), fail)
+            cfg.meta_whh_end_coef = 1.0
         tn._check_b17(cfg, _stages(), fail)
     args = tn.build_parser().parse_args([])
     assert all(getattr(args, k) is None for k in M.PENALTY_FIELDS)
