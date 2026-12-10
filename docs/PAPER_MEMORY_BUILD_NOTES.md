@@ -1788,6 +1788,146 @@ Caveats: the decoder is linear and arena-general, so a code specific to each
 arena would not show; `succfit_top` and the head partly track the intended
 move (noxi 27 degrees on pre-find steps).
 
+**B23: the grid-code arm (12-09, wave 2 priority 1, plan §2.1 and §6).**
+Branch `pm-B23-grid` from 892933a. A third input arm, `grid`, beside noxi
+and ξ, for the best in-weights agent, the meta-learned in-weights agent and
+the in-context agent (DAgger). It is the ablation ladder's "scaffold only"
+rung: the grid code the encoder reads, at the agent's cell, in place of ξ.
+Run ids are the ξ arms' with `grid` as the arm (`T2-iw-pre-grid-s42`,
+`T2-iw-ahc-grid-s42`, `T3-meta-pre-grid-s42`, `T4-ictx-gru512-grid-s42` and
+their protocol runs, e.g. `T2-iw-er-pre-grid-s42@final--30x200--p3`). The
+run-id grammar already held the token `grid` (from `grid-aided`), so no id
+parses differently. No paper run was planned or launched.
+
+- The vector. At the env's snapped cell (x, y) in an arena at offset
+  (ox, oy), the scaffold cell is (gx, gy) = clip((x + ox, y + oy), 0, 1715).
+  Each module λ in 11, 12, 13 gives a block of λ² numbers. Element
+  i·λ + j of the block is exp(-(d(i, gx mod λ)² + d(j, gy mod λ)²) / (2σ²)),
+  where d is the wrapped distance on Z_λ and σ = 0.25 λ / (2√(2 ln 2)). It
+  is computed in float64 and stored as float32: 434 numbers, 1 at each
+  module's phase. This is `smooth_gbook(gen_gbook_2d([11, 12, 13], 434,
+  1716), [11, 12, 13], 0.25)[:, gx, gy]`, the row that
+  `VectorHash.precompute_encoded_phi` hands the encoder.
+  `memory_backend.grid_code_for(cfg)` (`SmoothedGridCode`) computes it from
+  one period per module, without the 5 GB book. The policy reads it through
+  the existing `grid_code` channel, the last input columns, since this arm
+  has no ξ.
+- The scale. Per element, s = 1 / max(std, 0.01 × median std) over the
+  cells of the training region (`--place_region rect:0,0,858,1716`), with
+  no centring. That is ξ's rule, run by ξ's own function
+  (`xi_scale.unit_var_scale`) through `grid_scale.GridCodeField`, a lazy
+  view of the code. On the real region (1,472,328 cells) the std is 0.1738
+  to 0.1749, the largest mean 0.0713, no element at the floor, and the
+  scale 5.719 to 5.753, so the scaled code has means up to about 0.41. The
+  agent multiplies the grid slice by its buffer `grid_code_scale` in
+  `forward`. The multiply lives in `agent.scale_inputs`, which also applies
+  ξ's scale; the isolation wrappers and meta's `StackedPolicy._inputs` call
+  it too.
+- Flags and config. `--grid_code_unit_var` (`AgentConfig.
+  grid_code_unit_var`, default off) goes with `--input_grid_code`.
+  train_navigate refuses it without `--input_grid_code` or with a place
+  region that is not a rect. A fresh start fills the buffer; a fork or a
+  continuation loads its checkpoint's. `store.ADDED_CONFIG_FIELDS`
+  registers `agent.grid_code_unit_var: False`, so every planned config keeps
+  its hash. `controller_transplant` adds the grid columns at zero as it adds
+  ξ's, so `T2-iw-ahc-grid-s42` starts from Agent-HaSH's controller with its
+  outputs bit-identical.
+- Grid tables. `grid_tables.py` gives `pm grid build --stream S --all` and
+  `pm grid check --stream S`. Each set gets an (n, 20, 20, 434) float32
+  table under `grid_tables/s<stream>/`, with B18's file names, format and
+  checks (set sha256, arenas, scaffold, shape). The tables come from the
+  collector's own lookup on the CPU, so they are bit-exact on any host and
+  need no GPU and no scaffold. Stream 42's 10 sets build in 4 s (180.8 MB),
+  and `pm grid check` passes all 12 rows (job 32469301). The adapters read them by
+  `xi_tables.xi_at`'s snapping rule (`grid_tables.grid_at`).
+- The adapters. `InWeightsAdapter(..., grid=)` and `InContextAdapter(model,
+  grid=)` feed the `grid_code` channel from the tables in the grid arm.
+  `iw_run`, `ictx_run`, `ictx_jobs g2` and `meta_jobs g1`/`g3` load and
+  check them. `describe()` is unchanged for noxi and ξ, so every planned run
+  still matches; the grid arm alone adds `grid_source`, and the in-context
+  grid arm records `INPUT_RULE_GRID` as its input rule.
+  `incontext_adapter.check_supported` now refuses the grid code only beside
+  ξ or an auxiliary loss (the grid-aided fallback). `ictx_probe` and
+  `goal_decode` are not extended: on a grid checkpoint they stop at the
+  first step with build_policy_input's KeyError for the missing channel.
+- The contract, additive. `contract_v1.json` gains `/arms/grid`
+  (`input_grid_code` true, `grid_code_unit_var` true, `grid_code_dim` 434,
+  `input_encoded_state` false, `vectorhash.lambdas` [11, 12, 13],
+  `vectorhash.Npos` null, `fwhm_ratio` 0.25; it allows `input_grid_code`).
+  `grid` is appended to the iw, meta and ictx models' arms and to
+  `ictx-train`'s arms. Nothing else changes, so the grid arm trains under
+  iw-pretrain, iw-transplant, meta-train and ictx-train, and the PPO, aided
+  and decode kinds refuse it. `CONTRACT_V1_SHA256` goes from
+  3e300e4d435b8588b34a6cf69830c09aaad2fff840a924184a18035cb1ba5316 to
+  56afcc8f983f1f784c45f20c8892d0a3398a9f53350caaf797a5ea32618da181. The
+  store's installed copy is the old one, so after this lands every contract
+  check refuses until `pm contract reinstall --reason TEXT --apply` runs
+  with every worker stopped.
+  Two checks on scratch copies of the store's contract directory, streams,
+  test sets and all 2595 run manifests (job 32469301, no npz files copied):
+  - `pm contract reinstall` without `--apply` would move the installed
+    contract_v1.json and contract_v1.sha256 to `retired/`, install the
+    tree's contract, re-stamp the runs that pass the new contract and list
+    the rest for a rerun, then validate and rebuild the index. In the copy
+    it re-stamps 5 and lists 2590, but every listed run fails only on the
+    copy itself: store-root paths (`testset_file`, `arena_stream`,
+    `decode_pretrain_exclude_streams`) that name the scratch root, and the
+    npz files left out.
+  - Every run checked under the old contract and under the new, each in its
+    own copy, with the two scratch roots replaced by one token: no run's
+    problems differ (0 of 2595), and the contract files differ by five
+    additions and no change or removal (`/arms/grid` and `grid` appended to
+    the iw, meta and ictx arms and to ictx-train's arms). So on the real
+    store the reinstall would re-stamp the runs that pass today and list
+    for a rerun only those that fail today.
+- Conflicts with `pm-B17-r5` (bf3e4fe). `git merge-tree` of this branch
+  with it is clean. The only meta.py edit is `StackedPolicy._inputs`, which
+  r5 leaves as it was. store.py and test_store.py put the B23 entry first
+  in `ADDED_CONFIG_FIELDS` and `REGISTERED_ADDED_FIELDS`, where r5 appends.
+  The config.py field sits in AgentConfig after `encoded_state_last`; r5
+  edits TrainConfig. The train_navigate edits sit in B13's flag block, B13's
+  check and the ξ-scale setup; r5 edits B17's block and check.
+- Smoke trainings (job 32469300, A100, snapshot b23-00b4705, scratch store,
+  each tranche's noxi flags with `--input_grid_code --grid_code_unit_var`,
+  a short schedule and no evaluation): in-weights pretraining 3 updates
+  (43,993 env steps, 101 s), meta-training 2 updates (124,303, 168 s),
+  in-context 2 updates (113,416, 173 s). For each final checkpoint the
+  `grid_code_scale` buffer equals the scale computed again, bit for bit,
+  the forward multiplies the grid slice by it, and the config passes its
+  contract kind with arm `grid` (no mismatch). On these checkpoints and
+  tuning set 9001: `meta_jobs g1 --arm grid` (2 arenas, k 3, 4 rows) gives
+  the float64 replay within 4.5e-12 of a step of B11's learner. The float32
+  run is within 0.0025 of a step for three rows and 0.57 for one, against a
+  yardstick of 0.0018, in 0.011% of that row's entries. That is the pattern
+  of B17's fresh-start ξ row (0.2 against 0.024). `meta_jobs g3` runs B11's
+  adapter on the grid tables for the meta and the in-weights checkpoints,
+  and `ictx_jobs g2` runs the in-context adapter on them (7,451 env steps,
+  1,400 per second).
+- Tests. `tests/test_b23_grid.py` has 56 fast tests and 1 gated by
+  `PM_B23_FULL=1`. They pin: the vector against `precompute_encoded_phi`
+  with an identity encoder (every cell at Npos 60 and 150, bit for bit) and
+  against the closed form; the scale against ξ's function; the agent's
+  grid slice and a forward equal to an unflagged twin fed the scaled input;
+  noxi and ξ agents with no buffer; the trainer's refusals; the transplant;
+  the tables against the collector's lookup, bit for bit, and their
+  refusals; B14's bitwise lifetime equivalence for the in-context grid arm;
+  B17's stacked forward and G1 inner loop; B11's adapter on grid tables
+  ending at the meta loop's weights; the contract; and the run ids.
+  [[TESTS]]
+
+**B23: proposed runbook §0.4 rows.**
+
+| date | decision | why | cost to reverse |
+|---|---|---|---|
+| 12-09 | the grid arm feeds the smoothed grid code the scaffold encoder reads (lambdas 11, 12, 13, Npos 1716, fwhm_ratio 0.25; 434 numbers at the snapped cell plus the arena offset, clipped to the scaffold) through the existing `grid_code` channel, as the last input columns, with no ξ and no auxiliary loss | plan §2.1's "scaffold only" rung: the encoder's own input, so ξ against it isolates the encoder; the collector already computes it without the 5 GB book | a contract version |
+| 12-09 | the grid code is scaled to unit variance per element by ξ's rule and function (1 / std over the rect training region, floor 0.01 × the median std, no centring), held in the agent buffer `grid_code_scale` | "scaled to unit variance per element as ξ is"; one function, so the two arms differ only in the vector | retrain the grid arm |
+| 12-09 | grid tables are built on the CPU from the collector's own lookup for every test and tuning set (`pm grid build --stream S --all`), and the adapters read them by ξ's snapping rule | bit-exact on any host, no GPU or scaffold, seconds per stream | none |
+| 12-09 | the contract gains the grid arm additively (3e300e4d to 56afcc8f); the store needs `pm contract reinstall --apply` with every worker stopped once this lands | no existing value changes; the old-against-new recheck of every run in a scratch copy of the store finds no difference | revert the commit and reinstall again |
+| 12-09 | the in-context grid arm trains by DAgger only (ictx-train); the PPO, aided and decode-pretraining kinds keep their arms | the plan's priority 1 names the in-context agent trained by DAgger | a contract version |
+| 12-09 | `T2-iw-ahc-grid-s42` (the transplant) adds the grid columns at zero | as for ξ; the controller's outputs stay bit-identical | none |
+| 12-09 | `ictx_probe` and `goal_decode` are not extended to the grid arm | not in the brief; on a grid checkpoint they stop at the first step rather than read wrong inputs | pass the grid tables, as the adapters do |
+| 12-09 | grid tables for B24's trained-region test sets come from the same `pm grid build` once those sets are minted | the build reads only the set file and the scaffold settings | none |
+
 ## Run ids, parents and the store (B4, B5)
 
 | run id | what it is |
