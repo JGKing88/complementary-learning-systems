@@ -526,6 +526,13 @@ class InContextAdapter(Adapter):
         """The policy's forward pass: (move, store, value, h_next)."""
         return self.policy(x, h)
 
+    def _input(self, obs: list) -> torch.Tensor:
+        """``policy_input`` for these steps; the grid arm passes its tables
+        (B23), the other arms call it as before B23."""
+        if self.grid is None:
+            return policy_input(self.specs, obs, self.xi, self.device)
+        return policy_input(self.specs, obs, self.xi, self.device, grid=self.grid)
+
     def _sample(self, move, obs: list) -> np.ndarray:
         return sample_actions(move, [o.rng for o in obs])
 
@@ -534,7 +541,7 @@ class InContextAdapter(Adapter):
         ep = self._ep
         if ep is None or ep.mode != obs.mode:
             raise P.ProtocolError(f"an {obs.mode} step outside an {obs.mode} episode")
-        x = policy_input(self.specs, [obs], self.xi, self.device, grid=self.grid)
+        x = self._input([obs])
         out = self._forward(x, ep.h)
         ep.h = out[3]
         if ep.mode == STORE:
@@ -561,8 +568,7 @@ class InContextAdapter(Adapter):
             raise P.ProtocolError("batched steps are evaluation steps")
         idx = torch.as_tensor(rows, dtype=torch.long, device=self.device)
         h = self._batch["h"][:, idx].contiguous()
-        out = self._forward(policy_input(self.specs, obs, self.xi, self.device,
-                                         grid=self.grid), h)
+        out = self._forward(self._input(obs), h)
         self._batch["h"][:, idx] = out[3]
         return self._sample(out[0], obs)
 
