@@ -52,7 +52,7 @@ temporary directory so no test touches the real store.
 | `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
 | `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
 | `fig6/` (a subpackage) | B22 | Figure 6 and the S4 and S5 tables: `registry.classify(run id)` (model, family, arm, label mode, color, line style, marker) and `registry.LABEL_MODES`, `data.View()` (one read of the index), `data.best_iw`, `data.default_schedule`, `data.meta_method`, `data.ictx_arm` (plan §2.5's one-goal check), `data.training_n`, `data.panel_b` to `panel_f`, `panel_e_all`, `panel_fading`, `tables.s4`, `tables.s5_matrices`, `tables.s5_selection`, `tables.s5_ahc`, `tables.one_goal_table`, `render.render(out)` and the CLI `python -m analysis.paper_memory.fig6` |
-| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`); `pm results-sync --status` prints `latest_status()`, a `SyncStatus` (the latest sync's outcome, ok, pushed, finished, error, record, and the last push's time), for B8's watchdog |
+| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`); `pm results-sync --status` prints `latest_status()`, a `SyncStatus` (the latest sync's outcome, ok, pushed, finished, error, record, the last push's time, whether that is over 30 h ago, the newest link's successor, and why it is not ok); `alert()` is the check the watchdog runs at every pass (`Watchdog._results_sync`, a person event once per alert key) |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -5962,9 +5962,10 @@ worktree-pm-wave1, 1b52658); the coordinator decides. Round 7 changes rows
 paragraph). It copies the store's small files into the tree of the branch
 `paper-memory-results` at `results/paper_memory/<the same relative path>`,
 commits when that tree changed, and pushes the branch. Round 1 was branch
-`pm-B20` (2cc46b6); round 2 was `pm-B20-r2`, after the review; round 3 is
-`pm-B20-r3`, all three rounds rebased onto `worktree-pm-wave1` at 892933a
-(the round 3 section below lists what it changed). Nobody has run it
+`pm-B20` (2cc46b6); round 2 was `pm-B20-r2`, after the review; round 3
+was `pm-B20-r3`; round 4 is `pm-B20-r4`, all four rounds rebased onto
+`worktree-pm-wave1` at 1b52658 (the round 3 and round 4 sections below list
+what each changed). Nobody has run it
 against the real store except as a dry run, the origin has no
 `paper-memory-results` branch, and the nightly chain has not been
 submitted: Jack makes the first push and starts the chain after review.
@@ -6080,18 +6081,44 @@ submitted: Jack makes the first push and starts the chain after review.
 - Each sync but a dry run writes one record,
   `status/results_sync/sync_<UTC>_<pid>.json`, by atomic rename: time,
   outcome, commit, parent, tree, files, bytes, runs, the index's sha256,
-  pushed, git's answer, the leftovers and (round 3) `finished`, the UTC
-  time it was written. A refused or failed sync gets one too, with the
-  error, and so does a duplicate link (outcome `duplicate`). A record that
-  cannot be written is never left half written, and the sync then fails
-  saying so. Nothing else in the store is written.
-- `pm results-sync --status` (round 3) prints `latest_status()`: the latest
-  sync's outcome, whether it was ok and pushed, when it finished, its
-  error and record path, and when a sync last pushed. It exits 0 when the
-  latest sync was ok and 1 otherwise, also with no record. `SyncStatus`
-  documents the fields; B8's watchdog will alert on them, so they keep
-  their names and meanings. Duplicate links' records are skipped. Nothing
-  stops the chain on a failure; the alert is the signal.
+  pushed, git's answer, the leftovers, (round 3) `finished`, the UTC
+  time it was written, and (round 4) `packed` and, for a link, `successor`
+  (`ok`, `job`, `text`: "submitted job N", "pending job N continues the
+  chain" or "NO SUCCESSOR: <error>"). A refused or failed sync gets one
+  too, with the error, and so does a duplicate link (outcome `duplicate`)
+  and a submitted `--start` (outcome `started`, its successor the first
+  link). A record that cannot be written is never left half written, and
+  the sync then fails saying so, naming both errors when the sync had
+  failed already. Nothing else in the store is written.
+- `pm results-sync --status` prints `latest_status()` and exits 1 unless
+  all is in order (`ok`): the latest sync committed or found nothing to
+  commit and pushed (or was `--no-push`), a push went through within
+  `STALE_AFTER_S` (30 h; until the first push, counted from the newest
+  `--start`), and the newest link's successor was submitted or is
+  pending. It prints the latest sync, its record and error, the last push
+  (with "(stale)"), the successor, and `status ok` or `status NOT OK:
+  <reason>`. `SyncStatus` documents its ten fields (round 4 added `stale`,
+  `successor` and `reason`), which keep their names and meanings.
+  Duplicate and start records are not syncs, but their successors count.
+  Nothing stops the chain on a failure; the alert is the signal.
+- The watchdog reads it (round 4): every pass of `watchdog.cycle()` runs
+  `Watchdog._results_sync`, which calls `results_sync.alert()` and writes
+  a `person` event (events.log, status.json's `needs_person` and
+  `recent_person_reports`) once per alert key. The key changes with the
+  latest record, the successor and, while the copy is stale, the UTC day,
+  so a new problem is reported when it appears and a stale copy once a
+  day. A store with no record of a sync, a start or a link was never
+  started and gets no alert.
+- The repository stays a few files (round 4; the pool hit its file quota
+  on 12-10): after each sync but a dry run, when it holds loose objects,
+  `git repack -a -d --keep-unreachable -q -n --no-write-bitmap-index`
+  puts them all into one pack and removes the loose files. Unreachable
+  objects go into the pack, not away, so a sync running at the same time
+  loses nothing. A pack that fails is recorded in `packed` and the push
+  goes on; the next sync packs again. A write refused for a full file
+  system or quota (`EDQUOT`, `ENOSPC`, or git's "Disk quota exceeded" or
+  "No space left on device") fails with an error that says so
+  (`QUOTA_NOTE`).
 - Speed (job 31707331): a synthetic store of 2,600 runs (5,211 files,
   47.7 MB) took 46.9 s for its first sync into a new repository, one object
   per `hash-object` call; after one summary changed, 1.7 s; with no change,
@@ -6127,16 +6154,20 @@ chain; each job submits the next and then syncs.
   exactly `pm-results-sync` (`squeue -u $USER`; `pm-results-sync-old` does
   not count):
   - a link that finds another one started (CONFIGURING or RUNNING) with a
-    lower job id is a duplicate: it submits nothing, does not sync, writes a
-    record with outcome `duplicate` and exits 0;
+    lower job id is a duplicate: it does not sync, writes a record with
+    outcome `duplicate` and exits 0 if nothing failed. Since round 4 it
+    submits the successor when it finds no link pending, both at its first
+    read of the queue and at a second read `DUPLICATE_RECHECK_S` (60 s)
+    later;
   - a link that finds another one pending submits nothing, prints that the
     pending job continues the chain, syncs, and exits 0 if the sync did;
   - `--start` is refused while any such job is live, and when squeue does
     not answer;
   - a link whose squeue gets no answer in 3 tries, 20 s apart, submits its
     successor and syncs anyway: a lost link ends the chain, while two
-    chains meet at the next night's links, where the rules leave at most
-    one.
+    chains meet at the next night's links, where the rules leave one.
+  - Every link's sbatch runs without the process's `SBATCH_*` variables,
+    which sbatch reads as options (round 4).
 - `--start` checks the queue first, then makes a snapshot
   (`pm-results-sync-<stamp>`) unless `--snapshot DIR` names one, so a
   refused start leaves no snapshot. `--start --dry-run` makes none, prints
@@ -6147,7 +6178,9 @@ chain; each job submits the next and then syncs.
   submits its successor from the snapshot it runs in. A fix to
   results_sync.py therefore reaches the nightly copy only by stopping the
   chain (`scancel --name=pm-results-sync -u $USER`) and starting a new one
-  with `scripts/pm results-sync --start` from the fixed checkout.
+  with `scripts/pm results-sync --start` from the fixed checkout. The
+  start writes its record into the store of the shell it runs in, so start
+  it with PM_ROOT unset.
 - A link whose 10 minutes overlap the maintenance window (12-15 00:00 to
   21:00) stays pending until the window ends and then runs; its successor
   begins at the next 06:00 UTC. A link that waits past the next 06:00 UTC
@@ -6383,8 +6416,9 @@ above describe the result; this lists the choices and what is left.
   - The chain can end. If the lower-id link starts while the other is
     still pending, it submits nothing; the other then starts while the
     first runs, finds a lower-id link running, and exits as a duplicate.
-    Neither submitted. `--status`'s last push stops advancing, which is
-    what the watchdog alerts on.
+    Neither submitted, and nothing reported it. Round 4 closes this hole
+    (a duplicate that finds no link pending submits the successor) and
+    makes a copy with no push for 30 h not ok, which the watchdog reports.
   - Both links can sync. If the higher-id link starts first, the lower-id
     one starts while it runs and is not a duplicate. `update-ref`'s
     compare-and-swap lets one move the branch; the other fails or finds the
