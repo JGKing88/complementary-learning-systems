@@ -5,7 +5,7 @@
     results.table(model="ictx", schedule=100, n=30)
 
 ``runs`` reads ``index/runs.csv`` (rebuild it with ``pm index``); ``blockend``,
-``per_update`` and ``summary`` read one run; ``table`` gives tidy rows of the
+``per_update``, ``summary`` and ``manifest`` read one run; ``table`` gives tidy rows of the
 scores of every complete, validated, scored protocol run that matches. A
 figure's sidecar records ``index_sha256()`` and the run ids it used.
 
@@ -256,6 +256,14 @@ def per_update(run_id: str, include_superseded: bool = False) -> dict[str, np.nd
 def summary(run_id: str, include_superseded: bool = False) -> dict:
     _not_superseded(run_id, include_superseded)
     return json.loads((store.run_path(run_id) / store.SUMMARY).read_text())
+
+
+def manifest(run_id: str, include_superseded: bool = False) -> dict:
+    """One run's manifest, its config included (B22: Figure 6's supplement
+    reads each in-weights method's selected configuration from it);
+    store.Superseded for a superseded run unless ``include_superseded``."""
+    _not_superseded(run_id, include_superseded)
+    return store.read_manifest(run_id)
 
 
 def _test_set_rows(df):
