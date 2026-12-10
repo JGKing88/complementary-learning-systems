@@ -2232,14 +2232,20 @@ answers item 7 with the penalty, and the recipe above is item 12.
   Illustrator opens them without substitutes.
 - Tests. `tests/test_b22_fig6.py` (16 tests) on a synthetic store built
   through the store's own writes, `score.score` and `pm index`: 16 passed, and
-  test_score with test_store (not slow) 288 passed (job 32468208).
+  test_score with test_store (not slow) 288 passed (jobs 32468208 and
+  32468514, at c65f85c and fdf10ca).
   `hopfield_nav/tests/test_layering.py` gives 29 passed and 4 failed both on
   the branch and on the base 892933a, with the same violations, none in
   `analysis/paper_memory`.
-- Draft (job 32468416). The real index was stale on 12-09 (8 T4 PPO tuning
-  trainings complete since it was written), so the draft read a scratch view
-  under `/orcd/scratch/orcd/003/jackking/b22/views/`; the store's index was
-  not touched.
+- Draft (job 32468517, code fdf10ca):
+  `/orcd/pool/003/jackking/cls_runs/figures/paper_memory/fig6_20261210T034028Z`
+  (64 files over 1798 runs; earlier drafts are in `superseded_drafts/`). The
+  real index was stale on 12-09 (8 T4 PPO tuning trainings complete since it
+  was written), so the draft read a scratch view under
+  `/orcd/scratch/orcd/003/jackking/b22/views/` (index ef66ded3); the store's
+  index (ed758965) was not touched. The rules gave ER as the best in-weights
+  agent and 100 as the default schedule; no meta-learned test-set runs exist
+  yet.
 
 ## Run ids, parents and the store (B4, B5)
 
