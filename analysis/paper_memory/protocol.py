@@ -1075,6 +1075,9 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
     if opts.regression == "fig3":
         if rid.kind != "regression":
             raise ProtocolError(f"{run_id}: the fig3 regression runs under a regression-- id")
+        if rid.testset is not None:
+            raise ProtocolError(f"{run_id}: the fig3 regression runs Fig 3's arenas, not a "
+                                f"test set, so its id takes no --{rid.testset}")
         if n_arenas != FIG3["n_arenas"] or episodes != FIG3["schedule"]:
             raise ProtocolError(f"the fig3 regression is {FIG3['n_arenas']} arenas x "
                                 f"{FIG3['schedule']} episodes")

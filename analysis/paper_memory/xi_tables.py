@@ -596,13 +596,21 @@ def stale_reasons(meta: dict, stream: int, kind: str, protocol_seed: int,
     return out
 
 
-def _minted(stream: int) -> list[tuple[str, int]]:
-    """(kind, protocol seed) of every set ``sha256.json`` lists, in order."""
+def _minted(stream: int, unparsed: list | None = None) -> list[tuple[str, int]]:
+    """(kind, protocol seed) of every set ``sha256.json`` lists, in order.
+
+    A listed name that is no set's name (``testsets.parse_file_name``) is
+    appended to ``unparsed`` when given, and otherwise raises XiTableError,
+    so it is never skipped unseen."""
     out = []
     for name in sorted(testsets.sha256_list(stream)):
         try:
             kind, p, _ = testsets.parse_file_name(name)
         except ValueError:
+            if unparsed is None:
+                raise XiTableError(f"stream {stream}'s {testsets.SHA_FILE} lists {name!r}, "
+                                   "which is no set's name") from None
+            unparsed.append(name)
             continue
         if kind in KINDS:
             out.append((kind, p))
@@ -621,9 +629,13 @@ def check(stream: int, source: dict | None = None) -> list[tuple[str, bool, str]
     stream = int(stream)
     rows = []
     source = source or source_settings()
-    sets = _minted(stream)
+    unparsed: list = []
+    sets = _minted(stream, unparsed)
     rows.append(("sets", bool(sets),
                  f"{len(sets)} minted sets in {paths.testsets_dir(stream)}"))
+    if unparsed:
+        rows.append(("set names", False, f"{testsets.SHA_FILE} lists names that are no "
+                                         f"set's: {unparsed}"))
     d = paths.xi_tables_dir() / f"s{stream}"
     names = {file_name(k, p) for k, p in sets}
     orphans = sorted(p.name for p in d.glob("*.npz") if p.name not in names) \

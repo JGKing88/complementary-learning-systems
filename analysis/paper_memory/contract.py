@@ -146,7 +146,6 @@ RUN_ID_SET_SUFFIXES = {"same": "test_same"}
 # names a protocol seed's set without reading the file; a test pins the two
 # equal.
 TUNE_SEED_MIN = 9001
-# test_same first, so "test" does not match the start of "test_same".
 _FILE_RE = re.compile(r"^(?P<kind>test_same|test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 
