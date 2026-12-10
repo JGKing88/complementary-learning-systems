@@ -343,6 +343,9 @@ def pm_root(tmp_path, monkeypatch):
     root = tmp_path / "paper_memory"
     root.mkdir()
     monkeypatch.setenv("PM_ROOT", str(root))
+    # pm launch looks for a snapshot to reuse in CLS_CODE_ROOT (B7 round 21),
+    # and snapshot_code.sh writes there: never the real code directory.
+    monkeypatch.setenv("CLS_CODE_ROOT", str(tmp_path / "code"))
     return root
 
 
