@@ -87,6 +87,11 @@ Protocol kinds (``agenthash-protocol``, ``iw-protocol``, ``meta-protocol``,
                        ``tuning`` flag, ictx-ppo-tune) reads a tuning set only
     learner            "cloning" or "ppo" (iw and meta); "ppo" adds the
                        PPO-return group, checked on train_config
+    learner_config.label_mode
+                       absent (oracle), or a mode the kind lists in
+                       labels.test_time.modes: iw-protocol takes after_find
+                       and self_imitation, meta-protocol none; a cloning
+                       learner only (B25, ``_check_label_mode``)
     oracle_store_at_goal, lock_store_after_goal   True (agenthash-protocol only)
     trials_per_new_arena 10, pass_over_earlier, carry_state,
     blockend_from_state_copies True                (schedule "k10pass" only)
@@ -117,7 +122,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "3e300e4d435b8588b34a6cf69830c09aaad2fff840a924184a18035cb1ba5316"
+CONTRACT_V1_SHA256 = "33da19e99423392fa324e9616f47a59995fb762d01655ffada44bcfcaa937ad9"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -127,6 +132,15 @@ HASH_NAME = "contract_v1.sha256"
 
 ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
 _FILE_RE = re.compile(r"^(?P<kind>test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
+
+# B25: the in-weights cloning learner's label modes at test (plan 2.3 and 7
+# decision 3). oracle is the default, the rule every run before B25 used, and
+# a config records learner_config.label_mode only for another mode.
+# contract_v1.json's labels.test_time lists the modes each protocol kind
+# allows; a test pins the two equal. LABEL_MODE_TOKENS is the run-id token a
+# mode adds after the method token (T2-iw-er-af-pre-xi-s42, T2-iw-er-sil-...).
+LABEL_MODES = ("oracle", "after_find", "self_imitation")
+LABEL_MODE_TOKENS = {"af": "after_find", "sil": "self_imitation"}
 
 
 class ContractError(Exception):
@@ -162,6 +176,16 @@ class _Missing:
 
 
 _MISSING = _Missing()
+
+
+def split_label_mode(token: str) -> tuple[str, str]:
+    """A method token's method and label mode (B25): ``er-af`` is ("er",
+    "after_find"), ``er-sil`` ("er", "self_imitation"), and a token without a
+    mode token at its end is itself and "oracle" (``er``, ``ppo-naive``)."""
+    head, sep, last = str(token).rpartition("-")
+    if sep and head and last in LABEL_MODE_TOKENS:
+        return head, LABEL_MODE_TOKENS[last]
+    return str(token), "oracle"
 
 
 # ---------------------------------------------------------------------------
@@ -866,6 +890,32 @@ def _check_testset_file(td: Mapping, entry: Mapping, sha: str,
     return out
 
 
+def _check_label_mode(c: Mapping, kind: str, learner: Any, cfg: Mapping) -> list[Mismatch]:
+    """B25: an in-weights or meta protocol run's label mode,
+    ``learner_config.label_mode``. Absent is oracle, which every config
+    planned before B25 is. When present it must be a mode other than the
+    default that ``labels.test_time.modes`` lists for ``kind``, and the
+    learner must be cloning (PPO takes no labels)."""
+    tt = c["labels"]["test_time"]
+    key, default = tt["config_key"], tt["default"]
+    lc = cfg.get("learner_config")
+    if not isinstance(lc, Mapping) or key not in lc:
+        return []
+    got = lc[key]
+    group, path = "labels (test time)", f"learner_config.{key}"
+    allowed = [m for m in tt["modes"].get(kind, [default]) if m != default]
+    if learner != "cloning":
+        return [Mismatch(group, path, "absent", got, note=(
+            f"{path} = {got!r}, but the learner is {learner!r}; only a cloning learner "
+            "takes a label mode"))]
+    if got not in allowed:
+        return [Mismatch(group, path, _OneOf(allowed), got, note=(
+            f"{path} = {got!r}; {kind} takes "
+            + (f"one of {allowed!r}, " if allowed else "no mode but the default, ")
+            + f"and the default {default!r} is recorded by leaving the key out"))]
+    return []
+
+
 def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
                     cfg: Mapping, kept: Mapping[str, str] | None = None) -> list[Mismatch]:
     ev = c["evaluation"]
@@ -908,6 +958,8 @@ def _check_protocol(c: Mapping, kind: str, model: str, arm: str,
     if model in ("iw", "meta") and learner not in ("cloning", "ppo"):
         out.append(Mismatch("protocol", "learner", ["cloning", "ppo"],
                             cfg.get("learner", _MISSING)))
+    if model in ("iw", "meta"):
+        out += _check_label_mode(c, kind, learner, cfg)
     # The model under test: Agent-HaSH's own run is checked by the model
     # groups; every other model's training config passes its training kind's
     # whole check, so a model trained outside the contract cannot be tested.

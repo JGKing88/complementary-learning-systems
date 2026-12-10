@@ -418,6 +418,12 @@ class Adapter:
 
     name = "adapter"
     supports_batch = True
+    #: Optional per_update arrays (``store.PER_UPDATE_FIELDS`` marked
+    #: optional) this adapter fills, one value per store-allowed episode,
+    #: from ``store_values()``. None by default, so a record holds the
+    #: required arrays only. B25's in-weights cloning learner under a label
+    #: mode other than oracle names ``store_labelled``.
+    per_update_fields: tuple[str, ...] = ()
 
     def describe(self) -> dict:
         """Settings the run's config records (name, version, store rules)."""
@@ -442,6 +448,11 @@ class Adapter:
     def end_episode(self, mode: str, result: EpisodeResult) -> bool:
         """The episode ended. Returns whether the adapter stored a goal in it."""
         raise NotImplementedError
+
+    def store_values(self) -> dict:
+        """The values of ``per_update_fields`` for the store-allowed episode
+        that just ended, by name. {} by default."""
+        return {}
 
     def block_boundary(self, k: int) -> None:
         """Block k's last update is done; its block-end evaluation comes next."""
@@ -631,6 +642,21 @@ def evaluate(adapter: Adapter, rows: list[Row], cap: int, *, batched: bool,
 # The protocol
 # ---------------------------------------------------------------------------
 
+def _store_values(adapter: Adapter, extra: tuple[str, ...], pu: dict, row: int) -> None:
+    """Write the adapter's ``store_values()`` for the store-allowed episode
+    of ``row`` into the optional per_update arrays ``extra`` names; each
+    must be an integer, and the adapter must give exactly those names."""
+    vals = adapter.store_values()
+    if set(vals) != set(extra):
+        raise ProtocolError(f"{adapter.name} gave per_update values {sorted(vals)}, but "
+                            f"fills {sorted(extra)}")
+    for name, v in vals.items():
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+            raise ProtocolError(f"{adapter.name}: per_update {name} {v!r} at update "
+                                f"{row + 1} is not an integer")
+        pu[name][row] = int(v)
+
+
 def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: Keys,
                  store_cap: int = STORE_CAP, eval_cap: int = EVAL_CAP,
                  blockend_episodes: int = BLOCKEND_EPISODES, batched: bool = True,
@@ -650,7 +676,12 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
     if [a.index for a in arenas] != sorted({a.index for a in arenas}):
         raise ProtocolError("arenas must come in file order with distinct indices")
     T = K * S
-    pu = store.empty_record(store.PER_UPDATE, K, T=T)
+    extra = tuple(getattr(adapter, "per_update_fields", ()) or ())
+    pu = store.empty_record(store.PER_UPDATE, K, T=T, optional=extra)
+    missing = sorted(set(extra) - set(pu))
+    if missing:
+        raise ProtocolError(f"{adapter.name} fills per_update arrays {missing}, which the "
+                            "schema has no optional field for")
     be = store.empty_record(store.BLOCKEND, K, E=E)
     be["arena_ids"][:] = [a.index for a in arenas]
     env_steps = 0
@@ -668,6 +699,8 @@ def run_protocol(adapter: Adapter, arenas: list[Arena], *, schedule: int, keys: 
             pu["store_steps"][row] = res.steps
             pu["store_stored"][row] = res.stored
             pu["store_start_cell"][row] = res.start
+            if extra:
+                _store_values(adapter, extra, pu, row)
             env_steps += res.steps
             n_stored += int(res.stored)
             rows = [keys.row(arenas[j], PHASE_UPDATE_EVAL, t, 0) for j in range(k + 1)]
@@ -729,6 +762,9 @@ def run_k10pass(adapter: Adapter, arenas: list[Arena], *, keys: Keys,
     if not getattr(adapter, "supports_k10pass", False):
         raise ProtocolError(f"{adapter.name} does not run the {K10PASS} schedule (a "
                             "store-allowed episode in an earlier arena)")
+    if getattr(adapter, "per_update_fields", ()):
+        raise ProtocolError(f"{adapter.name} fills optional per_update arrays, which the "
+                            f"{K10PASS} schedule does not record")
     K, E = len(arenas), int(blockend_episodes)
     if K < 1 or E < 1 or int(trials_per_new_arena) < 1:
         raise ValueError("need at least one arena, one trial per new arena and one "
