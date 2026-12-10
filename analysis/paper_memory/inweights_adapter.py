@@ -45,6 +45,44 @@ of an evaluation step (view, current and previous reward, previous action
 and displacement, and xi in the xi arm), and the goal is read from
 ``Obs.arena.goal`` only to make the label. PPO uses no labels.
 
+**Label modes** (B25; plan §2.3 and §7 decision 3). The rule above is the
+``oracle`` mode, the default, which every run before B25 used: its specs,
+configs, records and learner lines are as they were. Two other modes change
+which steps of a cloning run are labelled, and nothing else:
+
+- ``after_find`` (``AFTER_FIND_RULE``): the oracle's labels, with the loss
+  masked in each arena until the agent's first arrival at the goal in a
+  store-allowed episode of that arena. The episode of that arrival counts in
+  full: the update after it trains on its steps taken outside the goal
+  radius, labelled in hindsight (the episode ends on the arrival, whose step
+  has no label, so nothing of it comes after). Every later store-allowed
+  episode in the arena is labelled as in the oracle mode, reached or not.
+  Arrivals in evaluation episodes do not count: evaluation never changes
+  the learner. The labels of a kept episode are made at its end, from the
+  positions it recorded, so the goal enters no label before the arrival.
+- ``self_imitation`` (``SELF_IMITATION_RULE``): no teacher. In a
+  store-allowed episode that reached the goal, the label of each step taken
+  is the move the agent sampled there; an episode that did not reach the
+  goal has no labelled step. ``label`` is never called.
+
+A masked or failed episode has no labelled step, so it takes no update
+(``CloneLearner.learn`` skips it): it reaches no method's hooks, so no
+replay buffer, EWC Fisher sample or DER++ target ever holds a step from it,
+and the methods train only on steps labelled after a find (or on successes).
+An arena where nothing is labelled yet takes no update at all; there is no
+fallback to the oracle. The run id names the mode by a token after the
+method token (``contract.LABEL_MODE_TOKENS``):
+``T2-iw-er-af-pre-xi-s42@final--10x100--p3`` (after_find) and
+``T2-iw-er-sil-pre-xi-s42@...`` (self_imitation); the grid point and
+``--grid-config`` keep their meaning. The spec records ``label_mode`` and
+``label_rule`` only for these modes (``labels`` is None under
+self_imitation), so an oracle run's config hashes as before. Such a run also
+writes per_update's ``store_labelled``, the labelled steps each update
+trained on from its episode (0 when it took none), and its learner lines
+hold ``labelled`` (and, under after_find, ``found``). A PPO learner takes no
+label mode, and neither does a meta-learned start's test (contract
+``labels.test_time``).
+
 **Inputs.** The adapter builds the channels ``channel_specs`` gives for the
 checkpoint's config from the driver's ``Obs``; xi comes from B18's per-arena
 tables (``xi_tables``) at the env's float64 position, which is the cell the
@@ -130,7 +168,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from . import method_grid, paths, store, testsets
+from . import contract, method_grid, paths, store, testsets
 from . import protocol as P
 from .agenthash_adapter import sample_actions
 from .protocol import EVAL, STORE, Adapter, Arena, EpisodeResult, Obs
@@ -214,6 +252,26 @@ LABEL_RULE = (
     "lo + label_speed_frac (hi - lo); the arrival step (its action is not taken) is "
     "unlabelled; evaluation episodes are never labelled; labels enter only the loss "
     "(rollout/collector.py, teacher_mode goal)")
+#: The cloning learner's label modes (B25) and their rules, as a non-oracle
+#: run's spec records them (``label_rule``). The modes and their run-id
+#: tokens live in ``contract`` (LABEL_MODES, LABEL_MODE_TOKENS).
+LABEL_MODES = contract.LABEL_MODES
+AFTER_FIND_RULE = (
+    "after_find: the oracle rule's labels, with the loss masked in each arena until the "
+    "agent's first arrival at the goal in a store-allowed episode of that arena. The "
+    "episode of that arrival counts in full: the update after it trains on its steps "
+    "taken outside the goal radius, labelled in hindsight from the positions it recorded "
+    "(the arrival step has no label and ends the episode). Every later store-allowed "
+    "episode in the arena is labelled, reached or not. A masked episode takes no update "
+    "and reaches no method's hooks or buffers; arrivals in evaluation episodes do not "
+    "count")
+SELF_IMITATION_RULE = (
+    "self_imitation: no teacher. In a store-allowed episode that reached the goal, the "
+    "label of each step taken from outside the goal radius is the move the agent sampled "
+    "there; the arrival step has no label. An episode that did not reach the goal has no "
+    "labelled step, takes no update and reaches no method's hooks or buffers, so an arena "
+    "takes no update until its first success there; the oracle is never consulted")
+LABEL_MODE_RULES = {"after_find": AFTER_FIND_RULE, "self_imitation": SELF_IMITATION_RULE}
 
 
 # ---------------------------------------------------------------------------
@@ -635,12 +693,29 @@ def learner_spec(run_id: str, train_config, *, protocol_seed: int, n_arenas: int
     if _arm_of(tc) != rid.arm:
         raise P.ProtocolError(f"{run_id}: the arm is {rid.arm}, but the parent's "
                               f"config is the {_arm_of(tc)} arm")
-    if token in PPO_TOKENS:
-        spec = _ppo_spec(token, opts, rid, tc, protocol_seed)
+    # B25: a label-mode token after the method (er-af, er-sil) picks the
+    # cloning learner's label mode; without one the mode is oracle, and the
+    # spec is built exactly as before B25.
+    method, mode = contract.split_label_mode(token)
+    if method in PPO_TOKENS:
+        if mode != "oracle":
+            raise P.ProtocolError(f"{run_id}: the method {token!r} gives the PPO learner "
+                                  f"label mode {mode!r}; PPO takes no labels")
+        spec = _ppo_spec(method, opts, rid, tc, protocol_seed)
         spec["labels"] = None
-    else:
-        spec = _clone_spec(token, opts, rid, protocol_seed, n_arenas)
+    elif mode == "oracle":
+        spec = _clone_spec(method, opts, rid, protocol_seed, n_arenas)
         spec["labels"] = _labels(tc)
+    else:
+        if parts[0] != MODEL:
+            raise P.ProtocolError(f"{run_id}: label mode {mode!r} is for tests of the "
+                                  f"in-weights agent's own pretrainings ({MODEL}), not "
+                                  f"of a {parts[0]} start (contract labels.test_time)")
+        spec = _clone_spec(method, opts, rid, protocol_seed, n_arenas)
+        spec["method_token"] = token
+        spec["label_mode"] = mode
+        spec["label_rule"] = LABEL_MODE_RULES[mode]
+        spec["labels"] = _labels(tc) if mode == "after_find" else None
     spec["arm"] = rid.arm
     return spec
 
@@ -1366,6 +1441,9 @@ class _Episode:
     at_goal: list = dataclasses.field(default_factory=list)
     labels: list = dataclasses.field(default_factory=list)
     lmask: list = dataclasses.field(default_factory=list)
+    # after_find (B25): the float position of each step, for labels made at
+    # the episode's end
+    pos: list = dataclasses.field(default_factory=list)
     logps: list = dataclasses.field(default_factory=list)
     values: list = dataclasses.field(default_factory=list)
     store_lps: list = dataclasses.field(default_factory=list)
@@ -1411,8 +1489,19 @@ class InWeightsAdapter(Adapter):
                                   f"the channels give {sum(s.width for s in self.specs)}")
         self.n_layers = int(self.cfg.agent.num_rnn_layers)
         self.hidden = int(self.cfg.agent.hidden_size)
-        if spec["learner"] == "cloning":
+        # B25: the cloning learner's label mode (oracle unless the spec says
+        # otherwise; a PPO spec never does). ``found`` holds the arenas whose
+        # goal the agent reached in a store-allowed episode (after_find).
+        self.label_mode = spec.get("label_mode", "oracle")
+        if self.label_mode not in LABEL_MODES or (self.label_mode != "oracle"
+                                                  and spec["learner"] != "cloning"):
+            raise P.ProtocolError(f"label mode {self.label_mode!r} for the "
+                                  f"{spec['learner']} learner")
+        if spec["learner"] == "cloning" and self.label_mode != "self_imitation":
             self.label_speed = float(spec["labels"]["speed"])
+        self.found: set[int] = set()
+        self.per_update_fields = ("store_labelled",) if self.label_mode != "oracle" else ()
+        self._labelled: int | None = None
         self.block: int | None = None
         self.n_store = 0
         self._ep: _Episode | None = None
@@ -1431,6 +1520,8 @@ class InWeightsAdapter(Adapter):
     def run_record(self) -> dict:
         out = {"checkpoint": self.model.checkpoint, "arm": self.spec["arm"],
                "learner": self.spec["learner"], "method": self.spec["method_token"]}
+        if self.label_mode != "oracle":
+            out["label_mode"] = self.label_mode
         if self.xi is not None:
             meta = dict(getattr(self.xi, "meta", {}) or {})
             meta.pop("arenas", None)
@@ -1510,6 +1601,9 @@ class InWeightsAdapter(Adapter):
         state_items_policy(self.policy, tensors, scalars)
         self.learner.state(tensors, scalars, seen)
         scalars.append(("adapter", self.block, self.n_store))
+        if self.label_mode != "oracle":
+            # B25: which arenas' goals were found decides later updates
+            scalars.append(("labels", self.label_mode, sorted(self.found)))
         scalars.append(("spec", json.dumps(self.spec, sort_keys=True, default=str)))
         digest = self._digest(tensors, scalars)
         if self._calls_since_boundary is not None:
@@ -1627,7 +1721,13 @@ class InWeightsAdapter(Adapter):
         ep.at_goal.append(bool(obs.at_goal))
         ep.from_policy.append(1.0 if chosen else 0.0)
         if self.spec["learner"] == "cloning":
-            ep.labels.append(self.label(obs))
+            if self.label_mode == "oracle":
+                ep.labels.append(self.label(obs))
+            elif self.label_mode == "after_find":
+                from hopfield_nav.evaluation.protocols import env_xy_float
+                ep.pos.append(env_xy_float(obs.env))
+            else:
+                ep.labels.append(np.array(a, dtype=np.float32))
             ep.lmask.append(0.0 if obs.at_goal else 1.0)
         else:
             if not ep.visited:
@@ -1644,8 +1744,14 @@ class InWeightsAdapter(Adapter):
         position to the goal cell, times the label speed. float32 (2,)."""
         from hopfield_nav.evaluation.protocols import env_xy_float
 
-        pos_c = env_xy_float(obs.env)[None, :]
-        to_goal = np.asarray(obs.arena.goal, dtype=np.float32)[None, :] - pos_c
+        return self.goal_label(env_xy_float(obs.env), obs.arena.goal)
+
+    def goal_label(self, pos, goal) -> np.ndarray:
+        """``label``'s value at float position ``pos`` (the env's float64
+        position) for goal cell ``goal``; after_find makes a kept episode's
+        labels with it at the episode's end (B25)."""
+        pos_c = np.asarray(pos)[None, :]
+        to_goal = np.asarray(goal, dtype=np.float32)[None, :] - pos_c
         g_unit = to_goal / np.maximum(np.linalg.norm(to_goal, axis=1, keepdims=True), 1e-6)
         return (g_unit.astype(np.float32) * self.label_speed)[0]
 
@@ -1707,28 +1813,73 @@ class InWeightsAdapter(Adapter):
                                   f"reports {result.steps} (reached {result.reached})")
         if ep.pending is not None:
             self._finish_reward(ep, ep.env)
-        batch = self._clone_batch(ep) if self.spec["learner"] == "cloning" \
-            else self._rollout(ep, result)
+        batch = self._clone_batch(ep, self._keeps_labels(ep, result)) \
+            if self.spec["learner"] == "cloning" else self._rollout(ep, result)
         k = self.block
         with seeded_torch(derived_seed(self.stream, self.protocol_seed, "update",
                                        self.n_store), self.device):
             learned = self.learner.learn(batch, k)
         self.n_store += 1
-        self._emit({"phase": result.phase, "update": int(result.update), "block": k,
-                    "rows": 1, "reached": bool(result.reached), "steps": int(result.steps),
-                    "learned": bool(learned), "learner": self.spec["learner"],
-                    "stats": _finite(self.learner.last_stats) if learned else {},
-                    "motion": ep.motion.summary()})
+        rec = {"phase": result.phase, "update": int(result.update), "block": k,
+               "rows": 1, "reached": bool(result.reached), "steps": int(result.steps),
+               "learned": bool(learned), "learner": self.spec["learner"],
+               "stats": _finite(self.learner.last_stats) if learned else {},
+               "motion": ep.motion.summary()}
+        if self.label_mode != "oracle":
+            # B25: the arena's find is noted after the update, which trained on
+            # the find episode in full; the record keeps the episode's
+            # labelled steps the update trained on
+            if self.label_mode == "after_find" and result.reached:
+                self.found.add(int(ep.arena.index))
+            self._labelled = (int(round(float(batch.move_label_mask.sum())))
+                              if learned else 0)
+            rec["labelled"] = self._labelled
+            if self.label_mode == "after_find":
+                rec["found"] = int(ep.arena.index) in self.found
+        self._emit(rec)
         return bool(learned)
 
-    def _clone_batch(self, ep: _Episode):
+    def store_values(self) -> dict:
+        """per_update's store_labelled for the store-allowed episode that just
+        ended (B25; only under a label mode other than oracle)."""
+        if not self.per_update_fields:
+            return {}
+        if self._labelled is None:
+            raise P.ProtocolError("store_values before a store-allowed episode ended")
+        n, self._labelled = self._labelled, None
+        return {"store_labelled": n}
+
+    def _keeps_labels(self, ep: _Episode, result: EpisodeResult) -> bool:
+        """Whether a store-allowed episode keeps its labelled steps (B25):
+        always under oracle; under after_find when the arena's goal was
+        found in an earlier store-allowed episode or this one reached it;
+        under self_imitation when this one reached it."""
+        if self.label_mode == "oracle":
+            return True
+        if self.label_mode == "self_imitation":
+            return bool(result.reached)
+        return int(ep.arena.index) in self.found or bool(result.reached)
+
+    def _clone_batch(self, ep: _Episode, keep: bool = True):
+        """The cloning batch of a store-allowed episode. One that does not
+        keep its labels (B25) has a zero mask and zero labels, so the
+        learner takes no update on it; after_find makes a kept episode's
+        labels here, from the positions it recorded."""
         from hopfield_nav.continual.policy_io import CloneBatch
 
         dev = self.device
+        lmask = ep.lmask
+        if not keep:
+            labels = np.zeros((len(ep.lmask), 2), dtype=np.float32)
+            lmask = [0.0] * len(ep.lmask)
+        elif self.label_mode == "after_find":
+            labels = np.stack([self.goal_label(p, ep.arena.goal) for p in ep.pos])
+        else:
+            labels = np.stack(ep.labels)
         return CloneBatch(
             obs=torch.cat(ep.xs, dim=1),
-            teacher_move_action=torch.from_numpy(np.stack(ep.labels)).to(dev).unsqueeze(0),
-            move_label_mask=torch.tensor([ep.lmask], dtype=torch.float32, device=dev),
+            teacher_move_action=torch.from_numpy(labels).to(dev).unsqueeze(0),
+            move_label_mask=torch.tensor([lmask], dtype=torch.float32, device=dev),
             initial_h=None)
 
     @torch.no_grad()
@@ -2085,8 +2236,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["ADAPTER_VERSION", "AGENTHASH_PPO", "CLONE_TOKENS", "CloneLearner",
-           "INPUT_CHANNELS", "InWeightsAdapter", "InWeightsModel", "LABEL_RULE",
+__all__ = ["ADAPTER_VERSION", "AFTER_FIND_RULE", "AGENTHASH_PPO", "CLONE_TOKENS",
+           "CloneLearner", "INPUT_CHANNELS", "InWeightsAdapter", "InWeightsModel",
+           "LABEL_MODES", "LABEL_MODE_RULES", "LABEL_RULE", "SELF_IMITATION_RULE",
            "CPU_THREADS", "LEARNER_LOG", "LEARNER_SEED_TAG", "MOTION_FIELDS", "PPOLearner",
            "PPO_RECORD_MOTION", "PPO_RECORD_STATS", "PPO_TOKENS",
            "STORE_MIN", "StateDigest", "StateDigestAudit", "check_iw_model_is_planned",
