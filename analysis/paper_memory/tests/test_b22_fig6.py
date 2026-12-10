@@ -324,7 +324,10 @@ def test_label_modes_come_from_one_mapping(monkeypatch):
     assert er.key == "iw:er:pre:noxi" and er.labels == registry.FIRST_EPISODE
     assert er.label == "ER, view only, labels from the first episode"
     assert c("T2-iw-ppo-naive-pre-noxi-s42").label == "PPO naive, view only"
-    assert c("T2-iw-er-af-pre-noxi-s42") is None       # no such token yet
+    # Before its token is registered, an after-find id reads as an unknown
+    # method with no label mode (drawn in panel B as "er-af"), not as ER.
+    unknown = c("T2-iw-er-af-pre-noxi-s42")
+    assert (unknown.variant, unknown.cloning, unknown.labels_text) == ("er-af", False, "")
     monkeypatch.setitem(registry.LABEL_MODES, "af", registry.AFTER_FIND)
     af = c("T2-iw-er-af-pre-noxi-s42@final--10x100--p0")
     assert (af.variant, af.pretraining, af.labels) == ("er", "pre", registry.AFTER_FIND)
