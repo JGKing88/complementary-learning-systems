@@ -310,6 +310,12 @@ def problems(cfg, stages) -> list[str]:
         if not (math.isfinite(v) and v >= 0.0):
             out.append(f"{k} {v!r}; the recurrent-weight penalty takes a finite value "
                        ">= 0")
+    coefs = [float(getattr(cfg, k, 0.0) or 0.0)
+             for k in ("meta_whh_end_coef", "meta_whh_start_coef")]
+    sigma_max = float(getattr(cfg, "meta_whh_sigma_max", 0.0) or 0.0)
+    if sigma_max != 0.0 and not any(c != 0.0 for c in coefs):
+        out.append(f"meta_whh_sigma_max {sigma_max!r} with both penalty coefficients 0; "
+                   "the threshold would do nothing")
     if getattr(cfg, "meta_per_weight_lr", False) and any(
             float(getattr(cfg, k, 0.0) or 0.0) > 0.0
             for k in ("meta_whh_end_coef", "meta_whh_start_coef")):
@@ -1073,9 +1079,11 @@ class MetaTrainer:
         row run in the update (rows set aside included, at their last finite
         weights) of the gradient of relu(sigma - sigma_max)^2 at the row's
         end weights, and ``meta_whh_start_coef`` times the same gradient at
-        the start. An update with no surviving row then steps on the
-        penalty alone if its gradient is not zero. ``WHH_STATS`` are logged
-        with or without the penalty."""
+        the start. Both enter before the clip. An update with no surviving
+        row then steps only the recurrent matrix, on the penalty's gradient
+        (through the outer Adam, so with that matrix's stored momentum), if
+        that gradient is not zero; the other weights get no gradient and do
+        not move. ``WHH_STATS`` are logged with or without the penalty."""
         if not self.lifetimes:
             raise RuntimeError("outer_step before any lifetime of this update")
         out = {}
@@ -1147,13 +1155,22 @@ class MetaTrainer:
         gradients over the update's surviving rows (``self.rows``, the rows
         kept), plus the penalty's gradient on the recurrent matrix
         (``pen_grad``) if any, clipped; returns the norm before the clip.
-        With no surviving row the step is the penalty's alone."""
+        The penalty enters before the clip, so the clip bounds the sum.
+        With no surviving row only the recurrent matrix gets a gradient, the
+        penalty's: every other weight keeps ``grad`` None, so Adam leaves
+        it, and its moments, as they were (a zero gradient would still move
+        it on its stored momentum)."""
         named = dict(self.policy.agent.named_parameters())
         for n, p in named.items():
             p.grad = None
         params = [named[n] for n in ADAPTED]
         for n, p in zip(ADAPTED, params):
-            g = (self.acc[n] / self.rows) if self.rows else torch.zeros_like(p, dtype=torch.float64)
+            if self.rows:
+                g = self.acc[n] / self.rows
+            elif n == WHH and pen_grad is not None:
+                g = torch.zeros_like(p, dtype=torch.float64)
+            else:
+                continue
             if n == WHH and pen_grad is not None:
                 g = g + pen_grad.to(g.device)
             p.grad = g.to(p.dtype)
@@ -1271,7 +1288,10 @@ def read(path) -> list[dict]:
     for each update. A link that starts from a resume point runs the updates
     after it again and appends their records again, so the file can hold an
     update more than once; the last record is the one the run went on from
-    (as B16's ``lifetime_ppo.read``)."""
+    (as B16's ``lifetime_ppo.read``). A record a link wrote after its last
+    resume point, for an update the run never reached again (it ended
+    sooner, by a person's finish or a stop), stays in the result: its
+    update is past the run's final one, and the run did not go on from it."""
     import json
 
     by_update: dict[int, dict] = {}
