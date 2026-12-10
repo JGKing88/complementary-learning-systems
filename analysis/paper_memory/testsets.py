@@ -182,7 +182,6 @@ def file_name(kind: str, protocol_seed: int) -> str:
     return f"{kind}_p{int(protocol_seed)}_n{KIND_N[kind]}.json"
 
 
-# test_same first, so "test" does not match the start of "test_same".
 _FILE_RE = re.compile(r"^(?P<kind>test_same|test|tune)_p(?P<seed>\d+)_n(?P<n>\d+)\.json$")
 
 

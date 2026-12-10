@@ -40,7 +40,7 @@ import json
 
 import numpy as np
 
-from . import store
+from . import contract, store
 
 INT_COLUMNS = store.INDEX_INT_COLUMNS
 BOOL_COLUMNS = store.INDEX_BOOL_COLUMNS
@@ -268,19 +268,27 @@ def _test_set_rows(df):
 
 # Which test region table() reads (B24, plan §5 S5). A run on a trained-region
 # set has a run id ending --same (store.set_kind_of); the index has no column
-# for it, so the filter reads the id.
-REGIONS = ("held_out", "trained", "both")
+# for it, so the filter reads the id. Every set suffix
+# (contract.RUN_ID_SET_SUFFIXES) names a region other than held_out: the one
+# SUFFIX_REGIONS gives it, else the suffix itself.
+SUFFIX_REGIONS = {"same": "trained"}
+REGIONS = ("held_out",
+           *sorted({SUFFIX_REGIONS.get(s, s) for s in contract.RUN_ID_SET_SUFFIXES}),
+           "both")
 
 
 def region_of(run_id: str) -> str:
-    """``trained`` for a run id that reads a trained-region set (ends
-    ``--same``), else ``held_out``. An id the store cannot parse is
-    ``held_out``: such a row is never complete, so table() drops it anyway."""
+    """``held_out`` for a run id with no set suffix; for one with a suffix,
+    the suffix's region (``--same``: ``trained``), never ``held_out``. An id
+    the store cannot parse is ``held_out``: such a row is never complete, so
+    table() drops it anyway."""
     try:
         rid = store.parse_run_id(run_id)
     except store.StoreError:
         return "held_out"
-    return "trained" if getattr(rid, "testset", None) == "same" else "held_out"
+    if rid.testset is None:
+        return "held_out"
+    return SUFFIX_REGIONS.get(rid.testset, rid.testset)
 
 
 def _region_rows(region: str):

@@ -300,24 +300,41 @@ def test_xi_tables_name_and_list_trained_region_sets():
     assert xi_tables.file_name("test_same", 3) == "test_same_p3_n30.npz"
     assert "test_same" in xi_tables.KINDS
     paths.testsets_dir(42).mkdir(parents=True)
-    write_sha_list(42, {"test_p0_n30.json": "a" * 64, "test_same_p0_n30.json": "b" * 64,
-                        "tune_p9001_n10.json": "c" * 64, "provenance.json": "d" * 64})
+    listed = {"test_p0_n30.json": "a" * 64, "test_same_p0_n30.json": "b" * 64,
+              "tune_p9001_n10.json": "c" * 64}
+    write_sha_list(42, listed)
     assert xi_tables._minted(42) == [("test", 0), ("test_same", 0), ("tune", 9001)]
+    # A listed name that is no set's is reported, never skipped (round 2).
+    write_sha_list(42, {"provenance.json": "d" * 64})
+    with pytest.raises(xi_tables.XiTableError, match="lists 'provenance.json'"):
+        xi_tables._minted(42)
+    unparsed = []
+    assert xi_tables._minted(42, unparsed) == [("test", 0), ("test_same", 0), ("tune", 9001)]
+    assert unparsed == ["provenance.json"]
+    rows = {name: (ok, detail) for name, ok, detail in
+            xi_tables.check(42, source={"encoder": {}})}
+    assert rows["set names"][0] is False and "provenance.json" in rows["set names"][1]
     args = argparse.Namespace(all=False, kind="test_same", protocol_seeds=None)
     assert xi_tables._targets(args) == [("test_same", p) for p in ts.TEST_SEEDS]
     args = argparse.Namespace(all=True, kind=None, protocol_seeds=None)
     assert {k for k, _ in xi_tables._targets(args)} == {"test", "tune"}
 
 
-def _register_pair(n: int = 10):
-    """Stream 42's p0 held-out set and its trained-region set: the same walls
-    and goals, every arena one cell over. Returns their sha256s."""
+def _pair_specs(n: int = 10):
+    """A fake held-out set and its trained-region twin: the same walls and
+    goals, every arena one cell over."""
     held = fake_specs(n)
     same = [ArenaSpec(s.wall_seed, s.size, (s.offset[0] + 1, s.offset[1]), s.goal,
                       s.wall_resolution, s.distal_amp) for s in held]
+    return {"test": held, "test_same": same}
+
+
+def _register_pair(n: int = 10):
+    """Stream 42's p0 held-out set and its trained-region set (``_pair_specs``).
+    Returns their sha256s."""
     shas = {}
     contract.install()
-    for kind, specs in (("test", held), ("test_same", same)):
+    for kind, specs in _pair_specs(n).items():
         body = json.dumps({"stream": 42, "kind": kind, "protocol_seed": 0, "n": n,
                            "arenas": [s.to_json() for s in specs]})
         shas[kind] = contract.file_sha256(mint_fake_testset(42, kind, 0, 30, body=body))
@@ -384,6 +401,29 @@ def test_run_ids_name_the_trained_region_set_and_never_collide():
                     r = store.parse_run_id(i)
                     assert (r.n_arenas, r.schedule, r.protocol_seed, r.testset) == ids[i]
     assert len(ids) == 2 * 3 * 8 * 2
+
+
+def test_every_set_suffix_names_a_region_other_than_held_out(monkeypatch):
+    """region_of reads the id's set suffix, so a suffix added to
+    contract.RUN_ID_SET_SUFFIXES never lands in the held-out table (round 2)."""
+    assert results.region_of(PAPER) == "held_out"
+    assert results.region_of(SAME) == "trained"
+    assert results.region_of("not a run id") == "held_out"
+    assert set(results.REGIONS) == {"held_out", "trained", "both"}
+    real = store.parse_run_id
+    monkeypatch.setattr(store, "parse_run_id",
+                        lambda i: dataclasses.replace(real(PAPER), testset="near"))
+    assert results.region_of(PAPER) == "near"
+
+
+def test_the_fig3_regression_takes_no_set_suffix():
+    """The Fig 3 regression runs Fig 3's arenas, so a regression id ending
+    --same is refused before anything resolves (round 2)."""
+    rid = "regression--T1-agenthash-noxi-s42@final--5x200--p1--same"
+    assert store.parse_run_id(rid).testset == "same"
+    with pytest.raises(P.ProtocolError, match="takes no --same"):
+        P.plan_fields(rid, stream=42, protocol_seed=1, n_arenas=5, episodes=200,
+                      driver_args=["--regression", "fig3"])
 
 
 def _iw_protocol_run(run_id: str, kind: str) -> dict:
@@ -539,5 +579,33 @@ def test_an_iw_run_reads_the_trained_region_set_end_to_end(monkeypatch):
     m = IW.iw_run(rid, model=small_model(raw_config=parent_config(rid), checkpoint=ckpt),
                   **args)
     assert m["status"] == "complete" and m["config_hash"] == planned["config_hash"]
+    v = store.validate(rid)
+    assert v.valid, v.problems
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_an_ictx_run_reads_the_trained_region_set_end_to_end(monkeypatch):
+    """The in-context counterpart (round 2): the plan names the trained-region
+    set, and the run loads that set's arenas, which check_arenas holds to the
+    plan (the held-out set's arenas sit one cell over)."""
+    from analysis.paper_memory import incontext_adapter as IC
+    from analysis.paper_memory.tests.test_b14_incontext import stub_xi
+    from analysis.paper_memory.tests.test_b14_store import TRAINING, _parent
+    from analysis.paper_memory.tests.test_b14_store import _stand_in as ictx_stand_in
+
+    rid = f"{TRAINING}@final--10x10--p0--same"
+    shas = _register_pair()
+    ckpt = _parent()
+    args = dict(stream=42, protocol_seed=0, n_arenas=10, episodes=10,
+                driver_args=["--device", "cpu"])
+    fields = IC.plan_fields(rid, **args)
+    assert fields["config"]["arenas"]["kind"] == "test_same"
+    assert fields["config"]["testset_hash"] == shas["test_same"]
+    planned = store.plan_run(rid, "protocol", fields)
+    monkeypatch.setattr(P, "_git_code", lambda: dict(CLEAN))
+    m = IC.ictx_run(rid, model=ictx_stand_in(TRAINING, ckpt),
+                    xi=stub_xi(_pair_specs()["test_same"]), **args)
+    assert m["status"] == "complete" and m["config_hash"] == planned["config_hash"]
+    assert store.read_manifest(rid)["testset_hash"] == shas["test_same"]
     v = store.validate(rid)
     assert v.valid, v.problems
