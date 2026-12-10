@@ -132,8 +132,8 @@ beginning at the next 06:00 UTC, and then syncs, so a failed night does not
 end the chain. No link is submitted while another ``pm-results-sync`` job of
 this user is pending. A link that finds one started with a lower job id does
 not sync (outcome "duplicate") and submits the successor only if no link is
-pending. ``scancel
---name=pm-results-sync -u $USER`` stops the chain.
+pending, both now and DUPLICATE_RECHECK_S later.
+``scancel --name=pm-results-sync -u $USER`` stops the chain.
 """
 from __future__ import annotations
 
@@ -229,6 +229,10 @@ CHAIN_STARTED_STATES = frozenset({"CONFIGURING", "RUNNING"})
 # A successor's squeue check is tried this many times, CHAIN_SQUEUE_WAIT_S apart.
 CHAIN_SQUEUE_TRIES = 3
 CHAIN_SQUEUE_WAIT_S = 20.0
+# A duplicate link that finds no link pending reads the queue again after
+# this long before it submits the successor itself: when both links began
+# in one scheduling cycle, the lower-id one may be submitting its own.
+DUPLICATE_RECHECK_S = 60.0
 # --status, and the watchdog's check (alert), call the copy stale when no push
 # went through for this long: one nightly slot plus margin.
 STALE_AFTER_S = 30 * 3600.0
@@ -1409,7 +1413,8 @@ def _check_queue(after: str | None, *, out=print, sleep=time.sleep) -> None:
     - A link that finds another such job started (CHAIN_STARTED_STATES) with
       a lower job id raises DuplicateLink, with the pending ones: that link
       is tonight's, and this one submits the successor only if none is
-      pending (run_chain).
+      pending, at this read and at a second one DUPLICATE_RECHECK_S later
+      (_successor).
     - Another such job pending raises ChainPending.
     - ``--start`` is also refused while such a job is live, and when squeue
       does not answer (launcher.LaunchError).
@@ -1540,23 +1545,41 @@ def _record_duplicate(exc: DuplicateLink, out, successor: dict | None = None) ->
     return 0
 
 
+def _pause(seconds: float) -> None:
+    """The duplicate link's wait before it reads the queue again (tests
+    replace it)."""
+    time.sleep(seconds)
+
+
 def _successor(job: str, out) -> tuple[dict, DuplicateLink | None]:
     """Link ``job`` submits its successor: what happened, for its record
     (``ok``, ``job``, ``text``), and the DuplicateLink when this link is a
     duplicate. A duplicate submits the successor when no link is pending:
     the lower-id link may have deferred to this one, which was pending when
-    it looked, and then nothing else would."""
+    it looked, and then nothing else would. It reads the queue a second
+    time, DUPLICATE_RECHECK_S later, before it does: when the two links
+    began together, the lower-id one may be submitting the successor right
+    then, and two successors would make two chains that begin together
+    again the next night."""
     dup = None
     try:
-        try:
-            new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
-        except DuplicateLink as exc:
-            dup = exc
-            out(f"pm results-sync: duplicate link: {exc}")
-            if exc.pending:
-                raise ChainPending(f"a {CHAIN_NAME} job {exc.pending} is pending; nothing "
-                                   "submitted", jobs=exc.pending) from None
-            new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out, queue=False)
+        for read in (1, 2):
+            try:
+                new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out)
+                break
+            except DuplicateLink as exc:
+                dup = exc
+                out(f"pm results-sync: duplicate link: {exc}")
+                if exc.pending:
+                    raise ChainPending(f"a {CHAIN_NAME} job {exc.pending} is pending; nothing "
+                                       "submitted", jobs=exc.pending) from None
+                if read == 1:
+                    out(f"pm results-sync: no link is pending; reading the queue again in "
+                        f"{DUPLICATE_RECHECK_S:g} s before job {job} submits the successor")
+                    _pause(DUPLICATE_RECHECK_S)
+                    continue
+                new = submit_chain(code_dir=launcher.REPO_ROOT, after=job, out=out,
+                                   queue=False)
         return {"ok": True, "job": new, "text": f"submitted job {new}"}, dup
     except ChainPending as exc:
         out(f"pm results-sync: no successor from job {job}: {exc}; that job continues "
