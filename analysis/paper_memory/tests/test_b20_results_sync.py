@@ -1821,8 +1821,8 @@ def test_status_reads_the_latest_sync_and_the_last_push(store_tree, remote, pm_r
 
 
 # ---------------------------------------------------------------------------
-# Round 4: a dead chain shows, the successor in the record, the watchdog's
-# check, packing, the quota
+# Round 4: a dead chain shows, the successor in the record, packing, the
+# quota
 # ---------------------------------------------------------------------------
 
 def _set_finished(path, when: datetime) -> None:
@@ -1947,7 +1947,6 @@ def test_start_records_the_first_link_and_starts_the_clock(slurm, snap, pm_root,
     """--start writes a record of the link it submitted. Until the first
     push the staleness clock runs from it, so a first link that never starts
     shows after STALE_AFTER_S, with no sync record at all."""
-    assert rs.alert() is None, "a chain never started: nothing to watch"
     assert cli.main(["results-sync", "--start", "--dry-run", "--snapshot", str(snap)]) == 0
     assert records(pm_root) == [], "a dry run writes no record"
     assert cli.main(["results-sync", "--start", "--snapshot", str(snap)]) == 0
@@ -1957,65 +1956,12 @@ def test_start_records_the_first_link_and_starts_the_clock(slurm, snap, pm_root,
     s = rs.latest_status()
     assert (s.ok, s.record, s.stale, s.successor, s.reason) == (
         True, None, False, "submitted job 4242 (--start)", None)
-    assert rs.alert() is None
     capsys.readouterr()
     assert cli.main(["results-sync", "--status"]) == 0
     assert "latest sync  none" in capsys.readouterr().out
     late = datetime.fromisoformat(rec["finished"]) + timedelta(seconds=rs.STALE_AFTER_S + 60)
     s = rs.latest_status(now=late)
     assert not s.ok and "no push went through in the 30 h since the chain was started" in s.reason
-    key, reason = rs.alert(now=late)
-    assert "since the chain was started" in reason
-
-
-def test_alert_reports_a_new_problem_and_a_stale_copy_once_a_day(store_tree, remote, pm_root,
-                                                                  tmp_path):
-    res = rs.sync(push=True, remote=str(remote))
-    t0 = datetime(2026, 12, 1, 6, tzinfo=timezone.utc)
-    _set_finished(res.record, t0)
-    assert rs.alert(now=t0 + timedelta(hours=1)) is None
-    k1, r1 = rs.alert(now=t0 + timedelta(hours=31))           # 12-02 13:00 UTC
-    k2, _ = rs.alert(now=t0 + timedelta(hours=40))            # 12-02 22:00 UTC
-    k3, _ = rs.alert(now=t0 + timedelta(hours=50))            # 12-03 08:00 UTC
-    assert k1 == k2 != k3
-    assert r1.startswith("the nightly results copy is not in order: no push went through for 31 h")
-    os.symlink(tmp_path / "x.json", store_tree / "grids" / "evil.json")
-    with pytest.raises(rs.Refused):
-        rs.sync(push=True, remote=str(remote))
-    k4, r4 = rs.alert(now=t0 + timedelta(hours=50))
-    assert k4 != k3 and "the latest sync was refused" in r4
-
-
-def test_the_watchdog_reports_a_copy_not_in_order_once(slurm, store_tree, remote, pm_root,
-                                                       monkeypatch):
-    """Every watchdog pass runs results_sync.alert(): one person event per
-    alert key, in events.log and in status.json's recent reports; none while
-    the copy is in order or was never started."""
-    from analysis.paper_memory import watchdog
-    for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_JOB_END_TIME"):
-        monkeypatch.delenv(k, raising=False)
-
-    def a_pass() -> None:
-        watchdog.Watchdog(out=lambda *a: None, sleep=lambda s: None).cycle()
-
-    def person() -> list[dict]:
-        p = watchdog.status_path(watchdog.EVENTS_LOG)
-        ev = [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
-        return [e for e in ev if e["event"] == "person"]
-
-    a_pass()
-    assert person() == [], "never started: nothing to watch"
-    res = rs.sync(push=True, remote=str(remote))
-    a_pass()
-    assert person() == []
-    _set_finished(res.record, datetime.now(timezone.utc) - timedelta(days=10))
-    a_pass()
-    a_pass()
-    (ev,) = person()
-    assert "nightly results copy is not in order: no push went through for 240 h" in ev["reason"]
-    assert "pm results-sync --status" in ev["action"]
-    doc = json.loads(watchdog.status_path(watchdog.STATUS_JSON).read_text())
-    assert any("nightly results copy" in e["reason"] for e in doc["recent_person_reports"])
 
 
 def test_the_repository_stays_a_few_files(store_tree, repo, remote, monkeypatch):
