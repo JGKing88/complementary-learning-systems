@@ -7017,6 +7017,7 @@ REGISTERED_ADDED_FIELDS: dict[str, object] = {
     "meta_whh_end_coef": 0.0,       # B17 round 5, the W_hh penalty
     "meta_whh_start_coef": 0.0,     # B17 round 5
     "meta_whh_sigma_max": 0.0,      # B17 round 5
+    "meta_label_mode": "oracle",    # B17 round 6, the inner loop's labels
 }
 
 # Registered fields whose TrainConfig default changed after the registration,
