@@ -7,6 +7,7 @@ subprocesses, so the store sees what a real link or run writes.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import json
 import multiprocessing as mp
@@ -6560,3 +6561,472 @@ def test_a_renamed_copy_of_a_held_tranche_is_refused_by_run_id(tmp_path, ckpt, s
     assert store.read_manifest(RID)["status"] == "planned"
     assert _launch("B7-test-copy", dry_run=True)[0] == 0
     assert launcher.plan(qcopy, out=_quiet) == 0
+
+
+# ---------------------------------------------------------------------------
+# B7 round 21: snapshot reuse, the file quota
+# ---------------------------------------------------------------------------
+
+REAL_TREE_CODE = launcher.tree_code
+REAL_REUSABLE = launcher.reusable_snapshot
+QUOTA = "Disk quota exceeded"
+
+
+def _git(repo, *args) -> str:
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                           *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _git_repo(tmp_path) -> tuple[Path, str]:
+    """A commit with a module, an executable script and a symlink."""
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "mod.py").write_text("X = 1\n")
+    (repo / "run.sh").write_text("#!/bin/sh\necho hi\n")
+    os.chmod(repo / "run.sh", 0o755)
+    (repo / "README.md").write_text("readme\n")
+    os.symlink("run.sh", repo / "link")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _archive(repo, sha, dest: Path, dirty: bool = False) -> Path:
+    """What scripts/snapshot_code.sh makes: git archive, then GIT_COMMIT."""
+    dest.mkdir(parents=True)
+    arch = subprocess.run(["git", "-C", str(repo), "archive", sha], capture_output=True,
+                          check=True).stdout
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=arch, check=True)
+    (dest / "GIT_COMMIT").write_text(json.dumps({"sha": sha, "branch": "b", "dirty": dirty}))
+    return dest
+
+
+def _reuse_setup(monkeypatch, slurm, repo, sha) -> list[str]:
+    """pm launch at commit ``sha`` of ``repo``: its snapshots are real copies
+    (``_archive``) in CLS_CODE_ROOT, and each launch is a second later. The
+    small commit has no trainer, so the trainer's config comes from this
+    tree. Returns the tags it snapshotted."""
+    made = []
+    config = launcher.build_training_config
+
+    def snapshot(tag, root=None):
+        made.append(tag)
+        return REAL_TREE_CODE(_archive(repo, sha, launcher.code_root() / tag))
+
+    def tree_code(root=launcher.REPO_ROOT):
+        if (Path(root) / "GIT_COMMIT").exists():
+            return REAL_TREE_CODE(root)
+        return {"sha": sha, "branch": "b", "snapshot": None, "dirty": False}
+
+    clock = iter(range(10_000))
+    monkeypatch.setattr(launcher, "snapshot", snapshot)
+    monkeypatch.setattr(launcher, "tree_code", tree_code)
+    monkeypatch.setattr(launcher, "reusable_snapshot", lambda s, root=None: REAL_REUSABLE(s, repo))
+    monkeypatch.setattr(launcher, "build_training_config",
+                        lambda entry, argv, code_dir=None: config(entry, argv))
+    monkeypatch.setattr(launcher, "_now",
+                        lambda: datetime(2026, 12, 2, 10, 0) + timedelta(seconds=next(clock)))
+    return made
+
+
+def _batches() -> list[dict]:
+    return [json.loads(p.read_text()) for p in sorted(launcher.batches_dir().glob("*.json"))]
+
+
+def test_a_launch_at_a_commit_an_earlier_launch_snapshotted_reuses_its_snapshot(
+        tmp_path, slurm, monkeypatch):
+    """B7 round 21 item 1: on 2026-12-10 a top-up loop of `pm launch` made 14
+    snapshots of commit 492461c (about 1,230 files each) and the pool hit its
+    file quota. A second launch at one commit makes no snapshot: it names the
+    first launch's, and marks it reused (its mtime is now)."""
+    repo, sha = _git_repo(tmp_path)
+    made = _reuse_setup(monkeypatch, slurm, repo, sha)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    rc, lines = _launch(tp)
+    assert rc == 0 and len(made) == 1 and len(slurm.sbatches()) == 1, lines
+    snap = launcher.code_root() / made[0]
+    assert re.fullmatch(rf"pm-B7-test-{sha[:7]}-20261202-1000\d\d", made[0]), made
+    (first,) = _batches()
+    assert first["code"] == {"sha": sha, "branch": "b", "snapshot": str(snap), "dirty": False}
+    assert "snapshot_reused" not in first
+    assert launcher._SUBMITTED is None
+    os.utime(snap, (1e9, 1e9))
+
+    rc, lines = _launch(tp)
+    assert rc == 0 and len(made) == 1
+    second = _batches()[1]
+    assert second["batch"] != first["batch"]
+    assert second["code"] == first["code"] and second["snapshot_reused"] is True
+    assert (f"pm launch B7-test: batch {second['batch']}, code {sha} at {snap} (reused: an "
+            "earlier launch made it of this commit)") in lines
+    assert os.stat(snap).st_mtime > time.time() - 600 and not any("not reusing" in ln for ln in lines)
+    assert sorted(os.listdir(launcher.code_root())) == [made[0]]
+    assert launcher._SUBMITTED is None
+
+    # A dry run names the snapshot it would reuse, and changes nothing.
+    os.utime(snap, (1e9, 1e9))
+    rc, lines = _launch(tp, dry_run=True)
+    assert rc == 0 and len(made) == 1 and len(_batches()) == 2
+    assert os.stat(snap).st_mtime == 1e9
+    assert any(f"code {sha} at {snap} (reused" in ln for ln in lines)
+
+
+def test_a_snapshot_with_a_file_beyond_the_commit_is_not_reused(tmp_path, slurm, monkeypatch):
+    """B7 round 21 item 1: only a snapshot whose files are git archive's is
+    reused; otherwise the launch makes a fresh one and says why."""
+    repo, sha = _git_repo(tmp_path)
+    made = _reuse_setup(monkeypatch, slurm, repo, sha)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    assert _launch(tp)[0] == 0
+    (launcher.code_root() / made[0] / "extra.txt").write_text("not in the commit\n")
+    rc, lines = _launch(tp)
+    assert rc == 0 and len(made) == 2
+    assert f"note: not reusing snapshot {made[0]}: it holds extra.txt, which the commit does not" \
+        in lines
+    first, second = _batches()
+    assert second["code"]["snapshot"] == str(launcher.code_root() / made[1])
+    assert "snapshot_reused" not in second
+    # The fresh one is reused next, ahead of the older one that fails.
+    rc, lines = _launch(tp)
+    assert len(made) == 2 and _batches()[2]["code"]["snapshot"] == str(
+        launcher.code_root() / made[1])
+    assert not any("not reusing" in ln for ln in lines)
+
+
+def _pyc(snap, rel):
+    p = snap / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"bytecode")
+
+
+def _retarget(snap):
+    (snap / "link").unlink()
+    os.symlink("README.md", snap / "link")
+
+
+def _to_symlink(snap):
+    (snap / "README.md").unlink()
+    os.symlink("run.sh", snap / "README.md")
+
+
+def _git_commit(**kw):
+    def f(snap):
+        rec = json.loads((snap / "GIT_COMMIT").read_text())
+        (snap / "GIT_COMMIT").write_text(json.dumps({**rec, **kw}))
+    return f
+
+
+@pytest.mark.parametrize("change,want", [
+    (None, None),
+    (lambda s: _pyc(s, "pkg/__pycache__/mod.cpython-311.pyc"), None),
+    (lambda s: _pyc(s, "pkg/__pycache__/mod.cpython-311.opt-1.pyc"), None),
+    (lambda s: _pyc(s, "pkg/__pycache__/mod.cpython-311-pytest-8.3.4.pyc"), None),
+    (lambda s: (s / "GIT_COMMIT").unlink(),
+     "its GIT_COMMIT cannot be read (FileNotFoundError), so it may be part-made"),
+    (lambda s: (s / "GIT_COMMIT").write_text("{"),
+     "its GIT_COMMIT cannot be read (JSONDecodeError), so it may be part-made"),
+    (_git_commit(dirty=True), "its GIT_COMMIT records {'sha': '<sha>', 'branch': 'b', "
+                              "'dirty': True}, not <sha> with dirty false"),
+    (_git_commit(dirty=None), "its GIT_COMMIT records {'sha': '<sha>', 'branch': 'b', "
+                              "'dirty': None}, not <sha> with dirty false"),
+    (_git_commit(sha="f" * 40), f"its GIT_COMMIT records {{'sha': '{'f' * 40}', 'branch': 'b', "
+                                "'dirty': False}, not <sha> with dirty false"),
+    (lambda s: (s / "README.md").unlink(), "it lacks README.md"),
+    (lambda s: [(s / f).unlink() for f in ("README.md", "run.sh")],
+     "it lacks README.md and 1 more of the commit's files"),
+    (lambda s: (s / "pkg" / "mod.py").write_text("X = 2\n"), "pkg/mod.py differs from the commit"),
+    (lambda s: os.chmod(s / "run.sh", 0o644), "run.sh's executable bit differs from the commit"),
+    (lambda s: os.chmod(s / "README.md", 0o755),
+     "README.md's executable bit differs from the commit"),
+    (_retarget, "link is not the commit's symlink"),
+    (_to_symlink, "README.md is not a plain file"),
+    (lambda s: (s / "extra.txt").write_text("x"), "it holds extra.txt, which the commit does not"),
+    (lambda s: (s / "logs").mkdir(), "it holds the directory logs, which the commit does not"),
+    (lambda s: (s / "pkg" / "__pycache__" / "sub").mkdir(parents=True),
+     "it holds the directory pkg/__pycache__/sub, which the commit does not"),
+    (lambda s: (s / "pkg" / "__pycache__" / "__pycache__").mkdir(parents=True),
+     "it holds the directory pkg/__pycache__/__pycache__, which the commit does not"),
+    (lambda s: _pyc(s, "pkg/__pycache__/gone.cpython-311.pyc"),
+     "it holds pkg/__pycache__/gone.cpython-311.pyc, which the commit does not"),
+    (lambda s: _pyc(s, "__pycache__/conftest.cpython-311.pyc"),
+     "it holds __pycache__/conftest.cpython-311.pyc, which the commit does not"),
+    (lambda s: _pyc(s, "pkg/__pycache__/notes.txt"),
+     "it holds pkg/__pycache__/notes.txt, which the commit does not"),
+    (lambda s: _pyc(s, "pkg/mod.cpython-311.pyc"),
+     "it holds pkg/mod.cpython-311.pyc, which the commit does not"),
+], ids=["ok", "pyc", "pyc-opt", "pyc-pytest", "no-git-commit", "bad-git-commit", "dirty",
+        "dirty-none", "other-sha", "missing", "missing-2", "changed", "exec-lost", "exec-gained",
+        "symlink-target", "file-as-symlink", "extra-file", "extra-dir", "pycache-subdir",
+        "pycache-in-pycache", "orphan-pyc", "top-pyc", "pycache-junk", "pyc-outside-pycache"])
+def test_a_snapshot_is_reusable_only_when_it_is_git_archives_copy(tmp_path, change, want):
+    """B7 round 21 item 1: GIT_COMMIT records the commit with dirty false,
+    and the files are exactly git archive's (content, executable bit,
+    symlink target), but GIT_COMMIT and the bytecode caches Python writes
+    beside a module of the commit."""
+    repo, sha = _git_repo(tmp_path)
+    snap = _archive(repo, sha, tmp_path / "code" / "snap")
+    if change is not None:
+        change(snap)
+    got = launcher.snapshot_problem(snap, sha, repo)
+    assert got == (None if want is None else want.replace("<sha>", sha))
+
+
+def test_the_newest_good_snapshot_of_the_commit_is_reused(tmp_path):
+    """B7 round 21 item 1: only snapshots pm launch made (its name pattern)
+    of this commit count; the newest good one wins; a symlink (one moved
+    away and linked back) is never reused; each newer one passed over is
+    named."""
+    repo, sha = _git_repo(tmp_path)
+    croot = launcher.code_root()
+    good = _archive(repo, sha, croot / f"pm-T-x-{sha[:7]}-20261201-000000")
+    older = _archive(repo, sha, croot / f"pm-T-x-{sha[:7]}-20261130-000000")
+    bad = _archive(repo, sha, croot / f"pm-T-y-{sha[:7]}-20261202-000000")
+    (bad / "extra.txt").write_text("x")
+    elsewhere = _archive(repo, sha, tmp_path / "moved" / "pm-T-z")
+    os.symlink(elsewhere, croot / f"pm-T-z-{sha[:7]}-20261203-000000")
+    (croot / f"pm-T-f-{sha[:7]}-20261205-000000").write_text("a file")
+    for name in (f"pm-B7-hand-{sha[:7]}", f"other-{sha[:7]}-20261209-000000",
+                 f"pm-T-x-{'f' * 7}-20261209-000000"):
+        _archive(repo, sha, croot / name)
+    got, passed = launcher.reusable_snapshot(sha, repo)
+    assert got == good and older.is_dir()
+    assert passed == [f"pm-T-f-{sha[:7]}-20261205-000000: it is not a directory",
+                      f"pm-T-z-{sha[:7]}-20261203-000000: it is a symlink",
+                      f"pm-T-y-{sha[:7]}-20261202-000000: it holds extra.txt, which the commit "
+                      "does not"]
+    shutil.rmtree(good)
+    assert launcher.reusable_snapshot(sha, repo)[0] == older
+    assert launcher.reusable_snapshot("e" * 40, repo) == (None, [])
+
+
+def test_no_code_root_means_no_reuse(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLS_CODE_ROOT", str(tmp_path / "absent"))
+    assert launcher.reusable_snapshot("e" * 40) == (None, [])
+    monkeypatch.delenv("CLS_CODE_ROOT")
+    assert launcher.code_root() == launcher.SNAPSHOT_ROOT
+
+
+def test_the_snapshot_root_is_the_one_snapshot_code_sh_writes_into():
+    """SNAPSHOT_ROOT is where reuse looks when CLS_CODE_ROOT is unset; it
+    must be the script's default, or pm launch would never find a snapshot
+    to reuse."""
+    text = (launcher.REPO_ROOT / "scripts" / "snapshot_code.sh").read_text()
+    (default,) = re.findall(r"^dest=\$\{CLS_CODE_ROOT:-(.+)\}/\$tag$", text, re.M)
+    assert Path(default) == launcher.SNAPSHOT_ROOT
+    assert launcher.QUOTA_EXPORT == launcher.SNAPSHOT_ROOT.parent.parent
+
+
+def _edquot(path) -> OSError:
+    return OSError(errno.EDQUOT, QUOTA, str(path) if path is not None else None)
+
+
+def _write_fails(monkeypatch, when):
+    """launcher._write_json raises EDQUOT, as the pool did on 2026-12-10, for
+    a path ``when`` picks; with the temporary file's name, as mkstemp's
+    error has it."""
+    real = launcher._write_json
+
+    def write(path, obj):
+        if when(Path(path)):
+            raise _edquot(Path(path).parent / f".{Path(path).name}.abc123.tmp")
+        return real(path, obj)
+
+    monkeypatch.setattr(launcher, "_write_json", write)
+
+
+def _one_line(capsys) -> str:
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and err.endswith("\n") and "Traceback" not in err, err
+    return err[:-1]
+
+
+def test_a_launch_lock_refused_by_the_quota_is_one_line(tmp_path, slurm, monkeypatch, capsys):
+    """B7 round 21 item 2: the lock write at the file quota is one line
+    naming the quota and the store, not a traceback; nothing is written or
+    submitted."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    lock = paths.queue_dir() / launcher.LAUNCH_LOCK
+    _write_fails(monkeypatch, lambda p: p.name.startswith(f".{lock.name}."))
+    capsys.readouterr()
+    assert cli.main(["launch", str(tp), "--smoke"]) == 1
+    tmp = lock.with_name(f".{lock.name}.{socket.gethostname()}.{os.getpid()}.tmp")
+    assert _one_line(capsys) == (
+        f"pm launch: the launch lock: disk quota exceeded (EDQUOT, errno 122) writing "
+        f"{tmp.parent / f'.{tmp.name}.abc123.tmp'}; the store is {paths.root()}. Nothing was "
+        "submitted. Free files, then run pm launch again")
+    assert slurm.calls == [] and slurm.snapshots == [] and not lock.exists()
+    assert not launcher.batches_dir().exists()
+
+
+def test_a_batch_record_refused_by_the_quota_is_one_line(tmp_path, slurm, monkeypatch, capsys):
+    """B7 round 21 item 2: the batch record at the quota is one line naming
+    the record (not its temporary file), the quota and the store; nothing is
+    submitted and the lock is dropped. On the pool the line gives its file
+    limit (QUOTA_FILES)."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _write_fails(monkeypatch, lambda p: p.parent == launcher.batches_dir())
+    capsys.readouterr()
+    assert cli.main(["launch", str(tp), "--smoke"]) == 1
+    line = _one_line(capsys)
+    (bid,) = re.findall(r"writing .*/batches/(B7-test-\d{8}-\d{6})\.json;", line)
+    assert line == (
+        f"pm launch: B7-test: disk quota exceeded (EDQUOT, errno 122) writing "
+        f"{launcher.batches_dir() / f'{bid}.json'}; the store is {paths.root()}. Nothing was "
+        "submitted. Free files, then run pm launch again")
+    assert slurm.sbatches() == [] and len(slurm.snapshots) == 1
+    assert not (paths.queue_dir() / launcher.LAUNCH_LOCK).exists()
+    assert launcher._SUBMITTED is None
+
+    monkeypatch.setattr(launcher, "QUOTA_EXPORT", tmp_path)
+    monkeypatch.setattr(launcher, "files_used", lambda p: 0)    # no warning line
+    assert cli.main(["launch", str(tp), "--smoke"]) == 1
+    assert f" the store is {paths.root()}. On the pool ({tmp_path}) the limit is about " \
+           f"1,100,000 files (QUOTA_FILES); `df -i {tmp_path}` shows the count in use. " \
+           "Nothing was submitted. " in _one_line(capsys)
+
+
+def test_a_write_refused_by_the_quota_after_a_submit_names_the_job(tmp_path, slurm, monkeypatch,
+                                                                   capsys):
+    """B7 round 21 item 2: when the quota refuses a write after sbatch took
+    a job (here the batch record that lists it), the line names that job."""
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    seen = []
+
+    def second_batch_write(p):
+        if p.parent != launcher.batches_dir():
+            return False
+        seen.append(p)
+        return len(seen) == 2
+
+    _write_fails(monkeypatch, second_batch_write)
+    capsys.readouterr()
+    assert cli.main(["launch", str(tp), "--smoke"]) == 1
+    (args, _script), = slurm.sbatches()
+    line = _one_line(capsys)
+    assert line.endswith(f"; the store is {paths.root()}. Submitted before it: job 5001; its "
+                         "batch record and chain may not list it (squeue --me shows them). "
+                         "Free files, then run pm launch again")
+    assert f"writing {seen[1]};" in line
+    assert launcher._SUBMITTED is None
+    assert not (paths.queue_dir() / launcher.LAUNCH_LOCK).exists()
+
+
+def test_only_edquot_becomes_the_quota_line(tmp_path, slurm, monkeypatch):
+    """B7 round 21 item 2: any other write error is raised as before."""
+    assert launcher.quota_error(ValueError("x"), "w") is None
+    assert launcher.quota_error(PermissionError(errno.EACCES, "no", "/f"), "w") is None
+    e = launcher.quota_error(_edquot(None), "w", ["7", "8"])
+    assert isinstance(e, launcher.LaunchError) and str(e) == (
+        f"w: disk quota exceeded (EDQUOT, errno 122) writing a file; the store is "
+        f"{paths.root()}. Submitted before it: jobs 7, 8; its batch record and chain may not "
+        "list them (squeue --me shows them). Free files, then run pm launch again")
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    real = launcher._write_json
+
+    def write(path, obj):
+        if Path(path).parent == launcher.batches_dir():
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real(path, obj)
+
+    monkeypatch.setattr(launcher, "_write_json", write)
+    with pytest.raises(PermissionError):
+        _launch(tp)
+    assert launcher._SUBMITTED is None
+    assert not (paths.queue_dir() / launcher.LAUNCH_LOCK).exists()
+
+
+def _snapshot_script(tmp_path, body: str) -> Path:
+    root = tmp_path / "fakerepo"
+    (root / "scripts").mkdir(parents=True)
+    script = root / "scripts" / "snapshot_code.sh"
+    script.write_text("#!/bin/bash\ndest=$CLS_CODE_ROOT/$1\n" + body)
+    os.chmod(script, 0o755)
+    return root
+
+
+def test_a_snapshot_refused_by_the_quota_is_one_line_and_leaves_no_files(tmp_path):
+    """B7 round 21 item 2: snapshot_code.sh at the quota (mkdir or tar
+    prints "Disk quota exceeded") is one line, and the copy it made part-way
+    is removed; a copy that was there before is never touched."""
+    root = _snapshot_script(tmp_path, (
+        '[ -e "$dest" ] && { echo "refusing: $dest exists" >&2; exit 1; }\n'
+        'mkdir -p "$dest/pkg"; echo x > "$dest/pkg/a.py"\n'
+        'echo "tar: pkg/b.py: Cannot open: Disk quota exceeded" >&2; exit 2\n'))
+    dest = launcher.code_root() / "pm-T-abcdef0-20261210-081400"
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.snapshot(dest.name, root)
+    assert str(exc.value) == (
+        f"snapshot_code.sh {dest.name}: disk quota exceeded (EDQUOT, errno 122) writing {dest}; "
+        f"the store is {paths.root()}. Nothing was submitted; its part-made copy {dest} was "
+        "removed. Free files, then run pm launch again")
+    assert not dest.exists() and "\n" not in str(exc.value)
+
+    dest.mkdir(parents=True)
+    (dest / "keep").write_text("someone else's")
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.snapshot(dest.name, root)
+    assert str(exc.value) == f"snapshot_code.sh {dest.name} refused: refusing: {dest} exists"
+    assert (dest / "keep").read_text() == "someone else's"
+
+
+def test_a_snapshot_that_fails_otherwise_after_its_copy_began_is_removed(tmp_path):
+    root = _snapshot_script(tmp_path, (
+        'mkdir -p "$dest"; echo x > "$dest/a.py"\n'
+        'echo "tar: unexpected EOF" >&2; exit 2\n'))
+    dest = launcher.code_root() / "pm-T-abcdef0-20261210-081401"
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.snapshot(dest.name, root)
+    assert str(exc.value) == (f"snapshot_code.sh {dest.name} refused: tar: unexpected EOF; its "
+                              f"part-made copy {dest} was removed")
+    assert not dest.exists()
+
+
+def test_pm_launch_warns_near_the_pools_file_quota(tmp_path, slurm, monkeypatch, capsys):
+    """B7 round 21 item 3: NFS does not report the per-user quota, so pm
+    launch compares the export's used file count (df -i) with QUOTA_FILES
+    and warns below QUOTA_WARN_FREE free; only when the store or the code
+    root is on the export."""
+    assert (launcher.QUOTA_FILES, launcher.QUOTA_WARN_FREE) == (1_100_000, 50_000)
+    used = {"n": launcher.QUOTA_FILES - launcher.QUOTA_WARN_FREE}
+    monkeypatch.setattr(launcher, "files_used", lambda p: used["n"])
+    monkeypatch.setattr(launcher, "QUOTA_EXPORT", tmp_path)
+    assert launcher.quota_warning() is None
+    used["n"] += 1
+    want = (f"warning: {tmp_path} holds 1,050,001 files, 49,999 short of the pool's per-user "
+            "quota of about 1,100,000 (QUOTA_FILES; this warning starts at 50,000 left, "
+            "QUOTA_WARN_FREE). At the quota every new file is refused: a new snapshot (about "
+            "1,200 files), the batch record, and every run's writes")
+    assert launcher.quota_warning() == want
+    used["n"] = 1_100_091
+    assert "holds 1,100,091 files, 0 short of" in launcher.quota_warning()
+    used["n"] = None
+    assert launcher.quota_warning() is None
+    used["n"] = 1_060_000
+
+    # Only the store or the code root on the export counts.
+    monkeypatch.setattr(launcher, "QUOTA_EXPORT", tmp_path / "pool")
+    assert launcher.quota_warning() is None
+    monkeypatch.setenv("CLS_CODE_ROOT", str(tmp_path / "pool" / "code"))
+    assert launcher.quota_warning().startswith(f"warning: {tmp_path / 'pool'} holds 1,060,000")
+
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    capsys.readouterr()
+    assert _launch(tp, dry_run=True)[0] == 0
+    assert capsys.readouterr().err == f"pm launch: {launcher.quota_warning()}\n"
+    assert _launch(tp)[0] == 0 and len(slurm.sbatches()) == 1
+    assert capsys.readouterr().err == f"pm launch: {launcher.quota_warning()}\n"
+
+
+def test_files_used_is_df_i_used_count(tmp_path):
+    st = os.statvfs(tmp_path)
+    if st.f_files:
+        assert abs(launcher.files_used(tmp_path) - (st.f_files - st.f_ffree)) < 10_000
+    assert launcher.files_used(tmp_path / "absent") is None

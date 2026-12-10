@@ -3926,6 +3926,92 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 21 (branch `pm-B7-r21`, from 1b52658 on worktree-pm-wave1): the
+pool's file quota. On 2026-12-10 the pool (/orcd/pool/003/jackking, NFS on
+hstor002) refused every new file from 08:14 to 14:28 UTC; `df -i` showed
+1,100,091 files used against a per-user limit near 1.1M. About 400k of them
+were code snapshots, about 1,230 files each, and a top-up loop of `pm launch
+T4-ictx-aided-full --k 1` had made 14 snapshots of commit 492461c.
+
+- Item 1, reuse. pm launch first looks in the code root (CLS_CODE_ROOT, else
+  `SNAPSHOT_ROOT`, the script's default; a test checks the two agree) for a
+  snapshot an earlier launch made of the same commit:
+  `reusable_snapshot(sha)` takes names that match `LAUNCH_SNAPSHOT_RE`
+  (pm-<tranche>-<sha7>-<stamp>) with the commit's first 7 digits, newest
+  stamp first, skips a symlink or a non-directory, and returns the first
+  that `snapshot_problem` passes. That check reads GIT_COMMIT (the same sha,
+  dirty exactly false) and compares every file with `git ls-tree -r sha`:
+  each path present with the commit's blob id, executable bit and symlink
+  target, and no other file or directory, except GIT_COMMIT and the bytecode
+  caches Python writes beside a module of the commit
+  (`<dir>/__pycache__/<module>.cpython-*.pyc`). Every snapshot a job has run
+  from has those caches, so refusing them would leave nothing to reuse. Any
+  failure makes a fresh snapshot and prints `note: not reusing snapshot
+  <name>: <why>`. Only snapshots of any tranche that pm launch made count;
+  a hand-made tag such as pm-B7-r20c-2a2fba6 is never reused. Reading one
+  snapshot takes 0.7 to 3.4 s on the pool. Four real snapshots pass the
+  check, read only: pm-T4-ictx-aided-full-492461c-20261210-031042 and
+  -20261209-234630 (workers ran from both), the 924ffd0 one and
+  pm-B7-r20c-2a2fba6.
+- The batch record names the snapshot it used, as before (`code`, from
+  `tree_code` of the snapshot), and a reused one adds `"snapshot_reused":
+  true`. pm launch sets the reused directory's mtime to now, so its mtime is
+  the last launch that named it, while the stamp in its name is the first.
+  A dry run names the snapshot it would reuse and changes nothing.
+- How reuse meets anything that moves or deletes snapshots. No code in the
+  repo moves or deletes one (gc_runs.py removes run directories only). A
+  person's cleanup, like the 215 snapshots moved to scratch on 2026-12-10,
+  must now treat a snapshot as in use while any batch record names it
+  (`queue/batches/*.json`, `code.snapshot`), and with reuse that can be
+  several batches of several tranches. The stamp in the name is not the
+  last use; the directory's mtime is. A snapshot moved away is never
+  reused: it is no longer in the code root, and a symlink left in its place
+  is refused, so a launch after a move makes a fresh one.
+- How reuse meets the watchdog's checks (watchdog.py 1717 and 1913, both
+  `Path(batch["code"]["snapshot"]).is_dir()`). Reuse changes neither check:
+  a batch names one directory, reused or not. What changes is how many
+  batches one move breaks. Before, each snapshot had one batch; now moving a
+  reused snapshot makes every batch that names it fail those checks, so the
+  watchdog leaves each of their ended links and dead workers for a person
+  ("its batch's snapshot ... is gone", "its batch or snapshot is gone")
+  instead of resubmitting. The watchdog checks only that the directory
+  exists, so a snapshot emptied in part still passes; that was so before
+  this round. A snapshot pm launch reuses passed `snapshot_problem` at that
+  launch; nothing rechecks it later.
+- Item 2, EDQUOT. `quota_error` turns an OSError with errno EDQUOT (122)
+  into one LaunchError line: what failed, the file, the store, the jobs
+  submitted before it, and, when the file is on the pool, its file limit
+  (`QUOTA_FILES`) and the `df -i` command; `_cmd_launch` prints it as `pm
+  launch: ...` with exit 1. launch() applies it to the lock write and to any
+  OSError out of `_launch`: the batch record (named as the record, not its
+  temporary file), chain events, queue files, the log directory. sbatch
+  records each job it returns while a launch runs (`_SUBMITTED`, None
+  outside a launch), so the line says "Nothing was submitted." only when
+  that is so. `snapshot()` reads "Disk quota exceeded" in the script's
+  stderr (mkdir and tar print it) and gives the same line. When the script
+  fails after it made the directory, the part-made copy is removed; a
+  directory that existed before the call is never touched. Any other error
+  is raised as before.
+- Item 3, the warning. `quota_warning` compares `files_used(QUOTA_EXPORT)`
+  (statvfs f_files - f_ffree, which is `df -i`'s IUsed: both read 935,670
+  at 2026-12-10T14:53:18Z) with `QUOTA_FILES =
+  1_100_000` and warns on stderr when fewer than `QUOTA_WARN_FREE = 50_000`
+  are left, only when the store or the code root is on the export
+  (`QUOTA_EXPORT`, /orcd/pool/003/jackking). NFS does not report the quota
+  itself, so the limit is a constant.
+- Not changed: pm plan's and pm worker's locks, and the watchdog's, still
+  raise an EDQUOT OSError as a traceback. The watchdog catches LaunchError
+  from take_lock as "deferred ... next pass", so converting inside
+  take_lock would change its behaviour; that is a question for the
+  coordinator.
+- conftest's `pm_root` fixture sets CLS_CODE_ROOT to the test's temporary
+  directory, so no test lists or writes the real code directory.
+
+Tests (CPU, from a `scripts/snapshot_code.sh` snapshot of the tip with
+CLS_CODE_ROOT, PM_ROOT and CLS_RUNS on scratch) and the mutants (in place in
+one snapshot): in the hand-back report, since a commit that records them
+would change the tip they ran on.
+
 Round 20c (branch `pm-B7-r20c`, from 892933a on worktree-pm-wave1): round
 20's three commits cherry-picked one at a time with no conflicts (96f85e3,
 e0962c8 and 027aa24), then the delta review's two fixes (340d997) and these

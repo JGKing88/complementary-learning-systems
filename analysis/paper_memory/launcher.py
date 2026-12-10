@@ -62,6 +62,7 @@ The store's queue (runbook §6) holds the launcher's records:
     queue/trainings/<run_id>.json         a training's trainer, flags and profile, from pm plan
     queue/tranches/<name>.yaml, .json     the tranche as planned and its run ids
     queue/batches/<batch>.json            one launch: code sha and snapshot, profiles, jobs
+                                          (snapshot_reused: an earlier launch made it)
     queue/chains/<run_id>.jsonl           a training's links: submitted, started, ended
     queue/workers/<job>/                  a worker's heartbeat.json and worker.json
     queue/stops/<run_id>.json             a person's stop (pm stop); lifted ones in stops/lifted/
@@ -188,6 +189,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import errno
 import getpass
 import hashlib
 import json
@@ -196,6 +198,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -203,7 +206,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 import cls_paths
@@ -2080,6 +2083,17 @@ def _live_ids_named(name: str | None) -> set[str] | None:
     return set(live_named(jobs, name))
 
 
+# The jobs sbatch returned during the running pm launch (None outside one),
+# which its quota error names (B7 round 21).
+_SUBMITTED: list[str] | None = None
+
+
+def _submitted(job: str) -> str:
+    if _SUBMITTED is not None:
+        _SUBMITTED.append(job)
+    return job
+
+
 def sbatch(args: Sequence[str], script: str, *, tries: int = 5,
            sleep: Callable[[float], None] = time.sleep) -> str:
     """Submit ``script`` (on stdin) and return the job id. Retries only the
@@ -2098,7 +2112,7 @@ def sbatch(args: Sequence[str], script: str, *, tries: int = 5,
             last = f"timed out: {exc}"
         else:
             if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip().split(";")[0].strip()
+                return _submitted(r.stdout.strip().split(";")[0].strip())
             last = (r.stderr or r.stdout).strip()
             if not any(t in last for t in _TRANSIENT):
                 raise LaunchError(f"sbatch refused: {last}")
@@ -2109,7 +2123,7 @@ def sbatch(args: Sequence[str], script: str, *, tries: int = 5,
             print(f"pm sbatch: the submission of {name} reported '{last}', but squeue "
                   f"lists a new job {job} of that name; taking it, not submitting again",
                   file=sys.stderr, flush=True)
-            return job
+            return _submitted(job)
         if before is None:
             print(f"pm sbatch: squeue did not answer before {name} was submitted, so a job "
                   "Slurm took despite the error cannot be told apart; retrying (a duplicate "
@@ -2361,13 +2375,220 @@ def tree_code(root: str | os.PathLike = REPO_ROOT) -> dict:
     return {"sha": sha, "branch": branch, "snapshot": None, "dirty": dirty}
 
 
+# Where scripts/snapshot_code.sh puts a snapshot unless CLS_CODE_ROOT names
+# another directory (the script's ``dest`` line; a test checks that the two
+# agree).
+SNAPSHOT_ROOT = cls_paths.DEFAULT_RUNS_ROOT / "code"
+
+# The pool export that holds the store and the snapshots, and its per-user
+# file quota: on 2026-12-10 every new file was refused (EDQUOT, errno 122)
+# from 08:14 to 14:28 UTC with `df -i` showing 1,100,091 files used. NFS does
+# not report the quota itself, so it is a constant, checked against the
+# export's used count (``files_used``). pm launch warns when fewer than
+# QUOTA_WARN_FREE files are left under it (B7 round 21).
+QUOTA_EXPORT = cls_paths.DEFAULT_RUNS_ROOT.parent
+QUOTA_FILES = 1_100_000
+QUOTA_WARN_FREE = 50_000
+QUOTA_TEXT = "Disk quota exceeded"            # strerror(EDQUOT), as mkdir and tar print it
+
+
+def code_root() -> Path:
+    """The directory snapshot_code.sh writes snapshots into, as it reads it."""
+    return Path(os.environ.get("CLS_CODE_ROOT") or SNAPSHOT_ROOT)
+
+
+def _on_export(p: str | os.PathLike) -> bool:
+    p = Path(os.path.abspath(p))
+    return p == QUOTA_EXPORT or QUOTA_EXPORT in p.parents
+
+
+def _quota_line(what: str, where: Any, done: str) -> str:
+    """One line for a write the file system refused with EDQUOT."""
+    pool = (f" On the pool ({QUOTA_EXPORT}) the limit is about {QUOTA_FILES:,} files "
+            f"(QUOTA_FILES); `df -i {QUOTA_EXPORT}` shows the count in use."
+            if _on_export(str(where)) else "")
+    return (f"{what}: disk quota exceeded (EDQUOT, errno 122) writing {where}; the store is "
+            f"{paths.root()}.{pool} {done} Free files, then run pm launch again")
+
+
+def quota_error(exc: BaseException, what: str,
+                submitted: Sequence[str] = ()) -> LaunchError | None:
+    """The one-line LaunchError for an OSError with errno EDQUOT (B7 round
+    21), naming the file it could not write, the quota, the store, and the
+    jobs ``submitted`` before it; None for any other exception."""
+    if not isinstance(exc, OSError) or exc.errno != errno.EDQUOT:
+        return None
+    ids = [str(j) for j in submitted]
+    if not ids:
+        done = "Nothing was submitted."
+    else:
+        done = (f"Submitted before it: job{'s' if len(ids) > 1 else ''} {', '.join(ids)}; "
+                "its batch record and chain may not list "
+                f"{'them' if len(ids) > 1 else 'it'} (squeue --me shows them).")
+    return LaunchError(_quota_line(what, exc.filename or "a file", done))
+
+
+def files_used(path: str | os.PathLike) -> int | None:
+    """Files in use on the file system that holds ``path``: `df -i`'s used
+    count (statvfs f_files - f_ffree), or None when it reports none."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_files - st.f_ffree if st.f_files else None
+
+
+def quota_warning() -> str | None:
+    """The warning pm launch prints when the store or the code root is on
+    QUOTA_EXPORT and fewer than QUOTA_WARN_FREE files are left under
+    QUOTA_FILES; else None (B7 round 21)."""
+    if not (_on_export(paths.root()) or _on_export(code_root())):
+        return None
+    used = files_used(QUOTA_EXPORT)
+    if used is None or QUOTA_FILES - used >= QUOTA_WARN_FREE:
+        return None
+    return (f"warning: {QUOTA_EXPORT} holds {used:,} files, {max(QUOTA_FILES - used, 0):,} "
+            f"short of the pool's per-user quota of about {QUOTA_FILES:,} (QUOTA_FILES; this "
+            f"warning starts at {QUOTA_WARN_FREE:,} left, QUOTA_WARN_FREE). At the quota every "
+            "new file is refused: a new snapshot (about 1,200 files), the batch record, and "
+            "every run's writes")
+
+
+# A snapshot pm launch made (``_launch``): pm-<tranche>-<sha7>-<stamp>.
+LAUNCH_SNAPSHOT_RE = re.compile(r"^pm-.+-([0-9a-f]{7})-(\d{8}-\d{6})$")
+
+
+def _git_blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _bytecode_of(rel: PurePosixPath, have: Any) -> bool:
+    """Whether ``rel`` is a bytecode cache Python writes beside a module it
+    imports, ``<dir>/__pycache__/<module>.cpython-<tag>.pyc``, of a
+    ``<dir>/<module>.py`` in ``have`` (the commit's paths)."""
+    parts = rel.name.split(".")
+    if rel.parent.name != "__pycache__" or rel.suffix != ".pyc" or len(parts) < 3 or \
+            not parts[1].startswith("cpython-"):
+        return False
+    return (rel.parent.parent / f"{parts[0]}.py").as_posix() in have
+
+
+def snapshot_problem(dest: Path, sha: str, root: str | os.PathLike = REPO_ROOT) -> str | None:
+    """Why ``dest`` cannot serve as the snapshot of commit ``sha``, or None
+    when it can (B7 round 21). It can when its GIT_COMMIT records ``sha``
+    with dirty false and its files are exactly ``git archive sha``'s: every
+    path of the commit is there with the commit's content (its git blob id),
+    its executable bit and, for a symlink, its target; and nothing else is,
+    file or directory, but GIT_COMMIT and the bytecode caches Python writes
+    beside a module it imports (``__pycache__/<module>.cpython-*.pyc`` of a
+    ``<module>.py`` in the commit), which every snapshot a job has run from
+    holds. Reads every file once (about 1,200 files, 40 MB)."""
+    try:
+        rec = json.loads((dest / "GIT_COMMIT").read_text())
+    except (OSError, ValueError) as exc:
+        return f"its GIT_COMMIT cannot be read ({type(exc).__name__}), so it may be part-made"
+    if not isinstance(rec, dict) or rec.get("sha") != sha or rec.get("dirty") is not False:
+        return f"its GIT_COMMIT records {rec!r}, not {sha} with dirty false"
+    try:
+        listing = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--full-tree",
+                                  sha], capture_output=True, check=True, timeout=120).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"git cannot list commit {sha} in {root} ({type(exc).__name__})"
+    want: dict[str, tuple[str, str]] = {}
+    for item in listing.split(b"\0"):
+        if item:
+            meta, rel = item.split(b"\t", 1)
+            mode, kind, blob = meta.decode().split()
+            if kind != "blob":
+                return f"the commit holds a {kind} at {os.fsdecode(rel)}, which git archive skips"
+            want[os.fsdecode(rel)] = (mode, blob)
+    want_dirs = {"."} | {q.as_posix() for r in want for q in PurePosixPath(r).parents}
+    seen = set()
+    for dirpath, dirs, files in os.walk(dest):
+        d = Path(dirpath)
+        for x in dirs:
+            rel = (d / x).relative_to(dest)
+            if not (d / x).is_symlink() and rel.as_posix() not in want_dirs and not (
+                    x == "__pycache__" and rel.parent.as_posix() in want_dirs):
+                return f"it holds the directory {rel.as_posix()}, which the commit does not"
+        for name in files + [x for x in dirs if (d / x).is_symlink()]:
+            p = d / name
+            rel = p.relative_to(dest).as_posix()
+            if rel == "GIT_COMMIT":
+                continue
+            if rel not in want:
+                if not p.is_symlink() and _bytecode_of(PurePosixPath(rel), want):
+                    continue
+                return f"it holds {rel}, which the commit does not"
+            seen.add(rel)
+            mode, blob = want[rel]
+            if mode == "120000":
+                if not p.is_symlink() or _git_blob_id(os.fsencode(os.readlink(p))) != blob:
+                    return f"{rel} is not the commit's symlink"
+            elif p.is_symlink() or not p.is_file():
+                return f"{rel} is not a plain file"
+            elif _git_blob_id(p.read_bytes()) != blob:
+                return f"{rel} differs from the commit"
+            elif bool(p.stat().st_mode & 0o100) != (mode == "100755"):
+                return f"{rel}'s executable bit differs from the commit"
+    missing = sorted(set(want) - seen)
+    if missing:
+        return (f"it lacks {missing[0]}"
+                + (f" and {len(missing) - 1} more of the commit's files" if len(missing) > 1
+                   else ""))
+    return None
+
+
+def reusable_snapshot(sha: str, root: str | os.PathLike = REPO_ROOT
+                      ) -> tuple[Path | None, list[str]]:
+    """The newest snapshot pm launch made of commit ``sha`` that can serve
+    again (B7 round 21): in ``code_root()``, named as ``_launch`` names one
+    (LAUNCH_SNAPSHOT_RE, with ``sha``'s first 7 digits), a directory of its
+    own there (not a symlink, so not one moved away and linked back), and
+    passing ``snapshot_problem``. Returns it, or None, with why each newer
+    one was passed over."""
+    croot = code_root()
+    try:
+        names = os.listdir(croot)
+    except OSError:
+        return None, []
+    found = sorted(((m.group(2), n) for n in names
+                    if (m := LAUNCH_SNAPSHOT_RE.match(n)) and m.group(1) == sha[:7]),
+                   reverse=True)
+    passed: list[str] = []
+    for _stamp, n in found:
+        p = croot / n
+        why = ("it is a symlink" if p.is_symlink() else None if p.is_dir()
+               else "it is not a directory")
+        why = why or snapshot_problem(p, sha, root)
+        if why is None:
+            return p, passed
+        passed.append(f"{n}: {why}")
+    return None, passed
+
+
 def snapshot(tag: str, root: str | os.PathLike = REPO_ROOT) -> dict:
     """``scripts/snapshot_code.sh <tag>``: a frozen copy of HEAD that records
-    its commit. The script refuses a dirty tree and an existing tag."""
+    its commit. The script refuses a dirty tree and an existing tag. When it
+    fails after it made the directory (the copy stops part-way, as at the
+    pool's file quota), no batch names that part-made copy, and it is
+    removed, so it holds no files; a quota failure is one line (B7 round
+    21)."""
+    dest = code_root() / tag
+    existed = dest.exists() or dest.is_symlink()
     r = subprocess.run([str(Path(root) / "scripts" / "snapshot_code.sh"), tag],
                        cwd=str(root), capture_output=True, text=True, timeout=900)
     if r.returncode != 0:
-        raise LaunchError(f"snapshot_code.sh {tag} refused: {(r.stderr or r.stdout).strip()}")
+        err = (r.stderr or r.stdout).strip()
+        removed = ""
+        if not existed and dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest, ignore_errors=True)
+            removed = (f"; its part-made copy {dest} was removed" if not dest.exists()
+                       else f"; its part-made copy {dest} could not all be removed")
+        if QUOTA_TEXT in err:
+            raise LaunchError(_quota_line(f"snapshot_code.sh {tag}", dest,
+                                          f"Nothing was submitted{removed}."))
+        raise LaunchError(f"snapshot_code.sh {tag} refused: {err}{removed}")
     dest = Path(r.stdout.split()[0])
     code = tree_code(dest)
     if not code["sha"]:
@@ -4079,19 +4300,44 @@ def launch(tranche: str, *, smoke: bool = False, dry_run: bool = False,
     at once would count the same live jobs and submit twice the workers. A
     dry run takes no lock and writes nothing. A held tranche
     (``refuse_held``) is refused before the lock, dry run and ``resume``
-    included, so nothing is written or submitted."""
+    included, so nothing is written or submitted.
+
+    B7 round 21: the snapshot is an earlier launch's of the same commit when
+    one checks out (``reusable_snapshot``), so launching again at one commit
+    adds no files. A write the file system refuses with EDQUOT (the lock,
+    the batch record, any write after it) is one line naming the file, the
+    quota, the store and the jobs submitted before it (``quota_error``). Near
+    the pool's file quota (``quota_warning``) it warns on stderr first."""
+    global _SUBMITTED
     path = _resolve_tranche(tranche)
     t, _text = load_tranche(path)
     refuse_held(path, t)
+    warning = quota_warning()
+    if warning is not None:
+        print(f"pm launch: {warning}", file=sys.stderr, flush=True)
     if dry_run:
         return _launch(path, t, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
                        resume=resume, out=out)
     lock_path = paths.queue_dir() / LAUNCH_LOCK
-    lock = take_lock(lock_path, "pm launch")
+    try:
+        lock = take_lock(lock_path, "pm launch")
+    except OSError as exc:
+        if (q := quota_error(exc, "the launch lock")) is None:
+            raise
+        raise q from None
+    before, _SUBMITTED = _SUBMITTED, []
     try:
         return _launch(path, t, smoke=smoke, dry_run=dry_run, k=k, workers=workers,
                        resume=resume, out=out)
+    except OSError as exc:
+        # B7 round 21: a write at the file quota (the batch record, a chain
+        # event, a queue file, the log directory) is one line, naming the
+        # jobs sbatch took before it.
+        if (q := quota_error(exc, str(t.get("tranche")), _SUBMITTED)) is None:
+            raise
+        raise q from None
     finally:
+        _SUBMITTED = before
         drop_lock(lock_path, lock)
 
 
@@ -4134,10 +4380,25 @@ def _launch(path: Path, t: dict, *, smoke: bool, dry_run: bool, k: int | None,
         out(f"note: {REPO_ROOT} is dirty; a real launch would refuse")
     stamp = _now().strftime("%Y%m%d-%H%M%S")
     batch_id = f"{name}-{stamp}"
-    if dry_run:
-        code = dict(code, snapshot=f"<snapshot pm-{name}-{(code['sha'] or 'nosha')[:7]}-{stamp}>")
+    tag = f"pm-{name}-{(code['sha'] or 'nosha')[:7]}-{stamp}"
+    # B7 round 21: a snapshot an earlier launch made of this commit serves
+    # again once it checks out (``reusable_snapshot``), so a launch repeated
+    # at one commit adds no files. Its mtime is set to now, the last launch
+    # that named it; the stamp in its name is the first.
+    reused, passed = reusable_snapshot(code["sha"]) if code.get("sha") else (None, [])
+    for why in passed:
+        out(f"note: not reusing snapshot {why}")
+    if reused is not None:
+        if not dry_run:
+            try:
+                os.utime(reused)
+            except OSError as exc:
+                out(f"note: the reused snapshot's mtime could not be set ({exc})")
+        code = tree_code(reused)
+    elif dry_run:
+        code = dict(code, snapshot=f"<snapshot {tag}>")
     else:
-        code = snapshot(f"pm-{name}-{(code['sha'] or 'nosha')[:7]}-{stamp}")
+        code = snapshot(tag)
     used = {s.profile for s in specs}
     profiles = {}
     for pname in used:
@@ -4152,16 +4413,28 @@ def _launch(path: Path, t: dict, *, smoke: bool, dry_run: bool, k: int | None,
     batch = {"batch": batch_id, "tranche": name, "created": store.now_iso(),
              "smoke": smoke, "tranche_file": str(path), "code": code,
              "env": {kk: os.environ[kk] for kk in ("PM_ROOT", "CLS_RUNS") if os.environ.get(kk)},
-             "pm_root": str(paths.root()), "profiles": profiles, "jobs": []}
+             "pm_root": str(paths.root()), "profiles": profiles, "jobs": [],
+             **({"snapshot_reused": True} if reused is not None else {})}
     bpath = batches_dir() / f"{batch_id}.json"
+
+    def write_batch() -> None:
+        try:
+            _write_json(bpath, batch)
+        except OSError as exc:
+            if exc.errno == errno.EDQUOT:     # name the record, not its temporary file
+                exc.filename = str(bpath)
+            raise
+
     if not dry_run:
-        _write_json(bpath, batch)
-    out(f"pm launch {name}: batch {batch_id}, code {code['sha']} at {code['snapshot']}")
+        write_batch()
+    out(f"pm launch {name}: batch {batch_id}, code {code['sha']} at {code['snapshot']}"
+        + (" (reused: an earlier launch made it of this commit)" if reused is not None
+           else ""))
 
     def add_job(rec: dict) -> None:
         batch["jobs"].append(rec)
         if not dry_run:
-            _write_json(bpath, batch)
+            write_batch()
 
     n_live = sum(1 for j, n, st in jobs if st in LIVE_STATES and _is_training_job(n))
     for s in (s for s in specs if s.shape == "training"):
