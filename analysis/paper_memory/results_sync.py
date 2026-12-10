@@ -116,8 +116,8 @@ so.
 outcome, whether it pushed, its finish time and error, when a push last
 went through, whether that is over STALE_AFTER_S ago, the newest link's
 successor, and whether all of it is in order), and ``--status`` prints it,
-exiting 1 unless all is in order. ``alert()`` is the watchdog's check of
-the same at every pass.
+exiting 1 unless all is in order. B8's watchdog reads ``latest_status()``
+at every pass.
 
 **The nightly chain.** ``--start`` submits a 1-CPU job named
 ``pm-results-sync`` on mit_normal, with a 10 minute limit, that begins at the
@@ -233,8 +233,8 @@ CHAIN_SQUEUE_WAIT_S = 20.0
 # this long before it submits the successor itself: when both links began
 # in one scheduling cycle, the lower-id one may be submitting its own.
 DUPLICATE_RECHECK_S = 60.0
-# --status, and the watchdog's check (alert), call the copy stale when no push
-# went through for this long: one nightly slot plus margin.
+# latest_status() calls the copy stale when no push went through for this
+# long: one nightly slot plus margin.
 STALE_AFTER_S = 30 * 3600.0
 # A write that fails with one of these errnos, or a git call whose stderr says
 # one of these, hit a full file system or its quota (bytes or files).
@@ -1051,9 +1051,9 @@ _RECORD_NAME = re.compile(r"^sync_\d{8}T\d{6}\.\d{6}Z_\d+\.json$")
 
 @dataclass(frozen=True)
 class SyncStatus:
-    """What ``latest_status`` returns. ``alert``, the watchdog's check, and
-    ``--status`` read it; the names and meanings stay as they are. Round 4
-    added ``stale``, ``successor`` and ``reason`` and widened ``ok``.
+    """What ``latest_status`` returns. B8's watchdog and ``--status`` read
+    it; the names and meanings stay as they are. Round 4 added ``stale``,
+    ``successor`` and ``reason`` and widened ``ok``.
 
     - ``record``: the path of the latest sync record; None when no sync has
       written one.
@@ -1178,24 +1178,6 @@ def latest_status(records_dir: Path | None = None, *,
         problems.append(f"the chain has no successor: {successor}")
     return SyncStatus(record, outcome, not problems, pushed, finished, error, last_pushed,
                       stale, successor, "; ".join(problems) or None)
-
-
-def alert(now: datetime | None = None) -> tuple[str, str] | None:
-    """The watchdog's check of the nightly copy, called at every pass: None
-    when ``latest_status`` is ok, or when the store has no sync record and
-    no record of a start or a link (the chain was never started: nothing to
-    watch); else a key and the reason. The watchdog reports each key once,
-    and the key changes with the latest record, the successor and, while
-    the copy is stale, the UTC day: a new problem is reported when it
-    appears, and a stale copy once a day."""
-    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
-    s = latest_status(now=now)
-    if s.ok or (s.record is None and s.successor is None):
-        return None
-    succ = hashlib.sha1((s.successor or "").encode()).hexdigest()[:8]
-    day = f"{now:%Y-%m-%d}" if s.stale else ""
-    key = f"{Path(s.record).name if s.record else 'none'}|{succ}|{day}"
-    return key, f"the nightly results copy is not in order: {s.reason}"
 
 
 def sync(*, push: bool = True, dry_run: bool = False, repo: Path | None = None,

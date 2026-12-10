@@ -52,7 +52,7 @@ temporary directory so no test touches the real store.
 | `meta.py` | B17 | the meta-learned in-weights agents: `MetaTrainer(cfg, agent)` (train_navigate runs it when `--meta_inner_config` is set: `run_lifetime` with `lifetime.run_lifetime`'s signature, `outer_step(optimizer)`, `state_dict`), `StackedPolicy`, `RowAdam`, `inner_learner(config_id)`, `check(cfg, stages, fail)`, gate G1's `g1_rows`, and the meta-protocol driver (`plan_fields`, `main`, `driver_args_for`); launcher driver `meta` |
 | `meta_jobs.py` | B17 | jobs outside the store: `g1` (gate G1 on a tuning set's arenas at a checkpoint's width), `g2-args` (a tranche training's flags for a timing run), `g3` (G3's measurement, tuning sets only) |
 | `fig6/` (a subpackage) | B22 | Figure 6 and the S4 and S5 tables: `registry.classify(run id)` (model, family, arm, label mode, color, line style, marker) and `registry.LABEL_MODES`, `data.View()` (one read of the index), `data.best_iw`, `data.default_schedule`, `data.meta_method`, `data.ictx_arm` (plan §2.5's one-goal check), `data.training_n`, `data.panel_b` to `panel_f`, `panel_e_all`, `panel_fading`, `tables.s4`, `tables.s5_matrices`, `tables.s5_selection`, `tables.s5_ahc`, `tables.one_goal_table`, `render.render(out)` and the CLI `python -m analysis.paper_memory.fig6` |
-| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`); `pm results-sync --status` prints `latest_status()`, a `SyncStatus` (the latest sync's outcome, ok, pushed, finished, error, record, the last push's time, whether that is over 30 h ago, the newest link's successor, and why it is not ok); `alert()` is the check the watchdog runs at every pass (`Watchdog._results_sync`, a person event once per alert key) |
+| `results_sync.py` | B20 | `pm results-sync [--no-push] [--dry-run]`: the nightly copy of the store's small files to the `paper-memory-results` branch (runbook §6); `sync(push=, dry_run=, repo=, remote=)`, `collect()`, `build_tree(items)`, `remote_url()`; its repository is `paths.results_repo_dir()`, its records `paths.results_sync_dir()`. `pm results-sync --start [--dry-run] [--snapshot DIR]` submits the nightly chain (`pm-results-sync`, mit_normal, 06:00 UTC); `--chain` is each link's command (`submit_chain`, `run_chain`, `next_begin`); `pm results-sync --status` prints `latest_status()`, a `SyncStatus` (the latest sync's outcome, ok, pushed, finished, error, record, the last push's time, whether that is over 30 h ago, the newest link's successor, and why it is not ok), which B8's watchdog reads at every pass |
 
 Interfaces in the table are the agreed names. A builder who needs a different
 signature says so in the report instead of changing a module another build
@@ -6008,14 +6008,8 @@ submitted: Jack makes the first push and starts the chain after review.
   `successor` and `reason`), which keep their names and meanings.
   Duplicate and start records are not syncs, but their successors count.
   Nothing stops the chain on a failure; the alert is the signal.
-- The watchdog reads it (round 4): every pass of `watchdog.cycle()` runs
-  `Watchdog._results_sync`, which calls `results_sync.alert()` and writes
-  a `person` event (events.log, status.json's `needs_person` and
-  `recent_person_reports`) once per alert key. The key changes with the
-  latest record, the successor and, while the copy is stale, the UTC day,
-  so a new problem is reported when it appears and a stale copy once a
-  day. A store with no record of a sync, a start or a link was never
-  started and gets no alert.
+- B8's watchdog (round 7) reads `latest_status()` at every pass and
+  alerts once per record, and once a day while the copy is stale.
 - The repository stays a few files (round 4; the pool hit its file quota
   on 12-10): after each sync but a dry run, when it holds loose objects,
   `git repack -a -d --keep-unreachable -q -n --no-write-bitmap-index`
@@ -6421,12 +6415,10 @@ result; this lists the choices.
   when no link is pending. The second is not ok at once (the record's
   successor). The third is not ok 30 h after the last push. The fourth is
   not ok 30 h after `--start`, whose record starts the clock.
-- The watchdog edit is small: one guarded call in `Watchdog.cycle()` and a
-  10-line `Watchdog._results_sync`, with the import inside the method, so
-  watchdog.py imports nothing new at module scope. The decision is in
-  `results_sync.alert()`. Before the chain is started the store has no
-  record and the watchdog says nothing; once it is started, an alert
-  comes once per problem, and once a day while the copy is stale.
+- Round 4 had its own watchdog hook (`Watchdog._results_sync`, calling a
+  `results_sync.alert()`). Round 4b drops both, with their test and
+  mutants: B8 round 7's hook reads `latest_status()` itself and edits
+  watchdog.py at the same spots, and it lands first.
 - The cheaper hole-1 fix is enough, with one addition. For two links
   pending the same night, each of the four orders they can start in leaves
   one successor (the orders test). Two chains' links begin at the same
@@ -6481,7 +6473,8 @@ caught, 0 survived.
   second read, a second read at once, no wait), `alert()` (silent before
   any sync record, a stale copy reported once, a key that ignores the
   record), the watchdog (Y14 and Y15 mutate watchdog.py: the pass does not
-  run the check; it reports at every pass), the pack (none, unreachable
+  run the check; it reports at every pass; round 4b removed Y11 to Y15
+  with the code they mutated), the pack (none, unreachable
   objects left loose, a failed pack stopping the sync), the quota (git's
   and the OSError's not named, a failed sync whose record fails escaping
   as a bare OSError), and SBATCH_ (kept by the link, seen by sbatch, not
