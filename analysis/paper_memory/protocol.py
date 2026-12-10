@@ -916,13 +916,16 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
                     train_config: dict, checkpoint: str, adapter: dict,
                     batched: bool = True, regression: str | None = None,
                     checkpoint_sha256: str | None = None, train_kind: str | None = None,
-                    pretraining: str | None = None) -> dict:
+                    pretraining: str | None = None,
+                    testset_kind: str | None = None) -> dict:
     """The run's config: every key ``contract.check`` reads for protocol kinds,
     plus how this driver keys and records episodes.
 
     For a contract run the test set is the stream's ``test`` or ``tune`` set
-    of ``protocol_seed``: its hash comes from the store's ``sha256.json`` and
-    ``testset_file`` is its path. ``regression="fig3"`` is Cosyne Fig 3's
+    of ``protocol_seed``, or the set ``testset_kind`` names (``test_same``,
+    the trained-region set, which a run id ending ``--same`` reads:
+    ``store.set_kind_of``): its hash comes from the store's ``sha256.json``
+    and ``testset_file`` is its path. ``arenas.kind`` records the kind. ``regression="fig3"`` is Cosyne Fig 3's
     arenas and settings: no test set, goal radius 0.5, and never a contract
     run. ``train_config``, ``train_kind`` and ``pretraining`` say which model
     runs: the parent training's config and contract kind, and
@@ -938,6 +941,9 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
     """
     if regression not in (None, "fig3"):
         raise ValueError(f"unknown regression {regression!r}")
+    if regression is not None and testset_kind is not None:
+        raise ValueError(f"the {regression} regression reads no test set, so it takes no "
+                         f"testset_kind ({testset_kind!r})")
     if isinstance(schedule, str) and schedule not in SCHEDULE_NAMES:
         raise ValueError(f"schedule {schedule!r} is a number or one of {SCHEDULE_NAMES}")
     if schedule == K10PASS and regression is not None:
@@ -949,9 +955,10 @@ def protocol_config(*, stream: int, protocol_seed: int, n_arenas: int, schedule:
         arenas = {"source": "fig3 --env_seed", "env_seed": int(protocol_seed),
                   "rule": FIG3_ARENA_RULE}
     else:
-        kind = testsets.kind_of(protocol_seed)
+        kind = testsets.kind_of(protocol_seed) if testset_kind is None else testset_kind
+        testsets.file_name(kind, protocol_seed)       # refuses a kind that does not fit the seed
         sha = testsets.set_sha256(stream, protocol_seed, kind)
-        final = kind == "test"
+        final = kind in contract.FINAL_SET_KINDS
         testset_file = str(testsets.testset_path(stream, protocol_seed, kind))
         goal_radius = GOAL_RADIUS
         arenas = {"source": "testset", "kind": kind,
@@ -1082,7 +1089,8 @@ def _plan(run_id: str, *, checkpoint: str | None, pretraining: str | None, strea
         adapter=describe_model(train_config, parent.path), batched=not opts.unbatched,
         regression=opts.regression, checkpoint_sha256=parent.sha256,
         train_kind=(parent.manifest.get("contract") or {}).get("kind"),
-        pretraining=parent.pretraining)
+        pretraining=parent.pretraining,
+        testset_kind=None if opts.regression else store.set_kind_of(rid))
     if opts.regression == "fig3":
         fields = protocol_fields(
             cfg, contract_kind=None, model="agenthash", method="regression-fig3",
@@ -1199,7 +1207,7 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
                             "their spec's")
     if config.get("testset_file"):
         stream, pseed = int(config["stream"]), int(config["protocol_seed"])
-        kind = testsets.kind_of(pseed)
+        kind = config_set_kind(config)
         path = testsets.testset_path(stream, pseed, kind)
         if os.path.realpath(config["testset_file"]) != os.path.realpath(path):
             raise ProtocolError(f"testset_file {config['testset_file']} is not {path}, the "
@@ -1220,6 +1228,27 @@ def check_arenas(arenas: list[Arena], config: dict) -> None:
     bad = [i for i, (a, s) in enumerate(zip(arenas, want)) if a.spec != s]
     if bad:
         raise ProtocolError(f"arenas {bad} are not the specs of {source}")
+
+
+def config_set_kind(config: dict) -> str:
+    """The kind of set a config reads: ``arenas.kind`` as protocol_config
+    records it, else (a config built by hand, as tests build them) the
+    protocol seed's own kind."""
+    kind = (config.get("arenas") or {}).get("kind")
+    return kind if kind is not None else testsets.kind_of(int(config["protocol_seed"]))
+
+
+def check_set_kind(run_id: str, config: dict) -> None:
+    """A config that reads a set reads the kind its run id names
+    (``store.set_kind_of``: ``--same`` reads the trained-region set, else the
+    protocol seed's own kind), so no run reads a set its id does not name."""
+    if not config.get("testset_file"):
+        return
+    want = store.set_kind_of(store.parse_run_id(run_id))
+    have = config_set_kind(config)
+    if have != want:
+        raise ProtocolError(f"{run_id} reads a {want} set, but its config reads the "
+                            f"{have} set {config['testset_file']}")
 
 
 def end_cause_of(exc: BaseException | None, status: str = "failed") -> str:
@@ -1360,6 +1389,7 @@ def execute(run_id: str, adapter: Adapter, arenas: list[Arena], config: dict, *,
         raise ProtocolError(f"batched={batched}, but the config's batched_eval is "
                             f"{config.get('batched_eval', 'missing')!r}")
     check_arenas(arenas, config)
+    check_set_kind(run_id, config)
     if contract_kind is not None:
         contract.check(contract_kind, rid.arm, config, run_model=store.model_family(rid.model))
     code = _git_code()
@@ -1519,8 +1549,7 @@ def agenthash_run(run_id: str, *, checkpoint: str | None = None,
     if regression == "fig3":
         specs = fig3_arena_specs(model.cfg, protocol_seed, n_arenas)
     else:
-        specs = testsets.load(stream, protocol_seed, testsets.kind_of(protocol_seed),
-                              n_arenas)
+        specs = testsets.load(stream, protocol_seed, config_set_kind(cfg), n_arenas)
     arenas = build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                           cfg["goal_radius"])
     return execute(run_id, adapter, arenas, cfg, contract_kind=fields["contract_kind"],

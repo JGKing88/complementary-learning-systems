@@ -75,7 +75,12 @@ so the tables are built there.
 
     scripts/pm xi build --stream 42 --all
     scripts/pm xi build --stream 42 --kind tune
+    scripts/pm xi build --stream 42 --kind test_same   # trained-region sets (B24)
     scripts/pm xi check --stream 42
+
+``--all`` builds the test and tuning sets; the trained-region sets
+(``test_same``) are built by kind. ``check`` covers every minted set,
+trained-region ones included.
 """
 from __future__ import annotations
 
@@ -100,7 +105,7 @@ ENCODER_PATH = ("/orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/"
                 "E4_r7.5_t0.64_n1024/encoder_final.pt")
 ENCODER_GAIN = 100.0
 CONFIG_SEED = 42
-KINDS = ("test", "tune")
+KINDS = ("test", "tune", "test_same")    # test_same: trained-region sets (B24)
 LOOKUP_RULE = (
     "cell = np.clip(np.round(pos).astype(np.int32), 0, size - 1) on the env's "
     "float64 position (ContinuousVecEnv.positions; np.round is half to even), "
@@ -595,7 +600,10 @@ def _minted(stream: int) -> list[tuple[str, int]]:
     """(kind, protocol seed) of every set ``sha256.json`` lists, in order."""
     out = []
     for name in sorted(testsets.sha256_list(stream)):
-        kind, p = name.split("_")[0], int(name.split("_p")[1].split("_")[0])
+        try:
+            kind, p, _ = testsets.parse_file_name(name)
+        except ValueError:
+            continue
         if kind in KINDS:
             out.append((kind, p))
     return out
@@ -665,7 +673,7 @@ def _targets(args) -> list[tuple[str, int]]:
                 + [("tune", p) for p in testsets.TUNE_SEEDS])
     kind = args.kind or "test"
     seeds = (testsets.parse_seeds(args.protocol_seeds) if args.protocol_seeds
-             else list(testsets.TEST_SEEDS if kind == "test"
+             else list(testsets.TEST_SEEDS if testsets.paired_kind(kind) == "test"
                        else testsets.TUNE_SEEDS))
     return [(kind, p) for p in seeds]
 
@@ -726,7 +734,7 @@ def register(subparsers) -> None:
                                      "the 12 GB scaffold)")
     b.add_argument("--stream", type=int, required=True)
     b.add_argument("--kind", choices=KINDS, default=None,
-                   help="test or tune (default test)")
+                   help="test, tune or test_same (default test)")
     b.add_argument("--protocol-seeds", default=None,
                    help="e.g. 0-7 (default: every seed of the kind)")
     b.add_argument("--all", action="store_true",

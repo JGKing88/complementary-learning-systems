@@ -52,7 +52,10 @@ A protocol entry may also give ``model`` and ``method`` (the run id's model
 part is ``{model}-{method}``, as in ``T2-iw-ewc-noxi-s42@final--10x200--p3``),
 ``arm`` (it must be the pretraining's), ``driver`` and ``driver_args``, and
 ``grid_points`` (a mapping from a grid point's name to its extra driver
-arguments, one tuning run per point, ids ending ``--g<name>``).
+arguments, one tuning run per point, ids ending ``--g<name>``). ``testset:
+same`` runs the entry on the trained-region test sets (B24, plan §5 S5):
+every id ends ``--same``, the protocol seeds are test seeds, and it takes no
+``grid_points``.
 
 The store's queue (runbook §6) holds the launcher's records:
 
@@ -532,7 +535,8 @@ TRAINING_KEYS = frozenset({"training", "smoke", "entry", "contract_kind", "metho
 TRAINER_ENV = frozenset({"PYTORCH_CUDA_ALLOC_CONF"})
 PROTOCOL_KEYS = frozenset({"pretraining", "model", "method", "arm", "checkpoint_path",
                            "schedules", "n_arenas", "protocol_seeds", "grid_points",
-                           "driver", "driver_args", "smoke", "profile", "note"})
+                           "driver", "driver_args", "smoke", "profile", "note",
+                           "testset"})
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
@@ -829,6 +833,18 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
         points = [(str(g), _args(a, f"{where}: grid point {g}")) for g, a in grid.items()]
     else:
         raise LaunchError(f"{where}: grid_points must map grid point names to driver args")
+    testset = r.get("testset")
+    if testset is not None:
+        if testset not in contract.RUN_ID_SET_SUFFIXES:
+            raise LaunchError(f"{where}: testset {testset!r} is not one of "
+                              f"{sorted(contract.RUN_ID_SET_SUFFIXES)}")
+        if grid is not None:
+            raise LaunchError(f"{where}: testset {testset!r} and grid_points: a tuning-grid "
+                              "run reads a tuning set, so it takes no other set")
+        tuning = [p for p in seeds if p >= contract.TUNE_SEED_MIN]
+        if tuning:
+            raise LaunchError(f"{where}: testset {testset!r} has test sets only; protocol "
+                              f"seeds {tuning} name tuning sets")
     profile = r.get("profile") or default_profile
     if not profile:
         raise LaunchError(f"{where}: no profile (give one for the tranche or the run)")
@@ -838,7 +854,7 @@ def _expand_protocol(name: str, default_profile: str | None, r: Mapping,
         for sch in schedules:
             for p in seeds:
                 for g, gargs in points:
-                    rid = store.protocol_id(train_part, ckpt, n, sch, p, g)
+                    rid = store.protocol_id(train_part, ckpt, n, sch, p, g, testset)
                     if smoke:
                         rid = f"smoke--{rid}"
                     kind = store.parse_run_id(rid).kind

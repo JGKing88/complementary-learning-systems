@@ -274,13 +274,38 @@ def _test_set_rows(df):
     return df[nonpaper_run | test_set]
 
 
+# Which test region table() reads (B24, plan §5 S5). A run on a trained-region
+# set has a run id ending --same (store.set_kind_of); the index has no column
+# for it, so the filter reads the id.
+REGIONS = ("held_out", "trained", "both")
+
+
+def region_of(run_id: str) -> str:
+    """``trained`` for a run id that reads a trained-region set (ends
+    ``--same``), else ``held_out``. An id the store cannot parse is
+    ``held_out``: such a row is never complete, so table() drops it anyway."""
+    try:
+        rid = store.parse_run_id(run_id)
+    except store.StoreError:
+        return "held_out"
+    return "trained" if getattr(rid, "testset", None) == "same" else "held_out"
+
+
+def _region_rows(region: str):
+    def keep(df):
+        if region == "both":
+            return df
+        return df[df["run_id"].map(region_of).eq(region).astype(bool)]
+    return keep
+
+
 # The columns table() selects on itself; a caller's filter on one would
 # override the selection (round 14 item 8), so table() refuses it.
 TABLE_SELECTS = ("kind", "status", "valid", "has_summary")
 
 
 def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
-          tuning: bool = False, **filters):
+          tuning: bool = False, region: str = "held_out", **filters):
     """Tidy rows for a figure: one row per run, metric and position.
 
     Only complete, validated, not superseded protocol runs with a summary
@@ -302,6 +327,13 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     selects on itself (TABLE_SELECTS: kind, status, valid, has_summary),
     which would override that selection: ValueError.
 
+    ``region`` (B24, plan §5 S5): ``held_out`` (the default) reads runs on the
+    held-out test and tuning sets, ``trained`` only runs on the trained-region
+    sets (run ids ending ``--same``), ``both`` all of them; ``region_of``
+    names a run's. So a main figure never mixes in a trained-region run, and
+    a figure that compares the two asks for ``both`` and splits on
+    ``region_of(run_id)``.
+
     Model naming. ``model`` is the model family: the first token of the run
     id's model part (``store.model_family``), one of the contract's models
     ``agenthash``, ``iw``, ``meta`` and ``ictx``. ``store.plan_run`` writes it
@@ -315,6 +347,8 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
     """
     import pandas as pd
 
+    if region not in REGIONS:
+        raise ValueError(f"region is one of {REGIONS}, got {region!r}")
     if not tuning and {"final", "grid"} & set(filters):
         raise ValueError("table() reads only test-set runs (final True, no grid "
                          "point); pass tuning=True to filter on final or grid")
@@ -333,7 +367,9 @@ def table(model=None, arm=None, schedule=None, n=None, nonpaper: bool = False,
             sel[col] = v
     # The test-set filter goes before _runs reads any manifest, so
     # table(model="iw") does not read the iw tuning runs it would drop.
-    idx = _runs(nonpaper, False, sel, keep=None if tuning else _test_set_rows)[0]
+    by_region = _region_rows(region)
+    keep = by_region if tuning else (lambda df: by_region(_test_set_rows(df)))
+    idx = _runs(nonpaper, False, sel, keep=keep)[0]
     index_sha = idx.attrs.get("index_sha256")
     # _runs has checked that each run is still complete, validated valid and
     # with a summary (every row it returns is complete in the index).

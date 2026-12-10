@@ -984,9 +984,36 @@ def val_set_report(split: GeneratedSplit, specs: list[EnvSpec], env_cfg,
     return report
 
 
+def spaced_same_places(used_place, rng, n_envs: int, *, size: int, period: int,
+                       margin: int) -> list[tuple[int, int]]:
+    """``n_envs`` of training's placements, every pair at least ``margin`` apart.
+
+    The candidates are ``used_place`` (sorted offsets) in an order drawn by
+    ``rng.permutation``. Each candidate is taken if its toroidal gap
+    (``toroidal_gap`` at ``size``) to every placement taken so far is at least
+    ``margin``, and the walk stops at ``n_envs``. That is a uniform draw
+    without replacement from training's placements, with a draw that lands
+    within ``margin`` of an earlier one rejected. ValueError if the walk runs
+    out of candidates first.
+    """
+    cands = list(used_place)
+    taken: list[tuple[int, int]] = []
+    for i in rng.permutation(len(cands)):
+        c = (int(cands[i][0]), int(cands[i][1]))
+        if all(toroidal_gap(c, size, t, size, period) >= margin for t in taken):
+            taken.append(c)
+            if len(taken) == n_envs:
+                return taken
+    raise ValueError(
+        f"place=same with spacing: only {len(taken)} of training's "
+        f"{len(cands)} placements are {margin} cells apart from each other in "
+        f"this draw, and {n_envs} were asked for. Ask for fewer envs or lower "
+        "the margin.")
+
+
 def make_val_set(
     split: GeneratedSplit, n_envs: int, levels: dict, seed: int, *,
-    size: int | None = None, tick: int = 0,
+    size: int | None = None, tick: int = 0, space_same: bool = False,
 ) -> list[EnvSpec]:
     """A validation set at an arbitrary per-trait level.
 
@@ -998,6 +1025,15 @@ def make_val_set(
     ``ood`` exists only for ``place`` and ``goal``: wall and size have no
     bounded universe to complement, so wall novelty *is* ``held_out`` and size
     OOD is named outright via ``size=``.
+
+    ``space_same``: with ``place=same``, draw training's placements so that
+    every pair of envs in the set is at least ``split.margin`` apart, the rule
+    the ``held_out`` and ``ood`` levels already follow
+    (``spaced_same_places``). Off by default, so every set drawn without it
+    is unchanged. It reads the same place generator and leaves the wall and
+    goal draws alone, so a spaced set has the walls and goals of the
+    unspaced set at the same seed. It changes nothing at the other place
+    levels.
     """
     for trait, lvl in levels.items():
         if lvl not in _LEVELS:
@@ -1030,7 +1066,10 @@ def make_val_set(
     # --- place --------------------------------------------------------------
     pl = levels.get("place", "held_out")
     rng = dom.trait_rng(seed, "place", tick, role="val")
-    if pl == "same":
+    if pl == "same" and space_same:
+        offs = spaced_same_places(used_place, rng, n_envs, size=env_size,
+                                  period=split.period, margin=split.margin)
+    elif pl == "same":
         offs = [used_place[i] for i in rng.choice(
             len(used_place), n_envs, replace=n_envs > len(used_place))]
     else:
@@ -1100,7 +1139,8 @@ __all__ = [
     "RECORDED", "SPLIT_TRAITS", "axis_separation", "build_envs",
     "cosine_report", "derive_margin", "generate_split", "greedy_pack",
     "legal_mask", "legal_offsets", "levels_key", "live_wall_bits",
-    "make_val_set", "parse_levels", "sample_places", "split_diagnostics",
+    "make_val_set", "parse_levels", "sample_places", "spaced_same_places",
+    "split_diagnostics",
     "toroidal_gap", "val_set_report", "verify_split", "wall_code_for",
     "wall_hamming",
 ]
