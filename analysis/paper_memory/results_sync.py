@@ -858,15 +858,18 @@ class ResultsRepo:
         return int(_out(self.git("count-objects")).split()[0])
 
     def pack(self) -> str:
-        """Put every loose object into one pack (``git repack -a -d``, which
-        also removes the loose files), so the repository stays a few files
-        whatever its history: the pool caps files as well as bytes. Says
-        what it did."""
+        """Put every loose object into one pack and remove the loose files
+        (``git repack -a -d --keep-unreachable``), so the repository stays a
+        few files whatever its history: the pool caps files as well as
+        bytes. Objects no commit reaches (a sync that stopped before it
+        moved the branch leaves some) go into the pack too, not away: a
+        sync running at the same time may not have moved the branch yet.
+        Says what it did."""
         n = self.loose_objects()
         if not n:
             return "nothing loose"
-        self.git("repack", "-a", "-d", "-q", "-n", "--no-write-bitmap-index",
-                 timeout=PUSH_TIMEOUT_S)
+        self.git("repack", "-a", "-d", "--keep-unreachable", "-q", "-n",
+                 "--no-write-bitmap-index", timeout=PUSH_TIMEOUT_S)
         return f"packed {n} loose objects"
 
     def lock_file(self) -> Path:
