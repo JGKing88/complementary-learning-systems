@@ -1797,7 +1797,10 @@ Run ids are the ξ arms' with `grid` as the arm (`T2-iw-pre-grid-s42`,
 `T2-iw-ahc-grid-s42`, `T3-meta-pre-grid-s42`, `T4-ictx-gru512-grid-s42` and
 their protocol runs, e.g. `T2-iw-er-pre-grid-s42@final--30x200--p3`). The
 run-id grammar already held the token `grid` (from `grid-aided`), so no id
-parses differently. No paper run was planned or launched.
+parses differently. No tranche file gains a grid entry, and no paper run
+was planned or launched. A grid entry is the noxi entry (`--no-input_encoded_state`)
+with `--input_grid_code --grid_code_unit_var` added, as the smoke trainings
+below were.
 
 - The vector. At the env's snapped cell (x, y) in an arena at offset
   (ox, oy), the scaffold cell is (gx, gy) = clip((x + ox, y + oy), 0, 1715).
@@ -1886,7 +1889,10 @@ parses differently. No paper run was planned or launched.
   in `ADDED_CONFIG_FIELDS` and `REGISTERED_ADDED_FIELDS`, where r5 appends.
   The config.py field sits in AgentConfig after `encoded_state_last`; r5
   edits TrainConfig. The train_navigate edits sit in B13's flag block, B13's
-  check and the ξ-scale setup; r5 edits B17's block and check.
+  check and the ξ-scale setup; r5 edits B17's block and check. r5 also
+  changes T3-meta-train.yaml, so a T3 grid entry written after both land
+  should copy r5's flags from the ξ entries. The merge with worktree-pm-wave1's newer tip
+  (bb7607e, one tranche file) is clean too.
 - Smoke trainings (job 32469300, A100, snapshot b23-00b4705, scratch store,
   each tranche's noxi flags with `--input_grid_code --grid_code_unit_var`,
   a short schedule and no evaluation): in-weights pretraining 3 updates

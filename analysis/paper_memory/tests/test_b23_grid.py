@@ -579,12 +579,22 @@ def _meta_grid(rows=4):
 
 
 def test_the_stacked_forward_scales_the_grid_code_as_navagent_does():
+    """Each row's movement distribution and final state equal a NavAgent
+    holding that row's weights. The grid scale here runs to 7, so the values
+    compared are large and float32 rounding reaches 1e-5 in absolute terms:
+    under 1e-5 on 4 CPUs (job 32468456), 1.3e-5 on 8 CPUs of the same node
+    (job 32469301). The comparison is relative to 1 + |value|. A missing
+    scale moves the trunk by far more (checked below)."""
     from analysis.paper_memory.tests import test_b17_meta as B17
     cfg, agent, _ = _meta_grid()
     pol = M.StackedPolicy(agent)
     theta = B17.perturbed(pol, 3)
     D = agent.rnn.input_size
     x = torch.randn(3, 2, 7, D, generator=torch.Generator().manual_seed(1))
+
+    def rel(a, b):
+        return float(((a - b).abs() / (1 + b.abs())).max())
+
     with torch.no_grad():
         feats, h = pol.trunk(theta, x)
         mv = pol.move(theta, feats)
@@ -593,9 +603,8 @@ def test_the_stacked_forward_scales_the_grid_code_as_navagent_does():
             a = B17.with_row(agent, theta, r)
             for n in range(2):
                 md, _, v, hn = a(x[r, n:n + 1])
-                worst = max(worst, float((md.theta[0] - mv.theta[r, n]).abs().max()),
-                            float((md.kappa[0] - mv.kappa[r, n]).abs().max()),
-                            float((hn[0, 0] - h[r, n]).abs().max()))
+                worst = max(worst, rel(md.theta[0], mv.theta[r, n]),
+                            rel(md.kappa[0], mv.kappa[r, n]), rel(hn[0, 0], h[r, n]))
     assert worst < 1e-5, worst
     # and the scale matters: without it the trunk reads another input
     agent2 = copy.deepcopy(agent)
