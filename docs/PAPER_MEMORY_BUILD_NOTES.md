@@ -6369,6 +6369,11 @@ excluded), from snapshots, with PM_ROOT and CLS_RUNS on scratch:
   also named `results_sync.py:208`, round 3's `CHAIN_LOG` built from the
   literal "logs". 526f68a takes the name from `cls_paths.logs_dir()`; the
   value is the same.
+- 32469577 (b7960de, the notes tip before this line): the suite 1,747
+  passed, 7 skipped, 88 deselected, 1 xfailed, exit 0; the B20 file 160
+  passed; the layering test 29 passed and the 4 that fail on main. Job
+  32471450 printed the layering test's full output: none of its hits names
+  a file under `analysis/paper_memory/`.
 
 ## Where code runs
 
