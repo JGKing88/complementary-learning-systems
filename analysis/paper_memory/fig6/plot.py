@@ -252,8 +252,8 @@ def draw_e_inset(iax, ins: pd.DataFrame | None) -> None:
                          color=INK, lw=0.8, ls=(0, (1, 1)))
     iax.set_xlim(-0.6, len(tests) - 0.4)
     iax.set_xticks(range(len(tests)))
-    short = {"long stays, N = 10": "long\nstays", "more arenas, N = 30": "more\narenas"}
-    iax.set_xticklabels([short.get(t, t) for t in tests], fontsize=FONT_PT - 2)
+    short = {"long stays, N = 10": "long\nstays", "more arenas, N = 30": "30\narenas"}
+    iax.set_xticklabels([short.get(t, t) for t in tests], fontsize=FONT_PT - 3)
     iax.set_xlabel(f"dotted: {K10PASS},\nN = {TRAIN_N}", fontsize=FONT_PT - 2, color=INK_2)
 
 
@@ -278,7 +278,7 @@ def draw_f(ax, p: Panel) -> None:
     for x, text in ((budget, "Agent-HaSH's steps"), (cap, "10x cap")):
         if x:
             ax.axvline(x, color=INK_MUTED, lw=0.6, ls=(0, (1, 1.5)), zorder=0)
-            ax.text(x, 0.5, f"{text} ", color=INK_2, ha="right", va="center",
+            ax.text(x, 0.6, f"{text} ", color=INK_2, ha="right", va="center",
                     rotation=90, fontsize=FONT_PT - 2, transform=ax.get_xaxis_transform())
     if p.rows.empty:
         _empty(ax)
@@ -310,7 +310,7 @@ def panel_figure(p: Panel, stem: Path, legend_rows: pd.DataFrame | None = None) 
     kind = p.name[0]
     if kind == "E":
         fig = plt.figure(figsize=(3.3, 2.1))
-        gs = fig.add_gridspec(1, 2, width_ratios=[2.4, 0.9], wspace=0.35)
+        gs = fig.add_gridspec(1, 2, width_ratios=[2.2, 1.0], wspace=0.35)
         ax = fig.add_subplot(gs[0, 0])
         draw_e(ax, p, fig.add_subplot(gs[0, 1]))
     else:
@@ -328,7 +328,7 @@ def assembled_figure(panels: dict[str, Panel], stem: Path, title: str = "") -> l
     apply_style()
     fig = plt.figure(figsize=(7.2, 5.6))
     gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.42], hspace=0.62, wspace=0.55)
-    ge = gs[1, 1].subgridspec(1, 2, width_ratios=[2.4, 0.9], wspace=0.45)
+    ge = gs[1, 1].subgridspec(1, 2, width_ratios=[2.2, 1.0], wspace=0.45)
     axes = {"A": fig.add_subplot(gs[0, 0]), "B": fig.add_subplot(gs[0, 1]),
             "C": fig.add_subplot(gs[0, 2]), "D": fig.add_subplot(gs[1, 0]),
             "E": fig.add_subplot(ge[0, 0]), "F": fig.add_subplot(gs[1, 2])}
