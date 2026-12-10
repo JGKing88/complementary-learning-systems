@@ -196,7 +196,7 @@
     }
   },
   "arms": {
-    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6), the only arm that may feed the grid code; whether it also feeds xi is not fixed here.",
+    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6); whether it also feeds xi is not fixed here. grid (B23) feeds the scaffold's grid code at unit variance in place of xi, with no auxiliary loss. grid-aided and grid are the only arms that may feed the grid code.",
     "noxi": {
       "config": {"input_encoded_state": false},
       "allows": []

@@ -1377,7 +1377,11 @@ def run(training: str, label: str, sets_kind: str, *, n_lifetimes: int = DEFAULT
     rid = store.parse_run_id(training)
     if rid.shape != "training" or store.model_family(rid.model) != "ictx":
         raise DecodeError(f"{training} is not an in-context training id")
-    prefix = f"{rid.kind}--" if rid.kind in store.NONPAPER_KINDS else ""
+    if rid.arm == "grid":
+        # B23: the decoder builds no grid-code input; refuse before loading.
+        raise DecodeError(f"{training}: the goal decoder does not run the grid arm (it "
+                          "feeds no grid code)")
+    prefix =f"{rid.kind}--" if rid.kind in store.NONPAPER_KINDS else ""
     parent = P.resolve_parent(f"{prefix}{training}@{label}--1x1--p0")
     model = InContextModel.load(parent.path, device=device)
     if model.checkpoint_sha256 != parent.sha256:

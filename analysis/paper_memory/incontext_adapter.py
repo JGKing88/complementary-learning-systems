@@ -178,6 +178,11 @@ def check_supported(cfg) -> None:
         # fallback (with xi or an auxiliary loss) is not run.
         problems.append("input_grid_code beside xi or an auxiliary loss (D6's "
                         "grid-aided fallback is not run)")
+    if getattr(a, "input_grid_code", False) and not getattr(a, "grid_code_unit_var",
+                                                            False):
+        # B23: the grid arm reads the code at unit variance (contract arm grid)
+        problems.append("input_grid_code without grid_code_unit_var (the grid arm "
+                        "reads the grid code at unit variance)")
     if getattr(a, "recurrent_memory_checkpoint", "") or getattr(a, "trainable_memory",
                                                                  False):
         problems.append("a recurrent or trainable memory")
@@ -229,6 +234,10 @@ def check_arm(cfg, arm: str) -> None:
         raise P.ProtocolError(f"the run id is the {arm} arm, but the checkpoint "
                               f"{'reads' if reads_grid(cfg) else 'does not read'} the "
                               "grid code")
+    if arm == "grid" and not getattr(cfg.agent, "grid_code_unit_var", False):
+        raise P.ProtocolError("the run id is the grid arm, but the checkpoint reads the "
+                              "grid code without its unit-variance scale "
+                              "(grid_code_unit_var is off)")
     aided = float(getattr(cfg.agent, "aux_disp_weight", 0.0) or 0.0) > 0
     if aided != (arm == "xi-aided"):
         raise P.ProtocolError(f"the run id is the {arm} arm, but the checkpoint's "

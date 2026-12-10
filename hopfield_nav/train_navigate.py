@@ -1536,10 +1536,13 @@ def train_navigate(
         with torch.no_grad():
             agent.encoded_state_scale.copy_(_xi.to(device))
         print(xi_scale.describe(_xi_info), flush=True)
-    if getattr(cfg.agent, "grid_code_unit_var", False):
+    if (getattr(cfg.agent, "grid_code_unit_var", False) and resume_ck is None
+            and load_checkpoint is None):
         # B23: the grid code's fixed per-element scale over the training
-        # region, by xi's rule (policy/grid_scale.py). A fork or a
-        # continuation replaces it below with the one its checkpoint carries.
+        # region, by xi's rule (policy/grid_scale.py), for a fresh start or a
+        # transplant. A fork or a continuation loads the one its checkpoint
+        # carries below (a strict load, so a checkpoint without it fails), and
+        # skips this pass over every cell of the region.
         from .policy import grid_scale
         _gs, _gs_info = grid_scale.unit_var_scale(cfg)
         with torch.no_grad():
@@ -3072,6 +3075,18 @@ def _check_b13(cfg: TrainConfig, stages: list[Stage], fail) -> None:
         if not cfg.agent.input_grid_code:
             fail("--grid_code_unit_var scales the grid code, so it needs "
                  "--input_grid_code")
+        # The grid arm reads the grid code in place of xi and trains no
+        # auxiliary head (contract arm grid). D6's grid-aided fallback feeds
+        # the code unscaled, without --grid_code_unit_var, and is not refused.
+        if cfg.agent.input_encoded_state:
+            fail("--grid_code_unit_var is the grid arm, which reads the grid code "
+                 "in place of xi; drop --input_encoded_state")
+        aux = {k: getattr(cfg.agent, k) for k in
+               ("aux_goal_weight", "aux_disp_weight", "aux_visited_weight")
+               if float(getattr(cfg.agent, k, 0.0) or 0.0) > 0}
+        if aux:
+            fail(f"--grid_code_unit_var is the grid arm, which trains no auxiliary "
+                 f"loss; got {aux}")
         from .world.domains import Rect, parse_place
         try:
             _region = parse_place(cfg.place_region)

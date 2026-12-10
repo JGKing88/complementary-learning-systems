@@ -34,6 +34,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 
 import numpy as np
 import pytest
@@ -322,6 +323,24 @@ def test_train_navigate_refuses_the_grid_scale_without_its_input_or_a_rect():
         TN._check_b13(cfg, [], fail)
     cfg.place_region = "rect:0,0,858,1716"
     TN._check_b13(cfg, [], fail)
+    # the grid arm reads no xi and trains no auxiliary loss (contract arm grid)
+    cfg.agent.input_encoded_state = True
+    with pytest.raises(Fail, match="drop --input_encoded_state"):
+        TN._check_b13(cfg, [], fail)
+    cfg.agent.input_encoded_state = False
+    for k in ("aux_goal_weight", "aux_disp_weight", "aux_visited_weight"):
+        setattr(cfg.agent, k, 0.5)
+        with pytest.raises(Fail, match=re.escape(f"trains no auxiliary loss; got "
+                                                 f"{{'{k}': 0.5}}")):
+            TN._check_b13(cfg, [], fail)
+        setattr(cfg.agent, k, 0.0)
+    TN._check_b13(cfg, [], fail)
+    # D6's grid-aided fallback (the code unscaled, beside xi and an auxiliary
+    # loss) is not the grid arm and still passes
+    cfg.agent.grid_code_unit_var = False
+    cfg.agent.input_encoded_state = cfg.agent.encoded_state_unit_var = True
+    cfg.agent.aux_disp_weight = 0.5
+    TN._check_b13(cfg, [], fail)
 
 
 def test_the_transplant_adds_the_grid_columns_at_zero_and_keeps_the_controller():
@@ -561,6 +580,34 @@ def test_the_ictx_arm_checks_and_describe_records():
     for cfg in (noxi, xi):
         d = IC.describe_model(dataclasses.asdict(cfg), "ck")
         assert "grid_source" not in d and d["input_rule"] == IC.INPUT_RULE
+    # the grid arm reads the code at unit variance: an unscaled grid
+    # checkpoint is refused by both checks
+    unscaled = copy.deepcopy(grid)
+    unscaled.agent.grid_code_unit_var = False
+    with pytest.raises(ValueError, match="input_grid_code without grid_code_unit_var"):
+        IC.check_supported(unscaled)
+    with pytest.raises(P.ProtocolError, match="without its unit-variance scale"):
+        IC.check_arm(unscaled, "grid")
+
+
+@pytest.mark.usefixtures("repo_contract")
+def test_the_probe_and_the_goal_decoder_refuse_the_grid_arm_before_the_store():
+    """The arena-identity probe and the goal decoder build no grid-code
+    input. A grid id is refused before a model is loaded or a run planned,
+    so the store holds no failed manifest for it."""
+    from analysis.paper_memory import goal_decode as GD
+    from analysis.paper_memory import ictx_probe as PR
+    from analysis.paper_memory import paths
+
+    for rid in ("T4-ictx-gru512-grid-s42@final--probe-arenaid-2-p0",
+                "smoke--T4-ictx-gru512-grid-s42@final--probe-arenaid-2"):
+        with pytest.raises(PR.ProbeError, match="does not run the grid arm"):
+            PR.probe_run(rid, schedule=2, protocol_seeds=(0,), n_arenas=10,
+                         device="cpu")
+        assert not paths.run_dir(rid).exists()
+    with pytest.raises(GD.DecodeError, match="does not run the grid arm"):
+        GD.run("T4-ictx-gru512-grid-s42", "final", "tune", device="cpu")
+    assert not GD.out_dir_for("T4-ictx-gru512-grid-s42", "final", "tune").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +745,11 @@ def test_the_iw_arms_and_describe_records():
     for a in ("noxi", "xi"):
         d = IW.describe_model(dataclasses.asdict(cfgs[a]), "ck", dict(spec, arm=a))
         assert "grid_source" not in d
+    IW.check_supported(cfgs["grid"])
+    unscaled = copy.deepcopy(cfgs["grid"])
+    unscaled.agent.grid_code_unit_var = False
+    with pytest.raises(ValueError, match="input_grid_code without grid_code_unit_var"):
+        IW.check_supported(unscaled)
 
 
 # ---------------------------------------------------------------------------
@@ -715,7 +767,8 @@ def test_the_contract_takes_the_grid_arm_where_the_plan_runs_it():
                         ("ictx-train", "ictx")):
         assert _check(kind, "grid", train_config(model, "grid")) \
             == contract.CONTRACT_V1_SHA256
-    for kind in ("ictx-ppo-train", "ictx-ppo-tune", "ictx-aided-train"):
+    for kind in ("ictx-ppo-train", "ictx-ppo-tune", "ictx-decode-pretrain",
+                 "ictx-aided-train"):
         ms = contract.mismatches(kind, "grid", train_config("ictx", "grid"))
         assert ms and ms[0].key == "arm" and "does not train as" in str(ms[0]), kind
     with pytest.raises(contract.ContractError, match="arm 'grid' is not one of agenthash"):

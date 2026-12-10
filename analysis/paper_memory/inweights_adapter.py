@@ -254,6 +254,11 @@ def check_supported(cfg) -> None:
     extra = sorted(names - INPUT_CHANNELS)
     if extra:
         problems.append(f"input channels {extra}")
+    if getattr(a, "input_grid_code", False) and not getattr(a, "grid_code_unit_var",
+                                                            False):
+        # B23: the grid arm reads the code at unit variance (contract arm grid)
+        problems.append("input_grid_code without grid_code_unit_var (the grid arm "
+                        "reads the grid code at unit variance)")
     drops = {"obs_dropout": getattr(cfg, "obs_dropout", 0.0),
              "hopfield.place_dropout": getattr(cfg.hopfield, "place_dropout", 0.0),
              "hopfield.heading_dropout": getattr(cfg.hopfield, "heading_dropout", 0.0)}
