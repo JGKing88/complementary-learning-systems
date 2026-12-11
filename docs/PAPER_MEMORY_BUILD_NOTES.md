@@ -2155,7 +2155,7 @@ its hold and §0.4 are unchanged.
 
 Proposed §0.4 row:
 
-| 12-10 | **Proposed for Jack's T3 decision (B17 round 5).** T3's meta-trainings, without and with ξ, add a penalty on recurrent weight growth to the outer objective: 10 relu(sigma - 1.25)^2, with sigma the largest singular value of the start's W_hh, plus the same on each row's adapted W_hh at the lifetime's end (the mean over all 16 rows, a row set aside counted at its last finite weights). Both are first order and added to the W_hh gradient before the clip (`--meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25`). The outer Adam stays at 3e-4 and the inner learner stays R_none, with the after-find labels (12-10) | without it a fresh start diverges at either outer lr: at 2 arenas the run fails at u22 (3e-4) or u64 (1e-4), and at 10 arenas lr 1e-4 loses 211 of 320 rows in 20 updates; with it, 2 rows set aside in 65 updates at 2 arenas, and at 10 arenas none over u131 to u200 of a 200-update run, though its outer loss was flat at 1.77 to 1.83 from u21; with the end penalty alone the start's sigma reached 1.92 by u26 at 10 arenas; both clips already bind, and they do not bound Adam's step. Measured with labels on every new-arena trial; B17 round 6 checks it under the after-find mask | none for running work; three flags in the held tranche |
+| 12-10 | **Proposed for Jack's T3 decision (B17 round 5).** T3's meta-trainings, without and with ξ, add a penalty on recurrent weight growth to the outer objective: 10 relu(sigma - 1.25)^2, with sigma the largest singular value of the start's W_hh, plus the same on each row's adapted W_hh at the lifetime's end (the mean over all 16 rows, a row set aside counted at its last finite weights). Both are first order and added to the W_hh gradient before the clip (`--meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25`). The outer Adam stays at 3e-4 and the inner learner stays R_none, with the after-find labels (12-10) | without it a fresh start diverges at either outer lr: at 2 arenas the run fails at u22 (3e-4) or u64 (1e-4), and at 10 arenas lr 1e-4 loses 211 of 320 rows in 20 updates; with it, 2 rows set aside in 65 updates at 2 arenas, and at 10 arenas none over u131 to u200 of a 200-update run, though its outer loss was flat at 1.77 to 1.83 from u21; with the end penalty alone the start's sigma reached 1.92 by u26 at 10 arenas; both clips already bind, and they do not bound Adam's step. Measured with labels on every new-arena trial; under the after-find mask (B17 round 6, 30 updates at 10 arenas) 21 rows were set aside, none after u11, and the start's sigma held at 1.14 | none for running work; three flags in the held tranche |
 
 **B17 round 5: for Jack.** Items 1 to 11 above still stand. Round 5
 answers item 7 with the penalty, and the recipe above is item 12.
@@ -2168,10 +2168,12 @@ answers item 7 with the penalty, and the recipe above is item 12.
     the u200 numbers above and checks the recipe under the after-find
     mask.
 
-**B17 round 6** (branch `pm-B17-r6`, cut from `worktree-pm-wave1`
-1b52658: de485d1, a local merge of B25's `pm-B25-labels-r2` 79d031d as
-bbe6f53, then 5e43e0b). Round 6 fixes what the round 5 review found and
-puts B25's after-find mask into the inner loop.
+**B17 round 6** (branch `pm-B17-r6c`: B17's round 6 commits on B25's
+`pm-B25-labels-r3b` 2f854d1, which sits on `worktree-pm-wave1` 9788b66.
+They were first built on `pm-B17-r6`, on 1b52658 with a local merge of
+B25's round 2; the commits named below are that branch's). Round 6 fixes
+what the round 5 review found and puts B25's after-find mask into the
+inner loop.
 
 The review's items.
 
@@ -2258,41 +2260,88 @@ and CLS_RUNS on scratch, logs in `/orcd/scratch/orcd/003/jackking/b17r5/logs/`:
 - B17's slow tests at 5e43e0b (job 32519827): 10 passed.
 - The goldens and test_continue at 5e43e0b on an A100 node (job
   32519837): 33 and 28 passed. c82502e changes only a test.
+- On `pm-B17-r6c` at 99b504a (snapshot `pm-build-B17r6c-99b504a`), each
+  job copying the snapshot to node-local /tmp with PM_ROOT and CLS_RUNS
+  there too (`b17r5/jobs/tests_tmp.sh`): the fast suite 1759 passed, 7
+  skipped, 1 xfailed (job 32571489); B17's slow tests 10 passed (job
+  32571490); the goldens 33 and test_continue 28 passed on an A100 node
+  (job 32571491). B25's `after_find_mask(mask, reached, found=None)`
+  returns `(kept, found_after)` as in round 2; `label_modes.py` is the same
+  file in both.
 
 **B17 round 6: the recipe under the mask.** both10t125 at 10 arenas with
 `--meta_label_mode after_find`, 30 updates from a fresh start, seed 42,
-one run on an A100 (job 32519816, snapshot `pm-build-B17r6-5e43e0b`,
-list `b17r5/jobs/af10.txt`, records in
-`b17r5/runs/w6/af10_lr3e-4_both10t125/meta.jsonl`). `b17r5/tools/compare.py
-runs/w1/a10_lr3e-4_both10t125/meta.jsonl
-runs/w6/af10_lr3e-4_both10t125/meta.jsonl 30` gives, update by update
-and over u1-10, u11-20 and u21-30, rows set aside, the start's sigma,
-the end sigma (mean and largest), the outer loss, the first inner loss,
-inner steps and arenas found, against round 5's run.
+one run on an A100 (job 32564377, snapshot `pm-build-B17r6-c82502e`, 3.6
+h, 425 s per update; list `b17r5/jobs/af10.txt`; records in
+`/orcd/scratch/orcd/003/jackking/b17r5/runs/w7/af10_lr3e-4_both10t125/meta.jsonl`).
+An earlier copy (job 32519816, `runs/w6`) stopped at u3 when scratch ran
+out of files; its 3 updates equal the first 3 here. Round 5's run is
+`runs/w1/a10_lr3e-4_both10t125`, the same flags with labels on every
+new-arena trial, from the same start. `b17r5/tools/compare.py
+<round 5 meta.jsonl> <after_find meta.jsonl> 30` gives the table (round 5 /
+after_find; arenas found is logged under after_find only):
 
-The run stopped after 3 updates (21 min, 380 s per update): writing its
-1M-step checkpoint's world.json failed with "Disk quota exceeded" on
-scratch, which had filled, and scratch still refused new files when
-round 6 handed back. Its 3 updates against round 5's first 3, from the
-same start (round 5 / after_find):
+| update | rows set aside | sigma start | sigma end, mean | sigma end, max | outer loss | first inner loss | inner steps per row | arenas found |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 3 / 0 | 1.145 / 1.145 | 1.649 / 1.161 | 2.000 / 1.359 | 1.887 / 5.608 | 5.97 / 3.37 | 98.5 / 32.3 | 0.525 |
+| 2 | 4 / 0 | 1.145 / 1.146 | 1.619 / 1.169 | 2.026 / 1.304 | 2.000 / 5.562 | 6.09 / 2.79 | 99.2 / 28.5 | 0.469 |
+| 3 | 3 / 1 | 1.144 / 1.147 | 1.609 / 1.326 | 2.015 / 1.881 | 2.023 / 5.134 | 6.47 / 3.12 | 98.9 / 26.4 | 0.440 |
+| 4 | 0 / 1 | 1.144 / 1.146 | 1.240 / 1.378 | 1.560 / 1.829 | 2.322 / 4.352 | 7.04 / 3.23 | 99.1 / 26.8 | 0.440 |
+| 5 | 4 / 5 | 1.143 / 1.145 | 1.460 / 1.551 | 2.044 / 1.881 | 2.263 / 3.605 | 7.13 / 3.58 | 99.2 / 22.7 | 0.418 |
+| 6 | 0 / 5 | 1.143 / 1.145 | 1.407 / 1.524 | 1.981 / 1.781 | 2.158 / 3.169 | 6.64 / 3.32 | 99.1 / 22.1 | 0.400 |
+| 7 | 0 / 4 | 1.178 / 1.145 | 1.230 / 1.441 | 1.453 / 1.823 | 2.336 / 4.360 | 5.45 / 4.37 | 98.7 / 25.2 | 0.425 |
+| 8 | 5 / 3 | 1.222 / 1.145 | 1.632 / 1.489 | 2.002 / 1.797 | 2.218 / 2.954 | 7.00 / 2.38 | 99.1 / 31.8 | 0.500 |
+| 9 | 1 / 1 | 1.277 / 1.144 | 1.417 / 1.220 | 1.988 / 1.760 | 2.156 / 4.075 | 6.03 / 3.13 | 99.0 / 31.4 | 0.480 |
+| 10 | 0 / 0 | 1.303 / 1.144 | 1.300 / 1.169 | 1.400 / 1.516 | 2.296 / 4.636 | 6.75 / 3.20 | 99.3 / 29.4 | 0.444 |
+| 11 | 2 / 1 | 1.296 / 1.144 | 1.579 / 1.354 | 2.131 / 1.844 | 1.936 / 2.904 | 6.33 / 3.17 | 98.9 / 38.0 | 0.553 |
+| 12 | 0 / 0 | 1.295 / 1.144 | 1.368 / 1.175 | 1.803 / 1.424 | 2.027 / 3.808 | 8.04 / 3.04 | 99.1 / 32.3 | 0.481 |
+| 13 | 0 / 0 | 1.277 / 1.144 | 1.319 / 1.162 | 1.615 / 1.329 | 2.205 / 3.888 | 6.94 / 2.95 | 99.3 / 31.9 | 0.500 |
+| 14 | 1 / 0 | 1.253 / 1.144 | 1.514 / 1.160 | 2.002 / 1.307 | 2.087 / 3.626 | 7.58 / 2.39 | 99.1 / 31.8 | 0.500 |
+| 15 | 0 / 0 | 1.240 / 1.144 | 1.216 / 1.195 | 1.281 / 1.549 | 2.388 / 3.129 | 7.34 / 2.48 | 99.3 / 36.0 | 0.513 |
+| 16 | 0 / 0 | 1.231 / 1.144 | 1.317 / 1.272 | 1.616 / 1.788 | 1.888 / 3.308 | 7.13 / 2.22 | 99.1 / 30.6 | 0.463 |
+| 17 | 1 / 0 | 1.228 / 1.143 | 1.681 / 1.377 | 1.971 / 1.770 | 1.873 / 2.842 | 8.45 / 1.87 | 99.5 / 30.9 | 0.469 |
+| 18 | 1 / 0 | 1.250 / 1.143 | 1.468 / 1.274 | 1.871 / 1.460 | 1.938 / 2.550 | 7.75 / 2.33 | 99.2 / 36.9 | 0.550 |
+| 19 | 0 / 0 | 1.291 / 1.143 | 1.478 / 1.326 | 2.002 / 1.636 | 1.826 / 2.544 | 7.41 / 2.76 | 98.9 / 32.4 | 0.494 |
+| 20 | 0 / 0 | 1.331 / 1.142 | 1.172 / 1.251 | 1.231 / 1.373 | 2.014 / 2.182 | 7.82 / 2.15 | 99.2 / 37.7 | 0.506 |
+| 21 | 0 / 0 | 1.343 / 1.142 | 1.484 / 1.276 | 1.680 / 1.663 | 1.788 / 2.399 | 6.08 / 2.35 | 99.2 / 35.4 | 0.550 |
+| 22 | 0 / 0 | 1.345 / 1.142 | 1.277 / 1.246 | 1.541 / 1.466 | 1.920 / 2.140 | 7.93 / 2.79 | 98.9 / 41.2 | 0.613 |
+| 23 | 1 / 0 | 1.318 / 1.142 | 1.493 / 1.300 | 1.863 / 1.565 | 1.790 / 2.152 | 5.10 / 2.62 | 99.1 / 36.6 | 0.556 |
+| 24 | 0 / 0 | 1.303 / 1.141 | 1.457 / 1.308 | 1.853 / 1.530 | 1.749 / 1.962 | 7.71 / 2.51 | 98.9 / 47.1 | 0.656 |
+| 25 | 0 / 0 | 1.293 / 1.141 | 1.620 / 1.226 | 1.963 / 1.386 | 1.808 / 2.107 | 6.69 / 2.45 | 98.8 / 36.3 | 0.531 |
+| 26 | 1 / 0 | 1.305 / 1.141 | 1.541 / 1.213 | 1.903 / 1.358 | 1.792 / 2.155 | 6.90 / 2.13 | 99.2 / 33.8 | 0.525 |
+| 27 | 0 / 0 | 1.341 / 1.141 | 1.457 / 1.249 | 1.730 / 1.462 | 1.738 / 1.849 | 5.85 / 2.07 | 99.0 / 53.9 | 0.719 |
+| 28 | 1 / 0 | 1.379 / 1.141 | 1.521 / 1.253 | 1.838 / 1.360 | 1.716 / 1.988 | 7.40 / 1.40 | 99.4 / 34.0 | 0.519 |
+| 29 | 0 / 0 | 1.422 / 1.140 | 1.607 / 1.251 | 1.766 / 1.477 | 1.717 / 1.927 | 6.29 / 1.50 | 99.2 / 45.6 | 0.625 |
+| 30 | 0 / 0 | 1.474 / 1.140 | 1.680 / 1.248 | 2.034 / 1.471 | 1.815 / 1.920 | 5.14 / 1.14 | 99.1 / 43.7 | 0.631 |
 
-| update | rows set aside | sigma end, mean | sigma end, max | inner steps per row | arenas found | outer loss | first inner loss |
-|---|---|---|---|---|---|---|---|
-| 1 | 3 / 0 | 1.649 / 1.161 | 2.000 / 1.359 | 98.5 / 32.3 | - / 0.525 | 1.89 / 5.61 | 5.97 / 3.37 |
-| 2 | 4 / 0 | 1.619 / 1.169 | 2.026 / 1.304 | 99.2 / 28.5 | - / 0.469 | 2.00 / 5.56 | 6.09 / 2.79 |
-| 3 | 3 / 1 | 1.609 / 1.326 | 2.015 / 1.881 | 98.9 / 26.4 | - / 0.440 | 2.02 / 5.13 | 6.47 / 3.12 |
+| updates | rows set aside | sigma start, range | sigma end, mean | sigma end, max | inner steps per row | arenas found |
+|---|---|---|---|---|---|---|
+| u1-10 | 20 in 6 / 20 in 7 | 1.143-1.303 / 1.144-1.147 | 1.456 / 1.343 | 2.044 / 1.881 | 99.0 / 27.7 | 0.454 |
+| u11-20 | 5 in 4 / 1 in 1 | 1.228-1.331 / 1.142-1.144 | 1.411 / 1.254 | 2.131 / 1.844 | 99.2 / 33.9 | 0.503 |
+| u21-30 | 3 in 3 / 0 in 0 | 1.293-1.474 / 1.140-1.142 | 1.514 / 1.257 | 2.034 / 1.663 | 99.1 / 40.7 | 0.593 |
 
-The start's sigma was 1.145 to 1.147 in both. Under the mask a row found
-the goal in about half its arenas, so it took about 29 inner steps in a
-lifetime instead of 99, and its W_hh grew less: the mean end sigma was
-1.16 to 1.33 against 1.61 to 1.65, and 1 row was set aside in 3 updates
-against 10. Three updates are too few to say the run is stable; they say
-the fresh start no longer loses rows on u1. The outer loss is not
-comparable across the two: it averages over all arenas at the adapted
-weights, and under the mask about half the arenas had no inner step. The
-first inner loss is not comparable either: under the mask it is the
-start's loss on the trial of the row's first find, a trial that reached
-the goal.
+The recipe holds under the mask, and the run is steadier than round 5's
+over the same 30 updates. Rows set aside: 21 in 8 updates against 28 in
+13, all of them by u11, and none in u12 to u30 (round 5 set aside 3 in
+u21 to u30). No update lost every row. The start's sigma stayed at 1.140
+to 1.147 for all 30 updates, while round 5's rose from 1.14 to 1.47 by
+u30. Since it stayed under 1.25, the start penalty never engaged; the end
+penalty and the fewer inner steps held it. The end sigma was lower too:
+its mean 1.25 to 1.26 over u11 to u30 against 1.41 to 1.51, and its
+largest 1.88 against 2.13. A row found the goal in 0.45 of its arenas
+over u1 to u10, 0.50 over u11 to u20 and 0.59 over u21 to u30 (0.63 at
+u30), so its inner steps per lifetime rose from 28 to 41, against 99
+under the oracle's labels.
+
+Rows still diverge early under the mask (u3 to u11), so the set-aside
+rule is still needed. The outer loss is not comparable across the two
+runs: it averages over all arenas at the adapted weights, and under the
+mask the arenas a row did not find got no inner step; it falls from 5.6
+to 1.9 partly because rows find more arenas. The first inner loss is not
+comparable either: under the mask it is the start's loss on the trial of
+the row's first find, a trial that reached the goal. Whether the
+meta-training learns, which round 5 found it did not after u21 at 10
+arenas, needs a longer run than this check.
 
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
