@@ -1,0 +1,372 @@
+{
+  "contract": "paper memory section, wave 1",
+  "version": 1,
+  "drafted": "2026-12-02",
+  "about": "Every setting the comparison of Figure 6 depends on (runbook section 3.4). contract.py holds this file's sha256; any edit fails `pm contract check` until a new version is made, which is Jack's decision.",
+  "source": {
+    "run": "navigate_embw_E4a95m2p_gseh_s42",
+    "run_json": "/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/run.json",
+    "code": "78cb61bc838e21332e6100f7369461792f8b0218",
+    "config_sha256": "b311ae025f73b51e7d09f02a2068c7c4ec4766d9282de1865cc35f2cd0c6fd25",
+    "config_sha256_is_of": "run.json's config, as JSON with sorted keys and separators (',', ':')",
+    "docs": [
+      "docs/PAPER_MEMORY_SECTION_RUNBOOK.md 3.4, 3.2, 4.1, 4.4, 7.4, D5, D6, D7, D8, D9",
+      "docs/PAPER_MEMORY_SECTION_PLAN.md 1, 2.4, 2.5, 2.6, 2.7"
+    ]
+  },
+  "keys": "A group's 'config' entries are TrainConfig field names (hopfield_nav/config.py). check() looks a name up at the top level of the config and in every nested block (env, agent, hopfield, ppo, bc, vectorhash). The name must be found, and every block that has it must hold the frozen value, so movement_mode is checked in both env and agent. A field that a config read back from an older checkpoint lacks takes TrainConfig's current default, as cfg_from_checkpoint does; a field that neither the config nor TrainConfig has is a mismatch. A dotted name (hopfield.alpha) names one block's field only. A value {\"one_of\": [...]} accepts any of the listed values, and a value {\"pattern\": \"...\"} accepts a string the regular expression matches whole (Python re.fullmatch). Entries under evaluation.protocol, evaluation.agenthash and evaluation.k10pass are keys of a protocol run's config. A kind's model must be the model the run id names (the first token of its model part: agenthash, iw, meta or ictx), and a training kind's own 'config' entries are checked too.",
+  "environment": {
+    "about": "Agent-HaSH's environment, the same for every model: 20 x 20 cells, 60 rays, wall resolution 4, the distal panorama at amplitude 1, goal radius 1, continuous movement with steps of 0.5 to 1 cell. continuous_normalize false and continuous_scale 1 are what make the step bounds act as written; egocentric_heading true is how the view turns with the agent.",
+    "config": {
+      "size": 20,
+      "observation_size": 60,
+      "wall_resolution": 4,
+      "distal_amp": 1.0,
+      "goal_radius": 1.0,
+      "egocentric_heading": true,
+      "movement_mode": "continuous",
+      "continuous_normalize": false,
+      "continuous_scale": 1.0,
+      "min_action_norm": 0.5,
+      "max_action_norm": 1.0,
+      "action_squash": false
+    },
+    "arenas": {
+      "about": "Every alternative trains on its training seed's stream file, which pm stream export (B2) writes by replaying Agent-HaSH's refresher with these generator flags. Checked for the training kinds: the config's arena_stream must be the store's stream file for its own seed (stream_file under the store root, with the config's seed, compared as a resolved path), and the generator flags must hold these values. The store checks the same path for every paper training that sets arena_stream. B2's reader refuses a stream from another seed. Update u reads line ((u - 1) mod 1000) + 1, so past Agent-HaSH's 1000 updates a run cycles through the same arenas. Lifetime models take an update's 20 arenas as two disjoint lifetimes of 10, in file order.",
+      "stream_key": "arena_stream",
+      "stream_file": "streams/stream_{seed}.jsonl.gz",
+      "arenas_per_update": 20,
+      "cycle_updates": 1000,
+      "generator": {
+        "env_generator": true,
+        "place_region": "rect:0,0,858,1716",
+        "place_margin": 80,
+        "wall_seeds": "0,10000000",
+        "refresh_place": 1,
+        "refresh_wall": 1,
+        "refresh_goal": 1,
+        "goal_val_frac": 0.2,
+        "num_worlds": 1,
+        "envs_per_world": 20
+      }
+    }
+  },
+  "reward_inputs": {
+    "about": "The current- and previous-reward inputs carry only the goal reward, 2.0 at the goal, and the time reward, -time_penalty = -0.05 elsewhere. That the shaped reward never enters them is a property of the collector (collector.py at 78cb61b), not of a config field.",
+    "config": {
+      "goal_reward": 2.0,
+      "time_penalty": 0.05
+    }
+  },
+  "ppo_returns": {
+    "about": "Agent-HaSH's shaped reward exactly (D7): novelty 0.3 scaled by cells remaining and capped at 10, wall penalty 0.1, persistence 0.2 scored on the commanded action, no revisit penalty; and its discount and GAE lambda. Checked wherever returns are computed: iw-pretrain (the value head's targets, runbook 4.2), ictx-ppo-train, and protocol runs whose learner is ppo.",
+    "config": {
+      "novelty_reward": 0.3,
+      "novelty_scale_remaining": true,
+      "novelty_scale_cap": 10.0,
+      "novelty_anneal": false,
+      "wall_penalty": 0.1,
+      "persistence_bonus": 0.2,
+      "persistence_realized": false,
+      "persistence_one_sided": false,
+      "revisit_penalty": 0.0,
+      "revisit_anneal_updates": 0,
+      "store_cost": 0.0,
+      "store_bonus": 0.0,
+      "task_novelty_after_store": false,
+      "gamma": 0.99,
+      "gae_lambda": 0.95
+    }
+  },
+  "policy_head": {
+    "about": "Agent-HaSH's action head, for every model, at seed 42's values: the polar head (heading and speed as separate distributions), a state-dependent spread, the heading concentration capped at log kappa 2.5 for the whole run (no ramp of the cap), and the head's other bounds and speed initialisation. dir_soft is 0.05, train_navigate's command-line default; TrainConfig's own default is 0.01, so a config without the field fails. The step bounds are in the environment group.",
+    "config": {
+      "action_polar": true,
+      "state_dependent_std": true,
+      "log_kappa_max": 2.5,
+      "log_kappa_max_end": null,
+      "log_kappa_min": -1.0,
+      "log_std_min": -2.5,
+      "log_std_max": 0.5,
+      "log_std_anneal_target": null,
+      "dir_soft": 0.05,
+      "init_speed_mu": 0.5,
+      "init_speed_nu": 3.0,
+      "speed_nu_min": 2.0,
+      "speed_nu_max": 200.0,
+      "speed_mu_eps": 0.05
+    }
+  },
+  "policy_init": {
+    "about": "The head's initial spread and whether it learns. Tunable for the PPO arms (runbook 7.4), so not checked where the learner is ppo; frozen at Agent-HaSH's values for the cloning and DAgger arms.",
+    "config": {
+      "init_log_kappa": 1.85,
+      "init_log_std": -1.8,
+      "freeze_log_std": false
+    }
+  },
+  "networks": {
+    "about": "The recurrent trunk. The in-weights and meta-learned agents use Agent-HaSH's controller network, a vanilla ReLU RNN of one layer and width 1024 (plan 2.5). The in-context agent uses a three-layer GRU (D5) at width 512 or 2048; its pilot picks one (runbook 4.4). Dropout is 0 in both, seed 42's value; in the GRU it is the dropout between its 3 layers.",
+    "controller": {
+      "rnn_cell": "rnn",
+      "rnn_nonlinearity": "relu",
+      "num_rnn_layers": 1,
+      "hidden_size": 1024,
+      "dropout": 0.0
+    },
+    "gru3": {
+      "rnn_cell": "gru",
+      "num_rnn_layers": 3,
+      "hidden_size": {"one_of": [512, 2048]},
+      "dropout": 0.0
+    }
+  },
+  "oracles": {
+    "about": "No model is ever given an oracle in place of its memory recall or its actions.",
+    "config": {
+      "hopfield_oracle": false,
+      "action_oracle": false
+    }
+  },
+  "xi_encoder": {
+    "about": "xi is the code of Agent-HaSH's own encoder, E4: every arm that feeds xi, and Agent-HaSH's memory, read encoder_checkpoint at a path ending in path_suffix whose file hashes to sha256. encoder_gain may be null, which takes the checkpoint's stored gain (100 for E4), or 100.",
+    "config_key": "encoder_checkpoint",
+    "path_suffix": "E4_r7.5_t0.64_n1024/encoder_final.pt",
+    "sha256": "20cf07e9f9f6b63fe8f60fe3adaac47bee5db87a254ff228b38c88ad37e4504e",
+    "gain_key": "encoder_gain",
+    "gain": {"one_of": [null, 100.0]}
+  },
+  "input_dropouts": {
+    "about": "Training-time input dropouts at Agent-HaSH's values, which are TrainConfig's defaults, for every model.",
+    "config": {
+      "obs_dropout": 0.0,
+      "place_dropout": 0.0,
+      "heading_dropout": 0.0,
+      "exploit_obs_dropout": null,
+      "exploit_heading_dropout": null
+    }
+  },
+  "aux_losses": {
+    "about": "Auxiliary losses that impose a memory (goal vector, displacement, visited cells, the store head's BCE) are off for every arm except where the arm's 'allows' lists them: the aided arms may use the goal-vector loss and the displacement head (plan 2.5, D6).",
+    "config": {
+      "aux_goal_weight": 0.0,
+      "aux_disp_weight": 0.0,
+      "aux_visited_weight": 0.0,
+      "store_bc_weight": 0.0
+    }
+  },
+  "inputs": {
+    "about": "Every part 1 model gets Agent-HaSH's controller inputs minus its two memory readouts: the view, current and previous reward, previous action and previous displacement. The current reward is always an input (policy/channels.py). The xi arms add xi, scaled to unit variance per element; any arm that feeds xi must scale it. Forbidden for every model, unless the arm's 'allows' lists it: goal-in-memory, visited, absolute position, chart fraction and the grid code. Forbidden outside Agent-HaSH: any memory readout. Agent-HaSH's input_q_magnitude is false: the field did not exist at 78cb61b, so seed 42's run.json lacks it and ran without that channel, which is TrainConfig's default. Agent-HaSH's recall is seed 42's: continuous Hopfield mode, alpha 0.95, one recall step from an empty memory, beta 100 (null takes the encoder gain, 100 for E4), and the readout after 2 steps.",
+    "all_models": {
+      "input_sensory": true,
+      "input_prev_reward": true,
+      "input_prev_action": true,
+      "input_prev_displacement": true
+    },
+    "xi_key": "input_encoded_state",
+    "xi_unit_var_key": "encoded_state_unit_var",
+    "forbidden": {
+      "input_goal_in_memory": false,
+      "input_visited": false,
+      "input_abs_position": false,
+      "input_chart_frac": false,
+      "input_grid_code": false
+    },
+    "memory": {
+      "none": {
+        "memory_backend": "none",
+        "input_hopfield_signal": false,
+        "input_hopfield_multistep": [],
+        "input_q_magnitude": false,
+        "trainable_memory": false,
+        "recurrent_memory_checkpoint": ""
+      },
+      "agenthash": {
+        "memory_backend": "hopfield",
+        "input_hopfield_signal": true,
+        "input_hopfield_raw": true,
+        "input_hopfield_multistep": [2],
+        "input_q_magnitude": false,
+        "hopfield_mode": "continuous",
+        "hopfield.alpha": 0.95,
+        "hopfield.beta": {"one_of": [null, 100.0]},
+        "hopfield.steps": 1,
+        "hopfield.init_mode": "empty"
+      }
+    }
+  },
+  "arms": {
+    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6), the only arm that may feed the grid code; whether it also feeds xi is not fixed here.",
+    "noxi": {
+      "config": {"input_encoded_state": false},
+      "allows": []
+    },
+    "xi": {
+      "config": {"input_encoded_state": true, "encoded_state_unit_var": true},
+      "allows": []
+    },
+    "xi-aided": {
+      "config": {"input_encoded_state": true, "encoded_state_unit_var": true},
+      "allows": ["aux_goal_weight", "aux_disp_weight"]
+    },
+    "grid-aided": {
+      "config": {},
+      "allows": ["aux_goal_weight", "aux_disp_weight", "input_grid_code"]
+    }
+  },
+  "labels": {
+    "about": "Cloning labels (D8). The speed is recorded here; TrainConfig has no field for it yet. check() tests config_key against speed_frac for the cloning and DAgger learners once a config or TrainConfig has that field (B9 adds it), and skips it before.",
+    "speed_frac": 0.9,
+    "config_key": "label_speed_frac",
+    "speed_rule": "lo + 0.9 (hi - lo) of the step range, 0.95 cells",
+    "goal": "straight to the goal from the first step; no label on the goal",
+    "search_then_goal": "toward the nearest unvisited cell until the arena's goal is found, then straight to it"
+  },
+  "models": {
+    "agenthash": {"arms": ["noxi"], "memory": "agenthash", "network": "controller", "labels": null, "trained_by": "ppo"},
+    "iw": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
+    "meta": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
+    "ictx": {"arms": ["noxi", "xi", "xi-aided", "grid-aided"], "memory": "none", "network": "gru3", "labels": "search_then_goal"}
+  },
+  "kinds": {
+    "agenthash-protocol": {"model": "agenthash", "stage": "protocol", "train_kinds": []},
+    "iw-pretrain": {"model": "iw", "stage": "train", "learner": "cloning", "returns": true},
+    "iw-transplant": {"model": "iw", "stage": "train", "learner": null, "returns": false,
+      "about": "The second pretraining (runbook 4.2, B12): Agent-HaSH's trained controller in the in-weights agent's layout, with no training after it, as train_navigate --warm_start_controller <source> --warm_start_only writes it: its navigate_final.pt, a zero-update checkpoint, at 0 environment steps. The source is one seed's Agent-HaSH checkpoint, so the config's seed (the run id's) must be the source's. check() reads the groups every iw config meets (environment, reward inputs, inputs, arms, memory readout, auxiliary losses, input dropouts, oracles, policy head, network, and E4 where the arm feeds xi), the source checkpoint by path, by the file's sha256 and by its seed, and no step targets. It reads no learner's groups (policy_init, labels, ppo_returns: a protocol run checks those of its own learner on this config), no arena source and no budget, since nothing trains.",
+      "config": {"warm_start_only": true, "ckpt_step_targets": [], "stop_at_last_step_target": false},
+      "source": {"config_key": "warm_start_controller", "seed": 42,
+                 "path": "/orcd/pool/003/jackking/cls_runs/agent_ckpts/navigate_embw_E4a95m2p_gseh_s42/navigate_final.pt",
+                 "sha256": "dca67d2d189d9a7a4ca2548e7d080c4dfff126ed67e41f8025004efd89ec398e"}},
+    "iw-protocol": {"model": "iw", "stage": "protocol", "train_kinds": ["iw-pretrain", "iw-transplant"]},
+    "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
+    "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
+    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
+    "ictx-ppo-train": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "ppo",
+      "returns": true,
+      "arms": ["noxi", "xi"],
+      "seeds": [42, 43],
+      "about": "The in-context agent's PPO arm (runbook 4.4 runs step 4; B16), noxi and xi only (runbook 4.4 step 4): lifetime PPO, train_navigate's lifetime stage without sup=1 (training_mode ppo), on the main arm's lifetimes: one lifetime stage in the schedule, 10 arenas per lifetime (envs=10) with k = 10 consecutive trials in each new arena (plan 2.5), 8 rows per lifetime (batch_envs, plan 2.5), trials capped at 200 steps (steps_per_rollout, runbook 4.4 build), and the curriculum gate at 0.9 revisit success over the last 200 lifetimes, from 2 arenas (runbook 4.4 build, plan 2.5). The advantages are normalised over the alive steps only (ppo.adv_norm_real_steps true, B16's PPOConfig flag --adv_norm_real_steps; decided 12-03 for runbook 0.4), so a pool of packed lifetimes does not count its padding; a config without the field (TrainConfig before B16) fails. The schedule is train_navigate's canonical form (format_schedule), so the pattern admits one lifetime stage with envs=10 and k=10 and no other override: no sup, lr, beta, iters, novelty or epsilon. Its update count is not pinned; the budget (step targets, the stop at 160M) ends the run. A final run has no early stop (stop_at_env_steps null) and trains to the 160M cap; a tuning run is ictx-ppo-tune. A final run trains at seeds 42 and 43 only ('seeds', runbook 4.4 runs step 4: 'seeds 42 and 43, to the cap'): its config's seed and its run id's seed are one of them, so the tuning seed never trains under this kind.",
+      "config": {"lifetime_order": "stream", "training_mode": "ppo", "schedule": {"pattern": "lifetime:[1-9][0-9]*,envs=10,k=10"}, "steps_per_rollout": 200, "batch_envs": 8, "lifetime_gate": 0.9, "lifetime_gate_window": 200, "lifetime_gate_start": 2, "stop_at_env_steps": null, "ppo.adv_norm_real_steps": true}
+    },
+    "ictx-ppo-tune": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "ppo",
+      "returns": true,
+      "arms": ["noxi", "xi"],
+      "seeds": [44],
+      "tuning": true,
+      "about": "A tuning run of the PPO arm (runbook 4.4 runs step 4, 7.4; B16's grid grids/ictx_ppo_grid_v1.json): ictx-ppo-train's whole check, and it stops at exactly 16M environment steps (stop_at_env_steps, B16's budget, one of the step targets, so its last checkpoint is navigate_s16M.pt). It keeps the final runs' step targets and stop_at_last_step_target. 'tuning' true: a protocol run of it reads a tuning set (final false), never a test set. A separate kind, so a final run cannot carry the tuning budget and a tuning run cannot be scored on the test sets. It trains at the tuning seed only ('seeds': 44, B16's grid training_seeds; Jack confirms the tuning seed at R2, and a change is a change of this value): its config's seed and its run id's seed are one of 'seeds', never a final run's seed, so no tuning run repeats a final run step for step.",
+      "config": {"lifetime_order": "stream", "training_mode": "ppo", "schedule": {"pattern": "lifetime:[1-9][0-9]*,envs=10,k=10"}, "steps_per_rollout": 200, "batch_envs": 8, "lifetime_gate": 0.9, "lifetime_gate_window": 200, "lifetime_gate_start": 2, "stop_at_env_steps": 16000000, "ppo.adv_norm_real_steps": true}
+    },
+    "ictx-decode-pretrain": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "synthetic",
+      "returns": false,
+      "arms": ["xi-aided"],
+      "budget": false,
+      "env_steps": 0,
+      "about": "The aided arm's decode pretraining (runbook 4.4 step 3, D6; B15): train_navigate --decode_pretrain_steps with the aided lifetimes' own flags trains the trunk and the displacement head on synthetic single-arena sequences (GRID_MLP_NAV_PLAN 7.6) and writes a zero-update navigate_final.pt (update 0, 0 environment steps, a decode_pretrain record). Its recipe: 20000 Adam steps of 256 sequences x 400 steps at lr 1e-3, a new visit every 200 steps (decode_pretrain_visit; synth_decode.SynthDecode's visit, which analysis/idea3/pretrain_decode.py uses), xi as the position code, views zero, gradient clip 1.0. The clip and the zero views are B15's module constants, not config fields, so check() cannot read them; the store reads them from the run's decode_pretrain.json ('record'). One pretraining, at seed 'seed', serves the aided lifetimes of every seed in 'serves_seeds', so its synthetic arenas keep clear of all their streams' validation arenas: its own stream through its split, the others through decode_pretrain_exclude_streams, which must name exactly the store's stream files of the other served seeds. It has no step targets and no budget check ('budget' false), and it ends complete at 0 environment steps ('env_steps' 0). Whether its synthetic steps count in the 160M budget is 'synthetic_steps_in_budget', a runbook 0.4 decision for Jack; the draft says they do not.",
+      "config": {
+        "decode_pretrain_steps": 20000,
+        "decode_pretrain_batch": 256,
+        "decode_pretrain_seq": 400,
+        "decode_pretrain_visit": 200,
+        "decode_pretrain_lr": 0.001,
+        "aux_disp_weight": 2.0,
+        "aux_goal_weight": 0.0,
+        "lifetime_order": "stream",
+        "ckpt_step_targets": [],
+        "stop_at_last_step_target": false
+      },
+      "record": {
+        "file": "decode_pretrain.json",
+        "values": {"steps": 20000, "batch": 256, "seq": 400, "visit": 200, "lr": 0.001, "grad_clip": 1.0},
+        "views_zeroed_key": "view_columns_zeroed"
+      },
+      "seed": 42,
+      "serves_seeds": [42, 43],
+      "exclude_streams_key": "decode_pretrain_exclude_streams",
+      "synthetic_steps_in_budget": false
+    },
+    "ictx-aided-train": {
+      "model": "ictx",
+      "stage": "train",
+      "learner": "dagger",
+      "returns": false,
+      "arms": ["xi-aided"],
+      "about": "The aided arm's lifetimes (runbook 4.4 step 3, D6): ictx-train's DAgger lifetimes, forked with --load_checkpoint from the decode pretraining's navigate_final.pt, with the displacement head's loss at aux_disp_weight 2.0 and Adam at lr 3e-4 (GRID_MLP_NAV_PLAN 7.6 stage 2; runbook 0.4, 12-03): ppo.lr is 3e-4, no warmup (ppo.lr_warmup_updates 0) or KL-adaptive multiplier (ppo.adaptive_kl null) changes it, and no stage of the schedule overrides it (no lr= in the schedule, with or without spaces before the =). Every other memory-imposing auxiliary loss is off: aux_goal_weight is unused on the supervised path, so a value other than its default 0 is refused. The config names the pretraining (decode_pretrain_parent, its absolute path, and decode_pretrain_parent_sha256, which B15's fork writes); check() reads that file by its sha256, and the store requires it to be the navigate_final.pt that the complete store training {thread}-{model}-dpre-{arm}-s{seed of the pretraining kind} recorded. The arm is xi-aided only, and xi-aided trains under no other kind.",
+      "config": {
+        "lifetime_order": "stream",
+        "aux_disp_weight": 2.0,
+        "aux_goal_weight": 0.0,
+        "decode_pretrain_steps": 0,
+        "ppo.lr": 0.0003,
+        "ppo.lr_warmup_updates": 0,
+        "ppo.adaptive_kl": null,
+        "schedule": {"pattern": "(?:(?!lr\\s*=).)*"}
+      },
+      "pretraining": {
+        "kind": "ictx-decode-pretrain",
+        "model_suffix": "dpre",
+        "file": "navigate_final.pt",
+        "config_key": "decode_pretrain_parent",
+        "sha256_key": "decode_pretrain_parent_sha256"
+      }
+    },
+    "ictx-protocol": {"model": "ictx", "stage": "protocol", "train_kinds": ["ictx-train", "ictx-ppo-train", "ictx-ppo-tune", "ictx-aided-train"]}
+  },
+  "evaluation": {
+    "about": "Sampled actions; one store-allowed episode per update with a 200-step cap, then one evaluation episode per seen arena with a 100-step cap; 20 block-end episodes per seen arena; trials end on arrival; every start cell from testsets.start_cell. Schedules are store-allowed episodes per arena. A protocol run of iw, meta or ictx names its model's training kind as train_kind, and its train_config passes that kind's training check.",
+    "protocol": {
+      "goal_radius": 1.0,
+      "sampled": true,
+      "store_cap": 200,
+      "eval_cap": 100,
+      "blockend_episodes": 20,
+      "ends_on_arrival": true,
+      "start_cells": "testsets.start_cell"
+    },
+    "agenthash": {
+      "oracle_store_at_goal": true,
+      "lock_store_after_goal": true
+    },
+    "schedules": [10, 50, 100, 200],
+    "ictx_schedules": ["k10pass"],
+    "k10pass": {
+      "about": "The in-context agent's training structure run out to 30 arenas (plan 2.6, one-variable test 2): in each new arena 10 consecutive trials, then one pass over the earlier arenas. Every trial is capped at store_cap (200) and the state carries through all of them, as in training. There is no per-update evaluation. After each block come the protocol's block-end evaluations (blockend_episodes per seen arena, capped at eval_cap), each from a copy of the state.",
+      "trials_per_new_arena": 10,
+      "pass_over_earlier": true,
+      "carry_state": true,
+      "blockend_from_state_copies": true
+    },
+    "arena_counts": [10, 30]
+  },
+  "test_data": {
+    "about": "Test and tuning sets are minted after this version is frozen (B3). Their sha256 hashes join through the registry file named here, which lives in the store's contract directory and, as a copy, beside this file in git; register_testsets() only adds entries, and `pm contract check` requires the two copies to match and every listed file to hash to its entry and to the sha256 that B3's sha_list records beside it. check() hashes the file a protocol run reads, which its config names as testset_file, and requires it to be the registered file for that sha256, listed the same in both registry copies and in sha256.json. A run may read a test set only if it is registered as final; a tuning run reads only tuning sets.",
+    "registry": "testsets_v1.json",
+    "sha_list": "sha256.json",
+    "file_key": "testset_file",
+    "files": {
+      "test": "test_p{protocol_seed}_n{n}.json",
+      "tune": "tune_p{protocol_seed}_n{n}.json"
+    },
+    "test_protocol_seeds": [0, 1, 2, 3, 4, 5, 6, 7],
+    "test_n": 30,
+    "tune_protocol_seed_min": 9001,
+    "tune_n": 10
+  },
+  "budget": {
+    "about": "At most 160M environment steps for every alternative's training, with checkpoints at all nine step targets, and the run ends at the last. check() compares the config's ckpt_step_targets (B13) with these, as environment steps, and requires stop_at_last_step_target (B13).",
+    "cap_env_steps": 160000000,
+    "step_targets": [1000000, 2000000, 4000000, 8000000, 16000000, 32000000, 64000000, 128000000, 160000000],
+    "config_key": "ckpt_step_targets",
+    "config": {
+      "stop_at_last_step_target": true
+    }
+  }
+}
