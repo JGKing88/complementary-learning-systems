@@ -1,0 +1,12 @@
+# T4's PPO arm, the xi arm's combined configuration (T4-ictx-ppo-tune-xi-cmb) at its
+# 16M checkpoint on stream 44's tuning sets (protocol seeds 9001 and 9002), 10
+# arenas at 100 and 200 per arena: four runs (ppo_grid.tuning_protocol_ids), as in
+# T4-ictx-ppo-tune-cmb-protocol.
+tranche: T4-ictx-ppo-tune-xi-cmb-protocol
+profile: worker
+note: T4 PPO arm xi combined configuration protocol runs, 16M, tuning sets 9001-9002, 10 arenas at 100 and 200
+runs:
+  - pretraining: T4-ictx-gru512-ppo-cmb-xi-s44@16M
+    schedules: [100, 200]
+    n_arenas: 10
+    protocol_seeds: "9001-9002"
