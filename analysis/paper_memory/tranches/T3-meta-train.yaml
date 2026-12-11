@@ -22,40 +22,40 @@
 #                              reference, one cloning step per trial at lr
 #                              1.25e-4 with Adam moments kept across arenas;
 #                              a naive test runs the same learner.
+#   --meta_whh_start_coef 10 --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25
+#                              the penalty on recurrent weight growth (B17
+#                              round 5): 10 relu(sigma - 1.25)^2 on the
+#                              largest singular value of W_hh, at the start
+#                              and at each row's adapted weights at the
+#                              lifetime's end, added before the outer clip.
+#   --meta_label_mode after_find
+#                              the inner loop's labels only from a row's own
+#                              first arrival at the goal in each arena (plan
+#                              section 7 decision 3, 12-10; B25's rule); the
+#                              outer loss reads the oracle's labels. A naive
+#                              test of these starts is meta-naive-af.
 #   --eval_every 25 --print_every 1   updates take minutes, not seconds.
 #   no --sup_value_targets ppo and no --sup_epochs: the meta-training fits no
 #       value head and takes one outer step per update.
+# --lr 3e-4, T2's own value, is the outer Adam's lr (clip 1.0).
 # The launcher sets --device, --save_dir, --pm_run_dir, --resume_every and
 # --exit_before_slurm_end_min from the profile. --arena_stream is the store's
 # stream file for the run's seed; the store refuses any other.
 # Profile: train-ictx (5.5 h links, exit_min 32, resume_every 2). B17's
 # measured update at 10 arenas and 16 rows on an A100 is in the build notes
 # (PAPER_MEMORY_BUILD_NOTES.md, B17); it fits that profile's exit floor.
-# Not launched by B17: T3 starts after T2's best in-weights method is known
-# (runbook §1 order step 5). The hold below makes pm plan and pm launch
-# refuse the tranche, and write nothing, until Jack decides T3's method
-# (launcher.py, runbook §11). tests/test_b17_meta.py checks the refusal.
+# Jack's decision, 12-11: launch T3 with B17 round 5's recipe (the penalty
+# flags above) under the after-find labels, and the six items the earlier
+# hold named, as built: the set-aside rule, T4's curriculum gate, the
+# float32 G1 gate (float64 at 1e-6, float32 reported only), the in-sample
+# newest arena, R_none, and no NaN guard (a protocol test whose plain steps
+# diverge ends as a failed run). Build notes: B17 rounds 5 and 6. Each run
+# stops at the 160M cap (--stop_at_last_step_target) or earlier with
+# `pm finish` once it is flat, as above.
 
 tranche: T3-meta-train
 profile: train-ictx
 note: T3 meta-trainings, without and with xi, seeds 42 and 43 (runbook 4.3)
-hold: >-
-  T3's method waits for Jack's decision. Without xi the meta-training
-  diverges: from a fresh start with the outer Adam at 3e-4, every row
-  overflowed on its first trial from update 20 at 2 arenas (job 31692935),
-  and a diverged row gives the outer step no gradient. From T2's s32M
-  checkpoint no row diverged in 40 updates, but the outer loss did not fall
-  (job 31704519). The options are in
-  the 2026-12-04 daily note (paper_memory/status/daily/2026-12-04.md) under
-  Waiting on Jack: a lower outer lr, a start from T2's pretraining (a
-  meta-train parent link in the contract and the store), or a control on
-  the recurrent weights' growth (a penalty or a clamp). The same decision
-  covers the set-aside rule, the curriculum gate, the float32 G1 gate, the
-  in-sample newest arena, R_none against T2's naive configuration, and the
-  missing NaN guard in B11's learner: a protocol test whose plain steps
-  diverge ends as a failed run, and a 30x200 test takes about 6,000 plain
-  steps against at most 90 in a meta lifetime (build notes, B17). Lift this
-  hold only once the tranche matches his decision.
 runs:
   - training: T3-meta-pre-noxi-s42
     contract_kind: meta-train
@@ -80,7 +80,8 @@ runs:
       --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
       --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
       --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
-      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --meta_inner_config R_none --meta_whh_start_coef 10 --meta_whh_end_coef 10
+      --meta_whh_sigma_max 1.25 --meta_label_mode after_find --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
       --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
       --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
       --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
@@ -109,7 +110,8 @@ runs:
       --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
       --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
       --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
-      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --meta_inner_config R_none --meta_whh_start_coef 10 --meta_whh_end_coef 10
+      --meta_whh_sigma_max 1.25 --meta_label_mode after_find --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
       --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
       --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
       --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
@@ -139,7 +141,8 @@ runs:
       --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
       --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
       --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
-      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --meta_inner_config R_none --meta_whh_start_coef 10 --meta_whh_end_coef 10
+      --meta_whh_sigma_max 1.25 --meta_label_mode after_find --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
       --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
       --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
       --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
@@ -168,7 +171,8 @@ runs:
       --init_speed_nu 3.0 --speed_nu_min 2 --speed_nu_max 200 --speed_mu_eps 0.05
       --dir_soft 0.05 --schedule lifetime:20000,envs=10,k=10,sup=1,beta=0 --lifetime_order stream
       --lifetime_gate 0.9 --lifetime_gate_window 200 --lifetime_gate_start 2
-      --meta_inner_config R_none --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
+      --meta_inner_config R_none --meta_whh_start_coef 10 --meta_whh_end_coef 10
+      --meta_whh_sigma_max 1.25 --meta_label_mode after_find --teacher_mode goal --label_speed_frac 0.9 --batch_envs 8
       --steps_per_rollout 200 --num_worlds 1 --envs_per_world 20 --env_repeats 1 --lr 3e-4
       --n_minibatches 1 --gamma 0.99 --gae_lambda 0.95 --ckpt_every 0 --eval_every 25
       --eval_scope navexpl --eval_max_steps 200 --num_val_envs 6 --n_val_trials 16
