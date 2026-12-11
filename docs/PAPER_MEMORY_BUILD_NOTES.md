@@ -2363,7 +2363,18 @@ as a failed run).
   hold and that `launcher.held_runs()` lists no T3 run. No B7 test names
   the committed T3 tranche (its hold tests use their own tranches), so
   none changes.
-- Checks: below, from snapshot `pm-build-B17r7-93b28c9`.
+- Checks, from snapshot `pm-build-B17r7-2f0f32c`, each job on a node-local
+  /tmp copy. pm plan's dry path against the installed contract
+  (`b17r5/tools/plan_check.py`, job 32587133, PM_ROOT the real store, read
+  only): the tree's and the installed contract are both a34e981f; the
+  tranche has no hold; for all 4 runs the launcher's config
+  (`build_training_config` on `fresh_argv`) has ppo.lr 3e-4, both
+  coefficients 10, sigma_max 1.25, after_find and R_none, no run is in
+  `held_runs()`, and `_contract_problem` is None for kind meta-train.
+  Round 5's 200-update run logged the outer lr as 3e-4 on all 201
+  records. The fast suite (job 32587121): 2051 passed, 9 skipped, 1
+  xfailed. B17's slow tests (job 32587132): 10 passed. A first try
+  asserted `cfg.lr`, but `--lr` sets `ppo.lr` (93b28c9).
 
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
