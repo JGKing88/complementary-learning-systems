@@ -2902,7 +2902,7 @@ contract is reinstalled once.
   check refuses the grid code beside ξ. In job 32571718 the fork test fails
   with the scale computed before the load and with it recomputed after,
   and the check test fails without the ξ refusal.
-- Results: [[R3]]
+- Results: job 32572460 (node3807, a /tmp snapshot of 0704705): the paper_memory fast suite 1809 passed, 7 skipped, 1 xfailed, 0 failed; test_b23_grid and test_b25_label_modes 136 passed, 1 skipped, the B25 golden passed. Job 32572461 (an A100 node's CPU): the goldens and test_continue, 61 passed.
 
 ## Run ids, parents and the store (B4, B5)
 
