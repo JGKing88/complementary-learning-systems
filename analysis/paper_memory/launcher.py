@@ -1798,6 +1798,183 @@ def rerun(run_id: str, reason: str, *, fresh: bool = False, beyond_limit: bool =
     return store.read_manifest(run_id)
 
 
+# ---------------------------------------------------------------------------
+# pm plan --rerun RUN --recode: move a stranded training to this tree's code
+# (B7 round 22)
+# ---------------------------------------------------------------------------
+
+# A run's code is recorded when its first link is submitted, and a chain
+# finishes on the code it started with (_launch_training). A contract
+# reinstall (store.reinstall_contract) re-stamps the runs, but the code they
+# recorded still freezes the old contract (contract.py's CONTRACT_V1_SHA256),
+# so pm.start's contract.check refuses every link that code would run: the
+# run is stranded. A person's `pm plan --rerun RUN --recode` moves it to this
+# tree's code, only when that old code can no longer start it and this tree
+# plans it to the same config hash.
+RECODE_STATUSES = ("planned", "failed", "killed")
+CONTRACT_PY = "analysis/paper_memory/contract.py"
+_FROZEN_RE = re.compile(r'^CONTRACT_V1_SHA256 = "([0-9a-f]{64})"\s*$', re.M)
+
+
+def frozen_contract_of(code: Mapping, root: str | os.PathLike | None = None
+                       ) -> tuple[str | None, str]:
+    """The contract sha256 that code ``code`` freezes (its contract.py's
+    CONTRACT_V1_SHA256) and where it was read: the snapshot the run
+    recorded, else the snapshot of a batch record of that sha, each only if
+    its GIT_COMMIT names that sha; else ``git show sha:<contract.py>`` in
+    ``root`` (default REPO_ROOT, read at the call). (None, why) when none of
+    them can be read."""
+    sha = code.get("sha")
+    if not sha:
+        return None, "the run records no code"
+    places = [code.get("snapshot")]
+    d = batches_dir()
+    if d.exists():
+        for f in sorted(d.glob("*.json"), reverse=True):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                b = _read_json(f)
+                if b["code"].get("sha") == sha:
+                    places.append(b["code"].get("snapshot"))
+    tried = []
+    for snap in dict.fromkeys(p for p in places if p):
+        p = Path(snap)
+        try:
+            rec = json.loads((p / "GIT_COMMIT").read_text())
+            if rec.get("sha") != sha:
+                tried.append(f"{p} (its GIT_COMMIT names {rec.get('sha')})")
+                continue
+            m = _FROZEN_RE.search((p / CONTRACT_PY).read_text())
+        except (OSError, ValueError, AttributeError) as exc:
+            tried.append(f"{p} ({type(exc).__name__})")
+            continue
+        if m:
+            return m.group(1), str(p / CONTRACT_PY)
+        tried.append(f"{p / CONTRACT_PY} (no CONTRACT_V1_SHA256 line)")
+    root = REPO_ROOT if root is None else root
+    try:
+        text = subprocess.run(["git", "-C", str(root), "show", f"{sha}:{CONTRACT_PY}"],
+                              capture_output=True, text=True, check=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        tried.append(f"git show {sha}:{CONTRACT_PY} in {root} (failed)")
+    else:
+        m = _FROZEN_RE.search(text)
+        if m:
+            return m.group(1), f"git show {sha}:{CONTRACT_PY}"
+        tried.append(f"git show {sha}:{CONTRACT_PY} (no CONTRACT_V1_SHA256 line)")
+    return None, "; ".join(tried) or "no snapshot or git copy of it"
+
+
+def recode(run_id: str, reason: str, *, beyond_limit: bool = False,
+           supersede_dependents: bool = False, out: Callable[[str], None] = print) -> dict:
+    """``pm plan --rerun RUN --recode --reason TEXT``: move a stranded
+    training to this tree's code (B7 round 22). Allowed for a planned,
+    failed or killed training with no live link, whose recorded code
+    freezes a contract other than the store's installed one (so that code
+    can no longer start it), when this tree is clean, freezes the installed
+    contract, the run is stamped with it, and this tree plans the run to the
+    same config hash. Everything is checked before anything is written.
+
+    A failed or killed run is first planned again (``rerun``, which lifts a
+    pm stop and keeps the resume point). Then the manifest's code is cleared
+    with a history entry at the run's status, ``code_moved``, naming both
+    codes, both contracts, the config hash, the reason, who and when; and
+    ``store.record_code`` writes this tree's sha (snapshot None: the next
+    link's batch names its snapshot). pm launch from this commit then
+    submits the next link from its own batch, which continues from the
+    resume point when there is one."""
+    if not reason or not reason.strip():
+        raise LaunchError("--recode needs a reason (runbook §7.3: reruns are logged)")
+    if not store.manifest_path(run_id).exists():
+        raise LaunchError(f"{run_id} is not in the store")
+    m = store.read_manifest(run_id)
+    if store.shape_of(m) != "training":
+        raise LaunchError(f"{run_id} is a protocol run; --recode moves a training only")
+    if m["status"] not in RECODE_STATUSES:
+        raise LaunchError(f"{run_id} is {m['status']}; --recode moves a planned, failed or "
+                          "killed training only")
+    h = run_hold(run_id)
+    if h is not None:
+        raise LaunchError(_held_message(run_tranche(run_id) or h.tranche, h))
+    jobs = my_jobs()
+    if jobs is None:
+        raise LaunchError(f"{run_id}: squeue did not answer, so a live link cannot be ruled "
+                          "out; nothing changed")
+    live = live_named(jobs, link_name(run_id))
+    if live:
+        raise LaunchError(f"{run_id}: live job {', '.join(map(str, live))}; cancel it first "
+                          "(pm stop), nothing changed")
+    old = dict(m.get("code") or {})
+    old_sha = old.get("sha")
+    if not old_sha:
+        raise LaunchError(f"{run_id} records no code yet; pm launch records this tree's code "
+                          "when it submits")
+    new = tree_code(REPO_ROOT)
+    if not new.get("sha") or new.get("dirty") is not False:
+        raise LaunchError(f"{REPO_ROOT} is not a clean tree at a known commit (sha "
+                          f"{new.get('sha')}, dirty {new.get('dirty')}); commit first")
+    if new["sha"] == old_sha:
+        raise LaunchError(f"{run_id} already records this tree's code {old_sha}")
+    inst_path = contract.installed_path()
+    if not inst_path.exists():
+        raise LaunchError(f"the store has no installed contract ({inst_path})")
+    inst = contract.file_sha256(inst_path)
+    if contract.CONTRACT_V1_SHA256 != inst:
+        raise LaunchError(f"this tree freezes contract {contract.CONTRACT_V1_SHA256}, the "
+                          f"store holds {inst}: this tree cannot start {run_id} either")
+    stamped = (m.get("contract") or {}).get("sha256")
+    if stamped != inst:
+        raise LaunchError(f"{run_id} is stamped with contract {stamped}, the store holds "
+                          f"{inst}; re-stamp it first (pm contract reinstall)")
+    frozen, where = frozen_contract_of(old)
+    if frozen is None:
+        raise LaunchError(f"{run_id}: which contract its code {old_sha} freezes cannot be "
+                          f"read ({where}), so whether that code can still start it is "
+                          "unknown; nothing changed")
+    if frozen == inst:
+        raise LaunchError(f"{run_id}: its code {old_sha} freezes contract {inst}, the "
+                          f"store's ({where}), so that code can still start it; a chain "
+                          "finishes on the code it started with")
+    spec = spec_from_record(read_training_spec(run_id))
+    cfg = build_training_config(spec.entry, fresh_argv(spec, check_profile(spec)), REPO_ROOT)
+    chash = store.config_hash(cfg)
+    if chash != m["config_hash"]:
+        changed = store.config_changes(m["config"], cfg, m.get("derived"))
+        raise LaunchError(f"{run_id}: this tree plans it to config hash {chash}, not "
+                          f"{m['config_hash']} (changed: {changed or 'none outside the hash'}"
+                          "); a different config needs a different run id")
+    if m["status"] in ("failed", "killed"):
+        rerun(run_id, reason, beyond_limit=beyond_limit,
+              supersede_dependents=supersede_dependents, out=out)
+    m = store.read_manifest(run_id)
+    if m["status"] != "planned" or (m.get("code") or {}).get("sha") != old_sha:
+        raise LaunchError(f"{run_id} changed while it was moved (now {m['status']}, code "
+                          f"{(m.get('code') or {}).get('sha')}); nothing recoded")
+    t, who = store.now_iso(), store._who()
+    to = {"sha": new["sha"], "snapshot": None, "branch": new.get("branch"), "dirty": False}
+    m["code"] = {k: None for k in CODE_KEYS}
+    m["history"].append({
+        "status": m["status"], "time": t, "job": None, "env_steps": None,
+        "reason": (f"code moved from {old_sha} to {new['sha']} by {who} (pm plan --rerun "
+                   f"--recode): that code freezes contract {frozen}, the store holds {inst}, "
+                   f"so it can no longer start the run; this tree freezes {inst} and plans "
+                   f"it to the same config hash {chash}: {reason.strip()}"),
+        "code_moved": {"from": old, "to": to, "by": who, "time": t, "reason": reason.strip(),
+                       "old_contract": frozen, "old_contract_read_from": where,
+                       "installed_contract": inst, "config_hash": chash}})
+    store.write_into_run(run_id, store.MANIFEST, lambda p: store.atomic_write_json(p, m))
+    try:
+        store.record_code(run_id, to)
+    except BaseException:
+        m["code"] = old
+        m["history"].pop()
+        store.write_into_run(run_id, store.MANIFEST, lambda p: store.atomic_write_json(p, m))
+        raise
+    out(f"recoded    {run_id}: code {old_sha[:12]} -> {new['sha'][:12]} (its code froze "
+        f"contract {frozen[:12]}, the store holds {inst[:12]}; config hash {chash[:12]} "
+        f"unchanged); its next link: pm launch {spec.tranche} from commit {new['sha'][:12]}")
+    return store.read_manifest(run_id)
+
+
 def fresh_start(m: Mapping) -> dict | None:
     """Whether the store has set planned training ``m`` up to start over from
     update 0, so a link may start fresh into a ``ckpts/`` that holds files
@@ -5837,9 +6014,18 @@ def _gpu_stats() -> dict:
 def _cmd_plan(args) -> int:
     try:
         for flag, given in (("--fresh", args.fresh), ("--beyond-limit", args.beyond_limit),
-                            ("--supersede-dependents", args.supersede_dependents)):
+                            ("--supersede-dependents", args.supersede_dependents),
+                            ("--recode", args.recode)):
             if given and not args.rerun:
                 raise LaunchError(f"{flag} goes with --rerun RUN_ID")
+        if args.recode and args.fresh:
+            raise LaunchError("--recode keeps the run's resume point, so it does not go with "
+                              "--fresh")
+        if args.recode:
+            for rid in args.rerun:
+                recode(rid, args.reason or "", beyond_limit=args.beyond_limit,
+                       supersede_dependents=args.supersede_dependents)
+            return 0
         if args.rerun:
             for rid in args.rerun:
                 rerun(rid, args.reason or "", fresh=args.fresh,
@@ -5932,6 +6118,13 @@ def register(subparsers) -> None:
                         "no resume point); those runs are superseded, and each is planned "
                         "again on the new attempt with pm plan --rerun. Logged with who and "
                         "when")
+    p.add_argument("--recode", action="store_true",
+                   help="with --rerun, for a planned, failed or killed training whose "
+                        "recorded code freezes a contract other than the store's (after "
+                        "pm contract reinstall, that code can no longer start it): move it "
+                        "to this tree's code, when this tree plans it to the same config "
+                        "hash. A failed or killed run is planned again first; the resume "
+                        "point is kept. Logged with both shas, who and when (B7 round 22)")
     p.set_defaults(func=_cmd_plan)
     l = subparsers.add_parser("launch", help="submit a tranche's trainings and workers")
     l.add_argument("tranche", help="the tranche's YAML file or its planned name")

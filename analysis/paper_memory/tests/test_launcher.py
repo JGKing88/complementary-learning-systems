@@ -7033,3 +7033,306 @@ def test_files_used_is_df_i_used_count(tmp_path):
     if st.f_files:
         assert abs(launcher.files_used(tmp_path) - (st.f_files - st.f_ffree)) < 10_000
     assert launcher.files_used(tmp_path / "absent") is None
+
+
+# ---------------------------------------------------------------------------
+# B7 round 22: pm plan --rerun RUN --recode
+# ---------------------------------------------------------------------------
+
+OLD_CONTRACT = "3e300e4d" + "0" * 56          # what the retired code froze (test)
+SHA_B = "fedcba9876543210fedcba9876543210fedcba98"
+RECODE_WHY = "contract 3e300e4d retired by pm contract reinstall (test)"
+
+
+def _old_snapshot(tmp_path, sha=SHA, frozen=OLD_CONTRACT, name="oldsnap") -> Path:
+    """A snapshot of code ``sha`` whose contract.py freezes ``frozen``."""
+    d = tmp_path / name
+    (d / "analysis" / "paper_memory").mkdir(parents=True)
+    (d / launcher.CONTRACT_PY).write_text(
+        f'"""the contract module of retired code (test)"""\nCONTRACT_V1_SHA256 = "{frozen}"\n')
+    (d / "GIT_COMMIT").write_text(json.dumps({"sha": sha, "branch": "old", "dirty": False}))
+    return d
+
+
+def _tree(monkeypatch, sha, snapshot=None, dirty=False) -> None:
+    """The tree pm plan and pm launch run from is at commit ``sha``."""
+    code = {"sha": sha, "branch": "test", "dirty": dirty,
+            "snapshot": str(launcher.REPO_ROOT if snapshot is None else snapshot)}
+    monkeypatch.setattr(launcher, "tree_code", lambda root=launcher.REPO_ROOT: dict(code))
+    monkeypatch.setattr(launcher, "snapshot", lambda tag, root=launcher.REPO_ROOT: dict(code))
+
+
+def _edit_manifest(rid, **kw) -> None:
+    """Set manifest fields by hand (a test's setup)."""
+    m = store.read_manifest(rid)
+    m.update(kw)
+    store.write_into_run(rid, store.MANIFEST, lambda p: store.atomic_write_json(p, m))
+
+
+def _newest_batch() -> str:
+    return sorted(launcher.batches_dir().glob("*.json"))[-1].stem
+
+
+def _recode_clock(monkeypatch) -> None:
+    clock = iter(range(10_000))
+    monkeypatch.setattr(launcher, "_now",
+                        lambda: datetime(2026, 12, 2, 10, 0) + timedelta(seconds=next(clock)))
+
+
+def test_a_killed_training_stranded_by_a_contract_reinstall_moves_to_this_trees_code(
+        tmp_path, slurm, monkeypatch):
+    """B7 round 22: T4-ictx-gru512-ppo-noxi-s42's case. Its first link ran on
+    code A; a person stopped it; the contract was reinstalled, so A (which
+    froze the old contract) can no longer start it, and pm launch --resume
+    sends its next link to A's snapshot. --recode plans it again (the stop
+    lifts, the resume point stays), moves its code to this tree's with a
+    logged history entry, and pm launch then submits the next link from this
+    tree's batch, which continues from the resume point to the end."""
+    contract.install()
+    _recode_clock(monkeypatch)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    assert _launch(tp)[0] == 0
+    batch_a = _only_batch()
+    assert _link(slurm, monkeypatch, batch_a) == 0             # u1-u2, LINK_DONE
+    assert launcher.stop_run(RID, "the contract changes (test)", out=_quiet, poll_s=0.05) == 0
+    m = store.read_manifest(RID)
+    assert m["status"] == "killed" and m["code"]["sha"] == SHA
+    assert m["contract"]["sha256"] == contract.CONTRACT_V1_SHA256
+    assert launcher.resume_path(RID).exists()
+    resume_bytes = launcher.resume_path(RID).read_bytes()
+    # Code A froze the contract the reinstall retired.
+    old = _old_snapshot(tmp_path)
+    _edit_manifest(RID, code=dict(m["code"], snapshot=str(old)))
+    a_code = store.read_manifest(RID)["code"]
+    _tree(monkeypatch, SHA_B)
+
+    lines = []
+    after = launcher.recode(RID, RECODE_WHY, out=lines.append)
+    assert after["status"] == "planned"
+    assert after["code"] == {"sha": SHA_B, "snapshot": None, "branch": "test", "dirty": False}
+    planned, moved = after["history"][-2:]
+    assert planned["status"] == "planned" and "planned again after killed" in planned["reason"]
+    assert moved["status"] == "planned" and moved["job"] is None
+    cm = moved["code_moved"]
+    assert cm["from"] == a_code and cm["to"] == after["code"]
+    assert cm["old_contract"] == OLD_CONTRACT
+    assert cm["old_contract_read_from"] == str(old / launcher.CONTRACT_PY)
+    assert cm["installed_contract"] == contract.CONTRACT_V1_SHA256
+    assert cm["config_hash"] == after["config_hash"] and cm["reason"] == RECODE_WHY
+    assert cm["by"] == store._who() and cm["time"] == moved["time"]
+    assert moved["reason"].startswith(f"code moved from {SHA} to {SHA_B} by {store._who()}")
+    assert moved["reason"].endswith(f": {RECODE_WHY}")
+    assert launcher.person_stop(RID) is None
+    assert launcher.resume_path(RID).read_bytes() == resume_bytes
+    assert any(ln.startswith(f"recoded    {RID}: code {SHA[:12]} -> {SHA_B[:12]}")
+               for ln in lines), lines
+    assert any(ln.startswith(f"rerun      {RID}: planned again") for ln in lines), lines
+
+    n = len(slurm.sbatches())
+    rc, lines = _launch(tp, resume=[RID])
+    assert rc == 0 and len(slurm.sbatches()) == n + 1, lines
+    batch_b = _newest_batch()
+    assert launcher.read_batch(batch_b)["code"]["sha"] == SHA_B
+    assert f"--batch {batch_b}" in slurm.sbatches()[-1][1]
+    assert not any(ln.startswith("code ") for ln in lines), lines
+    assert _link(slurm, monkeypatch, batch_b) == 0             # u3-u4, TRAINING_DONE
+    m = store.read_manifest(RID)
+    assert m["status"] == "complete" and m["code"]["sha"] == SHA_B
+    starts = [e for e in launcher.chain_events(RID) if e["event"] == "link_start"]
+    assert starts[-1]["batch"] == batch_b
+
+
+def test_a_planned_training_pinned_to_retired_code_moves_and_its_first_link_starts(
+        tmp_path, slurm, monkeypatch):
+    """B7 round 22: T4-ictx-gru512-ppo-cmb-xi-s44's case. Its first link was
+    queued on code A and cancelled before it started, so the run is planned
+    with code A recorded. Without --recode pm launch sends the link to A's
+    snapshot; after it, to this tree's batch, and the link starts."""
+    contract.install()
+    _recode_clock(monkeypatch)
+    old = _old_snapshot(tmp_path)
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    _tree(monkeypatch, SHA, old)
+    config = launcher.build_training_config
+    with monkeypatch.context() as mp:                           # A's snapshot has no trainer
+        mp.setattr(launcher, "build_training_config", lambda e, a, code_dir=None: config(e, a))
+        assert _launch(tp)[0] == 0
+    batch_a = _only_batch()
+    (job1,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    del slurm.jobs[job1]                                        # cancelled before it started
+    assert store.read_manifest(RID)["status"] == "planned"
+    assert store.read_manifest(RID)["code"]["sha"] == SHA
+
+    _tree(monkeypatch, SHA_B)
+    with monkeypatch.context() as mp:
+        mp.setattr(launcher, "build_training_config", lambda e, a, code_dir=None: config(e, a))
+        rc, lines = _launch(tp, resume=[RID])
+    assert any(f"it ran code {SHA[:12]}, so its next link runs from the snapshot of batch "
+               f"{batch_a} ({old})" in ln for ln in lines), lines
+    (job2,) = [j for j, (_n, st) in slurm.jobs.items() if st == "PENDING"]
+    del slurm.jobs[job2]
+
+    after = launcher.recode(RID, RECODE_WHY, out=_quiet)
+    assert after["code"]["sha"] == SHA_B and after["history"][-1]["code_moved"]["from"]["sha"] \
+        == SHA
+    assert not any("planned again" in str(e.get("reason")) for e in after["history"])
+    rc, lines = _launch(tp, resume=[RID])
+    batch_b = _newest_batch()
+    assert batch_b not in (batch_a,) and launcher.read_batch(batch_b)["code"]["sha"] == SHA_B
+    assert f"--batch {batch_b}" in slurm.sbatches()[-1][1], lines
+    assert _link(slurm, monkeypatch, batch_b) == 0             # u1-u2, LINK_DONE
+    starts = [e for e in launcher.chain_events(RID) if e["event"] == "link_start"]
+    assert len(starts) == 1 and starts[0]["batch"] == batch_b
+    assert store.read_manifest(RID)["status"] == "running"
+
+
+def _stranded(tmp_path, slurm, monkeypatch) -> Path:
+    """A planned training whose recorded code A froze a retired contract,
+    and a clean tree at SHA_B that freezes the installed one. Returns the
+    tranche file."""
+    contract.install()
+    tp = _tranche(tmp_path, [_training()])
+    assert launcher.plan(tp, out=_quiet) == 0
+    store.record_code(RID, {"sha": SHA, "snapshot": str(_old_snapshot(tmp_path)),
+                            "branch": "old", "dirty": False})
+    _tree(monkeypatch, SHA_B)
+    return tp
+
+
+@pytest.mark.parametrize("case,want", [
+    ("reason", "--recode needs a reason"),
+    ("running", f"{RID} is running; --recode moves a planned, failed or killed training only"),
+    ("complete", f"{RID} is complete; --recode moves"),
+    ("held", "tranche B7-test is held"),
+    ("live", f"{RID}: live job 7777; cancel it first"),
+    ("squeue", f"{RID}: squeue did not answer"),
+    ("no-code", f"{RID} records no code yet"),
+    ("dirty", "is not a clean tree at a known commit (sha "),
+    ("same", f"{RID} already records this tree's code {SHA}"),
+    ("no-contract", "the store has no installed contract"),
+    ("tree-contract", f"this tree freezes contract {'ab' * 32}, the store holds "),
+    ("restamp", f"{RID} is stamped with contract {OLD_CONTRACT}, the store holds "),
+    ("unreadable", f"{RID}: which contract its code {SHA} freezes cannot be read"),
+    ("still-starts", f"{RID}: its code {SHA} freezes contract "),
+    ("config", f"{RID}: this tree plans it to config hash "),
+])
+def test_recode_refuses_and_changes_nothing(tmp_path, slurm, monkeypatch, case, want):
+    """B7 round 22: each guard of --recode refuses with nothing written."""
+    tp = _stranded(tmp_path, slurm, monkeypatch)
+    reason = RECODE_WHY
+    m = store.read_manifest(RID)
+    if case == "reason":
+        reason = "  "
+    elif case in ("running", "complete"):
+        _edit_manifest(RID, status=case)
+    elif case == "held":
+        _with_hold(launcher.tranches_dir() / tp.name, HOLD)
+    elif case == "live":
+        slurm.jobs["7777"] = (launcher.link_name(RID), "PENDING")
+    elif case == "squeue":
+        slurm.fail_squeue = True
+    elif case == "no-code":
+        _edit_manifest(RID, code={"sha": None, "snapshot": None})
+    elif case == "dirty":
+        _tree(monkeypatch, SHA_B, dirty=True)
+    elif case == "same":
+        _tree(monkeypatch, SHA)
+    elif case == "no-contract":
+        monkeypatch.setattr(contract, "installed_path", lambda: tmp_path / "absent.json")
+    elif case == "tree-contract":
+        monkeypatch.setattr(contract, "CONTRACT_V1_SHA256", "ab" * 32)
+    elif case == "restamp":
+        _edit_manifest(RID, contract=dict(m["contract"], sha256=OLD_CONTRACT))
+    elif case == "unreadable":
+        _edit_manifest(RID, code=dict(m["code"], snapshot=str(tmp_path / "gone")))
+    elif case == "still-starts":
+        snap = _old_snapshot(tmp_path, frozen=contract.CONTRACT_V1_SHA256, name="current")
+        _edit_manifest(RID, code=dict(m["code"], snapshot=str(snap)))
+    elif case == "config":
+        config = launcher.build_training_config
+        monkeypatch.setattr(launcher, "build_training_config",
+                            lambda e, a, code_dir=None: {**config(e, a), "recode_test": 1})
+    before = _everything()
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.recode(RID, reason, out=_quiet)
+    assert want in str(exc.value), str(exc.value)
+    assert _everything() == before
+    assert slurm.sbatches() == []
+
+
+def test_recode_says_why_it_reads_no_contract(tmp_path, slurm, monkeypatch):
+    """The refusal names where it looked for the old code's contract."""
+    _stranded(tmp_path, slurm, monkeypatch)
+    m = store.read_manifest(RID)
+    _edit_manifest(RID, code=dict(m["code"], snapshot=str(tmp_path / "gone")))
+    with pytest.raises(launcher.LaunchError) as exc:
+        launcher.recode(RID, RECODE_WHY, out=_quiet)
+    assert f"{tmp_path / 'gone'} (FileNotFoundError)" in str(exc.value)
+    assert f"git show {SHA}:{launcher.CONTRACT_PY}" in str(exc.value)
+
+
+def test_recode_refuses_a_protocol_run_and_a_run_not_in_the_store(tmp_path, slurm, ckpt):
+    with pytest.raises(launcher.LaunchError, match="is not in the store"):
+        launcher.recode("smoke--T0-fake-noxi-s99", RECODE_WHY, out=_quiet)
+    (rid,) = _plan_protocol(tmp_path, ckpt, protocol_seeds=[0], name="B7-rc")
+    with pytest.raises(launcher.LaunchError, match="--recode moves a training only"):
+        launcher.recode(rid, RECODE_WHY, out=_quiet)
+
+
+def test_the_old_codes_contract_is_read_from_its_snapshot_a_batch_or_git(tmp_path, slurm):
+    """frozen_contract_of reads the recorded snapshot, then a batch record's
+    snapshot of that sha, each only if its GIT_COMMIT names the sha, then
+    git."""
+    snap = _old_snapshot(tmp_path)
+    assert launcher.frozen_contract_of({"sha": SHA, "snapshot": str(snap)}) == (
+        OLD_CONTRACT, str(snap / launcher.CONTRACT_PY))
+    other = _old_snapshot(tmp_path, sha="1" * 40, name="other")
+    got, why = launcher.frozen_contract_of({"sha": SHA, "snapshot": str(other)})
+    assert got is None and f"{other} (its GIT_COMMIT names {'1' * 40})" in why
+    launcher.batches_dir().mkdir(parents=True, exist_ok=True)
+    (launcher.batches_dir() / "B7-x-20261202-100000.json").write_text(
+        json.dumps({"batch": "B7-x-20261202-100000", "code": {"sha": SHA,
+                                                               "snapshot": str(snap)}}))
+    assert launcher.frozen_contract_of({"sha": SHA, "snapshot": str(other)})[0] == OLD_CONTRACT
+    assert launcher.frozen_contract_of({"sha": None}) == (None, "the run records no code")
+    repo = tmp_path / "gitrepo"
+    (repo / "analysis" / "paper_memory").mkdir(parents=True)
+    (repo / launcher.CONTRACT_PY).write_text(f'CONTRACT_V1_SHA256 = "{"c" * 64}"\n')
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "c"]):
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                        *args], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    assert launcher.frozen_contract_of({"sha": sha}, root=repo) == (
+        "c" * 64, f"git show {sha}:{launcher.CONTRACT_PY}")
+
+
+def test_pm_plan_recode_on_the_command_line(tmp_path, slurm, monkeypatch, capsys):
+    _stranded(tmp_path, slurm, monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["plan", "--recode", "--reason", "x"]) == 1
+    assert capsys.readouterr().err == "pm plan: --recode goes with --rerun RUN_ID\n"
+    assert cli.main(["plan", "--rerun", RID, "--recode", "--fresh", "--reason", "x"]) == 1
+    assert "does not go with --fresh" in capsys.readouterr().err
+    assert store.read_manifest(RID)["code"]["sha"] == SHA
+    assert cli.main(["plan", "--rerun", RID, "--recode", "--reason", RECODE_WHY]) == 0
+    assert store.read_manifest(RID)["code"]["sha"] == SHA_B
+    assert f"recoded    {RID}: code {SHA[:12]} -> {SHA_B[:12]}" in capsys.readouterr().out
+
+
+def test_a_recode_whose_code_write_fails_is_undone(tmp_path, slurm, monkeypatch):
+    """If store.record_code refuses after the old code is cleared, the
+    manifest gets its old code back and no code_moved entry."""
+    _stranded(tmp_path, slurm, monkeypatch)
+    before = store.read_manifest(RID)
+
+    def refuse(run_id, code):
+        raise store.StoreError("record_code refused (test)")
+
+    monkeypatch.setattr(store, "record_code", refuse)
+    with pytest.raises(store.StoreError, match="refused"):
+        launcher.recode(RID, RECODE_WHY, out=_quiet)
+    after = store.read_manifest(RID)
+    assert after["code"] == before["code"] and after["history"] == before["history"]
