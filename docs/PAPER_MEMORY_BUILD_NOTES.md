@@ -4670,6 +4670,74 @@ decision for Jack):
 
 ## The launcher (B7)
 
+Round 22 (branch `pm-B7-r22`, from 877c9b7 on worktree-pm-wave1): a
+person's path that moves a stranded training to this tree's code. On
+12-11, `pm contract reinstall --apply` (3e300e4d to a34e981f) re-stamped
+2,683 runs. The code a training records at its first submit still froze
+3e300e4d, and a chain finishes on the code it started with (round 12). So
+`pm launch --resume` sent T4-ictx-gru512-ppo-noxi-s42's link 2 (job
+32579685) to snapshot pm-T4-ictx-ppo-final-noxi-9788b66-20261210-174252,
+where pm.start's contract.check refused it. `pm plan --rerun` could not help
+either, because store.record_code refuses a second sha.
+
+- `pm plan --rerun RUN --recode --reason TEXT` (`recode`). It works only on
+  a training, and checks all of the following before it writes anything:
+  - the run is planned, failed or killed;
+  - its tranche is not held (`run_hold`);
+  - squeue answers and lists no live `pm-<run>` job;
+  - it records a code;
+  - this tree is clean, at a commit other than the recorded one;
+  - the store has an installed contract, and this tree freezes it
+    (CONTRACT_V1_SHA256);
+  - the run is stamped with it;
+  - the recorded code freezes another contract (`frozen_contract_of`), so
+    that code can no longer start the run;
+  - this tree plans the run to the same config hash
+    (`build_training_config` of link 1's argv, as pm plan builds it).
+
+  It refuses with nothing written when any check fails, including when the
+  old code's contract cannot be read.
+- `frozen_contract_of(code)` reads the old code's contract.py, first from
+  the snapshot the run recorded, then from the snapshot of any batch record
+  of that sha. It accepts a snapshot only when its GIT_COMMIT names the sha.
+  Last it tries `git show sha:analysis/paper_memory/contract.py` at
+  REPO_ROOT.
+- A failed or killed run is planned again first (`rerun`): a pm stop is
+  lifted and the resume point is kept. `--fresh` does not combine with
+  `--recode`.
+- The write clears the manifest's code and appends a history entry at the
+  run's status (planned). Its `code_moved` holds:
+  - both codes and both contracts, and where the old contract was read;
+  - the config hash;
+  - the reason, who (store._who) and when.
+
+  Then `store.record_code` writes this tree's sha, with snapshot None; the
+  next link's batch record names the snapshot. If record_code fails, the
+  old code comes back and the entry is removed.
+- pm launch from the same commit then submits the next link from its own
+  batch, since the recorded sha equals the batch's. A planned training with
+  a resume file continues from it. Launching from another commit sends the
+  link to a batch of the recorded code, or refuses when no such batch has
+  its snapshot on disk, as before. The watchdog does not
+  resubmit a recoded run from its old batch: its check at watchdog.py 1902
+  sees that the run's code differs from that batch's and leaves it for a
+  person.
+- Protocol runs are not covered: the stranded runs were trainings, and a
+  protocol run's code is recorded by the worker that claims it.
+- Tests:
+  - the s42 case end to end: link 1 on code A, pm stop, A's snapshot froze
+    the retired contract, recode, launch --resume, link 2 continues from the
+    resume point and the run completes;
+  - the cmb case: a planned run pinned to A whose queued link was
+    cancelled. Without recode the next link goes to A's snapshot; after it,
+    the first link starts from this tree's batch;
+  - each refusal (15 cases, the store byte for byte unchanged), the
+    protocol and not-in-store refusals, `frozen_contract_of`'s three
+    sources, the command line, and the undo.
+
+  The fake training names no contract kind, so these tests reproduce where
+  the link runs from, not the contract.check refusal itself.
+
 Round 21 (branch `pm-B7-r21`, from 1b52658 on worktree-pm-wave1): the
 pool's file quota. On 2026-12-10 the pool (/orcd/pool/003/jackking, NFS on
 hstor002) refused every new file from 08:14 to 14:28 UTC; `df -i` showed
