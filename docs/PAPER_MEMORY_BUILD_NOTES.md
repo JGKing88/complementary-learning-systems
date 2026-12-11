@@ -2343,6 +2343,28 @@ the row's first find, a trial that reached the goal. Whether the
 meta-training learns, which round 5 found it did not after u21 at 10
 arenas, needs a longer run than this check.
 
+**B17 round 7: the T3 tranche, released** (branch `pm-B17-r7`, cut from
+`worktree-pm-wave1` e47c509). Jack approved T3 on 12-11 with round 5's
+recipe under the after-find labels, and the six items the hold named, as
+built: the set-aside rule, T4's curriculum gate, the float32 G1 gate
+(float64 at 1e-6, float32 reported only), the in-sample newest arena,
+R_none, and no NaN guard (a protocol test whose plain steps diverge ends
+as a failed run).
+
+- `tranches/T3-meta-train.yaml`: every run gains `--meta_whh_start_coef 10
+  --meta_whh_end_coef 10 --meta_whh_sigma_max 1.25 --meta_label_mode
+  after_find`; each run has one `--lr`, 3e-4, the outer Adam's. The hold
+  is gone. The header lists the new flags and the decision, and says a run
+  stops at the 160M cap or earlier by `pm finish` once flat.
+- `tests/test_b17_meta.py`: the s42-against-T2 flag diff (`T3_FROM_T2`)
+  has the four flags; the tranche test checks them and the single `--lr
+  3e-4`; the meta-train check also checks the config's `lr` and recipe
+  fields; the hold-refusal test is replaced by one that the tranche has no
+  hold and that `launcher.held_runs()` lists no T3 run. No B7 test names
+  the committed T3 tranche (its hold tests use their own tranches), so
+  none changes.
+- Checks: below, from snapshot `pm-build-B17r7-93b28c9`.
+
 **B22: Figure 6 and the part 1 supplement (12-09, round 2 on 12-10).**
 Branch `pm-B22-fig6` (3908ae1 to the tip), on `worktree-pm-wave1` at
 892933a; a local rebase onto 492461c is `pm-B22-fig6-on-492461c`.
