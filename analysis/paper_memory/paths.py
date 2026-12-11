@@ -89,6 +89,11 @@ def xi_tables_dir() -> Path:
     return root() / "xi_tables"
 
 
+def grid_tables_dir() -> Path:
+    """Per-arena grid-code tables for the grid arm (B23), beside xi's."""
+    return root() / "grid_tables"
+
+
 def diagnostics_dir() -> Path:
     """Diagnostics that read store checkpoints and write nothing else in the
     store (B21's goal decoder writes under ``diagnostics/goal_decode``)."""

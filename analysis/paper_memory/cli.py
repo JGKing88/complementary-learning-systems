@@ -33,6 +33,7 @@ GROUPS: dict[str, tuple[str, str]] = {
     "ledger": ("watchdog", "B8"),
     "xi": ("xi_tables", "B18"),
     "results-sync": ("results_sync", "B20"),
+    "grid": ("grid_tables", "B23"),
 }
 
 PKG = "analysis.paper_memory"

@@ -90,8 +90,9 @@ a label mode.
 **Inputs.** The adapter builds the channels ``channel_specs`` gives for the
 checkpoint's config from the driver's ``Obs``; xi comes from B18's per-arena
 tables (``xi_tables``) at the env's float64 position, which is the cell the
-collector reads (``xi_tables.xi_at``). Configurations with any other channel
-are refused (``check_supported``).
+collector reads (``xi_tables.xi_at``), and in the grid arm (B23) the grid code
+comes from B23's tables (``grid_tables``) by the same rule. Configurations
+with any other channel are refused (``check_supported``).
 
 **Randomness.** Actions are drawn from ``Obs.rng`` alone
 (``agenthash_adapter.sample_actions``; epsilon, if a PPO run asks for it,
@@ -192,9 +193,11 @@ CLONE_TOKENS = {"none": "naive", "er": "er", "clear": "clear", "derpp": "derpp",
                 "online_ewc": "ewc", "si": "si", "lwf": "lwf"}
 #: The PPO learners' run-id tokens and the method each runs.
 PPO_TOKENS = {"ppo-naive": "none", "ppo-ewc": "online_ewc"}
-#: The policy inputs this adapter builds (contract ``inputs``, both arms).
+#: The policy inputs this adapter builds (contract ``inputs``, every arm;
+#: ``grid_code`` is the grid arm's, B23).
 INPUT_CHANNELS = frozenset({"current_reward", "prev_reward", "prev_action",
-                            "prev_displacement", "sensory", "encoded_state"})
+                            "prev_displacement", "sensory", "encoded_state",
+                            "grid_code"})
 #: The grid configuration's fields a run's config records.
 CONFIG_FIELDS = ("id", "family", "method", "method_args", "arch", "xdg_gating",
                  "lr", "epochs", "n_minibatches", "reset_optimizer_each_block",
@@ -314,6 +317,11 @@ def check_supported(cfg) -> None:
     extra = sorted(names - INPUT_CHANNELS)
     if extra:
         problems.append(f"input channels {extra}")
+    if getattr(a, "input_grid_code", False) and not getattr(a, "grid_code_unit_var",
+                                                            False):
+        # B23: the grid arm reads the code at unit variance (contract arm grid)
+        problems.append("input_grid_code without grid_code_unit_var (the grid arm "
+                        "reads the grid code at unit variance)")
     drops = {"obs_dropout": getattr(cfg, "obs_dropout", 0.0),
              "hopfield.place_dropout": getattr(cfg.hopfield, "place_dropout", 0.0),
              "hopfield.heading_dropout": getattr(cfg.hopfield, "heading_dropout", 0.0)}
@@ -325,7 +333,14 @@ def check_supported(cfg) -> None:
 
 
 def _arm_of(cfg) -> str:
-    return "xi" if cfg.agent.input_encoded_state else "noxi"
+    """noxi, xi or (B23) grid, from the config's inputs. A config with both
+    xi and the grid code is no arm of this model and reads as ``xi+grid``,
+    which no run id names."""
+    xi = bool(cfg.agent.input_encoded_state)
+    grid = bool(getattr(cfg.agent, "input_grid_code", False))
+    if xi and grid:
+        return "xi+grid"
+    return "xi" if xi else ("grid" if grid else "noxi")
 
 
 def clone_token(config: dict) -> str:
@@ -738,12 +753,17 @@ def describe_model(train_config, checkpoint, spec: dict) -> dict:
         raise P.ProtocolError(f"the spec is the {spec['arm']} arm, the config the "
                               f"{_arm_of(tc)} arm")
     xi = spec["arm"] == "xi"
+    # B23: the grid arm names its tables; the other arms' records are as they
+    # were before the key existed.
+    grid = ({"grid_source": "grid_tables (B23) at the env's float64 position"}
+            if spec["arm"] == "grid" else {})
     return {"name": InWeightsAdapter.name, "version": ADAPTER_VERSION,
             "checkpoint": str(checkpoint),
             "inputs": [s.name for s in channels.channel_specs(
                 tc.agent, 1, tc.env.observation_size)],
             "xi_source": ("xi_tables (B18) at the env's float64 position" if xi
                           else None),
+            **grid,
             "state": "the controller's state resets to zeros at every episode",
             "sampling": "numpy Generator.vonmises / .beta per episode stream",
             "learner_rng": (f"torch generators seeded per update and block hook from "
@@ -1466,7 +1486,8 @@ class InWeightsAdapter(Adapter):
     name = "inweights"
 
     def __init__(self, model: InWeightsModel, spec: dict, *, stream: int,
-                 protocol_seed: int, xi=None, log_path: str | os.PathLike | None = None):
+                 protocol_seed: int, xi=None, log_path: str | os.PathLike | None = None,
+                 grid=None):
         from hopfield_nav.policy import channels
 
         self.model = model
@@ -1483,6 +1504,9 @@ class InWeightsAdapter(Adapter):
         if spec["arm"] == "xi" and xi is None:
             raise P.ProtocolError("the xi arm needs its xi tables")
         self.xi = xi if spec["arm"] == "xi" else None
+        if spec["arm"] == "grid" and grid is None:
+            raise P.ProtocolError("the grid arm needs its grid tables")
+        self.grid = grid if spec["arm"] == "grid" else None
         self.specs = channels.channel_specs(self.cfg.agent, model.embed_dim,
                                             self.cfg.env.observation_size)
         learner_cls = CloneLearner if spec["learner"] == "cloning" else PPOLearner
@@ -1532,6 +1556,10 @@ class InWeightsAdapter(Adapter):
             meta = dict(getattr(self.xi, "meta", {}) or {})
             meta.pop("arenas", None)
             out["xi_tables"] = meta
+        if self.grid is not None:
+            meta = dict(getattr(self.grid, "meta", {}) or {})
+            meta.pop("arenas", None)
+            out["grid_tables"] = meta
         out["device"] = str(self.device)
         out["cpu"] = cpu_record()
         return out
@@ -1649,6 +1677,10 @@ class InWeightsAdapter(Adapter):
             values["encoded_state"] = torch.from_numpy(np.stack(
                 [self.xi.at(o.arena.index, env_xy_float(o.env)) for o in obs])
             ).float().to(dev)
+        if self.grid is not None:
+            values["grid_code"] = torch.from_numpy(np.stack(
+                [self.grid.at(o.arena.index, env_xy_float(o.env)) for o in obs])
+            ).float().to(dev)
         return channels.build_policy_input(self.specs, values, batch_size=B).unsqueeze(1)
 
     def _zeros(self, B: int) -> torch.Tensor:
@@ -1661,6 +1693,11 @@ class InWeightsAdapter(Adapter):
             have = self.xi.arenas[arena.index] if arena.index < len(self.xi) else None
             if have != arena.spec:
                 raise P.ProtocolError(f"arena {arena.index}: the xi table holds another "
+                                      "arena")
+        if self.grid is not None:
+            have = self.grid.arenas[arena.index] if arena.index < len(self.grid) else None
+            if have != arena.spec:
+                raise P.ProtocolError(f"arena {arena.index}: the grid table holds another "
                                       "arena")
         self.block = int(k)
         with seeded_torch(derived_seed(self.stream, self.protocol_seed, "block_start", k),
@@ -2220,11 +2257,12 @@ def _end_if_parent_changed_since_plan(run_id: str, m0: dict | None, cfg: dict,
 def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | None = None,
            stream: int, protocol_seed: int, n_arenas: int, episodes: int,
            driver_args=(), model: InWeightsModel | None = None, xi=None,
-           log: str | None = None) -> dict:
+           log: str | None = None, grid=None) -> dict:
     """Plan and run one in-weights protocol run into the store; see
     ``plan_fields`` and ``protocol.execute``. ``model`` reuses a loaded model
     across runs in one process (each run trains its own copy); ``xi`` the xi
-    tables (default: ``xi_tables.load`` for the run's set)."""
+    tables (default: ``xi_tables.load`` for the run's set); ``grid`` the grid
+    arm's tables (default: ``grid_tables.load``, B23)."""
     P.set_numerics()
     fields, parent = _plan(run_id, checkpoint=checkpoint, pretraining=pretraining,
                            stream=stream, protocol_seed=protocol_seed, n_arenas=n_arenas,
@@ -2248,9 +2286,15 @@ def iw_run(run_id: str, *, checkpoint: str | None = None, pretraining: str | Non
         # Tables passed in are checked too (B14 round 3, S1).
         from . import xi_tables
         xi_tables.check_xi_scaffold(model.cfg, xi)
+    if cfg["arm"] == "grid":
+        # B23: the grid arm's tables, checked as xi's are.
+        from . import grid_tables
+        if grid is None:
+            grid = grid_tables.load(stream, kind, protocol_seed, n_arenas)
+        grid_tables.check_grid_scaffold(model.cfg, grid)
     adapter = InWeightsAdapter(model, cfg["learner_config"], stream=stream,
                                protocol_seed=protocol_seed, xi=xi,
-                               log_path=paths.run_dir(run_id) / LEARNER_LOG)
+                               log_path=paths.run_dir(run_id) / LEARNER_LOG, grid=grid)
     check_iw_model_is_planned(model, planned if planned is not None else cfg, parent,
                               adapter)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)

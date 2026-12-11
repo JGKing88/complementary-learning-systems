@@ -24,6 +24,54 @@ def compute_input_dim(cfg: AgentConfig, embed_dim: int, sensory_dim: int = 0) ->
     return channels.input_dim(cfg, embed_dim, sensory_dim)
 
 
+def channel_slice(cfg: AgentConfig, input_dim: int, name: str) -> tuple[int, int]:
+    """``(start, end)`` of channel ``name`` in an input ``input_dim`` wide.
+
+    The agent knows its input width but not the view's, so the view's width
+    is what the layout leaves over (``input_dim`` minus every other channel;
+    xi's width comes from ``encoded_state_dim``). Raises if the layout has no
+    such channel or cannot be ``input_dim`` wide.
+    """
+    embed = 0
+    if cfg.input_encoded_state:
+        embed = int(getattr(cfg, "encoded_state_dim", 0) or 0)
+        if embed <= 0:
+            raise ValueError(f"the {name} slice needs encoded_state_dim when xi is "
+                             "an input too")
+    sensory = int(input_dim) - channels.input_dim(cfg, embed, 0) if cfg.input_sensory else 0
+    specs = channels.channel_specs(cfg, embed, sensory)
+    if sensory < 0 or sum(s.width for s in specs) != int(input_dim):
+        raise ValueError(f"no layout of this config is {input_dim} wide: "
+                         f"{channels.describe(specs)}")
+    start = 0
+    for spec in specs:
+        if spec.name == name:
+            return start, start + spec.width
+        start += spec.width
+    raise ValueError(f"the input has no {name} channel: {channels.describe(specs)}")
+
+
+def scale_inputs(agent: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``NavAgent.forward``'s first step: xi (B13) and the grid code (B23) at
+    unit variance, each where its flag is on; ``x`` unchanged otherwise.
+
+    The isolation wrappers and the meta-learning loop run the trunk
+    themselves and call this too. Each scale is cast to ``x``'s dtype and
+    device only when they differ, so a float32 forward multiplies by the
+    buffer itself, as before B23.
+    """
+    for sl, buf in ((getattr(agent, "_xi_slice", None), "encoded_state_scale"),
+                    (getattr(agent, "_grid_slice", None), "grid_code_scale")):
+        if sl is None:
+            continue
+        a, b = sl
+        scale = getattr(agent, buf)
+        if scale.dtype != x.dtype or scale.device != x.device:
+            scale = scale.to(x.device, x.dtype)
+        x = torch.cat([x[..., :a], x[..., a:b] * scale, x[..., b:]], dim=-1)
+    return x
+
+
 class NavAgent(nn.Module):
     """Three-headed RNN policy for Hopfield navigation.
 
@@ -142,6 +190,20 @@ class NavAgent(nn.Module):
                     start += spec.width
             self._xi_slice = (start, start + dim)
             self.register_buffer("encoded_state_scale", torch.ones(dim))
+        # B23: the grid code at unit variance (AgentConfig.grid_code_unit_var,
+        # policy/grid_scale.py), held like xi's scale. Absent otherwise, so
+        # every other state_dict is unchanged.
+        self._grid_slice = None
+        if getattr(cfg, "grid_code_unit_var", False):
+            gdim = int(getattr(cfg, "grid_code_dim", 0) or 0)
+            if not getattr(cfg, "input_grid_code", False) or gdim <= 0:
+                raise ValueError("grid_code_unit_var needs input_grid_code and "
+                                 "grid_code_dim (set from the scaffold's lambdas)")
+            self._grid_slice = channel_slice(cfg, int(input_dim), "grid_code")
+            if self._grid_slice[1] - self._grid_slice[0] != gdim:
+                raise ValueError(f"the grid_code channel is {self._grid_slice}, "
+                                 f"not {gdim} wide")
+            self.register_buffer("grid_code_scale", torch.ones(gdim))
 
     def forward(
         self,
@@ -160,10 +222,7 @@ class NavAgent(nn.Module):
         Returns (move_dist, store_dist, values, h_next) or, with
         return_features=True, (move_dist, store_dist, values, h_next, features).
         """
-        if self._xi_slice is not None:
-            a, b = self._xi_slice
-            x = torch.cat([x[..., :a], x[..., a:b] * self.encoded_state_scale,
-                           x[..., b:]], dim=-1)
+        x = scale_inputs(self, x)
         features, h_next = self.rnn(x, h)  # (B, T, hidden)
         if self.head_mlp is not None:
             # The step's own input rides along, so the MLP compares the

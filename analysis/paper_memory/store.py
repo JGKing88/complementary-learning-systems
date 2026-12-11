@@ -38,7 +38,8 @@ starts. ``register_finished_training`` registers Agent-HaSH's trainings,
 which ran before the store, as complete store trainings.
 
 The model part may hold hyphens (``iw-ewc``, ``ictx-gru2048``) but no token of
-an arm name; the arm is ``noxi``, ``xi``, ``xi-aided`` or ``grid-aided``; the
+an arm name; the arm is ``noxi``, ``xi``, ``xi-aided``, ``grid-aided`` or
+``grid`` (B23); the
 schedule is store-allowed episodes per arena or a named schedule (``k10pass``).
 
 A manifest's ``model`` is the model family, the first token of the model part
@@ -409,6 +410,10 @@ def canonical_json(obj: Any) -> str:
 # refuses to register a key whose first part is a protocol or probe config's
 # top-level key (round 19 nit 6).
 ADDED_CONFIG_FIELDS: dict[str, Any] = {
+    # B23: AgentConfig.grid_code_unit_var (hopfield_nav/config.py), the grid
+    # arm's unit-variance scale; False is off. Listed first, out of date
+    # order, so it merges beside the entries other branches append below.
+    "agent.grid_code_unit_var": False,
     # B17: the meta-training's two TrainConfig fields (hopfield_nav/config.py).
     "meta_inner_config": "",
     "meta_per_weight_lr": False,

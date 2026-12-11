@@ -25,7 +25,7 @@ import torch
 
 from . import paths, store, testsets
 from . import protocol as P
-from .incontext_adapter import InContextAdapter, InContextModel, reads_xi
+from .incontext_adapter import InContextAdapter, InContextModel, reads_grid, reads_xi
 
 
 def g2(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas: int, schedule: int,
@@ -35,13 +35,16 @@ def g2(checkpoint: str, *, stream: int, protocol_seed: int, n_arenas: int, sched
     model = InContextModel.load(checkpoint, device=device)
     kind = testsets.kind_of(protocol_seed)
     specs = testsets.load(stream, protocol_seed, kind, n_arenas)
-    xi = None
+    xi = grid = None
     if reads_xi(model.cfg):
         from . import xi_tables
         xi = xi_tables.load(stream, kind, protocol_seed, n_arenas)
+    if reads_grid(model.cfg):
+        from . import grid_tables
+        grid = grid_tables.load(stream, kind, protocol_seed, n_arenas)
     arenas = P.build_arenas(specs, model.cfg.env, model.cfg.agent.movement_mode,
                             P.GOAL_RADIUS)
-    adapter = InContextAdapter(model, xi=xi)
+    adapter = InContextAdapter(model, xi=xi, grid=grid)
     load_s = time.time() - t_load
     rows = {"n": 0, "calls": 0}
     orig = adapter._forward
