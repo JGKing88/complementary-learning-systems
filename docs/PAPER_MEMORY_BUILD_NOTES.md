@@ -2244,13 +2244,20 @@ reads the oracle's masks, G1's replay of the kept masks matches B11's
 learner, and the first and last inner losses and `arenas_found_surv` are
 as described; the flag, its refusal and the hash; a naive meta test's
 mode against its parent's, all four pairs; and a slow e2e after_find
-training. Jobs from the `scripts/snapshot_code.sh` snapshot
-`pm-build-B17r6-5e43e0b`, with PM_ROOT and CLS_RUNS on scratch: the fast
-suite (job 32519825), B17's slow tests (job 32519827), and the goldens
-and test_continue on an A100 node (job 32519837). B17's slow tests: 10
-passed. The fast suite was still running when round 6 handed back, and
-the goldens job is held until scratch takes new files again. Logs are in
-`/orcd/scratch/orcd/003/jackking/b17r5/logs/`.
+training. Jobs from `scripts/snapshot_code.sh` snapshots, with PM_ROOT
+and CLS_RUNS on scratch, logs in `/orcd/scratch/orcd/003/jackking/b17r5/logs/`:
+
+- The fast suite at 5e43e0b (job 32519825): 1 failed, 1689 passed. The
+  failure was round 5's flag test, which set `meta_whh_sigma_max` alone
+  with an inner learner and expected it to pass; N3 now refuses that. The
+  test now expects N3's refusal there and then sets an end coefficient,
+  so it still checks each flag's refusal without an inner learner
+  (c82502e).
+- The fast suite at c82502e (job 32564386): 1690 passed, 7 skipped, 1
+  xfailed.
+- B17's slow tests at 5e43e0b (job 32519827): 10 passed.
+- The goldens and test_continue at 5e43e0b on an A100 node (job
+  32519837): 33 and 28 passed. c82502e changes only a test.
 
 **B17 round 6: the recipe under the mask.** both10t125 at 10 arenas with
 `--meta_label_mode after_find`, 30 updates from a fresh start, seed 42,
