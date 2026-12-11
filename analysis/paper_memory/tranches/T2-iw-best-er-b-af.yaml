@@ -1,0 +1,37 @@
+# T2-iw-best-er-b-af: T2-iw-best-er-b.yaml (sha256 ecf6f9bd90bf70f0) with every run under label mode after_find
+# (B25; plan §7 decision 3, changed 12-10). Each run keeps the source's configuration;
+# only the method token gains its label-mode token. See the source for why each
+# configuration was chosen.
+tranche: T2-iw-best-er-b-af
+profile: worker
+note: T2 best in-weights agent (ER), 10 and 50 per arena and the Agent-HaSH controller start, under
+  label mode after_find (B25; copy of T2-iw-best-er-b)
+runs:
+- pretraining: T2-iw-pre-noxi-s42@final
+  model: iw
+  method: er-af
+  schedules: [10, 50]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-xi-s42@final
+  model: iw
+  method: er-af
+  schedules: [10, 50]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-ahc-noxi-s42@final
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-ahc-xi-s42@final
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]

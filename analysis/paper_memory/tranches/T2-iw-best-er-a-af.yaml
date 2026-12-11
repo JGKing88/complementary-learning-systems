@@ -1,0 +1,149 @@
+# T2-iw-best-er-a-af: T2-iw-best-er-a.yaml (sha256 fcf125b560b0ceea) with every run under label mode after_find
+# (B25; plan §7 decision 3, changed 12-10). Each run keeps the source's configuration;
+# only the method token gains its label-mode token. See the source for why each
+# configuration was chosen.
+tranche: T2-iw-best-er-a-af
+profile: worker
+note: T2 best in-weights agent (ER), 30-arena runs and curve points, ahead of R3, under label mode after_find
+  (B25; copy of T2-iw-best-er-a)
+runs:
+- pretraining: T2-iw-pre-noxi-s42@final
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 30
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-noxi-s42@1M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-noxi-s42@4M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-noxi-s42@16M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-noxi-s42@64M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-noxi-s42@final
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 30
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-noxi-s42@1M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-noxi-s42@4M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-noxi-s42@16M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-noxi-s42@64M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@final
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 30
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@1M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@4M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@16M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@64M
+  model: iw
+  method: er-af
+  schedules: [100]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_bufinf_rb4]
+- pretraining: T2-iw-pre-xi-s42@final
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 30
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-xi-s42@1M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-xi-s42@4M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-xi-s42@16M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
+- pretraining: T2-iw-pre-xi-s42@64M
+  model: iw
+  method: er-af
+  schedules: [200]
+  n_arenas: 10
+  protocol_seeds: 0-7
+  driver_args: [--grid-config, B_er_buf200_rb4]
