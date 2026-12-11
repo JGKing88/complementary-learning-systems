@@ -1825,7 +1825,7 @@ def test_every_tranche_run_passes_the_meta_train_check():
         assert M.problems(cfg, stages) == [], s.run_id
         assert cfg.batch_envs == 8 and cfg.steps_per_rollout == 200
         # the outer Adam at 3e-4 and the recipe, as the config records them
-        assert cfg.lr == 3e-4
+        assert cfg.ppo.lr == 3e-4                       # --lr sets ppo.lr
         assert (cfg.meta_whh_start_coef, cfg.meta_whh_end_coef, cfg.meta_whh_sigma_max,
                 cfg.meta_label_mode) == (10.0, 10.0, 1.25, "after_find")
         assert (cfg.lifetime_gate, cfg.lifetime_gate_window, cfg.lifetime_gate_start) == (
