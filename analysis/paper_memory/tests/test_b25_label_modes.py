@@ -809,7 +809,15 @@ def test_oracle_runs_match_the_golden_from_the_commit_before_b25():
     capability AVX2, torch 2.9.1), for every cloning configuration of B11's
     tests and both PPO learners: the same records, weights, learner lines
     and fingerprints. A CPU run repeats only on a host of the same CPU
-    capability and torch, so another host skips."""
+    capability and torch, so another host skips.
+
+    Regenerated in the commit that brings B23 onto B25's 2f854d1
+    (pm-B23-grid-r3; job 32572099 on node3807, AVX2, torch 2.9.1). B23
+    added AgentConfig.grid_code_unit_var; CLEAR's and LwF's frozen policy
+    copies expose NavAgent.cfg to _state_items, so the clear and lwf
+    fingerprints changed. Records, weights and learner lines are unchanged:
+    every other digest of the 14 runs equals the 892933a golden (job
+    32571710)."""
     from analysis.paper_memory.tests import b25_oracle_golden as G
 
     want = json.loads(GOLDEN.read_text())

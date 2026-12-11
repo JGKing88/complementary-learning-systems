@@ -196,7 +196,7 @@
     }
   },
   "arms": {
-    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6), the only arm that may feed the grid code; whether it also feeds xi is not fixed here.",
+    "about": "noxi and xi are the main arms. xi-aided is the in-context agent's aided arm, reported as given storage supervision: xi, decode pretraining with the displacement head, then the lifetimes with the goal-vector loss. grid-aided is its labelled fallback (D6); whether it also feeds xi is not fixed here. grid (B23) feeds the scaffold's grid code at unit variance in place of xi, with no auxiliary loss. grid-aided and grid are the only arms that may feed the grid code.",
     "noxi": {
       "config": {"input_encoded_state": false},
       "allows": []
@@ -212,6 +212,11 @@
     "grid-aided": {
       "config": {},
       "allows": ["aux_goal_weight", "aux_disp_weight", "input_grid_code"]
+    },
+    "grid": {
+      "about": "Added 2026-12-09 (B23, plan 6 wave 2 priority 1): the grid-code arm, the ablation ladder's 'scaffold only' rung (plan 2.1). In place of xi it feeds the grid code the scaffold encoder reads, at the agent's cell: the smoothed grid code on Agent-HaSH's scaffold (lambdas 11, 12 and 13, Npos 1716 from prod(lambdas), fwhm_ratio 0.25, 434 numbers; hopfield_nav/memory/grid_code.py, the rows VectorHash.precompute_encoded_phi hands the encoder), scaled to unit variance per element by xi's rule (grid_code_unit_var; hopfield_nav/policy/grid_scale.py). No xi and no auxiliary loss. The models' arm lists and ictx-train's gain it; every other arm, kind and value is unchanged.",
+      "config": {"input_encoded_state": false, "input_grid_code": true, "grid_code_unit_var": true, "grid_code_dim": 434, "vectorhash.lambdas": [11, 12, 13], "vectorhash.Npos": null, "fwhm_ratio": 0.25},
+      "allows": ["input_grid_code"]
     }
   },
   "labels": {
@@ -230,9 +235,9 @@
   },
   "models": {
     "agenthash": {"arms": ["noxi"], "memory": "agenthash", "network": "controller", "labels": null, "trained_by": "ppo"},
-    "iw": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
-    "meta": {"arms": ["noxi", "xi"], "memory": "none", "network": "controller", "labels": "goal"},
-    "ictx": {"arms": ["noxi", "xi", "xi-aided", "grid-aided"], "memory": "none", "network": "gru3", "labels": "search_then_goal"}
+    "iw": {"arms": ["noxi", "xi", "grid"], "memory": "none", "network": "controller", "labels": "goal"},
+    "meta": {"arms": ["noxi", "xi", "grid"], "memory": "none", "network": "controller", "labels": "goal"},
+    "ictx": {"arms": ["noxi", "xi", "xi-aided", "grid-aided", "grid"], "memory": "none", "network": "gru3", "labels": "search_then_goal"}
   },
   "kinds": {
     "agenthash-protocol": {"model": "agenthash", "stage": "protocol", "train_kinds": []},
@@ -246,7 +251,7 @@
     "iw-protocol": {"model": "iw", "stage": "protocol", "train_kinds": ["iw-pretrain", "iw-transplant"]},
     "meta-train": {"model": "meta", "stage": "train", "learner": "cloning", "returns": false},
     "meta-protocol": {"model": "meta", "stage": "protocol", "train_kinds": ["meta-train"]},
-    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "arms": ["noxi", "xi", "grid-aided"], "config": {"lifetime_order": "stream"}},
+    "ictx-train": {"model": "ictx", "stage": "train", "learner": "dagger", "returns": false, "arms": ["noxi", "xi", "grid-aided", "grid"], "config": {"lifetime_order": "stream"}},
     "ictx-ppo-train": {
       "model": "ictx",
       "stage": "train",

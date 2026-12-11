@@ -26,8 +26,10 @@ not only the first.
 Kinds and what ``check`` reads
 ------------------------------
 Arms are ``noxi`` and ``xi`` (every alternative), ``xi-aided`` and
-``grid-aided`` (the in-context agent's aided arm and its labelled fallback);
-Agent-HaSH has ``noxi`` only.
+``grid-aided`` (the in-context agent's aided arm and its labelled fallback),
+and ``grid`` (B23, wave 2: the grid code the encoder reads in place of xi,
+for the in-weights, meta-learned and in-context agents, the last by DAgger
+only); Agent-HaSH has ``noxi`` only.
 
 Trainer kinds (``iw-pretrain``, ``iw-transplant``, ``meta-train``,
 ``ictx-train``, ``ictx-ppo-train``, ``ictx-ppo-tune``, ``ictx-decode-pretrain``,
@@ -128,7 +130,7 @@ from typing import Any
 
 from . import paths
 
-CONTRACT_V1_SHA256 = "33da19e99423392fa324e9616f47a59995fb762d01655ffada44bcfcaa937ad9"
+CONTRACT_V1_SHA256 = "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6"
 
 VERSION = 1
 HERE = Path(__file__).resolve().parent / "contract"
@@ -136,7 +138,7 @@ CONTRACT_PATH = HERE / "contract_v1.json"
 CONTRACT_NAME = "contract_v1.json"
 HASH_NAME = "contract_v1.sha256"
 
-ARMS = ("noxi", "xi", "xi-aided", "grid-aided")
+ARMS = ("noxi", "xi", "xi-aided", "grid-aided", "grid")
 # Set kinds. ``test_same`` (B24) is a trained-region test set (plan §5 S5):
 # arenas at training's own placements, 80 cells apart, with the walls and
 # goals of the held-out test set of the same protocol seed. It is a test set

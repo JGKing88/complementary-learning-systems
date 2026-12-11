@@ -986,6 +986,12 @@ def probe_run(run_id: str, *, schedule, protocol_seeds=None,
         raise ProbeError(f"{run_id} is a {rid.shape} id, not a probe's")
     if store.model_family(rid.model) != "ictx":
         raise ProbeError(f"{run_id}: the arena-identity probe reads in-context models")
+    if rid.arm == "grid":
+        # B23: the probe builds no grid-code input, so a grid run would fail
+        # at its first step after being planned; refuse before the store sees
+        # it (check_arm below refuses a grid checkpoint under another arm).
+        raise ProbeError(f"{run_id}: the arena-identity probe does not run the grid arm "
+                         "(it feeds no grid code)")
     schedule = schedule if schedule == P.K10PASS else int(schedule)
     name_schedule, part_seed = parse_probe_name(rid.probe)
     if name_schedule != schedule:

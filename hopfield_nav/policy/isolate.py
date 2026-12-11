@@ -42,7 +42,7 @@ from torch.distributions import Bernoulli, Categorical, Normal
 from torch.func import functional_call
 
 from ..config import RNNAgentConfig
-from .agent import NavAgent
+from .agent import NavAgent, scale_inputs
 from .agent_rnn import RNNAgent, act_from_forward
 from .polar_head import PolarMove
 from .recurrent import build_recurrent_core
@@ -346,17 +346,13 @@ def _check_inweights_agent(agent) -> None:
 
 
 def _scale_inputs(agent: NavAgent, x: torch.Tensor) -> torch.Tensor:
-    """`NavAgent.forward`'s first step: xi at unit variance (B13), when on.
+    """`NavAgent.forward`'s first step: xi (B13) and the grid code (B23) at
+    unit variance, when on (`agent.scale_inputs`, the function forward runs).
 
-    Restated here because the wrappers run the trunk themselves. The tests
+    Called here because the wrappers run the trunk themselves. The tests
     pin each wrapper, at its starting point, to the wrapped agent's outputs
     bit for bit with and without xi, which is what would catch a drift."""
-    sl = getattr(agent, "_xi_slice", None)
-    if sl is None:
-        return x
-    a, b = sl
-    return torch.cat([x[..., :a], x[..., a:b] * agent.encoded_state_scale,
-                      x[..., b:]], dim=-1)
+    return scale_inputs(agent, x)
 
 
 def _nav_heads(base: NavAgent, features: torch.Tensor):

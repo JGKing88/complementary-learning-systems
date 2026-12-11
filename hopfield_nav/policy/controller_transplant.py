@@ -19,10 +19,14 @@ those readouts would be zero for it.
 - in a xi arm, xi's columns are new and start at zero. With
   ``encoded_state_last`` they come after the controller's columns, which keeps
   its outputs bit-identical (``AgentConfig.encoded_state_last``);
+- in the grid arm (B23), the grid code's columns are new and start at zero
+  the same way. With no xi they are the last input columns, so the
+  controller's outputs stay bit-identical too;
 - every other tensor must exist in both with the same shape and is copied;
-  the xi-scale buffer is the target's own;
+  the xi-scale and grid-scale buffers are the target's own;
 - any other difference is refused: an input channel the target has and the
-  controller lacks (other than xi), a channel the controller has that is not a
+  controller lacks (other than xi and the grid code), a channel the
+  controller has that is not a
   memory readout, a different width, a missing or extra tensor, an agent
   setting outside the input channels, or an environment setting that changes
   what an input means or the action bounds.
@@ -40,12 +44,17 @@ from ..config import AgentConfig, TrainConfig
 from . import channels
 
 # The agent settings a transplant may change: the memory readouts it removes,
-# the backend that provides them, and xi, which it may add.
+# the backend that provides them, and xi or (B23) the grid code, which it may
+# add.
 TRANSPLANT_FIELDS = frozenset({
     "memory_backend", "input_hopfield_signal", "input_hopfield_raw",
     "input_hopfield_multistep", "input_encoded_state", "encoded_state_unit_var",
     "encoded_state_dim", "encoded_state_last",
+    "input_grid_code", "grid_code_dim", "grid_lambdas", "grid_code_unit_var",
 })
+# Input channels a transplant may add, at zero, and the scale buffer each
+# brings, which stays the target's own.
+ADDED_CHANNELS = {"encoded_state": "encoded_state_scale", "grid_code": "grid_code_scale"}
 
 # Environment settings that decide what the inputs mean (the view, the reward
 # inputs, the moves behind prev_action and prev_displacement), the action
@@ -125,6 +134,9 @@ def transplant(agent: torch.nn.Module, tgt_cfg: TrainConfig,
     if src_cfg.agent.input_encoded_state:
         problems.append("the controller already reads xi; a transplant adds xi "
                         "to a controller without it")
+    if getattr(src_cfg.agent, "input_grid_code", False):
+        problems.append("the controller already reads the grid code; a transplant "
+                        "adds it to a controller without it")
     if INPUT_WEIGHT not in sd_src or INPUT_WEIGHT not in sd_tgt:
         problems.append(f"{INPUT_WEIGHT} is missing from the "
                         f"{'controller' if INPUT_WEIGHT not in sd_src else 'agent'}")
@@ -151,11 +163,12 @@ def transplant(agent: torch.nn.Module, tgt_cfg: TrainConfig,
                 problems.append(f"channel {name}: width {sb - sa} in the "
                                 f"controller, {b - a} here")
             copied.append((name, (sa, sb), (a, b)))
-        elif name == "encoded_state":
+        elif name in ADDED_CHANNELS:
             added.append((name, (a, b)))
         else:
             problems.append(f"channel {name} is an input here but not the "
-                            "controller's, and only xi may be added")
+                            "controller's, and only xi and the grid code may be "
+                            "added")
     for name in src_order:
         if name in tgt_lay:
             continue
@@ -165,7 +178,7 @@ def transplant(agent: torch.nn.Module, tgt_cfg: TrainConfig,
             problems.append(f"channel {name} is an input of the controller but "
                             "not here, and only memory readouts may go")
 
-    own = {"encoded_state_scale"} if "encoded_state_scale" in sd_tgt else set()
+    own = {buf for buf in ADDED_CHANNELS.values() if buf in sd_tgt}
     for k in sd_src:
         if k not in sd_tgt:
             problems.append(f"tensor {k} is in the controller but not the agent")
@@ -224,5 +237,5 @@ def describe(report: dict) -> str:
                if report["kept_own"] else ""))
 
 
-__all__ = ["ENV_FIELDS", "TRANSPLANT_FIELDS", "TransplantError", "check_configs",
+__all__ = ["ADDED_CHANNELS", "ENV_FIELDS", "TRANSPLANT_FIELDS", "TransplantError", "check_configs",
            "describe", "is_memory_readout", "transplant"]

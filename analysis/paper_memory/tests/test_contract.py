@@ -139,10 +139,10 @@ def test_every_models_config_passes_for_each_of_its_arms():
     cases = kind_cases()
     for kind, arm, cfg in cases:
         assert check(kind, arm, cfg), (kind, arm)
-    # iw and meta: noxi, xi; ictx-train: noxi, xi, grid-aided; ictx-ppo-train
-    # and ictx-ppo-tune: noxi, xi (runbook 4.4 step 4); the decode
-    # pretraining and the aided lifetimes: xi-aided.
-    assert len(cases) == 2 + 2 + 3 + 2 + 2 + 1 + 1
+    # iw and meta: noxi, xi, grid (B23); ictx-train: noxi, xi, grid-aided,
+    # grid (B23); ictx-ppo-train and ictx-ppo-tune: noxi, xi (runbook 4.4
+    # step 4); the decode pretraining and the aided lifetimes: xi-aided.
+    assert len(cases) == 3 + 3 + 4 + 2 + 2 + 1 + 1
     assert {(k, a) for k, a, _ in cases if a == "xi-aided"} == {
         ("ictx-decode-pretrain", "xi-aided"), ("ictx-aided-train", "xi-aided")}
     assert {k for k, a, _ in cases if a == "grid-aided"} == {"ictx-train"}
@@ -166,7 +166,7 @@ def test_xi_aided_trains_only_under_its_own_kinds():
 def test_the_arms_are_the_contracts():
     c = contract.load()
     assert contract.ARMS == tuple(a for a in c["arms"] if a != "about")
-    assert c["models"]["ictx"]["arms"] == ["noxi", "xi", "xi-aided", "grid-aided"]
+    assert c["models"]["ictx"]["arms"] == ["noxi", "xi", "xi-aided", "grid-aided", "grid"]
     for model in ("iw", "meta"):
         with pytest.raises(contract.ContractError, match="arm 'xi-aided' is not one of"):
             check(f"{model}-protocol", "xi-aided", {})

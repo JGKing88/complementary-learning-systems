@@ -72,6 +72,10 @@ def train_config(model: str = "iw", arm: str = "noxi") -> dict:
         cfg["lifetime_order"] = "stream"            # B13's field; frozen for ictx
     if arm == "grid-aided":
         ag.update(aux_goal_weight=1.0, aux_disp_weight=1.0, input_grid_code=True)
+    if arm == "grid":
+        # B23: the grid code the encoder reads, at unit variance, no xi.
+        ag.update(input_grid_code=True, grid_code_unit_var=True, grid_code_dim=434,
+                  grid_lambdas=[11, 12, 13])
     if arm == "xi-aided":
         ag.update(aux_goal_weight=0.0, aux_disp_weight=2.0)
         cfg["ppo"]["lr"] = 3e-4
