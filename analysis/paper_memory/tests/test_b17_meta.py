@@ -1699,6 +1699,11 @@ E4 = Path("/orcd/pool/003/jackking/cls_runs/encoders/ideal_threshold/"
           "E4_r7.5_t0.64_n1024/encoder_final.pt")
 
 
+#: The recipe Jack approved for T3 on 12-11 (B17 rounds 5 and 6).
+RECIPE = {"--meta_whh_start_coef": "10", "--meta_whh_end_coef": "10",
+          "--meta_whh_sigma_max": "1.25", "--meta_label_mode": "after_find"}
+
+
 def test_the_tranche_names_t3s_four_trainings():
     t, _ = launcher.load_tranche(TRANCHE)
     specs = launcher.expand(t)
@@ -1709,62 +1714,27 @@ def test_the_tranche_names_t3s_four_trainings():
     for s in specs:
         args = list(s.args)
         assert args[args.index("--meta_inner_config") + 1] == "R_none"
+        # Jack's 12-11 recipe: B17 round 5's penalty under the after-find labels
+        for flag, val in RECIPE.items():
+            assert args.count(flag) == 1 and args[args.index(flag) + 1] == val, flag
+        assert args.count("--lr") == 1 and args[args.index("--lr") + 1] == "3e-4"
         assert args[args.index("--schedule") + 1] == "lifetime:20000,envs=10,k=10,sup=1,beta=0"
         assert "--meta_per_weight_lr" not in args
         assert args[args.index("--seed") + 1] == str(store.parse_run_id(s.run_id).seed)
 
 
-def test_the_tranche_is_held_and_pm_plan_and_pm_launch_refuse_it(tmp_path, capsys):
-    """Round 3 item 2: the committed tranche holds T3 until Jack decides its
-    method (the divergence without xi; the options in the 2026-12-04 daily
-    note under Waiting on Jack). pm plan and pm launch --dry-run, called
-    directly and on pm's command line, refuse it with that text and write
-    nothing to the store (conftest's scratch store). A copy with the hold
-    taken out is refused too, naming the committed file, which still holds
-    it."""
+def test_the_tranche_is_not_held_since_jacks_12_11_decision():
+    """Round 7: Jack approved T3 on 12-11 with the round 5 recipe under the
+    after-find labels, so the committed tranche has no hold, and no held
+    committed tranche lists a T3 run (B7 round 20's held_runs)."""
     import yaml
 
-    from analysis.paper_memory import cli, paths
-
     t, _ = launcher.load_tranche(TRANCHE)
-    text = launcher.tranche_hold(t, TRANCHE)
-    assert text is not None, "the committed T3 tranche has no hold"
-    assert text.startswith("T3's method waits for Jack's decision. Without xi the "
-                           "meta-training diverges")
-    for words in ("2026-12-04 daily note", "under Waiting on Jack", "job 31692935",
-                  "job 31704519", "a lower outer lr", "a start from T2's pretraining",
-                  "the set-aside rule", "the curriculum gate", "the float32 G1 gate",
-                  "the in-sample newest arena", "R_none against T2's naive configuration",
-                  "the missing NaN guard in B11's learner"):
-        assert words in text, words
-
-    def everything():
-        root = paths.root()
-        return sorted(str(p) for p in root.rglob("*")) if root.exists() else []
-
-    def held(where):
-        return f'tranche T3-meta-train is held: {where} says "{text}"' + launcher.HELD_TAIL
-
-    before = everything()
-    copy = tmp_path / "T3-meta-train.yaml"
-    raw = yaml.safe_load(TRANCHE.read_text())
-    del raw["hold"]
-    copy.write_text(yaml.safe_dump(raw))
-    for path, where in ((TRANCHE, TRANCHE),
-                        (copy, launcher.COMMITTED_TRANCHES / "T3-meta-train.yaml")):
-        with pytest.raises(launcher.LaunchError) as exc:
-            launcher.plan(path, out=lambda _line: None)
-        assert str(exc.value) == held(where)
-        with pytest.raises(launcher.LaunchError) as exc:
-            launcher.launch(str(path), dry_run=True, out=lambda _line: None)
-        assert str(exc.value) == held(where)
-        capsys.readouterr()
-        assert cli.main(["plan", str(path)]) == 1
-        assert capsys.readouterr().err == f"pm plan: {held(where)}\n"
-        assert cli.main(["launch", str(path), "--dry-run"]) == 1
-        assert capsys.readouterr().err == f"pm launch: {held(where)}\n"
-    assert everything() == before
-    assert not launcher.tranches_dir().exists()
+    assert "hold" not in yaml.safe_load(TRANCHE.read_text())
+    assert launcher.tranche_hold(t, TRANCHE) is None
+    assert launcher.held_by(TRANCHE, t) is None
+    held = launcher.held_runs()
+    assert not [s.run_id for s in launcher.expand(t) if s.run_id in held]
 
 
 #: Every flag where a T3 s42 run differs from T2's pretraining run of its arm
@@ -1777,6 +1747,10 @@ T3_FROM_T2 = {
     "--lifetime_gate_window": (None, "200"),
     "--lifetime_gate_start": (None, "2"),
     "--meta_inner_config": (None, "R_none"),
+    "--meta_whh_start_coef": (None, "10"),
+    "--meta_whh_end_coef": (None, "10"),
+    "--meta_whh_sigma_max": (None, "1.25"),
+    "--meta_label_mode": (None, "after_find"),
     "--eval_every": ("250", "25"),
     "--print_every": ("10", "1"),
     "--sup_epochs": ("2", None),
@@ -1850,6 +1824,10 @@ def test_every_tranche_run_passes_the_meta_train_check():
                                     *link])[:2]
         assert M.problems(cfg, stages) == [], s.run_id
         assert cfg.batch_envs == 8 and cfg.steps_per_rollout == 200
+        # the outer Adam at 3e-4 and the recipe, as the config records them
+        assert cfg.lr == 3e-4
+        assert (cfg.meta_whh_start_coef, cfg.meta_whh_end_coef, cfg.meta_whh_sigma_max,
+                cfg.meta_label_mode) == (10.0, 10.0, 1.25, "after_find")
         assert (cfg.lifetime_gate, cfg.lifetime_gate_window, cfg.lifetime_gate_start) == (
             0.9, 200, 2)
         rid = store.parse_run_id(s.run_id)
