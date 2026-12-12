@@ -465,5 +465,11 @@
   "testset_hash": "3783d1571adce6729162358ea4484fcc066d06d62bae3801b8ee5902187a83b9",
   "thread": "T2",
   "training_id": "T2-iw-derpp-af-pre-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:14:03+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

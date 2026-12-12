@@ -410,8 +410,8 @@
   "created": "2026-12-11T01:42:04+00:00",
   "derived": null,
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "ended": "2026-12-11T06:12:59+00:00",
+  "env_steps": 1023307,
   "final": true,
   "gpu": "NVIDIA A100-SXM4-80GB",
   "grid": null,
@@ -429,6 +429,13 @@
       "reason": null,
       "status": "running",
       "time": "2026-12-11T05:53:39+00:00"
+    },
+    {
+      "env_steps": 1023307,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T06:12:59+00:00"
     }
   ],
   "host": "node1463",
@@ -453,10 +460,16 @@
     "32580519"
   ],
   "started": "2026-12-11T05:53:39+00:00",
-  "status": "running",
+  "status": "complete",
   "stream": 42,
   "testset_hash": "71c9bdba7ad303c6602fc8dd731d790f58ee760066742258ba27177519563f7e",
   "thread": "T2",
   "training_id": "T2-iw-derpp-af-pre-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:14:23+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

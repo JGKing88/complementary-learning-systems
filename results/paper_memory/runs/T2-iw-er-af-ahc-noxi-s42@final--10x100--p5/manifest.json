@@ -3,8 +3,10 @@
   "checkpoint": "final",
   "checkpoints": {},
   "code": {
-    "sha": null,
-    "snapshot": null
+    "branch": "worktree-pm-wave1",
+    "dirty": false,
+    "sha": "ee9871ef69f5316999c310362742c243fc747a7e",
+    "snapshot": "/orcd/pool/003/jackking/cls_runs/code/pm-T4-ictx-ppo-final-xi-ee9871e-20261211-054507"
   },
   "config": {
     "action_rng_tag": "pm.action_rng.v1",
@@ -397,10 +399,10 @@
   "created": "2026-12-11T01:41:13+00:00",
   "derived": null,
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "ended": "2026-12-11T15:30:30+00:00",
+  "env_steps": 743612,
   "final": true,
-  "gpu": null,
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
   "grid": null,
   "history": [
     {
@@ -409,9 +411,23 @@
       "reason": null,
       "status": "planned",
       "time": "2026-12-11T01:41:13+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32636181",
+      "reason": null,
+      "status": "running",
+      "time": "2026-12-11T15:21:19+00:00"
+    },
+    {
+      "env_steps": 743612,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T15:30:30+00:00"
     }
   ],
-  "host": null,
+  "host": "node5203",
   "kind": "protocol",
   "method": "er-af",
   "model": "iw",
@@ -419,8 +435,8 @@
   "note": null,
   "parent": "T2-iw-ahc-noxi-s42",
   "parent_checkpoint": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T2-iw-ahc-noxi-s42/ckpts/navigate_final.pt",
-  "parent_checkpoint_record_time": null,
-  "parent_checkpoint_sha256": null,
+  "parent_checkpoint_record_time": "2026-12-04T11:59:57+00:00",
+  "parent_checkpoint_sha256": "65ce7ff386950214a42a2e22ff5cd20409463f18b385c3897f9b34815efb95d1",
   "probe": null,
   "protocol_seed": 5,
   "reason": null,
@@ -429,12 +445,20 @@
   "schedule": 100,
   "schema": 1,
   "seed": 42,
-  "slurm_jobs": [],
-  "started": null,
-  "status": "planned",
+  "slurm_jobs": [
+    "32636181"
+  ],
+  "started": "2026-12-11T15:21:19+00:00",
+  "status": "complete",
   "stream": 42,
   "testset_hash": "3783d1571adce6729162358ea4484fcc066d06d62bae3801b8ee5902187a83b9",
   "thread": "T2",
   "training_id": "T2-iw-er-af-ahc-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:16:39+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

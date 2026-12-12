@@ -3,8 +3,10 @@
   "checkpoint": "16M",
   "checkpoints": {},
   "code": {
-    "sha": null,
-    "snapshot": null
+    "branch": "worktree-pm-wave1",
+    "dirty": false,
+    "sha": "2a70a71324fe86f4e9bc41d7f2c06c6a48777ca2",
+    "snapshot": "/orcd/pool/003/jackking/cls_runs/code/pm-T4-ictx-ppo-tune-xi-cmb-protocol-2a70a71-20261211-030703"
   },
   "config": {
     "action_rng_tag": "pm.action_rng.v1",
@@ -407,10 +409,10 @@
   "created": "2026-12-11T01:41:30+00:00",
   "derived": null,
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "ended": "2026-12-11T10:43:59+00:00",
+  "env_steps": 756600,
   "final": true,
-  "gpu": null,
+  "gpu": "NVIDIA L40S",
   "grid": null,
   "history": [
     {
@@ -419,9 +421,46 @@
       "reason": null,
       "status": "planned",
       "time": "2026-12-11T01:41:30+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32619374",
+      "reason": null,
+      "status": "running",
+      "time": "2026-12-11T10:32:17+00:00"
+    },
+    {
+      "cause": "signal",
+      "env_steps": 244086,
+      "job": null,
+      "reason": "signal 15 (Slurm time limit or scancel)",
+      "status": "killed",
+      "time": "2026-12-11T10:35:47+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": null,
+      "parent_checkpoint_sha256_cleared": "8c4d32f1c88d27cac4a45d9d02f9253a9c97b348f54e63dd14cbc17af886ba00",
+      "reason": "planned again after killed (signal 15 (Slurm time limit or scancel)): pm worker 32619371 reruns it: it was killed (signal 15 (Slurm time limit or scancel)), an infrastructure stop that a worker reruns (runbook \u00a78.3, \u00a79); parent_checkpoint_sha256 8c4d32f1c88d27cac4a45d9d02f9253a9c97b348f54e63dd14cbc17af886ba00 cleared, so the next start records the file its parent records then (the same sha256 now)",
+      "status": "planned",
+      "time": "2026-12-11T10:36:56+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32619371",
+      "reason": null,
+      "status": "running",
+      "time": "2026-12-11T10:36:59+00:00"
+    },
+    {
+      "env_steps": 756600,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T10:43:59+00:00"
     }
   ],
-  "host": null,
+  "host": "node3204",
   "kind": "protocol",
   "method": "er-af",
   "model": "iw",
@@ -429,8 +468,8 @@
   "note": null,
   "parent": "T2-iw-pre-noxi-s42",
   "parent_checkpoint": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T2-iw-pre-noxi-s42/ckpts/navigate_s16M.pt",
-  "parent_checkpoint_record_time": null,
-  "parent_checkpoint_sha256": null,
+  "parent_checkpoint_record_time": "2026-12-04T15:47:56+00:00",
+  "parent_checkpoint_sha256": "8c4d32f1c88d27cac4a45d9d02f9253a9c97b348f54e63dd14cbc17af886ba00",
   "probe": null,
   "protocol_seed": 3,
   "reason": null,
@@ -439,12 +478,21 @@
   "schedule": 100,
   "schema": 1,
   "seed": 42,
-  "slurm_jobs": [],
-  "started": null,
-  "status": "planned",
+  "slurm_jobs": [
+    "32619374",
+    "32619371"
+  ],
+  "started": "2026-12-11T10:32:17+00:00",
+  "status": "complete",
   "stream": 42,
   "testset_hash": "ab9bb0e179fb7294ba5473e6574567f3e45b4472a39de21dee903934adc7cff7",
   "thread": "T2",
   "training_id": "T2-iw-er-af-pre-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:17:47+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

@@ -3,8 +3,10 @@
   "checkpoint": "1M",
   "checkpoints": {},
   "code": {
-    "sha": null,
-    "snapshot": null
+    "branch": "worktree-pm-wave1",
+    "dirty": false,
+    "sha": "2a70a71324fe86f4e9bc41d7f2c06c6a48777ca2",
+    "snapshot": "/orcd/pool/003/jackking/cls_runs/code/pm-T4-ictx-ppo-tune-xi-cmb-protocol-2a70a71-20261211-030703"
   },
   "config": {
     "action_rng_tag": "pm.action_rng.v1",
@@ -407,10 +409,10 @@
   "created": "2026-12-11T01:41:33+00:00",
   "derived": null,
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "ended": "2026-12-11T11:34:47+00:00",
+  "env_steps": 1404750,
   "final": true,
-  "gpu": null,
+  "gpu": "NVIDIA H100 80GB HBM3",
   "grid": null,
   "history": [
     {
@@ -419,9 +421,23 @@
       "reason": null,
       "status": "planned",
       "time": "2026-12-11T01:41:33+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32619387",
+      "reason": null,
+      "status": "running",
+      "time": "2026-12-11T11:17:36+00:00"
+    },
+    {
+      "env_steps": 1404750,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T11:34:47+00:00"
     }
   ],
-  "host": null,
+  "host": "node1703",
   "kind": "protocol",
   "method": "er-af",
   "model": "iw",
@@ -429,8 +445,8 @@
   "note": null,
   "parent": "T2-iw-pre-noxi-s42",
   "parent_checkpoint": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T2-iw-pre-noxi-s42/ckpts/navigate_s1M.pt",
-  "parent_checkpoint_record_time": null,
-  "parent_checkpoint_sha256": null,
+  "parent_checkpoint_record_time": "2026-12-04T12:10:53+00:00",
+  "parent_checkpoint_sha256": "9572eb4e96e682aa7cff18c3acdecf6a018714592efe05101a6ea719154aab3e",
   "probe": null,
   "protocol_seed": 1,
   "reason": null,
@@ -439,12 +455,20 @@
   "schedule": 200,
   "schema": 1,
   "seed": 42,
-  "slurm_jobs": [],
-  "started": null,
-  "status": "planned",
+  "slurm_jobs": [
+    "32619387"
+  ],
+  "started": "2026-12-11T11:17:36+00:00",
+  "status": "complete",
   "stream": 42,
   "testset_hash": "71c9bdba7ad303c6602fc8dd731d790f58ee760066742258ba27177519563f7e",
   "thread": "T2",
   "training_id": "T2-iw-er-af-pre-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:19:33+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

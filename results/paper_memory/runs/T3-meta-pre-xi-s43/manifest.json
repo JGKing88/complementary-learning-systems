@@ -2,6 +2,12 @@
   "arm": "xi",
   "checkpoint": null,
   "checkpoints": {
+    "navigate_s16M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/navigate_s16M.pt",
+      "sha256": "b217ca816c837c6b0c37fb8c8afe756570dc2da2b0bc9b9f66b3a116f569539d",
+      "time": "2026-12-11T09:18:03+00:00",
+      "update": 296
+    },
     "navigate_s1M.pt": {
       "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/navigate_s1M.pt",
       "sha256": "a2e3db224ad514f8d4808e82c3ddabcced7562524c3c430cf395766c7eb33116",
@@ -14,11 +20,23 @@
       "time": "2026-12-11T04:45:48+00:00",
       "update": 36
     },
+    "navigate_s32M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/navigate_s32M.pt",
+      "sha256": "184e59f3aec0c4d3928efaec2cc552c1cae1e7ef7faa753e88bf54733bbe956b",
+      "time": "2026-12-11T22:44:06+00:00",
+      "update": 597
+    },
     "navigate_s4M.pt": {
       "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/navigate_s4M.pt",
       "sha256": "6ba4e4bcc0192e0dac03c7e32718679719921dfeaedfd4f9ee07b0792a899da6",
       "time": "2026-12-11T05:21:09+00:00",
       "update": 72
+    },
+    "navigate_s8M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/navigate_s8M.pt",
+      "sha256": "b601dc1e13e8366d1297a222fd9b1af0a7b3491ed55e6487ef3244b125487efe",
+      "time": "2026-12-11T06:36:01+00:00",
+      "update": 147
     }
   },
   "code": {
@@ -352,9 +370,31 @@
       "reason": null,
       "status": "running",
       "time": "2026-12-11T04:11:57+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32615913",
+      "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/resume/latest.pt at u292",
+      "resumed_from": {
+        "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/resume/latest.pt",
+        "update": 292
+      },
+      "status": "running",
+      "time": "2026-12-11T09:12:17+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32632833",
+      "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/resume/latest.pt at u592",
+      "resumed_from": {
+        "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/resume/latest.pt",
+        "update": 592
+      },
+      "status": "running",
+      "time": "2026-12-11T22:30:40+00:00"
     }
   ],
-  "host": "node3908",
+  "host": "node3907",
   "kind": "training",
   "method": null,
   "model": "meta",
@@ -366,14 +406,16 @@
   "parent_checkpoint_sha256": null,
   "probe": null,
   "protocol_seed": null,
-  "reason": null,
+  "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-xi-s43/ckpts/resume/latest.pt at u592",
   "registered": null,
   "run_id": "T3-meta-pre-xi-s43",
   "schedule": null,
   "schema": 1,
   "seed": 43,
   "slurm_jobs": [
-    "32589363"
+    "32589363",
+    "32615913",
+    "32632833"
   ],
   "started": "2026-12-11T04:11:57+00:00",
   "status": "running",

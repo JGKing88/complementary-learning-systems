@@ -128,7 +128,7 @@
   "forgetting": -0.010000000000000009,
   "n_arenas": 10,
   "run_id": "T4-ictx-gru512-ppo-c00-xi-s44@16M--10x100--p9002",
-  "scored": "2026-12-11T00:51:38+00:00",
+  "scored": "2026-12-11T10:39:49+00:00",
   "scorer_version": 2,
   "spl_by_block": [
     [

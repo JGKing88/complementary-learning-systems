@@ -466,5 +466,11 @@
   "testset_hash": "ce8968a9e332157b938fdd82690ac4e257b7c8cba55cee38799257e1d284b46c",
   "thread": "T2",
   "training_id": "T2-iw-clear-af-pre-xi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:12:50+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

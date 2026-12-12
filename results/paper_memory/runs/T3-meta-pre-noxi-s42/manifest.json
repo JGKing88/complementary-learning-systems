@@ -2,6 +2,12 @@
   "arm": "noxi",
   "checkpoint": null,
   "checkpoints": {
+    "navigate_s16M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/navigate_s16M.pt",
+      "sha256": "b0ef77cd48125c60ee0687685e8a3fe5e8693f91de07f79770257fabe3298c8c",
+      "time": "2026-12-11T08:11:58+00:00",
+      "update": 279
+    },
     "navigate_s1M.pt": {
       "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/navigate_s1M.pt",
       "sha256": "f595c4023ce8967d8a731a045240da3d8d5e19d3b19a697d49712ce7a01a6c27",
@@ -14,11 +20,23 @@
       "time": "2026-12-11T04:27:34+00:00",
       "update": 34
     },
+    "navigate_s32M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/navigate_s32M.pt",
+      "sha256": "02742bc757a80d537ecff517c0fab37db38670772503ee61a13311d2387fa1ae",
+      "time": "2026-12-11T12:31:30+00:00",
+      "update": 558
+    },
     "navigate_s4M.pt": {
       "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/navigate_s4M.pt",
       "sha256": "a741ee99459cdc42cb16d0884c7c8d03712bcac47fbc7ce4797611413cb03624",
       "time": "2026-12-11T05:00:33+00:00",
       "update": 69
+    },
+    "navigate_s8M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/navigate_s8M.pt",
+      "sha256": "f0dda286b0e651ea414518aafbc4036910b2fedfa8cdbcb5e9bca1037e12b4ca",
+      "time": "2026-12-11T06:03:42+00:00",
+      "update": 140
     }
   },
   "code": {
@@ -352,6 +370,28 @@
       "reason": null,
       "status": "running",
       "time": "2026-12-11T03:53:35+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32614736",
+      "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/resume/latest.pt at u325",
+      "resumed_from": {
+        "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/resume/latest.pt",
+        "update": 325
+      },
+      "status": "running",
+      "time": "2026-12-11T08:52:08+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32631630",
+      "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/resume/latest.pt at u648",
+      "resumed_from": {
+        "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/resume/latest.pt",
+        "update": 648
+      },
+      "status": "running",
+      "time": "2026-12-11T17:46:30+00:00"
     }
   ],
   "host": "node3909",
@@ -366,14 +406,16 @@
   "parent_checkpoint_sha256": null,
   "probe": null,
   "protocol_seed": null,
-  "reason": null,
+  "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T3-meta-pre-noxi-s42/ckpts/resume/latest.pt at u648",
   "registered": null,
   "run_id": "T3-meta-pre-noxi-s42",
   "schedule": null,
   "schema": 1,
   "seed": 42,
   "slurm_jobs": [
-    "32589350"
+    "32589350",
+    "32614736",
+    "32631630"
   ],
   "started": "2026-12-11T03:53:35+00:00",
   "status": "running",

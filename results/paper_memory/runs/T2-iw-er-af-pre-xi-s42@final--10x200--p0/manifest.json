@@ -3,8 +3,10 @@
   "checkpoint": "final",
   "checkpoints": {},
   "code": {
-    "sha": null,
-    "snapshot": null
+    "branch": "worktree-pm-wave1",
+    "dirty": false,
+    "sha": "6bf748cdcd9367625d45764cc5b5dbe8fe6aabbf",
+    "snapshot": "/orcd/pool/003/jackking/cls_runs/code/pm-T2-iw-panelB-cloning-af-6bf748c-20261210-204455"
   },
   "config": {
     "action_rng_tag": "pm.action_rng.v1",
@@ -408,10 +410,10 @@
   "created": "2026-12-11T01:42:10+00:00",
   "derived": null,
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "ended": "2026-12-11T06:58:17+00:00",
+  "env_steps": 902215,
   "final": true,
-  "gpu": null,
+  "gpu": "NVIDIA H100 80GB HBM3",
   "grid": null,
   "history": [
     {
@@ -420,9 +422,23 @@
       "reason": null,
       "status": "planned",
       "time": "2026-12-11T01:42:10+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32580655",
+      "reason": null,
+      "status": "running",
+      "time": "2026-12-11T06:47:49+00:00"
+    },
+    {
+      "env_steps": 902215,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T06:58:17+00:00"
     }
   ],
-  "host": null,
+  "host": "node1702",
   "kind": "protocol",
   "method": "er-af",
   "model": "iw",
@@ -430,8 +446,8 @@
   "note": null,
   "parent": "T2-iw-pre-xi-s42",
   "parent_checkpoint": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T2-iw-pre-xi-s42/ckpts/navigate_final.pt",
-  "parent_checkpoint_record_time": null,
-  "parent_checkpoint_sha256": null,
+  "parent_checkpoint_record_time": "2026-12-06T05:29:41+00:00",
+  "parent_checkpoint_sha256": "303d7b675201f39c1f4793069c19306aeb3f5dabb3c43edb09b91d360434919f",
   "probe": null,
   "protocol_seed": 0,
   "reason": null,
@@ -440,12 +456,20 @@
   "schedule": 200,
   "schema": 1,
   "seed": 42,
-  "slurm_jobs": [],
-  "started": null,
-  "status": "planned",
+  "slurm_jobs": [
+    "32580655"
+  ],
+  "started": "2026-12-11T06:47:49+00:00",
+  "status": "complete",
   "stream": 42,
   "testset_hash": "1a41644811bf80da8d1db6627421e89f71c84c5926c9dca3e3692a6392a2b023",
   "thread": "T2",
   "training_id": "T2-iw-er-af-pre-xi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:33:02+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

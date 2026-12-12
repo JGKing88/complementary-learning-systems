@@ -465,5 +465,11 @@
   "testset_hash": "05c224869f7de0ff07c3a04991e974bf09a8225edcf96fdd5049ca5f544c6a53",
   "thread": "T2",
   "training_id": "T2-iw-clear-af-pre-noxi-s42",
-  "validation": null
+  "validation": {
+    "contract_sha256": "a34e981f289eba757ff6a51841f9aefc943ab5cb460851ca0dd3e0f620359dd6",
+    "problems": [],
+    "time": "2026-12-11T16:12:02+00:00",
+    "verdict": "valid",
+    "warnings": []
+  }
 }

@@ -2,6 +2,18 @@
   "arm": "xi",
   "checkpoint": null,
   "checkpoints": {
+    "navigate_final.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts/navigate_final.pt",
+      "sha256": "32b0f863d16c73980bb635da0282f4fd43c377d25a1301f1214d557899a1e5ff",
+      "time": "2026-12-11T08:06:21+00:00",
+      "update": 265
+    },
+    "navigate_s16M.pt": {
+      "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts/navigate_s16M.pt",
+      "sha256": "c11b680ecf7541b3152c5b0aaf62d00c75f2c0849a540cc3015ae3889a156be4",
+      "time": "2026-12-11T08:06:12+00:00",
+      "update": 265
+    },
     "navigate_s1M.pt": {
       "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts/navigate_s1M.pt",
       "sha256": "0dc863a2f08d1f63c3781bf5adf7aa23cfe27d0aee3808897cb4ecffe2811bb6",
@@ -337,10 +349,11 @@
     "save_dir": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts"
   },
   "end_cause": null,
-  "ended": null,
-  "env_steps": null,
+  "end_reason": "env_step_budget",
+  "ended": "2026-12-11T08:06:21+00:00",
+  "env_steps": 16000163,
   "final": false,
-  "gpu": "NVIDIA A100 80GB PCIe",
+  "gpu": "NVIDIA A100-SXM4-80GB",
   "grid": null,
   "history": [
     {
@@ -400,9 +413,28 @@
       "reason": null,
       "status": "running",
       "time": "2026-12-11T02:33:05+00:00"
+    },
+    {
+      "env_steps": null,
+      "job": "32609387",
+      "reason": "resumed from /orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts/resume/latest.pt at u244",
+      "resumed_from": {
+        "path": "/orcd/pool/003/jackking/cls_runs/paper_memory/runs/T4-ictx-gru512-ppo-cmb-xi-s44/ckpts/resume/latest.pt",
+        "update": 244
+      },
+      "status": "running",
+      "time": "2026-12-11T07:38:41+00:00"
+    },
+    {
+      "end_reason": "env_step_budget",
+      "env_steps": 16000163,
+      "job": null,
+      "reason": null,
+      "status": "complete",
+      "time": "2026-12-11T08:06:21+00:00"
     }
   ],
-  "host": "node3906",
+  "host": "node4001",
   "kind": "training",
   "method": null,
   "model": "ictx",
@@ -421,10 +453,11 @@
   "schema": 1,
   "seed": 44,
   "slurm_jobs": [
-    "32583971"
+    "32583971",
+    "32609387"
   ],
   "started": "2026-12-11T02:33:05+00:00",
-  "status": "running",
+  "status": "complete",
   "stream": 44,
   "testset_hash": null,
   "thread": "T4",
